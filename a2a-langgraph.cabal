@@ -1,0 +1,50 @@
+cabal-version:      3.0
+name:               a2a-langgraph
+-- Package Versioning Policy (https://pvp.haskell.org): A.B.C.D. A.B changes when the API breaks,
+-- C when something is added, D for a fix. The released version equals the tag without its `v`.
+version:            0.1.0.0
+synopsis:           A port of the LangGraph agent graph engine, with agents served over A2A
+description:
+  A port of the LangGraph agent graph engine, with agents served over A2A.
+  .
+  See the README at <https://github.com/jeremiepas/a2a-langgraph#readme> for an introduction.
+homepage:           https://github.com/jeremiepas/a2a-langgraph
+bug-reports:        https://github.com/jeremiepas/a2a-langgraph/issues
+license:            MIT
+license-file:       LICENSE
+author:             jeremie de pas
+maintainer:         jeremiepas@users.noreply.github.com
+copyright:          2026 jeremie de pas
+category:           Network
+build-type:         Simple
+tested-with:        GHC ==9.8.4 || ==9.10.3 || ==9.12.2
+extra-doc-files:    README.md
+                    CHANGELOG.md
+
+source-repository head
+  type:     git
+  location: https://github.com/jeremiepas/a2a-langgraph.git
+
+common shared
+  default-language:   GHC2021
+  default-extensions: DerivingStrategies
+                      LambdaCase
+                      OverloadedStrings
+  ghc-options:        -Wall -Wcompat -Wincomplete-uni-patterns -Wincomplete-record-updates
+                      -Wredundant-constraints -Wmissing-export-lists
+
+library
+  import:           shared
+  hs-source-dirs:   src
+  exposed-modules:  LangGraph
+  build-depends:    base >=4.19 && <5
+
+test-suite spec
+  import:           shared
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test
+  main-is:          Spec.hs
+  ghc-options:      -threaded
+  build-depends:    base
+                  , a2a-langgraph
+                  , hspec >=2.10 && <3
