@@ -101,8 +101,10 @@ jobs:
           fi
           sdist="dist-release/${{ steps.meta.outputs.name }}-${{ steps.meta.outputs.version }}.tar.gz"
           docs="dist-release/${{ steps.meta.outputs.name }}-${{ steps.meta.outputs.version }}-docs.tar.gz"
-          devenv shell -- cabal upload --token="${HACKAGE_TOKEN}" "${sdist}"
-          devenv shell -- cabal upload --token="${HACKAGE_TOKEN}" --documentation "${docs}"
+          config="${RUNNER_TEMP}/cabal-hackage-avionix.config"
+          printf 'remote-repo: hackage.avionix.space:https://hackage.avionix.space/\nremote-repo-cache: %s/cabal-hackage-avionix-cache\n' "${RUNNER_TEMP}" > "${config}"
+          devenv shell -- cabal --config-file="${config}" upload --token="${HACKAGE_TOKEN}" "${sdist}"
+          devenv shell -- cabal --config-file="${config}" upload --token="${HACKAGE_TOKEN}" --documentation "${docs}"
 
   publish:
     name: Publish on Hackage
@@ -146,5 +148,7 @@ jobs:
             exit 1
           fi
           name="$(sed -n 's/^name:[[:space:]]*//p' ./*.cabal)"
-          devenv shell -- cabal upload --publish --token="${HACKAGE_TOKEN}" "dist-release/${name}-${VERSION}.tar.gz"
-          devenv shell -- cabal upload --publish --token="${HACKAGE_TOKEN}" --documentation "dist-release/${name}-${VERSION}-docs.tar.gz"
+          config="${RUNNER_TEMP}/cabal-hackage-avionix.config"
+          printf 'remote-repo: hackage.avionix.space:https://hackage.avionix.space/\nremote-repo-cache: %s/cabal-hackage-avionix-cache\n' "${RUNNER_TEMP}" > "${config}"
+          devenv shell -- cabal --config-file="${config}" upload --publish --token="${HACKAGE_TOKEN}" "dist-release/${name}-${VERSION}.tar.gz"
+          devenv shell -- cabal --config-file="${config}" upload --publish --token="${HACKAGE_TOKEN}" --documentation "dist-release/${name}-${VERSION}-docs.tar.gz"
