@@ -13,6 +13,16 @@
 -- * @LangGraph.Checkpoint.Serde.Types@ holds delta snapshot values, @Send@ and the reserved
 --   channel names.
 --
+-- The long-term store lives under @LangGraph.Store@:
+--
+-- * @LangGraph.Store.Base@ holds the store interface, its items, operations and namespace rules.
+-- * @LangGraph.Store.Base.Embed@ holds the embedding function, cosine similarity and the index paths
+--   that turn a value into texts.
+-- * @LangGraph.Store.Filter@ holds the filter language.
+-- * @LangGraph.Store.Memory@ is the in-memory store.
+-- * @LangGraph.Store.Sqlite@ is the SQLite store and @LangGraph.Store.Sqlite.Schema@ holds its
+--   migrations, namespace predicates and SQL filter translation.
+--
 -- The checkpoint saver conformance suite is provided by the
 -- @LangGraph.Checkpoint.Conformance@ modules. A saver is described by a registration, which builds
 -- an hspec suite and a validation report from the same checks.

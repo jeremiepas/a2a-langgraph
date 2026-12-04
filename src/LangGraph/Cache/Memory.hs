@@ -24,7 +24,7 @@ import Control.Concurrent.STM
   , readTVar
   , writeTVar
   )
-import Data.List (foldl')
+import qualified Data.List as List
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
@@ -83,7 +83,7 @@ getEntries serde store keys = do
   atomically $ do
     entries <- readTVar store
     let (updated, result, failure) =
-          foldl' (lookupEntry now serde) (entries, Map.empty, Nothing) keys
+          List.foldl' (lookupEntry now serde) (entries, Map.empty, Nothing) keys
     writeTVar store updated
     pure (maybe (Right result) Left failure)
 
@@ -150,7 +150,7 @@ storeEntry now (value, timeToLive) =
 
 -- | Insert every serialized entry into the store.
 insertEntries :: Map FullKey (TypedValue, Maybe UTCTime) -> MemoryStore -> MemoryStore
-insertEntries entries initial = foldl' insertOne initial (Map.toList entries)
+insertEntries entries initial = List.foldl' insertOne initial (Map.toList entries)
   where
     insertOne current ((namespace, name), stored) =
       Map.alter (Just . Map.insert name stored . fromMaybe Map.empty) namespace current
@@ -161,5 +161,5 @@ clearEntries store namespaces = do
   atomically $
     case namespaces of
       Nothing -> writeTVar store Map.empty
-      Just only -> modifyTVar' store (\entries -> foldl' (flip Map.delete) entries only)
+      Just only -> modifyTVar' store (\entries -> List.foldl' (flip Map.delete) entries only)
   pure (Right ())
