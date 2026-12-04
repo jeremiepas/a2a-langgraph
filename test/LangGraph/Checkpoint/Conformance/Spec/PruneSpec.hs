@@ -24,10 +24,8 @@ import LangGraph.Checkpoint.Conformance.Capabilities
   )
 import LangGraph.Checkpoint.Conformance.Spec
   ( Check (..)
+  , checksFor
   , runCheck
-  )
-import LangGraph.Checkpoint.Conformance.Spec.Prune
-  ( pruneChecks
   )
 import LangGraph.Checkpoint.Conformance.TestUtils
   ( generateConfig
@@ -119,7 +117,7 @@ spec = describe "prune" $ do
       `shouldBe` map (configCheckpoint . tupleConfig) before
 
   it "holds 8 prune checks and the in-memory saver passes all of them" $ do
-    let checks = pruneChecks :: [Check (CheckpointSaver Text)]
+    let checks = checksFor CapPrune :: [Check (CheckpointSaver Text)]
     length checks `shouldBe` 8
     length (nub (map checkName checks)) `shouldBe` 8
     map checkCapability checks `shouldBe` replicate 8 CapPrune

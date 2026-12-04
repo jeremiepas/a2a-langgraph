@@ -22,10 +22,8 @@ import LangGraph.Checkpoint.Conformance.Capabilities
   )
 import LangGraph.Checkpoint.Conformance.Spec
   ( Check (..)
+  , checksFor
   , runCheck
-  )
-import LangGraph.Checkpoint.Conformance.Spec.DeleteThread
-  ( deleteThreadChecks
   )
 import LangGraph.Checkpoint.Conformance.TestUtils
   ( generateCheckpoint
@@ -112,7 +110,7 @@ spec = describe "delete_thread" $ do
     after `shouldBe` Nothing
 
   it "holds 5 delete_thread checks and the in-memory saver passes all of them" $ do
-    let checks = deleteThreadChecks :: [Check (CheckpointSaver Text)]
+    let checks = checksFor CapDeleteThread :: [Check (CheckpointSaver Text)]
     length checks `shouldBe` 5
     length (nub (map checkName checks)) `shouldBe` 5
     map checkCapability checks `shouldBe` replicate 5 CapDeleteThread

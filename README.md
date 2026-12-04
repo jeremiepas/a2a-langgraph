@@ -108,7 +108,7 @@ the channel history up to a checkpoint.
 skipped gets one `describe` block and one fresh saver from the registration's action, so the checks
 of a capability share a saver and no two capabilities share one. The lifespan starts once before
 the first block and ends once after the last. A skipped capability has no block and creates no
-saver. `conformanceSpecWith` runs the same suite with explicit options.
+saver. `conformanceSpecWith` runs the same suite with an explicit capability selection.
 
 ### Validate and report
 

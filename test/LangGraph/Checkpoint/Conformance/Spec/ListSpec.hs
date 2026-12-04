@@ -22,10 +22,8 @@ import LangGraph.Checkpoint.Conformance.Capabilities
   )
 import LangGraph.Checkpoint.Conformance.Spec
   ( Check (..)
+  , checksFor
   , runCheck
-  )
-import LangGraph.Checkpoint.Conformance.Spec.List
-  ( listChecks
   )
 import LangGraph.Checkpoint.Conformance.TestUtils
   ( generateCheckpoint
@@ -115,7 +113,7 @@ spec = describe "list" $ do
     map (metadataStep . tupleMetadata) tuples `shouldBe` [Just 2]
 
   it "holds 16 list checks and the in-memory saver passes all of them" $ do
-    let checks = listChecks :: [Check (CheckpointSaver Text)]
+    let checks = checksFor CapList :: [Check (CheckpointSaver Text)]
     length checks `shouldBe` 16
     length (nub (map checkName checks)) `shouldBe` 16
     map checkCapability checks `shouldBe` replicate 16 CapList

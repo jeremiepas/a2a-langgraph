@@ -20,7 +20,7 @@ import LangGraph.Checkpoint.Conformance.Report
   , conformanceLevel
   , passedAll
   )
-import LangGraph.Checkpoint.Conformance.Validate
+import LangGraph.Checkpoint.Conformance
   ( defaultValidateOptions
   , validate
   )

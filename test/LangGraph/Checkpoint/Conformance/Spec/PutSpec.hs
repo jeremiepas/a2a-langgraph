@@ -22,10 +22,8 @@ import LangGraph.Checkpoint.Conformance.Capabilities
   )
 import LangGraph.Checkpoint.Conformance.Spec
   ( Check (..)
+  , checksFor
   , runCheck
-  )
-import LangGraph.Checkpoint.Conformance.Spec.Put
-  ( putChecks
   )
 import LangGraph.Checkpoint.Conformance.TestUtils
   ( generateCheckpoint
@@ -153,7 +151,7 @@ spec = describe "put" $ do
       `shouldBe` False
 
   it "holds 17 put checks and the in-memory saver passes all of them" $ do
-    let checks = putChecks :: [Check (CheckpointSaver Text)]
+    let checks = checksFor CapPut :: [Check (CheckpointSaver Text)]
     length checks `shouldBe` 17
     length (nub (map checkName checks)) `shouldBe` 17
     map checkCapability checks `shouldBe` replicate 17 CapPut

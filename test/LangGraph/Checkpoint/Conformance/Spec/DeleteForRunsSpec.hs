@@ -26,10 +26,8 @@ import LangGraph.Checkpoint.Conformance.Capabilities
   )
 import LangGraph.Checkpoint.Conformance.Spec
   ( Check (..)
+  , checksFor
   , runCheck
-  )
-import LangGraph.Checkpoint.Conformance.Spec.DeleteForRuns
-  ( deleteForRunsChecks
   )
 import LangGraph.Checkpoint.Conformance.TestUtils
   ( generateCheckpoint
@@ -148,7 +146,7 @@ spec = describe "delete_for_runs" $ do
     afterChild `shouldNotContain` [runId]
 
   it "holds 7 delete_for_runs checks and the in-memory saver passes all of them" $ do
-    let checks = deleteForRunsChecks :: [Check (CheckpointSaver Text)]
+    let checks = checksFor CapDeleteForRuns :: [Check (CheckpointSaver Text)]
     length checks `shouldBe` 7
     length (nub (map checkName checks)) `shouldBe` 7
     map checkCapability checks `shouldBe` replicate 7 CapDeleteForRuns

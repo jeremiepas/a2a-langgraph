@@ -29,7 +29,7 @@ import LangGraph.Checkpoint.Conformance.Spec
   ( Check (..)
   , checksFor
   )
-import LangGraph.Checkpoint.Conformance.Validate
+import LangGraph.Checkpoint.Conformance
   ( ValidateOptions (..)
   , defaultValidateOptions
   , validate

@@ -1,6 +1,6 @@
 module LangGraph.Checkpoint.ConformanceSpec (spec) where
 
-import Control.Exception (Exception (..), throwIO)
+import Control.Exception (AsyncException (ThreadKilled), Exception (..), throwIO)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (nub)
 import Data.Set qualified as Set
@@ -27,7 +27,15 @@ import LangGraph.Checkpoint.Memory
   ( memoryCheckpointSaver
   , newMemorySaver
   )
-import Test.Hspec (Spec, describe, hspec, it, shouldBe, shouldReturn)
+import Test.Hspec
+  ( Spec
+  , describe
+  , hspec
+  , it
+  , shouldBe
+  , shouldReturn
+  , shouldThrow
+  )
 
 -- | An exception with a known rendering.
 data Thrown = Thrown
@@ -61,9 +69,18 @@ spec = describe "conformance" $ do
     results <- mapM (runCheck ()) [passing, throwing, failing]
     results
       `shouldBe` [ Nothing
-                 , Just "thrown"
+                 , Just "throws: thrown"
                  , Just "differs"
                  ]
+
+  it "rethrows an asynchronous exception instead of reporting it" $ do
+    let interrupted =
+          Check
+            { checkName = "interrupts"
+            , checkCapability = CapPut
+            , checkRun = \() -> throwIO ThreadKilled
+            }
+    runCheck () interrupted `shouldThrow` (== ThreadKilled)
 
   it "One fresh saver per capability group" $ do
     created <- newIORef (0 :: Int)

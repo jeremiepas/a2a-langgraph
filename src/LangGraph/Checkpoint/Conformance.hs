@@ -12,6 +12,11 @@ module LangGraph.Checkpoint.Conformance
   ( -- * The hspec suite
     conformanceSpec
   , conformanceSpecWith
+
+    -- * The validation run
+  , ValidateOptions (..)
+  , defaultValidateOptions
+  , validate
   ) where
 
 import Control.Exception (bracket)
@@ -31,6 +36,11 @@ import LangGraph.Checkpoint.Conformance.Spec
   ( Check (..)
   , checksFor
   , runCheck
+  )
+import LangGraph.Checkpoint.Conformance.Validate
+  ( ValidateOptions (..)
+  , defaultValidateOptions
+  , validate
   )
 import LangGraph.Checkpoint.Conformance.Value
   ( ConformanceValue

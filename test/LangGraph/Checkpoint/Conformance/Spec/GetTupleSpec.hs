@@ -22,10 +22,8 @@ import LangGraph.Checkpoint.Conformance.Capabilities
   )
 import LangGraph.Checkpoint.Conformance.Spec
   ( Check (..)
+  , checksFor
   , runCheck
-  )
-import LangGraph.Checkpoint.Conformance.Spec.GetTuple
-  ( getTupleChecks
   )
 import LangGraph.Checkpoint.Conformance.TestUtils
   ( generateCheckpoint
@@ -110,7 +108,7 @@ spec = describe "get_tuple" $ do
       `shouldBe` ["input", "a1", "a2", "b"]
 
   it "holds 11 get_tuple checks and the in-memory saver passes all of them" $ do
-    let checks = getTupleChecks :: [Check (CheckpointSaver Text)]
+    let checks = checksFor CapGetTuple :: [Check (CheckpointSaver Text)]
     length checks `shouldBe` 11
     length (nub (map checkName checks)) `shouldBe` 11
     map checkCapability checks `shouldBe` replicate 11 CapGetTuple

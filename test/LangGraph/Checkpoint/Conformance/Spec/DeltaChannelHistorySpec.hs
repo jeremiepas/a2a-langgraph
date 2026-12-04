@@ -21,10 +21,8 @@ import LangGraph.Checkpoint.Conformance.Capabilities
   )
 import LangGraph.Checkpoint.Conformance.Spec
   ( Check (..)
+  , checksFor
   , runCheck
-  )
-import LangGraph.Checkpoint.Conformance.Spec.DeltaChannelHistory
-  ( deltaChannelHistoryChecks
   )
 import LangGraph.Checkpoint.Conformance.TestUtils
   ( buildDeltaChain
@@ -175,7 +173,7 @@ spec = describe "delta_channel_history" $ do
       `shouldBe` [valueInt 1, valueText "from_input", valueText "from_node"]
 
   it "holds 10 delta_channel_history checks and the in-memory saver passes all of them" $ do
-    let checks = deltaChannelHistoryChecks :: [Check (CheckpointSaver Text)]
+    let checks = checksFor CapDeltaChannelHistory :: [Check (CheckpointSaver Text)]
     length checks `shouldBe` 10
     length (nub (map checkName checks)) `shouldBe` 10
     map checkCapability checks `shouldBe` replicate 10 CapDeltaChannelHistory

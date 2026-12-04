@@ -13,7 +13,14 @@ module LangGraph.Checkpoint.Conformance.Check
   , runCheck
   ) where
 
-import Control.Exception (SomeException (..), catch, displayException)
+import Control.Exception
+  ( AsyncException
+  , SomeException (..)
+  , catch
+  , displayException
+  , fromException
+  , throwIO
+  )
 import Data.Text (Text)
 import Data.Text qualified as Text
 import LangGraph.Checkpoint.Conformance.Capabilities
@@ -36,11 +43,22 @@ data Check saver = Check
 
 -- | Run one check against a saver. 'Nothing' stays a pass and a 'Just'
 -- message stays a failure; a synchronous exception becomes a failure whose
--- message is the exception rendered by 'displayException'.
+-- message names the check and renders the exception with
+-- 'displayException'. An asynchronous exception is rethrown so cancellation
+-- and timeouts are not swallowed.
 runCheck :: saver -> Check saver -> IO (Maybe Text)
 runCheck saver check =
   catch
     (checkRun check saver)
-    ( \(SomeException exception) ->
-        pure (Just (Text.pack (displayException exception)))
+    ( \someException@(SomeException exception) ->
+        case fromException someException :: Maybe AsyncException of
+          Just async -> throwIO async
+          Nothing ->
+            pure
+              ( Just
+                  ( checkName check
+                      <> ": "
+                      <> Text.pack (displayException exception)
+                  )
+              )
     )

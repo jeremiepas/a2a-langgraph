@@ -177,7 +177,12 @@ deleteForRunsPreservesOtherRuns saver = do
               Nothing -> do
                 after <- listRunIds saver name (rootConfig thread)
                 withStored after $ \remaining ->
-                  pure (expectRunPresent name keptRun remaining)
+                  pure
+                    ( firstFailure
+                        [ expectRunPresent name keptRun remaining
+                        , expectRunAbsent name deletedRun remaining
+                        ]
+                    )
 
 -- | The pending writes of the removed run are removed with it.
 deleteForRunsRemovesWrites ::

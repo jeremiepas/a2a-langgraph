@@ -26,10 +26,8 @@ import LangGraph.Checkpoint.Conformance.Capabilities
   )
 import LangGraph.Checkpoint.Conformance.Spec
   ( Check (..)
+  , checksFor
   , runCheck
-  )
-import LangGraph.Checkpoint.Conformance.Spec.CopyThread
-  ( copyThreadChecks
   )
 import LangGraph.Checkpoint.Conformance.TestUtils
   ( generateConfig
@@ -125,7 +123,7 @@ spec = describe "copy_thread" $ do
       writes -> expectationFailure ("expected 1 pending write, got " <> show (length writes))
 
   it "holds 8 copy_thread checks and the in-memory saver passes all of them" $ do
-    let checks = copyThreadChecks :: [Check (CheckpointSaver Text)]
+    let checks = checksFor CapCopyThread :: [Check (CheckpointSaver Text)]
     length checks `shouldBe` 8
     length (nub (map checkName checks)) `shouldBe` 8
     map checkCapability checks `shouldBe` replicate 8 CapCopyThread

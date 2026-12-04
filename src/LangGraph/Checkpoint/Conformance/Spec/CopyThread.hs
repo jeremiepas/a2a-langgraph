@@ -92,7 +92,7 @@ copyThreadBasic saver = do
           pure
             ( either
                 Just
-                (expectCount "checkpoints" 3)
+                (nameFailure name . expectCount "checkpoints" 3)
                 listed
             )
 
@@ -118,7 +118,7 @@ copyThreadAllCheckpoints saver = do
               pure
                 ( either
                     Just
-                    (expectCopiedCheckpoints expected)
+                    (nameFailure name . expectCopiedCheckpoints expected)
                     after
                 )
 
@@ -144,7 +144,7 @@ copyThreadPreservesMetadata saver = do
               pure
                 ( either
                     Just
-                    (expectCopiedMetadata expected)
+                    (nameFailure name . expectCopiedMetadata expected)
                     after
                 )
 
@@ -337,7 +337,7 @@ copyThreadNonexistentSource saver = do
   pure
     ( either
         Just
-        (expectCount "checkpoints" 0)
+        (nameFailure name . expectCount "checkpoints" 0)
         listed
     )
 
