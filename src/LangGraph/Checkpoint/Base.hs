@@ -18,6 +18,9 @@ module LangGraph.Checkpoint.Base
   , CheckpointConfig (..)
   , CheckpointTuple (..)
   , DeltaChannelHistory (..)
+  , SaverError (..)
+  , PruneStrategy (..)
+  , CheckpointSaver (..)
   , getCheckpointId
   , checkpointNamespace
   , rootConfig
@@ -37,7 +40,9 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Time.Clock (UTCTime)
 import LangGraph.Checkpoint.Serde.Base
-  ( SerdeType (..)
+  ( SerdeConfig
+  , SerdeError
+  , SerdeType (..)
   , TypeTag (..)
   , decodeFields
   , encodeField
@@ -186,6 +191,102 @@ data DeltaChannelHistory v = DeltaChannelHistory
     deltaHistorySeed :: Maybe v
   }
   deriving stock (Eq, Show)
+
+-- | A failure of a saver operation.
+--
+-- Failures are returned as values; a saver operation never throws an exception
+-- through the interface.
+data SaverError
+  = -- | A value could not be encoded by the serializer.
+    SaverEncode SerdeError
+  | -- | A stored value could not be decoded by the serializer.
+    SaverDecode SerdeError
+  | -- | The storage backend failed.
+    SaverBackend Text
+  | -- | The operation is not supported by the saver.
+    SaverUnsupported Text
+  deriving stock (Eq, Show)
+
+-- | The strategy a caller asks a saver to prune a thread with.
+data PruneStrategy
+  = -- | Keep the newest checkpoint of each namespace and its pending writes.
+    KeepLatest
+  | -- | Delete every checkpoint and write of the listed threads.
+    DeleteAll
+  deriving stock (Eq, Show)
+
+-- | The blocking 'IO' interface every checkpoint saver implements.
+--
+-- Each operation returns its result in 'Either', so a serializer or backend
+-- failure is a value rather than an exception. There is no asynchronous twin:
+-- a caller that needs concurrency runs these actions on its own executor. The
+-- record is parameterized by the channel value @v@, so one implementation
+-- serves every graph value type.
+data CheckpointSaver v = CheckpointSaver
+  { -- | The serializer configuration the saver reads and writes with.
+    saverSerde :: SerdeConfig
+  , -- | Return the checkpoint tuple addressed by a configuration, or 'Nothing'
+    -- when the thread, namespace or identifier does not exist.
+    saverGetTuple ::
+        CheckpointConfig ->
+        IO (Either SaverError (Maybe (CheckpointTuple v)))
+  , -- | List checkpoint tuples, newest first, filtered by an optional base
+    -- configuration, metadata values, an optional @before@ cursor and a limit.
+    saverList ::
+        Maybe CheckpointConfig ->
+        Map Text MetadataValue ->
+        Maybe CheckpointConfig ->
+        Maybe Int ->
+        IO (Either SaverError [CheckpointTuple v])
+  , -- | Store a checkpoint with its metadata and new channel versions, and
+    -- return the configuration that addresses the stored checkpoint.
+    saverPut ::
+        CheckpointConfig ->
+        Checkpoint v ->
+        CheckpointMetadata ->
+        ChannelVersions ->
+        IO (Either SaverError CheckpointConfig)
+  , -- | Store intermediate writes for a checkpoint: the @(channel, value)@
+    -- pairs, the task identifier and the task path.
+    saverPutWrites ::
+        CheckpointConfig ->
+        [(Text, v)] ->
+        Text ->
+        Text ->
+        IO (Either SaverError ())
+  , -- | Delete every checkpoint, blob and write of a thread across all its
+    -- namespaces.
+    saverDeleteThread ::
+        ThreadId ->
+        IO (Either SaverError ())
+  , -- | Delete the checkpoints whose metadata names one of the given run
+    -- identifiers, together with their pending writes.
+    saverDeleteForRuns ::
+        [Text] ->
+        IO (Either SaverError ())
+  , -- | Copy the complete checkpoint chain of the source thread to the target
+    -- thread, preserving identifiers, namespaces, parents, blobs and writes.
+    saverCopyThread ::
+        ThreadId ->
+        ThreadId ->
+        IO (Either SaverError ())
+  , -- | Prune the given threads with the given strategy.
+    saverPrune ::
+        [ThreadId] ->
+        PruneStrategy ->
+        IO (Either SaverError ())
+  , -- | Return the next version of a channel from its current version, or
+    -- 'Nothing' when the channel had no version yet.
+    saverNextVersion ::
+        Maybe ChannelVersion ->
+        IO (Either SaverError ChannelVersion)
+  , -- | Return the delta history of each requested channel for the target
+    -- checkpoint, walking the parent chain once for all channels.
+    saverDeltaHistory ::
+        CheckpointConfig ->
+        [Text] ->
+        IO (Either SaverError (Map Text (DeltaChannelHistory v)))
+  }
 
 -- | Return the checkpoint identifier named by a configuration, if any.
 --

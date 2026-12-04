@@ -26,7 +26,15 @@ import LangGraph.Checkpoint.Serde.Types
   , scheduledChannel
   , tasksChannel
   )
-import Test.Hspec (Expectation, Spec, describe, it, shouldBe, shouldSatisfy)
+import Test.Hspec
+  ( Expectation
+  , Spec
+  , describe
+  , it
+  , shouldBe
+  , shouldReturn
+  , shouldSatisfy
+  )
 
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Base" $ do
@@ -119,6 +127,26 @@ spec = describe "LangGraph.Checkpoint.Base" $ do
       tupleParentConfig tuple `shouldBe` Just config
       tuplePendingWrites tuple `shouldBe` Just [write]
       tupleParentConfig (tuple {tupleParentConfig = Nothing}) `shouldBe` Nothing
+
+  describe "CheckpointSaver" $ do
+    it "builds a small saver from the record and runs every operation" $ do
+      let saver = sampleSaver
+      saverGetTuple saver sampleConfig `shouldReturn` Right Nothing
+      saverList saver Nothing Map.empty Nothing Nothing `shouldReturn` Right []
+      saverPut saver sampleConfig sampleCheckpoint sampleMetadata sampleChannelVersions
+        `shouldReturn` Right (rootConfig (ThreadId "t1"))
+      saverPutWrites saver sampleConfig [("msg", "hello")] "task1" "~pull, 01"
+        `shouldReturn` Right ()
+      saverDeleteThread saver (ThreadId "t1") `shouldReturn` Right ()
+      saverDeleteForRuns saver ["run1"] `shouldReturn` Right ()
+      saverCopyThread saver (ThreadId "t1") (ThreadId "t2") `shouldReturn` Right ()
+      saverPrune saver [ThreadId "t1"] KeepLatest `shouldReturn` Right ()
+      saverNextVersion saver Nothing `shouldReturn` Right (VersionInt 1)
+      saverDeltaHistory saver sampleConfig ["msg"] `shouldReturn` Right Map.empty
+      saverSerde saver `shouldBe` defaultSerdeConfig
+
+    it "keeps the two pruning strategies distinct" $
+      KeepLatest `shouldSatisfy` (/= DeleteAll)
 
   describe "Checkpoint configuration helpers" $ do
     it "builds a root configuration and gets and sets its checkpoint identifier" $ do
@@ -394,4 +422,22 @@ sampleConfig =
     , configCheckpoint = Just (CheckpointId sampleCheckpointId)
     , configMetadata = Map.fromList [("run_id", MetaText "my_run_id")]
     , configExtra = Map.empty
+    }
+
+-- | A small saver built from the record, proving that a caller can implement
+-- the interface by filling every field.
+sampleSaver :: CheckpointSaver Text
+sampleSaver =
+  CheckpointSaver
+    { saverSerde = defaultSerdeConfig
+    , saverGetTuple = \_ -> pure (Right Nothing)
+    , saverList = \_ _ _ _ -> pure (Right [])
+    , saverPut = \_ _ _ _ -> pure (Right (rootConfig (ThreadId "t1")))
+    , saverPutWrites = \_ _ _ _ -> pure (Right ())
+    , saverDeleteThread = \_ -> pure (Right ())
+    , saverDeleteForRuns = \_ -> pure (Right ())
+    , saverCopyThread = \_ _ -> pure (Right ())
+    , saverPrune = \_ _ -> pure (Right ())
+    , saverNextVersion = \_ -> pure (Right (VersionInt 1))
+    , saverDeltaHistory = \_ _ -> pure (Right Map.empty)
     }
