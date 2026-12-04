@@ -4,12 +4,12 @@
 -- 3e3dbd4), distributed under the MIT License. See the LICENSE file for the
 -- MIT permission text.
 --
--- | The checks of the conformance suite and the registry of their groups.
+-- | The checks of the conformance suite and the table of their groups.
 module LangGraph.Checkpoint.Conformance.Spec
   ( -- * Checks
     Check (..)
 
-    -- * Registry
+    -- * Groups
   , checksFor
 
     -- * Running
