@@ -17,6 +17,10 @@ module LangGraph.Checkpoint.Conformance.Capabilities
     -- * Names
   , capabilityName
   , capabilityFromName
+
+    -- * Detection
+  , DetectedCapabilities (..)
+  , detectCapabilities
   ) where
 
 import Data.Set (Set)
@@ -97,3 +101,23 @@ capabilityFromName name = case name of
   "prune" -> Right CapPrune
   "delta_channel_history" -> Right CapDeltaChannelHistory
   unknown -> Left unknown
+
+-- | The result of comparing the capabilities a saver declares with the nine
+-- capabilities.
+data DetectedCapabilities = DetectedCapabilities
+  { -- | The capabilities the saver declares.
+    detected :: Set Capability
+  , -- | The capabilities of 'allCapabilities' the saver does not declare.
+    missing :: Set Capability
+  }
+  deriving stock (Eq, Ord, Show)
+
+-- | Compare the capabilities a saver declares with the nine capabilities. The
+-- declared set is reported as detected and its complement within
+-- 'allCapabilities' is reported as missing.
+detectCapabilities :: Set Capability -> DetectedCapabilities
+detectCapabilities declared =
+  DetectedCapabilities
+    { detected = declared
+    , missing = allCapabilities `Set.difference` declared
+    }

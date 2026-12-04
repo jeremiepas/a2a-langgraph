@@ -46,3 +46,8 @@ spec = describe "capabilities" $ do
 
   it "rejects snapshot as an unknown capability" $ do
     capabilityFromName "snapshot" `shouldBe` Left "snapshot"
+
+  it "detects the base five and reports four missing" $ do
+    let detection = detectCapabilities baseCapabilities
+    detected detection `shouldBe` baseCapabilities
+    missing detection `shouldBe` extendedCapabilities
