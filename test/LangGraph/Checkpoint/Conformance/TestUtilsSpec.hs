@@ -10,17 +10,35 @@ import LangGraph.Checkpoint.Base
   , CheckpointId (..)
   , CheckpointMetadata (..)
   , CheckpointNamespace (..)
+  , CheckpointSaver
   , CheckpointSource (SourceInput, SourceLoop)
+  , CheckpointTuple (..)
   , MetadataValue (MetaInt, MetaText)
+  , SaverError
   , ThreadId (..)
   , checkpointNamespace
+  , checkpointSerdeConfig
+  , saverGetTuple
   )
 import LangGraph.Checkpoint.Conformance.TestUtils
   ( generateCheckpoint
   , generateConfig
   , generateMetadata
+  , putTestCheckpoint
+  , putTestCheckpoints
   )
-import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
+import LangGraph.Checkpoint.Memory
+  ( memoryCheckpointSaver
+  , newMemorySaver
+  )
+import Test.Hspec
+  ( Spec
+  , describe
+  , expectationFailure
+  , it
+  , shouldBe
+  , shouldSatisfy
+  )
 
 -- | The builders and their defaults.
 spec :: Spec
@@ -110,3 +128,97 @@ spec = describe "test utils" $ do
       metadataSource metadata `shouldBe` Just SourceInput
       metadataStep metadata `shouldBe` Just 3
       metadataExtra metadata `shouldBe` Map.empty
+
+  describe "putTestCheckpoint" $ do
+    it "derives version one for supplied channel values" $ do
+      saver <- newTestSaver
+      stored <-
+        expectRight
+          =<< putTestCheckpoint
+            saver
+            (Just (ThreadId "thread-1"))
+            Nothing
+            Nothing
+            (Just (Map.fromList [("a", "x"), ("b", "y")]))
+            Nothing
+            Nothing
+            Nothing
+      tuple <- expectTuple =<< saverGetTuple saver stored
+      checkpointChannelVersions (tupleCheckpoint tuple)
+        `shouldBe` Map.fromList
+          [ ("a", VersionInt 1)
+          , ("b", VersionInt 1)
+          ]
+      checkpointValues (tupleCheckpoint tuple)
+        `shouldBe` Map.fromList [("a", "x"), ("b", "y")]
+
+    it "keeps supplied versions and metadata" $ do
+      saver <- newTestSaver
+      let versions = Map.fromList [("a", VersionInt 4)]
+          metadata = (generateMetadata Map.empty) {metadataStep = Just 7}
+      stored <-
+        expectRight
+          =<< putTestCheckpoint
+            saver
+            (Just (ThreadId "thread-1"))
+            Nothing
+            Nothing
+            (Just (Map.fromList [("a", "x")]))
+            (Just versions)
+            (Just metadata)
+            Nothing
+      tuple <- expectTuple =<< saverGetTuple saver stored
+      checkpointChannelVersions (tupleCheckpoint tuple) `shouldBe` versions
+      metadataStep (tupleMetadata tuple) `shouldBe` Just 7
+
+  describe "putTestCheckpoints" $ do
+    it "returns four configs and chains each parent" $ do
+      saver <- newTestSaver
+      stored <- expectRight =<< putTestCheckpoints saver 2 1 2
+      length stored `shouldBe` 4
+      map configThreadId stored
+        `shouldBe` [ ThreadId "thread-0"
+                   , ThreadId "thread-0"
+                   , ThreadId "thread-1"
+                   , ThreadId "thread-1"
+                   ]
+      map configNamespace stored
+        `shouldBe` replicate 4 (Just (CheckpointNamespace ""))
+
+      firstOfThread0 <- expectTuple =<< saverGetTuple saver (stored !! 0)
+      secondOfThread0 <- expectTuple =<< saverGetTuple saver (stored !! 1)
+      tupleParentConfig firstOfThread0 `shouldBe` Nothing
+      (tupleParentConfig secondOfThread0 >>= configCheckpoint)
+        `shouldBe` configCheckpoint (stored !! 0)
+
+      firstOfThread1 <- expectTuple =<< saverGetTuple saver (stored !! 2)
+      secondOfThread1 <- expectTuple =<< saverGetTuple saver (stored !! 3)
+      tupleParentConfig firstOfThread1 `shouldBe` Nothing
+      (tupleParentConfig secondOfThread1 >>= configCheckpoint)
+        `shouldBe` configCheckpoint (stored !! 2)
+
+-- | The in-memory saver the storing helpers write into.
+newTestSaver :: IO (CheckpointSaver Text)
+newTestSaver =
+  memoryCheckpointSaver <$> newMemorySaver checkpointSerdeConfig
+
+-- | Unwrap a successful result or fail the test.
+expectRight :: Show e => Either e a -> IO a
+expectRight result =
+  case result of
+    Right value -> pure value
+    Left failure ->
+      expectationFailure ("expected a successful result, got " <> show failure)
+        >> fail "unreachable after expectationFailure"
+
+-- | Unwrap a successful checkpoint tuple or fail the test.
+expectTuple ::
+  Either SaverError (Maybe (CheckpointTuple v)) ->
+  IO (CheckpointTuple v)
+expectTuple result = do
+  maybeTuple <- expectRight result
+  case maybeTuple of
+    Just tuple -> pure tuple
+    Nothing ->
+      expectationFailure "expected a checkpoint tuple, got no tuple"
+        >> fail "unreachable after expectationFailure"

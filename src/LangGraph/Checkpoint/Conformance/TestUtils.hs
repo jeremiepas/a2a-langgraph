@@ -14,21 +14,29 @@ module LangGraph.Checkpoint.Conformance.TestUtils
 
     -- * Metadata
   , generateMetadata
+
+    -- * Storing checkpoints
+  , putTestCheckpoint
+  , putTestCheckpoints
   ) where
 
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Text (Text)
+import Data.Text qualified as Text
 import Data.Time.Clock (getCurrentTime)
 import LangGraph.Checkpoint.Base
-  ( ChannelVersions
+  ( ChannelVersion (VersionInt)
+  , ChannelVersions
   , Checkpoint (..)
   , CheckpointConfig (..)
   , CheckpointId (..)
   , CheckpointMetadata (..)
   , CheckpointNamespace (..)
+  , CheckpointSaver (..)
   , CheckpointSource (..)
   , MetadataValue (..)
+  , SaverError
   , ThreadId (..)
   )
 import LangGraph.Checkpoint.Id (newCheckpointId)
@@ -137,3 +145,130 @@ parseSource source = case source of
   "update" -> Just SourceUpdate
   "fork" -> Just SourceFork
   _ -> Nothing
+
+-- | Store one checkpoint and return the configuration that addresses it.
+--
+-- The checkpoint has a fresh identifier and the current timestamp. When no
+-- channel versions are given, each supplied channel value gets version @1@
+-- and the new versions default to those derived versions. Supplied versions
+-- are kept and the new versions default to them. A supplied parent contributes
+-- its checkpoint identifier to the stored configuration. Supplied metadata is
+-- used as-is; without metadata the default metadata is used.
+putTestCheckpoint ::
+  CheckpointSaver v ->
+  Maybe ThreadId ->
+  Maybe CheckpointNamespace ->
+  Maybe CheckpointConfig ->
+  Maybe (Map Text v) ->
+  Maybe ChannelVersions ->
+  Maybe CheckpointMetadata ->
+  Maybe ChannelVersions ->
+  IO (Either SaverError CheckpointConfig)
+putTestCheckpoint
+  checkpointSaver
+  threadIdentifier
+  namespace
+  parentConfig
+  values
+  versions
+  metadata
+  newVersions = do
+    checkpoint <-
+      generateCheckpoint Nothing values effectiveVersions Nothing
+    config <-
+      generateConfig
+        threadIdentifier
+        namespace
+        (parentConfig >>= configCheckpoint)
+    saverPut
+      checkpointSaver
+      config
+      checkpoint
+      storedMetadata
+      storedNewVersions
+    where
+      -- | The channel versions of the checkpoint: supplied versions, or
+      -- version @1@ for every supplied value when none are given.
+      effectiveVersions :: Maybe ChannelVersions
+      effectiveVersions =
+        case versions of
+          Just suppliedVersions -> Just suppliedVersions
+          Nothing ->
+            case values of
+              Just suppliedValues
+                | not (Map.null suppliedValues) ->
+                    Just (Map.map (const (VersionInt 1)) suppliedValues)
+              _ -> Nothing
+
+      -- | The new versions handed to the saver, defaulting to the effective
+      -- channel versions.
+      storedNewVersions :: ChannelVersions
+      storedNewVersions =
+        maybe (maybe Map.empty id effectiveVersions) id newVersions
+
+      -- | The metadata handed to the saver, defaulting to the standard
+      -- metadata.
+      storedMetadata :: CheckpointMetadata
+      storedMetadata =
+        maybe (generateMetadata Map.empty) id metadata
+
+-- | Store a grid of test checkpoints.
+--
+-- The grid holds the given number of threads, namespaces and successive
+-- checkpoints per thread and namespace. Threads are named @thread-0@ onwards;
+-- namespace @0@ is the root and later namespaces are @child:1@ onwards.
+-- Configurations are returned in insertion order: threads first, then
+-- namespaces, then checkpoints. The first checkpoint of each thread and
+-- namespace has no parent; each later one names its predecessor.
+putTestCheckpoints ::
+  CheckpointSaver v ->
+  Int ->
+  Int ->
+  Int ->
+  IO (Either SaverError [CheckpointConfig])
+putTestCheckpoints checkpointSaver nThreads nNamespaces nCheckpoints =
+  go initialPairs []
+  where
+    initialPairs =
+      [ (threadFor threadIndex, namespaceFor namespaceIndex)
+      | threadIndex <- [0 .. nThreads - 1]
+      , namespaceIndex <- [0 .. nNamespaces - 1]
+      ]
+
+    go [] stored = pure (Right (reverse stored))
+    go ((thread, namespace) : remaining) stored = do
+      result <- putChain thread namespace Nothing []
+      case result of
+        Left failure -> pure (Left failure)
+        Right configurations ->
+          go remaining (reverse configurations <> stored)
+
+    putChain thread namespace parentConfig stored
+      | length stored >= nCheckpoints =
+          pure (Right (reverse stored))
+      | otherwise = do
+          result <-
+            putTestCheckpoint
+              checkpointSaver
+              (Just thread)
+              (Just namespace)
+              parentConfig
+              Nothing
+              Nothing
+              Nothing
+              Nothing
+          case result of
+            Left failure -> pure (Left failure)
+            Right config ->
+              putChain thread namespace (Just config) (config : stored)
+
+-- | The thread identifier at a grid position.
+threadFor :: Int -> ThreadId
+threadFor index =
+  ThreadId (Text.pack ("thread-" <> show index))
+
+-- | The namespace at a grid position: the root first, then child namespaces.
+namespaceFor :: Int -> CheckpointNamespace
+namespaceFor 0 = CheckpointNamespace ""
+namespaceFor index =
+  CheckpointNamespace (Text.pack ("child:" <> show index))
