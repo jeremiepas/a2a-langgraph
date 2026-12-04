@@ -2,16 +2,19 @@ module LangGraph.Checkpoint.BaseSpec (spec) where
 
 import Data.List (sort)
 import qualified Data.Map as Map
+import qualified Data.Set as Set
 import Data.Text (Text)
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
 import LangGraph.Checkpoint.Base
 import LangGraph.Checkpoint.Serde.Base
-  ( TypeTag (..)
+  ( SerdeType
+  , TypeTag (..)
   , TypedValue (..)
   , defaultSerdeConfig
   , dumpsTyped
   , loadsTyped
+  , withAllowedTags
   )
 import LangGraph.Checkpoint.Serde.Types
   ( DeltaSnapshot (..)
@@ -23,7 +26,7 @@ import LangGraph.Checkpoint.Serde.Types
   , scheduledChannel
   , tasksChannel
   )
-import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
+import Test.Hspec (Expectation, Spec, describe, it, shouldBe, shouldSatisfy)
 
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Base" $ do
@@ -252,6 +255,46 @@ spec = describe "LangGraph.Checkpoint.Base" $ do
       deltaHistoryWrites seedless `shouldBe` [write]
       deltaHistorySeed seedless `shouldBe` Nothing
 
+  describe "SerdeType instances" $ do
+    it "round-trips a checkpoint at the same type" $
+      roundTripThroughSerde sampleCheckpoint
+
+    it "round-trips checkpoint metadata at the same type" $
+      roundTripThroughSerde sampleMetadata
+
+    it "round-trips every metadata value constructor at the same type" $
+      mapM_
+        roundTripThroughSerde
+        [ MetaText "a\0b"
+        , MetaInt 1
+        , MetaBool True
+        , MetaDouble 1.5
+        , MetaMap (Map.fromList [("nested", MetaText "value")])
+        , MetaList [MetaInt 1, MetaText "two"]
+        ]
+
+    it "round-trips every channel version constructor at the same type" $
+      mapM_
+        roundTripThroughSerde
+        [ VersionInt 1
+        , VersionFloat 1.5
+        , VersionText "v1"
+        ]
+
+    it "round-trips a pending write at the same type" $
+      roundTripThroughSerde
+        PendingWrite
+          { pendingTaskId = "task1"
+          , pendingChannel = "msg"
+          , pendingValue = "hello" :: Text
+          }
+
+    it "round-trips a delta snapshot at the same type" $
+      roundTripThroughSerde (DeltaSnapshot (3 :: Int))
+
+    it "round-trips a send value at the same type" $
+      roundTripThroughSerde (Send "agent" (42 :: Int))
+
   describe "Delta channel values" $ do
     it "round-trips DeltaSnapshot 3 through the serializer at the same type" $ do
       let typed = dumpsTyped (DeltaSnapshot (3 :: Int))
@@ -290,6 +333,14 @@ spec = describe "LangGraph.Checkpoint.Base" $ do
       VersionInt 1 `shouldSatisfy` (< VersionInt 2)
       VersionFloat 1.5 `shouldSatisfy` (< VersionFloat 2.5)
       VersionText "a" `shouldSatisfy` (< VersionText "b")
+
+-- | Write a value and read it back at the same type, widening the serializer
+-- allowlist to the value's tag.
+roundTripThroughSerde :: (Eq a, Show a, SerdeType a) => a -> Expectation
+roundTripThroughSerde value =
+  let typed = dumpsTyped value
+      config = withAllowedTags (Set.singleton (typedTag typed)) defaultSerdeConfig
+   in loadsTyped config typed `shouldBe` Right value
 
 -- | A checkpoint with every field set, used by the record tests.
 sampleCheckpoint :: Checkpoint Text

@@ -27,11 +27,22 @@ module LangGraph.Checkpoint.Base
   , writesSortKey
   ) where
 
+import Data.ByteString (ByteString)
+import qualified Data.ByteString.Char8 as ByteString8
 import Data.Map (Map)
 import qualified Data.Map.Strict as Map
+import Data.Proxy (Proxy (..))
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Time.Clock (UTCTime)
+import LangGraph.Checkpoint.Serde.Base
+  ( SerdeType (..)
+  , TypeTag (..)
+  , decodeFields
+  , encodeField
+  )
+import Text.Read (readMaybe)
 
 -- | The identifier of a checkpoint: a UUID version 6 string that sorts by time.
 newtype CheckpointId = CheckpointId {unCheckpointId :: Text}
@@ -343,3 +354,393 @@ writesIdxMap =
 -- regardless of the task identifier or index.
 writesSortKey :: Text -> Text -> Int -> (Text, Text, Int)
 writesSortKey taskPath taskId idx = (taskPath, taskId, idx)
+
+-- | The stable serializer tag of @Checkpoint@.
+checkpointTag :: TypeTag
+checkpointTag = TypeTag "LangGraph.Checkpoint.Base.Checkpoint"
+
+-- | The stable serializer tag of @CheckpointMetadata@.
+checkpointMetadataTag :: TypeTag
+checkpointMetadataTag = TypeTag "LangGraph.Checkpoint.Base.CheckpointMetadata"
+
+-- | The stable serializer tag of 'MetadataValue'.
+metadataValueTag :: TypeTag
+metadataValueTag = TypeTag "LangGraph.Checkpoint.Base.MetadataValue"
+
+-- | The stable serializer tag of 'ChannelVersion'.
+channelVersionTag :: TypeTag
+channelVersionTag = TypeTag "LangGraph.Checkpoint.Base.ChannelVersion"
+
+-- | The stable serializer tag of @PendingWrite@.
+pendingWriteTag :: TypeTag
+pendingWriteTag = TypeTag "LangGraph.Checkpoint.Base.PendingWrite"
+
+-- | A checkpoint serializes as its version, identifier, timestamp, channel
+-- values and versions, versions seen and updated channels.
+instance SerdeType v => SerdeType (Checkpoint v) where
+  serdeTag _ = checkpointTag
+  serdeTags _ = Set.insert checkpointTag (serdeTags (Proxy @v))
+  serdeEncode checkpoint =
+    encodeField (intBytes (checkpointVersion checkpoint))
+      <> encodeField (textBytes (unCheckpointId (checkpointId checkpoint)))
+      <> encodeField (timeBytes (checkpointTimestamp checkpoint))
+      <> encodeMap textBytes serdeEncode (checkpointValues checkpoint)
+      <> encodeMap textBytes encodeChannelVersion (checkpointChannelVersions checkpoint)
+      <> encodeMap
+        textBytes
+        (encodeMap textBytes encodeChannelVersion)
+        (checkpointVersionsSeen checkpoint)
+      <> encodeMaybe (encodeList textBytes) (checkpointUpdatedChannels checkpoint)
+  serdeDecode bytes = do
+    fields0 <- decodeFields bytes
+    (version, fields1) <- decodeField decodeInt fields0
+    (identifier, fields2) <- decodeField decodeCheckpointId fields1
+    (timestamp, fields3) <- decodeField decodeTime fields2
+    (values, fields4) <- decodeMapFields decodeText serdeDecode fields3
+    (channelVersions, fields5) <- decodeMapFields decodeText decodeChannelVersion fields4
+    (versionsSeen, fields6) <-
+      decodeMapFields decodeText (decodeMapPayload decodeText decodeChannelVersion) fields5
+    (updatedChannels, fields7) <- decodeMaybeFields (decodeListPayload decodeText) fields6
+    if null fields7
+      then
+        Right
+          Checkpoint
+            { checkpointVersion = version
+            , checkpointId = identifier
+            , checkpointTimestamp = timestamp
+            , checkpointValues = values
+            , checkpointChannelVersions = channelVersions
+            , checkpointVersionsSeen = versionsSeen
+            , checkpointUpdatedChannels = updatedChannels
+            }
+      else Left "trailing Checkpoint fields"
+
+-- | Checkpoint metadata serializes as its typed fields and extra values.
+instance SerdeType CheckpointMetadata where
+  serdeTag _ = checkpointMetadataTag
+  serdeEncode = encodeCheckpointMetadata
+  serdeDecode = decodeCheckpointMetadata
+
+-- | A metadata value serializes under its constructor's variant name.
+instance SerdeType MetadataValue where
+  serdeTag _ = metadataValueTag
+  serdeEncode = encodeMetadataValue
+  serdeDecode = decodeMetadataValue
+
+-- | A channel version serializes under its constructor's variant name.
+instance SerdeType ChannelVersion where
+  serdeTag _ = channelVersionTag
+  serdeEncode = encodeChannelVersion
+  serdeDecode = decodeChannelVersion
+
+-- | A pending write serializes as its task identifier, channel and value.
+instance SerdeType v => SerdeType (PendingWrite v) where
+  serdeTag _ = pendingWriteTag
+  serdeTags _ = Set.insert pendingWriteTag (serdeTags (Proxy @v))
+  serdeEncode write =
+    encodeField (textBytes (pendingTaskId write))
+      <> encodeField (textBytes (pendingChannel write))
+      <> encodeField (serdeEncode (pendingValue write))
+  serdeDecode bytes = do
+    fields <- decodeFields bytes
+    case fields of
+      [taskIdField, channelField, valueField] ->
+        PendingWrite
+          <$> decodeText taskIdField
+          <*> decodeText channelField
+          <*> serdeDecode valueField
+      _ -> Left "PendingWrite payload must contain exactly three fields"
+
+-- | Encode checkpoint metadata as its fixed fields.
+encodeCheckpointMetadata :: CheckpointMetadata -> ByteString
+encodeCheckpointMetadata metadata =
+  encodeMaybe encodeCheckpointSource (metadataSource metadata)
+    <> encodeMaybe intBytes (metadataStep metadata)
+    <> encodeMap
+      (textBytes . unCheckpointNamespace)
+      (textBytes . unCheckpointId)
+      (metadataParents metadata)
+    <> encodeMaybe textBytes (metadataRunId metadata)
+    <> encodeMap
+      textBytes
+      (encodePair intBytes intBytes)
+      (metadataCountersSinceDeltaSnapshot metadata)
+    <> encodeMap textBytes encodeMetadataValue (metadataExtra metadata)
+
+-- | Decode checkpoint metadata from its fixed fields.
+decodeCheckpointMetadata :: ByteString -> Either Text CheckpointMetadata
+decodeCheckpointMetadata bytes = do
+  fields0 <- decodeFields bytes
+  (source, fields1) <- decodeMaybeFields decodeCheckpointSource fields0
+  (step, fields2) <- decodeMaybeFields decodeInt fields1
+  (parents, fields3) <-
+    decodeMapFields decodeCheckpointNamespace decodeCheckpointId fields2
+  (runId, fields4) <- decodeMaybeFields decodeText fields3
+  (counters, fields5) <-
+    decodeMapFields decodeText (decodePair decodeInt decodeInt) fields4
+  (extra, fields6) <- decodeMapFields decodeText decodeMetadataValue fields5
+  if null fields6
+    then
+      Right
+        CheckpointMetadata
+          { metadataSource = source
+          , metadataStep = step
+          , metadataParents = parents
+          , metadataRunId = runId
+          , metadataCountersSinceDeltaSnapshot = counters
+          , metadataExtra = extra
+          }
+    else Left "trailing CheckpointMetadata fields"
+
+-- | Encode one metadata value under its constructor's variant name.
+encodeMetadataValue :: MetadataValue -> ByteString
+encodeMetadataValue value =
+  case value of
+    MetaText text -> encodeVariant "text" (textBytes text)
+    MetaInt number -> encodeVariant "int" (intBytes number)
+    MetaBool boolean -> encodeVariant "bool" (boolBytes boolean)
+    MetaDouble number -> encodeVariant "double" (doubleBytes number)
+    MetaMap fields -> encodeVariant "map" (encodeMap textBytes encodeMetadataValue fields)
+    MetaList values -> encodeVariant "list" (encodeList encodeMetadataValue values)
+
+-- | Decode one metadata value from its constructor's variant name.
+decodeMetadataValue :: ByteString -> Either Text MetadataValue
+decodeMetadataValue bytes = do
+  fields <- decodeFields bytes
+  case fields of
+    [nameField, payloadField] ->
+      case ByteString8.unpack nameField of
+        "text" -> MetaText <$> decodeText payloadField
+        "int" -> MetaInt <$> decodeInt payloadField
+        "bool" -> MetaBool <$> decodeBool payloadField
+        "double" -> MetaDouble <$> decodeDouble payloadField
+        "map" -> MetaMap <$> decodeMapPayload decodeText decodeMetadataValue payloadField
+        "list" -> MetaList <$> decodeListPayload decodeMetadataValue payloadField
+        other -> Left ("unknown metadata value: " <> Text.pack other)
+    _ -> Left "MetadataValue payload must contain exactly two fields"
+
+-- | Encode one channel version under its constructor's variant name.
+encodeChannelVersion :: ChannelVersion -> ByteString
+encodeChannelVersion version =
+  case version of
+    VersionInt number -> encodeVariant "int" (intBytes number)
+    VersionFloat number -> encodeVariant "float" (doubleBytes number)
+    VersionText text -> encodeVariant "text" (textBytes text)
+
+-- | Decode one channel version from its constructor's variant name.
+decodeChannelVersion :: ByteString -> Either Text ChannelVersion
+decodeChannelVersion bytes = do
+  fields <- decodeFields bytes
+  case fields of
+    [nameField, payloadField] ->
+      case ByteString8.unpack nameField of
+        "int" -> VersionInt <$> decodeInt payloadField
+        "float" -> VersionFloat <$> decodeDouble payloadField
+        "text" -> VersionText <$> decodeText payloadField
+        other -> Left ("unknown channel version: " <> Text.pack other)
+    _ -> Left "ChannelVersion payload must contain exactly two fields"
+
+-- | Encode a value under a variant name and its payload.
+encodeVariant :: ByteString -> ByteString -> ByteString
+encodeVariant name payload = encodeField name <> encodeField payload
+
+-- | Encode an optional value as a presence flag and the value.
+encodeMaybe :: (a -> ByteString) -> Maybe a -> ByteString
+encodeMaybe encode value =
+  case value of
+    Nothing -> encodeField "0"
+    Just present -> encodeField "1" <> encodeField (encode present)
+
+-- | Encode a list as its length and its elements.
+encodeList :: (a -> ByteString) -> [a] -> ByteString
+encodeList encode values =
+  encodeField (countBytes (length values))
+    <> mconcat [encodeField (encode value) | value <- values]
+
+-- | Encode a map as its size and its key and value pairs.
+encodeMap :: (k -> ByteString) -> (v -> ByteString) -> Map k v -> ByteString
+encodeMap encodeKey encodeValue values =
+  encodeField (countBytes (Map.size values))
+    <> mconcat
+      [ encodeField (encodeKey key) <> encodeField (encodeValue value)
+      | (key, value) <- Map.toList values
+      ]
+
+-- | Encode a pair as two fields.
+encodePair :: (a -> ByteString) -> (b -> ByteString) -> (a, b) -> ByteString
+encodePair encodeFirst encodeSecond (first, second) =
+  encodeField (encodeFirst first) <> encodeField (encodeSecond second)
+
+-- | Decode one field and return it with the remaining fields.
+decodeField :: (ByteString -> Either Text a) -> [ByteString] -> Either Text (a, [ByteString])
+decodeField decode fields =
+  case fields of
+    field : rest -> do
+      value <- decode field
+      Right (value, rest)
+    [] -> Left "missing field"
+
+-- | Decode an optional value written by 'encodeMaybe'.
+decodeMaybeFields ::
+  (ByteString -> Either Text a) ->
+  [ByteString] ->
+  Either Text (Maybe a, [ByteString])
+decodeMaybeFields decode fields =
+  case fields of
+    flagField : rest ->
+      case ByteString8.unpack flagField of
+        "0" -> Right (Nothing, rest)
+        "1" ->
+          case rest of
+            valueField : remaining -> do
+              value <- decode valueField
+              Right (Just value, remaining)
+            [] -> Left "truncated optional value"
+        _ -> Left "invalid optional value flag"
+    [] -> Left "missing optional value flag"
+
+-- | Decode a list written by 'encodeList'.
+decodeListFields ::
+  (ByteString -> Either Text a) ->
+  [ByteString] ->
+  Either Text ([a], [ByteString])
+decodeListFields decode fields =
+  case fields of
+    countField : rest -> do
+      count <- decodeCount countField
+      decodeListElements count rest []
+    [] -> Left "missing list length"
+  where
+    decodeListElements 0 remaining values = Right (reverse values, remaining)
+    decodeListElements count (valueField : remaining) values = do
+      value <- decode valueField
+      decodeListElements (count - 1) remaining (value : values)
+    decodeListElements _ [] _ = Left "truncated list"
+
+-- | Decode a map written by 'encodeMap'.
+decodeMapFields ::
+  Ord k =>
+  (ByteString -> Either Text k) ->
+  (ByteString -> Either Text v) ->
+  [ByteString] ->
+  Either Text (Map k v, [ByteString])
+decodeMapFields decodeKey decodeValue fields =
+  case fields of
+    countField : rest -> do
+      count <- decodeCount countField
+      decodeMapEntries count rest Map.empty
+    [] -> Left "missing map size"
+  where
+    decodeMapEntries 0 remaining values = Right (values, remaining)
+    decodeMapEntries count (keyField : valueField : remaining) values = do
+      key <- decodeKey keyField
+      value <- decodeValue valueField
+      decodeMapEntries (count - 1) remaining (Map.insert key value values)
+    decodeMapEntries _ _ _ = Left "truncated map"
+
+-- | Decode a payload that holds a list.
+decodeListPayload :: (ByteString -> Either Text a) -> ByteString -> Either Text [a]
+decodeListPayload decode bytes = do
+  fields <- decodeFields bytes
+  (values, rest) <- decodeListFields decode fields
+  if null rest then Right values else Left "trailing list fields"
+
+-- | Decode a payload that holds a map.
+decodeMapPayload ::
+  Ord k =>
+  (ByteString -> Either Text k) ->
+  (ByteString -> Either Text v) ->
+  ByteString ->
+  Either Text (Map k v)
+decodeMapPayload decodeKey decodeValue bytes = do
+  fields <- decodeFields bytes
+  (values, rest) <- decodeMapFields decodeKey decodeValue fields
+  if null rest then Right values else Left "trailing map fields"
+
+-- | Decode a pair written by 'encodePair'.
+decodePair ::
+  (ByteString -> Either Text a) ->
+  (ByteString -> Either Text b) ->
+  ByteString ->
+  Either Text (a, b)
+decodePair decodeFirst decodeSecond bytes = do
+  fields <- decodeFields bytes
+  case fields of
+    [firstField, secondField] ->
+      (,) <$> decodeFirst firstField <*> decodeSecond secondField
+    _ -> Left "pair payload must contain exactly two fields"
+
+-- | Encode a checkpoint source as its name.
+encodeCheckpointSource :: CheckpointSource -> ByteString
+encodeCheckpointSource source =
+  textBytes $ case source of
+    SourceInput -> "input"
+    SourceLoop -> "loop"
+    SourceUpdate -> "update"
+    SourceFork -> "fork"
+
+-- | Decode a checkpoint source from its name.
+decodeCheckpointSource :: ByteString -> Either Text CheckpointSource
+decodeCheckpointSource bytes = do
+  source <- decodeText bytes
+  case parseCheckpointSource source of
+    Just checkpointSource -> Right checkpointSource
+    Nothing -> Left ("unknown checkpoint source: " <> source)
+
+-- | Decode a checkpoint identifier from its text.
+decodeCheckpointId :: ByteString -> Either Text CheckpointId
+decodeCheckpointId bytes = CheckpointId <$> decodeText bytes
+
+-- | Decode a checkpoint namespace from its text.
+decodeCheckpointNamespace :: ByteString -> Either Text CheckpointNamespace
+decodeCheckpointNamespace bytes = CheckpointNamespace <$> decodeText bytes
+
+-- | Encode an integer payload.
+intBytes :: Int -> ByteString
+intBytes = serdeEncode
+
+-- | Decode an integer payload.
+decodeInt :: ByteString -> Either Text Int
+decodeInt = serdeDecode
+
+-- | Encode a boolean payload.
+boolBytes :: Bool -> ByteString
+boolBytes = serdeEncode
+
+-- | Decode a boolean payload.
+decodeBool :: ByteString -> Either Text Bool
+decodeBool = serdeDecode
+
+-- | Encode a floating-point payload.
+doubleBytes :: Double -> ByteString
+doubleBytes = serdeEncode
+
+-- | Decode a floating-point payload.
+decodeDouble :: ByteString -> Either Text Double
+decodeDouble = serdeDecode
+
+-- | Encode a text payload.
+textBytes :: Text -> ByteString
+textBytes = serdeEncode
+
+-- | Decode a text payload.
+decodeText :: ByteString -> Either Text Text
+decodeText = serdeDecode
+
+-- | Encode a timestamp as its ISO 8601 text.
+timeBytes :: UTCTime -> ByteString
+timeBytes = ByteString8.pack . show
+
+-- | Decode a timestamp from its ISO 8601 text.
+decodeTime :: ByteString -> Either Text UTCTime
+decodeTime bytes =
+  maybe (Left "invalid timestamp") Right (readMaybe (ByteString8.unpack bytes))
+
+-- | Encode a count as text.
+countBytes :: Int -> ByteString
+countBytes = ByteString8.pack . show
+
+-- | Decode a count from its text.
+decodeCount :: ByteString -> Either Text Int
+decodeCount bytes =
+  maybe (Left "invalid count") Right (readMaybe (ByteString8.unpack bytes))
