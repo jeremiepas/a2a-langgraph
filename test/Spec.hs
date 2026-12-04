@@ -1,9 +1,7 @@
 module Main (main) where
 
-import Test.Hspec (describe, hspec, it, pendingWith)
+import LangGraph.Checkpoint.ConformanceSpec qualified as ConformanceSpec
+import Test.Hspec (hspec)
 
 main :: IO ()
-main = hspec $
-  describe "a2a-langgraph" $
-    it "has a test suite" $
-      pendingWith "replace this placeholder with the tests of the library"
+main = hspec ConformanceSpec.spec

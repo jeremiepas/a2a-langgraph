@@ -1,9 +1,18 @@
 module LangGraph.Checkpoint.ConformanceSpec (spec) where
 
 import Control.Exception (Exception (..), throwIO)
-import LangGraph.Checkpoint.Conformance.Capabilities (Capability (CapPut))
+import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.Set qualified as Set
+import LangGraph.Checkpoint.Conformance (conformanceSpec)
+import LangGraph.Checkpoint.Conformance.Capabilities
+  ( Capability (CapGetTuple, CapList, CapPut)
+  )
+import LangGraph.Checkpoint.Conformance.Initializer
+  ( CheckpointerTest (..)
+  , checkpointerTest
+  )
 import LangGraph.Checkpoint.Conformance.Spec (Check (..), runCheck)
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, hspec, it, shouldBe, shouldReturn)
 
 -- | An exception with a known rendering.
 data Thrown = Thrown
@@ -40,3 +49,36 @@ spec = describe "conformance" $ do
                  , Just "thrown"
                  , Just "differs"
                  ]
+
+  it "creates one fresh saver per declared capability group" $ do
+    created <- newIORef (0 :: Int)
+    let registration =
+          ( checkpointerTest
+              "CountingSaver"
+              (modifyIORef' created (+ 1) >> pure (0 :: Int))
+          )
+            { registeredCapabilities =
+                Set.fromList [CapPut, CapGetTuple, CapList]
+            , registeredSkipped = Set.empty
+            }
+    hspec (conformanceSpec registration)
+    readIORef created `shouldReturn` 3
+
+  it "runs the lifespan once around the whole suite" $ do
+    events <- newIORef ([] :: [String])
+    let lifespan = do
+          modifyIORef' events (<> ["start"])
+          pure (modifyIORef' events (<> ["end"]))
+        registration =
+          ( checkpointerTest
+              "LifespanSaver"
+              (modifyIORef' events (<> ["saver"]) >> pure (0 :: Int))
+          )
+            { registeredCapabilities =
+                Set.fromList [CapPut, CapGetTuple, CapList]
+            , registeredSkipped = Set.empty
+            , registeredLifespan = lifespan
+            }
+    hspec (conformanceSpec registration)
+    readIORef events
+      `shouldReturn` ["start", "saver", "saver", "saver", "end"]
