@@ -93,7 +93,7 @@ spec = describe "LangGraph.Store.Memory" $ do
         searchItemScore result `shouldBe` Nothing
       _ -> expectationFailure ("expected one search result, got " <> show results)
 
-  it "paginationReproducesFullListing: returns search pages that concatenate to the full listing" $ do
+  it "Pagination reproduces the full listing: returns search pages that concatenate to the full listing" $ do
     store <- newMemoryStore Nothing
     let interface = memoryStore store
         searchNamespace = Namespace ["a"]
@@ -139,7 +139,7 @@ spec = describe "LangGraph.Store.Memory" $ do
         [0, 4 .. 20]
     concat pages `shouldBe` full
 
-  it "filterAndPaginationCompose: composes a filter with the limit and the offset" $ do
+  it "Filter and pagination compose: composes a filter with the limit and the offset" $ do
     store <- newMemoryStore Nothing
     let interface = memoryStore store
         namespace = Namespace ["a"]
@@ -174,7 +174,7 @@ spec = describe "LangGraph.Store.Memory" $ do
             }
     page `shouldBe` take 3 (drop 2 full)
 
-  it "defaultSearchLimitAndEmptyPrefix: uses the default limit and lets an empty prefix match every namespace" $ do
+  it "The default limit is 10 and an empty prefix matches everything: uses the default limit and lets an empty prefix match every namespace" $ do
     store <- newMemoryStore Nothing
     let interface = memoryStore store
     mapM_
@@ -254,7 +254,7 @@ spec = describe "LangGraph.Store.Memory" $ do
           itemValue second `shouldBe` firstValue
       _ -> expectationFailure ("unexpected batch results: " <> show results)
 
-  it "prefixSuffixAndBoth: lists namespaces by prefix, suffix and both" $ do
+  it "Prefix, suffix and both: lists namespaces by prefix, suffix and both" $ do
     store <- newMemoryStore Nothing
     let interface = memoryStore store
         namespaces =
@@ -312,7 +312,7 @@ spec = describe "LangGraph.Store.Memory" $ do
       , Namespace ["a", "c", "f"]
       ]
 
-  it "wildcardMatchesOneLabel: matches exactly one label with the wildcard" $ do
+  it "Wildcard matches one label: matches exactly one label with the wildcard" $ do
     store <- newMemoryStore Nothing
     let interface = memoryStore store
         namespaces =
@@ -353,7 +353,7 @@ spec = describe "LangGraph.Store.Memory" $ do
     suffixStarPreferences `shouldBe`
       [ Namespace ["guests", "456", "preferences"] ]
 
-  it "maxDepthTruncatesAndDedupes: truncates every result and removes the duplicates" $ do
+  it "Maximum depth truncates and removes duplicates: truncates every result and removes the duplicates" $ do
     store <- newMemoryStore Nothing
     let interface = memoryStore store
         namespaces =
@@ -384,7 +384,7 @@ spec = describe "LangGraph.Store.Memory" $ do
       , Namespace ["h", "i"]
       ]
 
-  it "listingPagination: follows the sorted order with the limit and the offset" $ do
+  it "Limit and offset follow the sorted order: follows the sorted order with the limit and the offset" $ do
     store <- newMemoryStore Nothing
     let interface = memoryStore store
         namespaces =
@@ -426,14 +426,14 @@ spec = describe "LangGraph.Store.Memory" $ do
       , Namespace ["a", "b", "f"]
       ]
 
-  it "emptyStoreListsNothing: lists no namespace on a store that holds no item" $ do
+  it "Empty store: lists no namespace on a store that holds no item" $ do
     store <- newMemoryStore Nothing
     let interface = memoryStore store
     namespaces <-
       expectRight =<< storeListNamespaces interface defaultNamespacesQuery
     namespaces `shouldBe` []
 
-  it "starts empty and keeps separate stores apart" $ do
+  it "A new store is empty" $ do
     firstStore <- newMemoryStore Nothing
     secondStore <- newMemoryStore Nothing
     let firstInterface = memoryStore firstStore
@@ -451,7 +451,7 @@ spec = describe "LangGraph.Store.Memory" $ do
       expectRight =<< storeListNamespaces secondInterface defaultNamespacesQuery
     otherNamespaces `shouldBe` []
 
-  it "refuses an explicit TTL and leaves the item unstored" $ do
+  it "A store without TTL support refuses it" $ do
     store <- newMemoryStore Nothing
     let interface = memoryStore store
         namespace = Namespace ["users", "123"]
@@ -466,7 +466,7 @@ spec = describe "LangGraph.Store.Memory" $ do
     items <- readTVarIO (memoryItems store)
     Map.null items `shouldBe` True
 
-  it "closestRanksFirst: ranks the closest item first with a score" $ do
+  it "The closest item ranks first: ranks the closest item first with a score" $ do
     store <-
       newMemoryStore
         (Just (textIndex (bagOfWords ["apple", "pie", "zzz", "qqq"])))
@@ -499,7 +499,7 @@ spec = describe "LangGraph.Store.Memory" $ do
         searchItemScore result `shouldSatisfy` isJust
       _ -> expectationFailure ("expected one ranked result, got " <> show results)
 
-  it "updateReplacesVectors: replaces the vectors of an updated value" $ do
+  it "A new value replaces the old vectors: replaces the vectors of an updated value" $ do
     store <-
       newMemoryStore
         ( Just
@@ -549,7 +549,7 @@ spec = describe "LangGraph.Store.Memory" $ do
               <> show (scoreBefore, scoreAfterUpdate, scoreNew)
           )
 
-  it "indexDisabledNotRanked: leaves an item put with the index disabled out of a query" $ do
+  it "An item with the index disabled is not ranked: leaves an item put with the index disabled out of a query" $ do
     store <-
       newMemoryStore
         (Just (textIndex (bagOfWords ["alpha", "beta"])))
@@ -579,7 +579,7 @@ spec = describe "LangGraph.Store.Memory" $ do
     map searchItemKey results `shouldSatisfy` notElem "unindexed"
     map searchItemScore results `shouldSatisfy` all isJust
 
-  it "semanticPagination: paginates a ranked search with the offset and the limit" $ do
+  it "Pagination of a semantic search: paginates a ranked search with the offset and the limit" $ do
     store <-
       newMemoryStore
         (Just (textIndex (bagOfWords ["test", "alpha", "beta", "gamma", "zzz"])))
@@ -636,7 +636,7 @@ spec = describe "LangGraph.Store.Memory" $ do
           defaultSearchQuery {queryText = Just "test", queryLimit = 10}
     length everyResult `shouldBe` 5
 
-  it "scorelessFillsRemainingRoom: returns a scoreless item after the scored ones" $ do
+  it "An item without a vector fills the remaining room: returns a scoreless item after the scored ones" $ do
     store <-
       newMemoryStore
         (Just (textIndex (bagOfWords ["apple", "pie"])))
@@ -672,7 +672,7 @@ spec = describe "LangGraph.Store.Memory" $ do
         expectationFailure
           ("expected four scored items and one scoreless item, got " <> show results)
 
-  it "queryWithoutIndexIsPlainSearch: ignores a query when the store has no index" $ do
+  it "Without an index a query returns items without scores: ignores a query when the store has no index" $ do
     store <- newMemoryStore Nothing
     let interface = memoryStore store
         namespace = Namespace ["users"]
@@ -691,7 +691,7 @@ spec = describe "LangGraph.Store.Memory" $ do
         searchItemScore result `shouldBe` Nothing
       _ -> expectationFailure ("expected one plain result, got " <> show results)
 
-  it "embeddingCountMismatchRejected: refuses a put whose embedding count differs" $ do
+  it "A vector count mismatch is an error: refuses a put whose embedding count differs" $ do
     store <-
       newMemoryStore
         ( Just

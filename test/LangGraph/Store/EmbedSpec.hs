@@ -35,13 +35,13 @@ spec = do
       tokenizePath "items[-1].value"
         `shouldBe` Right [PathField "items", PathIndex (-1), PathField "value"]
 
-    it "splits the array wildcard and the field wildcard" $ do
+    it "Field, index and wildcard paths" $ do
       tokenizePath "items[*].value"
         `shouldBe` Right [PathField "items", PathArrayWildcard, PathField "value"]
       tokenizePath "info.metadata.*"
         `shouldBe` Right [PathField "info", PathField "metadata", PathWildcard]
 
-    it "splits a multi-field selection after an array wildcard" $ do
+    it "Multi-field path" $ do
       tokenizePath "items[*].{id,value}"
         `shouldBe` Right
           [ PathField "items"
@@ -82,7 +82,7 @@ spec = do
               ]
       getTextAtPath value "{name,info.age}" `shouldBe` ["test", "25"]
 
-    it "gives nothing for null, a missing field and an invalid index" $ do
+    it "Null, empty containers and missing paths" $ do
       let value =
             object
               [ "empty" .= Null
@@ -102,7 +102,7 @@ spec = do
       getTextAtPath value "empty_list" `shouldBe` ["[]"]
       getTextAtPath value "empty_dict" `shouldBe` ["{}"]
 
-    it "gives the whole value as sorted-key JSON at the empty path and at $" $ do
+    it "Whole value at the root path" $ do
       let value = object ["b" .= (1 :: Int), "a" .= (2 :: Int)]
       getTextAtPath value "" `shouldBe` ["{\"a\":2,\"b\":1}"]
       getTextAtPath value "$" `shouldBe` ["{\"a\":2,\"b\":1}"]

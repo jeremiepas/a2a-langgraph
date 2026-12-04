@@ -68,7 +68,7 @@ import Test.Hspec
 spec :: Spec
 spec = describe "LangGraph.Store.Sqlite" $ do
   describe "sqliteSetup" $ do
-    it "setupTwice: runs the set-up twice on a new database without failing" $
+    it "Two set-ups leave a working store: runs the set-up twice on a new database without failing" $
       withConnection ":memory:" $ \connection -> do
         store <-
           newSqliteStore
@@ -88,7 +88,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
             IO [Only Text]
         map fromOnly tables `shouldBe` ["store", "store_vectors"]
 
-    it "migrationVersions: records five store and one vector migration and creates both tables" $
+    it "The migration tables count the applied statements: records five store and one vector migration and creates both tables" $
       withConnection ":memory:" $ \connection -> do
         store <-
           newSqliteStore
@@ -112,7 +112,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         map fromOnly tables `shouldBe` ["store", "store_vectors"]
 
   describe "storeBatch" $ do
-    it "writtenItemRoundTrips: returns the namespace, key, value and ISO-8601 timestamps" $
+    it "Written item comes back unchanged: returns the namespace, key, value and ISO-8601 timestamps" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection fixedClockOptions
         let interface = sqliteStore store
@@ -132,7 +132,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         rows
           `shouldBe` [(formatTimestamp fixedTime, formatTimestamp fixedTime)]
 
-    it "getIsNamespaced: keeps a key invisible in another namespace and for a missing key" $
+    it "Missing key and other namespace return nothing: keeps a key invisible in another namespace and for a missing key" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store
@@ -151,7 +151,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         missingKey <- expectRight =<< storeGet interface documents "doc2" Nothing
         missingKey `shouldBe` Nothing
 
-    it "putReplacesAndDeleteRemoves: replaces the value and deletes the item" $
+    it "Put replaces and delete removes: replaces the value and deletes the item" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store
@@ -217,7 +217,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
           _ ->
             expectationFailure ("unexpected batch results: " <> show results)
 
-    it "lastPutWins: keeps the last put of one key in a batch" $
+    it "The last put of one key wins: keeps the last put of one key in a batch" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store
@@ -238,7 +238,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         rowCount `shouldBe` 1
 
   describe "search" $ do
-    it "plainSearchHasNoScore: returns a result without a score when there is no query" $
+    it "Search result without a query has no score: returns a result without a score when there is no query" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store
@@ -255,7 +255,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
             searchItemScore result `shouldBe` Nothing
           _ -> expectationFailure ("expected one plain result, got " <> show results)
 
-    it "searchPaginationReproducesFullListing: concatenates search pages into the full listing" $
+    it "Pagination reproduces the full listing: concatenates search pages into the full listing" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store
@@ -304,7 +304,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
             [0, 4 .. 20]
         concat pages `shouldBe` full
 
-    it "defaultSearchLimitAndEmptyPrefix: uses the default limit and an unconstrained empty prefix" $
+    it "The default limit is 10 and an empty prefix matches everything: uses the default limit and an unconstrained empty prefix" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store
@@ -351,7 +351,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
                 defaultSearchQuery {queryLimit = 100}
           length everywhere `shouldBe` 2
 
-    it "filterAndPaginationCompose: composes a filter with the limit and the offset" $
+    it "Filter and pagination compose: composes a filter with the limit and the offset" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store
@@ -462,7 +462,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
             )
         map searchItemKey green `shouldBe` ["doc3"]
 
-    it "unknownFilterOperatorRejected: fails a search that uses an unknown operator" $
+    it "Unknown operator is an error: fails a search that uses an unknown operator" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store
@@ -504,7 +504,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         map (take 2 . decodeVector32) blobs
           `shouldBe` [[1, 0], [0, 1]]
 
-    it "closestRanksFirstCosine: ranks the closest red item first and bounds every score" $
+    it "The closest item ranks first with a cosine score: ranks the closest red item first and bounds every score" $
       withConnection ":memory:" $ \connection -> do
         store <-
           newSqliteStore
@@ -543,7 +543,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         map searchItemKey results `shouldBe` ["red-apple", "red-car"]
         map searchItemScore results `shouldSatisfy` all isBoundedScore
 
-    it "fieldPathLimitsIndexedText: indexes only the configured field paths" $
+    it "A field path limits the indexed text: indexes only the configured field paths" $
       withConnection ":memory:" $ \connection -> do
         store <-
           newSqliteStore
@@ -574,7 +574,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         notIndexed <- search "yyy"
         notIndexed `shouldSatisfy` ((< 0.9) . scoreOfOnly)
 
-    it "indexDisabledHasNoVector: leaves an unindexed item out of a query search" $
+    it "An item with the index disabled has no vector: leaves an unindexed item out of a query search" $
       withConnection ":memory:" $ \connection -> do
         store <-
           newSqliteStore
@@ -615,7 +615,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         length plainResults `shouldBe` 3
         scoreFor "unindexed" plainResults `shouldBe` Just Nothing
 
-    it "updateReplacesVectors: replaces the vectors of an updated value" $
+    it "A new value replaces the old vectors: replaces the vectors of an updated value" $
       withConnection ":memory:" $ \connection -> do
         store <-
           newSqliteStore
@@ -670,7 +670,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
                   <> show (scoreBefore, scoreAfterUpdate, scoreNew)
               )
 
-    it "semanticPagination: paginates a ranked search without changing the order" $
+    it "Pagination of a semantic search: paginates a ranked search without changing the order" $
       withConnection ":memory:" $ \connection -> do
         store <-
           newSqliteStore
@@ -775,7 +775,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         queryResults `shouldBe` []
 
   describe "namespace matching" $ do
-    it "prefixStopsAtLabelBoundary: does not let the prefix foo match foobar or foo2" $
+    it "A prefix stops at a label boundary: does not let the prefix foo match foobar or foo2" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store
@@ -809,7 +809,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
               defaultSearchQuery {queryLimit = 100}
         none `shouldBe` []
 
-    it "matchingIsCaseSensitive: searches only the namespace whose labels match the case" $
+    it "Matching is case sensitive: searches only the namespace whose labels match the case" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store
@@ -822,7 +822,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
               defaultSearchQuery {queryLimit = 100}
         map searchItemNamespace found `shouldBe` [Namespace ["foo"]]
 
-    it "metacharactersAreLiteral: matches an underscore literally in a search prefix" $
+    it "Metacharacters are literal: matches an underscore literally in a search prefix" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store
@@ -842,7 +842,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
           `shouldBe` Set.fromList
             [Namespace ["user_1"], Namespace ["user_1", "child"]]
 
-    it "suffixAlignsToWholeLabels: matches a suffix only on whole labels" $
+    it "A suffix aligns to whole labels: matches a suffix only on whole labels" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store
@@ -863,7 +863,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
                      ]
 
   describe "listNamespaces" $ do
-    it "prefixSuffixAndBoth: lists namespaces by prefix, suffix and both" $
+    it "Prefix, suffix and both: lists namespaces by prefix, suffix and both" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store
@@ -913,7 +913,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
                      , Namespace ["a", "c", "f"]
                      ]
 
-    it "wildcardMatchesOneLabel: matches exactly one label with the wildcard" $
+    it "Wildcard matches one label: matches exactly one label with the wildcard" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store
@@ -944,7 +944,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         suffixStarPreferences
           `shouldBe` [Namespace ["guests", "456", "preferences"]]
 
-    it "maxDepthTruncatesAndDedupes: truncates every result and removes the duplicates" $
+    it "Maximum depth truncates and removes duplicates: truncates every result and removes the duplicates" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store
@@ -967,7 +967,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
                      , Namespace ["h", "i"]
                      ]
 
-    it "listingPagination: follows the sorted order with the limit and the offset" $
+    it "Limit and offset follow the sorted order: follows the sorted order with the limit and the offset" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store
@@ -1003,7 +1003,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
                      , Namespace ["a", "b", "f"]
                      ]
 
-    it "emptyStoreListsNothing: lists no namespace on a store that holds no item" $
+    it "Empty store: lists no namespace on a store that holds no item" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store
@@ -1012,7 +1012,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         namespaces `shouldBe` []
 
   describe "time to live" $ do
-    it "defaultTTLExpires: a sweep deletes 0 then the item that used the default TTL" $
+    it "Default TTL expires an item: a sweep deletes 0 then the item that used the default TTL" $
       withConnection ":memory:" $ \connection -> do
         clock <- newFakeClock fixedTime
         store <-
@@ -1039,7 +1039,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         after <- expectRight =<< storeGet interface namespace "item" (Just False)
         after `shouldBe` Nothing
 
-    it "sweepCountsAndDeletes: returns 0 then 2 and deletes the expired rows" $
+    it "Sweep counts and deletes expired items: returns 0 then 2 and deletes the expired rows" $
       withConnection ":memory:" $ \connection -> do
         clock <- newFakeClock fixedTime
         store <-
@@ -1076,7 +1076,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
             ["one", "two"]
         bothGone `shouldBe` [Nothing, Nothing]
 
-    it "perItemTTLOverridesDefault: uses a per-item TTL over the default and keeps ttl = Nothing forever" $
+    it "Per-item TTL overrides the default: uses a per-item TTL over the default and keeps ttl = Nothing forever" $
       withConnection ":memory:" $ \connection -> do
         clock <- newFakeClock fixedTime
         store <-
@@ -1116,7 +1116,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         foreverAfter <- expectRight =<< storeGet interface namespace "forever" (Just False)
         foreverAfter `shouldSatisfy` isJust
 
-    it "readRefreshesExpiry: a get moves the expiry to the current time plus the TTL" $
+    it "A read refreshes the expiry: a get moves the expiry to the current time plus the TTL" $
       withConnection ":memory:" $ \connection -> do
         clock <- newFakeClock fixedTime
         store <-
@@ -1142,7 +1142,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         after <- expectRight =<< storeGet interface namespace "item" (Just False)
         after `shouldSatisfy` isJust
 
-    it "searchRefreshesExpiry: a search moves the expiry of its returned items" $
+    it "A read refreshes the expiry: a search moves the expiry of its returned items" $
       withConnection ":memory:" $ \connection -> do
         clock <- newFakeClock fixedTime
         store <-
@@ -1246,7 +1246,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
                      , ("never", Nothing, Nothing)
                      ]
 
-    it "backgroundSweeperDeletes: deletes an expired item at its interval and stops" $
+    it "The background sweeper deletes without a call: deletes an expired item at its interval and stops" $
       withConnection ":memory:" $ \connection -> do
         clock <- newFakeClock fixedTime
         store <-
@@ -1280,7 +1280,7 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         after <- expectRight =<< storeGet interface namespace "item" (Just False)
         after `shouldBe` Nothing
 
-    it "noTTLConfigNoSweeper: returns no sweeper and deletes nothing without a TTL configuration" $
+    it "A store without TTL configuration has no sweeper: returns no sweeper and deletes nothing without a TTL configuration" $
       withConnection ":memory:" $ \connection -> do
         store <- newSqliteStore connection defaultSqliteOptions
         let interface = sqliteStore store

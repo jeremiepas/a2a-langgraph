@@ -29,12 +29,12 @@ spec = do
     it "rejects a filter that is not a JSON object" $ do
       shouldBeFilterError (filterFromValue (String "not a filter"))
 
-    it "unknownOperatorRejected: rejects an unknown operator" $ do
+    it "Unknown operator is an error: rejects an unknown operator" $ do
       shouldBeFilterError
         (filterFromValue (object ["score" .= object ["$foo" .= (1 :: Int)]]))
 
   describe "LangGraph.Store.Filter.matchesFilter" $ do
-    it "exactAndNestedFilters: matches an exact string and a nested object" $ do
+    it "Exact and nested filters: matches an exact string and a nested object" $ do
       let alice = object ["author" .= ("Alice" :: Text)]
           bob = object ["author" .= ("Bob" :: Text)]
           authorFilter = filterOf (object ["author" .= ("Alice" :: Text)])
@@ -53,7 +53,7 @@ spec = do
       matchesFilter ageFilter nested `shouldBe` True
       matchesFilter otherAgeFilter nested `shouldBe` False
 
-    it "arrayFilterExact: compares an array element by element with the same length" $ do
+    it "Filter on an array: compares an array element by element with the same length" $ do
       let draft = object ["tags" .= (["draft"] :: [Text])]
           final = object ["tags" .= (["final"] :: [Text])]
           longer = object ["tags" .= (["draft", "extra"] :: [Text])]
@@ -79,7 +79,7 @@ spec = do
       matchesFilter itemsFilter items `shouldBe` True
       matchesFilter otherItemsFilter items `shouldBe` False
 
-    it "numericOperators: applies the six operators and numeric comparisons" $ do
+    it "Numeric comparison operators: applies the six operators and numeric comparisons" $ do
       let scores = map (\score -> object ["score" .= (score :: Double)]) [4.5, 3.0, 4.0, 3.5]
           scoreFilter operator operand =
             filterOf

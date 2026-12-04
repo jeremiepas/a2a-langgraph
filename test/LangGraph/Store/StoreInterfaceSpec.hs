@@ -56,7 +56,7 @@ spec = do
 -- | Run every shared scenario against one backend.
 sharedScenarios :: String -> ((Store -> IO ()) -> IO ()) -> Spec
 sharedScenarios name withBackend = describe name $ do
-  it "writtenItemRoundTrips: returns the namespace, key, value and timestamps" $
+  it "Written item comes back unchanged: returns the namespace, key, value and timestamps" $
     withBackend $ \store -> do
       let namespace = Namespace ["users", "123"]
           value = object ["theme" .= ("dark" :: Text)]
@@ -69,7 +69,7 @@ sharedScenarios name withBackend = describe name $ do
       itemCreatedAt written `shouldSatisfy` (> posixSecondsToUTCTime 0)
       itemUpdatedAt written `shouldSatisfy` (>= itemCreatedAt written)
 
-  it "plainSearchHasNoScore: returns a result without a score when there is no query" $
+  it "Search result without a query has no score: returns a result without a score when there is no query" $
     withBackend $ \store -> do
       let namespace = Namespace ["users"]
           value = object ["theme" .= ("dark" :: Text)]
@@ -84,7 +84,7 @@ sharedScenarios name withBackend = describe name $ do
           searchItemScore result `shouldBe` Nothing
         _ -> expectationFailure ("expected one plain result, got " <> show results)
 
-  it "invalidLabelsRejectedEverywhere: rejects invalid labels without changing data" $
+  it "Invalid labels are rejected by every operation: rejects invalid labels without changing data" $
     withBackend $ \store -> do
       let namespace = Namespace ["foo", "bar"]
           key = "key"
@@ -102,7 +102,7 @@ sharedScenarios name withBackend = describe name $ do
       unchanged <- expectItem =<< storeGet store namespace key Nothing
       itemValue unchanged `shouldBe` original
 
-  it "putRejectsReservedRoot: rejects langgraph at the root but accepts it later" $
+  it "Put rejects the reserved root label but other operations accept it: rejects langgraph at the root but accepts it later" $
     withBackend $ \store -> do
       let value = object ["theme" .= ("dark" :: Text)]
           reserved = Namespace ["langgraph", "foo"]
@@ -118,7 +118,7 @@ sharedScenarios name withBackend = describe name $ do
       results <- expectRight =<< storeSearch store allowed defaultSearchQuery
       map searchItemKey results `shouldBe` ["key"]
 
-  it "getIsNamespaced: keeps a key invisible in another namespace and for a missing key" $
+  it "Missing key and other namespace return nothing: keeps a key invisible in another namespace and for a missing key" $
     withBackend $ \store -> do
       let documents = Namespace ["test", "documents"]
           otherDocuments = Namespace ["test", "other_documents"]
@@ -135,7 +135,7 @@ sharedScenarios name withBackend = describe name $ do
       missingKey <- expectRight =<< storeGet store documents "doc2" Nothing
       missingKey `shouldBe` Nothing
 
-  it "putReplacesAndDeleteRemoves: replaces the value and deletes the item" $
+  it "Put replaces and delete removes: replaces the value and deletes the item" $
     withBackend $ \store -> do
       let namespace = Namespace ["test", "documents"]
           key = "doc1"
@@ -166,7 +166,7 @@ sharedScenarios name withBackend = describe name $ do
             defaultSearchQuery {queryLimit = 100}
       afterDelete `shouldBe` []
 
-  it "batchKeepsResultPositions: returns one result per operation at the same position" $
+  it "Five operations return five results in order: returns one result per operation at the same position" $
     withBackend $ \store -> do
       let firstNamespace = Namespace ["test", "foo"]
           secondNamespace = Namespace ["test", "bar"]
@@ -216,7 +216,7 @@ sharedScenarios name withBackend = describe name $ do
               `shouldBe` [Namespace ["test", "bar"], Namespace ["test", "foo"]]
         _ -> expectationFailure ("unexpected batch results: " <> show results)
 
-  it "lastPutWins: keeps the last put of one key in a batch" $
+  it "The last put of one key wins: keeps the last put of one key in a batch" $
     withBackend $ \store -> do
       let namespace = Namespace ["test"]
           firstValue = object ["value" .= (1 :: Int)]
@@ -234,7 +234,7 @@ sharedScenarios name withBackend = describe name $ do
           itemValue found `shouldBe` secondValue
         _ -> expectationFailure ("unexpected batch results: " <> show results)
 
-  it "invalidOpRejectsWholeBatch: rejects the whole batch when one namespace is invalid" $
+  it "An invalid operation rejects the whole batch: rejects the whole batch when one namespace is invalid" $
     withBackend $ \store -> do
       let validNamespace = Namespace ["valid"]
           originalNamespace = Namespace ["foo", "bar"]
@@ -256,7 +256,7 @@ sharedScenarios name withBackend = describe name $ do
       unchanged <- expectItem =<< storeGet store originalNamespace key Nothing
       itemValue unchanged `shouldBe` original
 
-  it "defaultSearchLimitAndEmptyPrefix: uses the default limit and matches every namespace" $
+  it "The default limit is 10 and an empty prefix matches everything: uses the default limit and matches every namespace" $
     withBackend $ \store -> do
       let namespace = Namespace ["a"]
       mapM_
@@ -293,7 +293,7 @@ sharedScenarios name withBackend = describe name $ do
         expectRight =<< storeSearch store (Namespace []) defaultSearchQuery
       length everywhere `shouldBe` 2
 
-  it "prefixSuffixAndBoth: lists namespaces by prefix, suffix and both" $
+  it "Prefix, suffix and both: lists namespaces by prefix, suffix and both" $
     withBackend $ \store -> do
       let namespaces =
             [ Namespace ["a", "b", "c"]
@@ -342,7 +342,7 @@ sharedScenarios name withBackend = describe name $ do
                    , Namespace ["a", "c", "f"]
                    ]
 
-  it "wildcardMatchesOneLabel: matches exactly one label with the wildcard" $
+  it "Wildcard matches one label: matches exactly one label with the wildcard" $
     withBackend $ \store -> do
       let namespaces =
             [ Namespace ["users", "123"]
@@ -370,7 +370,7 @@ sharedScenarios name withBackend = describe name $ do
             (defaultNamespacesQuery {namespacesSuffix = Just ["*", "preferences"]})
       listedSuffix `shouldBe` [Namespace ["guests", "456", "preferences"]]
 
-  it "maxDepthTruncatesAndDedupes: truncates every result and removes the duplicates" $
+  it "Maximum depth truncates and removes duplicates: truncates every result and removes the duplicates" $
     withBackend $ \store -> do
       let namespaces =
             [ Namespace ["a", "b", "c", "d"]
@@ -391,7 +391,7 @@ sharedScenarios name withBackend = describe name $ do
                    , Namespace ["h", "i"]
                    ]
 
-  it "listingPagination: follows the sorted order with the limit and the offset" $
+  it "Limit and offset follow the sorted order: follows the sorted order with the limit and the offset" $
     withBackend $ \store -> do
       let namespaces =
             [ Namespace ["a", "b", "c"]
@@ -427,7 +427,7 @@ sharedScenarios name withBackend = describe name $ do
                    , Namespace ["a", "b", "f"]
                    ]
 
-  it "emptyStoreListsNothing: lists no namespace on a store that holds no item" $
+  it "Empty store: lists no namespace on a store that holds no item" $
     withBackend $ \store -> do
       namespaces <-
         expectRight =<< storeListNamespaces store defaultNamespacesQuery
