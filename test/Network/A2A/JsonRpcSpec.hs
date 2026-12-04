@@ -17,6 +17,11 @@ import Network.A2A.JsonRpc (
     , standardMessage
     , RpcRequest (..)
     , RpcResponse (..)
+    , negotiate
+    , parseVersion
+    , protocolBinding
+    , protocolVersion
+    , ProtocolVersion (..)
     )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -144,6 +149,30 @@ spec = describe "Network.A2A.JsonRpc" $ do
           .= [object ["field" .= ("message.parts" :: Text), "description" .= ("At least one part is required" :: Text)]]
       ]])
     errorOf failure `shouldBe` Just InvalidParamsError
+
+  it "names the version the library speaks and the binding it answers over" $ do
+    protocolVersion `shouldBe` "1.0"
+    protocolBinding `shouldBe` "JSONRPC"
+
+  it "accepts 1.0 and 1.0.1 and refuses 0.3, 1.1, abc and absent" $ do
+    parseVersion "1.0" `shouldBe` Right (ProtocolVersion 1 0)
+    parseVersion "1.0.1" `shouldBe` Right (ProtocolVersion 1 0)
+    parseVersion "0.3" `shouldBe` Left VersionNotSupportedError
+    parseVersion "1.1" `shouldBe` Left VersionNotSupportedError
+    parseVersion "abc" `shouldBe` Left VersionNotSupportedError
+    parseVersion "" `shouldBe` Left VersionNotSupportedError
+    negotiate Nothing Nothing `shouldBe` Left VersionNotSupportedError
+    negotiate (Just "") Nothing `shouldBe` Left VersionNotSupportedError
+
+  it "reads an absent version as 0.3" $ do
+    negotiate Nothing Nothing `shouldBe` negotiate (Just "0.3") Nothing
+    negotiate (Just "") Nothing `shouldBe` negotiate (Just "0.3") Nothing
+
+  it "lets the A2A-Version header win over the query parameter" $ do
+    negotiate Nothing (Just "1.0") `shouldBe` Right (ProtocolVersion 1 0)
+    negotiate (Just "1.0") (Just "0.3") `shouldBe` Right (ProtocolVersion 1 0)
+    negotiate (Just "0.3") (Just "1.0") `shouldBe` Left VersionNotSupportedError
+    negotiate (Just "abc") (Just "1.0") `shouldBe` Left VersionNotSupportedError
 
 -- | The JSON object a value encodes to, when it encodes to an object.
 valueFields :: Value -> KeyMap.KeyMap Value

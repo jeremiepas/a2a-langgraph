@@ -21,14 +21,23 @@ module Network.A2A.JsonRpc
   , rpcErrorWith
   , invalidParams
   , errorOf
+
+    -- * The protocol version
+  , protocolVersion
+  , protocolBinding
+  , ProtocolVersion (..)
+  , parseVersion
+  , negotiate
   ) where
 
 import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), withObject, (.:), (.:?))
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KM
 import Data.Maybe (fromMaybe)
-import Data.Text (Text)
+import Data.Text (Text, splitOn)
+import Data.Text qualified as T
 import Network.A2A.Internal.Json (objectOf, (.=!), (.=?))
+import Text.Read (readMaybe)
 
 -- | The version every call and every answer of JSON-RPC 2.0 names.
 jsonRpcVersion :: Text
@@ -256,3 +265,47 @@ invalidParams field description =
 -- | The error an error object stands for, when its code is one this library knows.
 errorOf :: RpcError -> Maybe A2AError
 errorOf = errorFromCode . rpcErrorCode
+
+-- | The version the library speaks of the protocol.
+protocolVersion :: Text
+protocolVersion = "1.0"
+
+-- | The binding the library answers over.
+protocolBinding :: Text
+protocolBinding = "JSONRPC"
+
+-- | A protocol version, by its major and minor numbers. The rule compares only these two, so a patch
+-- such as @1.0.1@ is the version @1.0@.
+data ProtocolVersion = ProtocolVersion
+  { protocolMajor :: Int
+  -- ^ The major number.
+  , protocolMinor :: Int
+  -- ^ The minor number.
+  }
+  deriving stock (Eq, Ord, Show)
+
+-- | Parse a version written @major.minor@, ignoring any further numbers, and keep it only when it is
+-- the version the library speaks. The result is 'VersionNotSupportedError' for every other value, so
+-- @1.0@ and @1.0.1@ are accepted and @0.3@, @1.1@, @abc@ and an empty value are refused.
+parseVersion :: Text -> Either A2AError ProtocolVersion
+parseVersion text =
+  case splitOn "." text of
+    (major : minor : _) ->
+      case (readMaybe (T.unpack major) :: Maybe Int, readMaybe (T.unpack minor) :: Maybe Int) of
+        (Just majorNumber, Just minorNumber)
+          | majorNumber == 1 && minorNumber == 0 -> Right (ProtocolVersion majorNumber minorNumber)
+          | otherwise -> Left VersionNotSupportedError
+        _ -> Left VersionNotSupportedError
+    _ -> Left VersionNotSupportedError
+
+-- | Read the version a request asks for, from its @A2A-Version@ header and its request parameter of
+-- the same name, the header winning when both are present. A header or a parameter that is absent or
+-- empty is ignored, so both being so reads the version as @0.3@: the version the library does not
+-- speak, and answered 'VersionNotSupportedError'.
+negotiate :: Maybe Text -> Maybe Text -> Either A2AError ProtocolVersion
+negotiate header parameter = parseVersion (fromMaybe "0.3" value)
+  where
+    value = case (header, parameter) of
+      (Just text, _) | not (T.null text) -> Just text
+      (_, Just text) | not (T.null text) -> Just text
+      _ -> Nothing
