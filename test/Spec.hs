@@ -1,9 +1,18 @@
 module Main (main) where
 
-import Test.Hspec (describe, hspec, it, pendingWith)
+import qualified LangGraph.Checkpoint.BaseSpec as BaseSpec
+import qualified LangGraph.Checkpoint.DeltaFixtures as DeltaFixtures
+import qualified LangGraph.Checkpoint.DeltaHistorySpec as DeltaHistorySpec
+import qualified LangGraph.Checkpoint.IdSpec as IdSpec
+import qualified LangGraph.Checkpoint.MemorySpec as MemorySpec
+import qualified LangGraph.Checkpoint.PutWritesSpec as PutWritesSpec
+import Test.Hspec (hspec)
 
 main :: IO ()
-main = hspec $
-  describe "a2a-langgraph" $
-    it "has a test suite" $
-      pendingWith "replace this placeholder with the tests of the library"
+main = hspec $ do
+  BaseSpec.spec
+  DeltaFixtures.spec
+  DeltaHistorySpec.spec
+  IdSpec.spec
+  MemorySpec.spec
+  PutWritesSpec.spec
