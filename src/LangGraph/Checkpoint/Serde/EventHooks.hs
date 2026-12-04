@@ -29,6 +29,14 @@ module LangGraph.Checkpoint.Serde.EventHooks
   ) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, withMVar)
+import Control.Exception
+  ( AsyncException
+  , SomeException (..)
+  , catch
+  , displayException
+  , fromException
+  , throwIO
+  )
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -44,6 +52,7 @@ import LangGraph.Checkpoint.Serde.Base
   , typeBlockedEvent
   , typeUnregisteredEvent
   )
+import System.IO (hPutStrLn, stderr)
 import System.IO.Unsafe (unsafePerformIO)
 
 -- | The IO-facing serializer: a configuration and the action that emits the
@@ -130,11 +139,29 @@ registerSerdeEventListener callback = do
     pure (filter ((/= identifier) . listenerId) listeners)
 
 -- | Send one event to every listener currently registered.
+--
+-- A listener that throws does not stop the event: its exception is written to
+-- @stderr@ and the remaining listeners still receive the event. An
+-- asynchronous exception is rethrown so cancellation is not swallowed.
 emitSerdeEvent :: SerdeEvent -> IO ()
 emitSerdeEvent event = do
   callbacks <-
     withMVar serdeEventListeners (pure . fmap listenerCallback)
-  mapM_ ($ event) callbacks
+  mapM_ (runListener event) callbacks
+
+-- | Run one listener, reporting a synchronous failure to @stderr@ without
+-- letting it escape.
+runListener :: SerdeEvent -> (SerdeEvent -> IO ()) -> IO ()
+runListener event callback =
+  catch
+    (callback event)
+    ( \someException@(SomeException exception) ->
+        case fromException someException :: Maybe AsyncException of
+          Just async -> throwIO async
+          Nothing ->
+            hPutStrLn stderr $
+              "serde event listener failed: " <> displayException exception
+    )
 
 -- | The number of listeners currently registered.
 --

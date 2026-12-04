@@ -147,6 +147,26 @@ spec = describe "LangGraph.Checkpoint.Serde.EventHooks" $ do
       readIORef events `shouldReturn` []
       unregister
 
+    it "isolates a throwing listener and continues with the remaining listeners" $ do
+      events <- newIORef []
+      unregisterThrowing <-
+        registerSerdeEventListener $ \_ ->
+          ioError (userError "listener failure")
+      unregisterRecording <-
+        registerSerdeEventListener $ \event ->
+          modifyIORef' events (<> [event])
+      result <-
+        ( loadsTypedIO
+            (Serde defaultSerdeConfig emitSerdeEvent)
+            (dumpsTyped (Other 7))
+            :: IO (Either SerdeError Other)
+        )
+      result `shouldBe` Left (BlockedType otherTag)
+      readIORef events
+        `shouldReturn` [SerdeEvent TypeBlocked "tests" "Other" Nothing]
+      unregisterThrowing
+      unregisterRecording
+
     it "emits an unregistered-type event for a declared field tag outside the allowlist" $ do
       events <- newIORef []
       unregister <-
