@@ -10,7 +10,7 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Time (getCurrentTime)
+import Data.Time (UTCTime (..), fromGregorian, getCurrentTime, secondsToDiffTime)
 import Network.A2A.Internal.Sse (feed)
 import Network.A2A.Internal.Streams qualified as Streams
 import Network.A2A.JsonRpc (A2AError (..), RpcError (..), RpcResponse (..), errorOf)
@@ -34,6 +34,7 @@ import Network.A2A.Types
   , AgentExtension (..)
   , AgentInterface (..)
   , Artifact (..)
+  , ListTasksResponse (..)
   , Message (..)
   , Role (..)
   , SendMessageResponse (..)
@@ -362,6 +363,18 @@ slowHandler = AgentHandler $ \_ -> do
   threadDelay 50000
   pure (OutcomeCompleted Nothing)
 
+-- | A handler that reports when it started and when it observes the cancellation flag.
+cancellableHandler :: MVar () -> MVar () -> AgentHandler
+cancellableHandler started observed = AgentHandler $ \job -> do
+  putMVar started ()
+  let waitForCancellation = do
+        canceled <- jobCancelled job
+        if canceled
+          then putMVar observed ()
+          else threadDelay 10000 >> waitForCancellation
+  waitForCancellation
+  pure (OutcomeCompleted Nothing)
+
 -- | A handler that answers with a direct message and creates no task.
 directHandler :: AgentHandler
 directHandler = AgentHandler $ \job ->
@@ -499,6 +512,76 @@ insertStoredTask store state = do
           }
   taskStorePut store task
   pure task
+
+-- | A task of the given context in the given state, updated at the given time.
+taskAt :: Text -> Text -> TaskState -> UTCTime -> Task
+taskAt identifier context state timestamp =
+  Task
+    { taskId = identifier
+    , taskContextId = Just context
+    , taskStatus = TaskStatus state Nothing (Just timestamp)
+    , taskArtifacts = Nothing
+    , taskHistory = Nothing
+    , taskMetadata = Nothing
+    }
+
+-- | A UTC time on 15 March 2024, at the given whole hour.
+at :: Integer -> UTCTime
+at hours =
+  UTCTime (fromGregorian 2024 3 15) (secondsToDiffTime (fromIntegral hours * 3600))
+
+-- | A message of the history of the task @t1@.
+historyMessage :: Text -> Message
+historyMessage identifier =
+  Message
+    { messageId = identifier
+    , messageContextId = Just "c1"
+    , messageTaskId = Just "t1"
+    , messageRole = RoleAgent
+    , messageParts = [textPart identifier]
+    , messageMetadata = Nothing
+    , messageExtensions = []
+    , messageReferenceTaskIds = []
+    }
+
+-- | A @ListTasks@ call with the given parameter fields.
+listTasksBody :: Text -> LBS.ByteString
+listTasksBody fields =
+  bytes
+    ( "{\"jsonrpc\": \"2.0\", \"id\": \"l1\", \"method\": \"ListTasks\", \"params\": {"
+        <> T.unpack fields
+        <> "}}"
+    )
+
+-- | A @GetTask@ call that asks for the last that many messages.
+getTaskHistoryBody :: Text -> Int -> LBS.ByteString
+getTaskHistoryBody identifier historyLength =
+  bytes
+    ( "{\"jsonrpc\": \"2.0\", \"id\": \"g1\", \"method\": \"GetTask\", \"params\": {\"id\": \""
+        <> T.unpack identifier
+        <> "\", \"historyLength\": "
+        <> show historyLength
+        <> "}}"
+    )
+
+-- | A @CancelTask@ call for the task of that identifier.
+cancelTaskBody :: Text -> LBS.ByteString
+cancelTaskBody identifier =
+  bytes
+    ( "{\"jsonrpc\": \"2.0\", \"id\": \"c1\", \"method\": \"CancelTask\", \"params\": {\"id\": \""
+        <> T.unpack identifier
+        <> "\"}}"
+    )
+
+-- | The list answer a successful @ListTasks@ call holds.
+expectListTasks :: Response LBS.ByteString -> IO ListTasksResponse
+expectListTasks response =
+  case decode (responseBody response) :: Maybe RpcResponse of
+    Just (RpcResult _ result) ->
+      case fromJSON result :: Result ListTasksResponse of
+        Success answer -> pure answer
+        Error problem -> fail problem
+    _ -> fail "the answer is not a JSON-RPC result"
 
 -- | A card that declares no optional capability.
 cardWithoutCapabilities :: AgentCard
@@ -901,6 +984,152 @@ spec = describe "Network.A2A.Server" $ do
         case listing of
           Left problem -> expectationFailure ("the store cannot be listed: " <> show problem)
           Right page -> pageTotalSize page `shouldBe` 0
+
+  describe "the task listing" $ do
+    it "pages five tasks with totalSize five, a full token and an empty last token" $
+      withTestServerStore $ \store manager base -> do
+        mapM_
+          (taskStorePut store)
+          [ taskAt "t1" "c1" TaskWorking (at 10)
+          , taskAt "t2" "c1" TaskWorking (at 11)
+          , taskAt "t3" "c1" TaskWorking (at 12)
+          , taskAt "t4" "c1" TaskWorking (at 13)
+          , taskAt "t5" "c1" TaskWorking (at 14)
+          ]
+        first <- expectListTasks =<< post manager (base <> "/rpc") (listTasksBody "\"pageSize\": 2")
+        map taskId (listTasks first) `shouldBe` ["t5", "t4"]
+        listResponsePageSize first `shouldBe` 2
+        listTotalSize first `shouldBe` 5
+        T.null (listNextPageToken first) `shouldBe` False
+        second <-
+          expectListTasks
+            =<< post
+              manager
+              (base <> "/rpc")
+              (listTasksBody ("\"pageSize\": 2, \"pageToken\": \"" <> listNextPageToken first <> "\""))
+        map taskId (listTasks second) `shouldBe` ["t3", "t2"]
+        listTotalSize second `shouldBe` 5
+        T.null (listNextPageToken second) `shouldBe` False
+        third <-
+          expectListTasks
+            =<< post
+              manager
+              (base <> "/rpc")
+              (listTasksBody ("\"pageSize\": 2, \"pageToken\": \"" <> listNextPageToken second <> "\""))
+        map taskId (listTasks third) `shouldBe` ["t1"]
+        listTotalSize third `shouldBe` 5
+        listNextPageToken third `shouldBe` ""
+
+    it "filters on context c1 and the working state" $
+      withTestServerStore $ \store manager base -> do
+        mapM_
+          (taskStorePut store)
+          [ taskAt "t1" "c1" TaskWorking (at 10)
+          , taskAt "t2" "c1" TaskWorking (at 11)
+          , taskAt "t3" "c1" TaskCompleted (at 12)
+          , taskAt "t4" "c2" TaskWorking (at 13)
+          , taskAt "t5" "c2" TaskCompleted (at 14)
+          ]
+        answer <-
+          expectListTasks
+            =<< post
+              manager
+              (base <> "/rpc")
+              (listTasksBody "\"contextId\": \"c1\", \"status\": \"TASK_STATE_WORKING\"")
+        map taskId (listTasks answer) `shouldBe` ["t2", "t1"]
+        listTotalSize answer `shouldBe` 2
+        listNextPageToken answer `shouldBe` ""
+
+    it "trims artifacts and history" $
+      withTestServerStore $ \store manager base -> do
+        let messages = map historyMessage ["m1", "m2", "m3", "m4"]
+            task =
+              (taskAt "t1" "c1" TaskWorking (at 10))
+                { taskArtifacts = Just [artifactOf "a1" [textPart "the result"]]
+                , taskHistory = Just messages
+                }
+        taskStorePut store task
+        trimmed <-
+          expectListTasks
+            =<< post manager (base <> "/rpc") (listTasksBody "\"historyLength\": 2")
+        case listTasks trimmed of
+          [listed] -> do
+            taskArtifacts listed `shouldBe` Nothing
+            fmap (map messageId) (taskHistory listed) `shouldBe` Just ["m3", "m4"]
+          _ -> expectationFailure "the listing does not hold the one task"
+        withoutHistory <-
+          expectListTasks
+            =<< post
+              manager
+              (base <> "/rpc")
+              (listTasksBody "\"historyLength\": 0, \"includeArtifacts\": true")
+        case listTasks withoutHistory of
+          [listed] -> do
+            taskHistory listed `shouldBe` Nothing
+            fmap (map artifactId) (taskArtifacts listed) `shouldBe` Just ["a1"]
+          _ -> expectationFailure "the listing does not hold the one task"
+
+    it "trims a get to its last two messages" $
+      withTestServerStore $ \store manager base -> do
+        let task =
+              (taskAt "t1" "c1" TaskWorking (at 10))
+                { taskHistory = Just (map historyMessage ["m1", "m2", "m3", "m4"])
+                }
+        taskStorePut store task
+        response <- post manager (base <> "/rpc") (getTaskHistoryBody "t1" 2)
+        got <- expectGetTask response
+        fmap (map messageId) (taskHistory got) `shouldBe` Just ["m3", "m4"]
+
+    it "refuses page sizes 150 and 0 and the token not-a-token" $
+      withTestServerStore $ \store manager base -> do
+        taskStorePut store (taskAt "t1" "c1" TaskWorking (at 10))
+        mapM_
+          ( \fields -> do
+              response <- post manager (base <> "/rpc") (listTasksBody fields)
+              failure <- expectRpcFailure (-32602) response
+              errorOf failure `shouldBe` Just InvalidParamsError
+          )
+          ["\"pageSize\": 150", "\"pageSize\": 0", "\"pageToken\": \"not-a-token\""]
+
+  describe "the cancellation" $ do
+    it "cancels a working task and refuses a second cancel, a completed task and an unknown task" $
+      withTestServerStore $ \store manager base -> do
+        taskStorePut store (taskAt "t1" "c1" TaskWorking (at 10))
+        taskStorePut store (taskAt "t2" "c1" TaskCompleted (at 11))
+        subscriber <- async (post manager (base <> "/rpc") (subscribeBody "t1"))
+        threadDelay 200000
+        response <- post manager (base <> "/rpc") (cancelTaskBody "t1")
+        canceled <- expectGetTask response
+        taskId canceled `shouldBe` "t1"
+        statusState (taskStatus canceled) `shouldBe` TaskCanceled
+        streamed <- within "the canceled subscriber" (wait subscriber)
+        events <- expectStream streamed
+        map eventKind events `shouldBe` ["task", "status"]
+        case events of
+          [StreamTask current, StreamStatusUpdate update] -> do
+            taskId current `shouldBe` "t1"
+            statusState (statusUpdateStatus update) `shouldBe` TaskCanceled
+          _ -> expectationFailure "the subscriber does not receive the cancellation"
+        again <- post manager (base <> "/rpc") (cancelTaskBody "t1")
+        secondFailure <- expectRpcFailure (-32002) again
+        errorOf secondFailure `shouldBe` Just TaskNotCancelableError
+        completedResponse <- post manager (base <> "/rpc") (cancelTaskBody "t2")
+        completedFailure <- expectRpcFailure (-32002) completedResponse
+        errorOf completedFailure `shouldBe` Just TaskNotCancelableError
+        unknown <- post manager (base <> "/rpc") (cancelTaskBody "nonexistent-task-id")
+        missing <- expectRpcFailure (-32001) unknown
+        errorOf missing `shouldBe` Just TaskNotFoundError
+
+    it "makes the cancellation visible to the running handler" $ do
+      started <- newEmptyMVar
+      observed <- newEmptyMVar
+      withTestServerHandler (cancellableHandler started observed) $ \_ manager base -> do
+        response <- post manager (base <> "/rpc") sendMessageImmediatelyBody
+        task <- expectSendTask response
+        takeMVar started
+        canceled <- expectGetTask =<< post manager (base <> "/rpc") (cancelTaskBody (taskId task))
+        statusState (taskStatus canceled) `shouldBe` TaskCanceled
+        within "the handler to observe the cancellation" (takeMVar observed)
 
   describe "the event streams" $ do
     it "delivers the same three events to two subscribers in the same order" $ do

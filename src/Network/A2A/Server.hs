@@ -59,15 +59,25 @@ import Network.A2A.JsonRpc
   , rpcErrorWith
   , standardMessage
   )
-import Network.A2A.TaskStore (TaskStore, taskStoreDelete, taskStoreGet, taskStorePut)
+import Network.A2A.TaskStore
+  ( TaskFilter (..)
+  , TaskPage (..)
+  , TaskStore
+  , TaskStoreError (..)
+  , taskStoreDelete
+  , taskStoreGet
+  , taskStoreList
+  , taskStorePut
+  )
 import Network.A2A.Types
   ( AgentCard (..)
   , AgentCapabilities (..)
   , AgentExtension (..)
   , Artifact (..)
-  , CancelTaskRequest
+  , CancelTaskRequest (..)
   , GetTaskRequest (..)
-  , ListTasksRequest
+  , ListTasksRequest (..)
+  , ListTasksResponse (..)
   , Message (..)
   , Role (..)
   , SendMessageConfiguration (..)
@@ -244,7 +254,8 @@ startRun server task incoming configuration = do
   _ <- forkIO $
     withMVar (runLock run) $ \_ ->
       ( do
-          atomically (writeTVar (runCancel run) False)
+          -- The flag starts false with the run and is only raised by a cancellation. A canceled
+          -- task is terminal, so no later run of the same task reuses a raised flag.
           current <- moveToWorking server task
           let job =
                 AgentJob
@@ -685,8 +696,8 @@ dispatch server identifier method params = case method of
   "GetTask" -> JsonAnswer <$> handleGetTask server identifier params
   "SendMessage" -> JsonAnswer <$> handleSendMessage server identifier params
   "SendStreamingMessage" -> streaming (handleSendStreaming server identifier params)
-  "ListTasks" -> notImplemented (validateParams @ListTasksRequest "params" params)
-  "CancelTask" -> notImplemented (validateParams @CancelTaskRequest "id" params)
+  "ListTasks" -> JsonAnswer <$> handleListTasks server identifier params
+  "CancelTask" -> JsonAnswer <$> handleCancelTask server identifier params
   "SubscribeToTask" -> streaming (handleSubscribe server identifier params)
   _ -> pure (JsonAnswer (failureResponse identifier MethodNotFoundError))
   where
@@ -702,10 +713,6 @@ dispatch server identifier method params = case method of
       | capabilityExtendedAgentCard capabilities == Just True =
           pure (JsonAnswer (failureResponse identifier ExtendedAgentCardNotConfiguredError))
       | otherwise = pure (JsonAnswer (failureResponse identifier UnsupportedOperationError))
-
-    notImplemented checked = case checked of
-      Left failure -> pure (JsonAnswer (RpcFailure identifier failure))
-      Right _ -> pure (JsonAnswer (failureResponse identifier InternalError))
 
 -- | Answer @SendMessage@: open or continue the task, start its run in its own thread, and answer with
 -- the task once the run settles or, when the request asks to return immediately, as soon as the task
@@ -848,6 +855,107 @@ handleGetTask server identifier params =
             )
         Just task ->
           pure (RpcResult identifier (toJSON (trimTask (getTaskHistoryLength request) True task)))
+
+-- | The page size of a listing when the request names none.
+defaultListPageSize :: Int
+defaultListPageSize = 50
+
+-- | Answer @ListTasks@: read one page of the tasks that match the context, the state and the status
+-- timestamp of the request, then trim each task to the artifacts and the history the caller asked
+-- for. A page size or a page token the store refuses is an invalid-parameters error.
+handleListTasks :: Server -> Value -> Maybe Value -> IO RpcResponse
+handleListTasks server identifier params =
+  case validateParams @ListTasksRequest "params" params of
+    Left failure -> pure (RpcFailure identifier failure)
+    Right request -> do
+      let pageSize = fromMaybe defaultListPageSize (listPageSize request)
+          filterValue =
+            TaskFilter
+              { filterContextId = listContextId request
+              , filterState = listStatus request
+              , filterStatusTimestampAfter = listStatusTimestampAfter request
+              }
+          trim task = trimTask (listHistoryLength request) (listIncludeArtifacts request) task
+      listed <-
+        taskStoreList
+          (serverStore (serverConfig server))
+          filterValue
+          pageSize
+          (listPageToken request)
+      case listed of
+        Left problem -> pure (RpcFailure identifier (storeError problem))
+        Right page ->
+          pure
+            ( RpcResult
+                identifier
+                ( toJSON
+                    ListTasksResponse
+                      { listTasks = map trim (pageTasks page)
+                      , listNextPageToken = pageNextToken page
+                      , listResponsePageSize = pageSize
+                      , listTotalSize = pageTotalSize page
+                      }
+                )
+            )
+
+-- | The invalid-parameters error a task-store refusal becomes: a page size outside the range names
+-- @pageSize@ and a token the store did not issue names @pageToken@.
+storeError :: TaskStoreError -> RpcError
+storeError = \case
+  TaskPageSizeOutOfRange size ->
+    invalidParams
+      "pageSize"
+      ("the page size must be between 1 and 100, not " <> T.pack (show size))
+  TaskBadPageToken _ ->
+    invalidParams "pageToken" "the page token was not issued by this server"
+
+-- | Answer @CancelTask@: a task the server does not hold is @-32001@, a task in a terminal state is
+-- @-32002@, and a live task is moved to 'TaskCanceled', published to its subscribers and reported
+-- to its running handler.
+handleCancelTask :: Server -> Value -> Maybe Value -> IO RpcResponse
+handleCancelTask server identifier params =
+  case validateParams @CancelTaskRequest "id" params of
+    Left failure -> pure (RpcFailure identifier failure)
+    Right request -> do
+      found <- taskStoreGet store (cancelTaskId request)
+      case found of
+        Nothing -> pure (taskError TaskNotFoundError identifier (cancelTaskId request))
+        Just task
+          | isTerminal (statusState (taskStatus task)) ->
+              pure (taskError TaskNotCancelableError identifier (cancelTaskId request))
+          | otherwise -> do
+              canceled <- cancelTask server task
+              pure (RpcResult identifier (toJSON canceled))
+  where
+    store = serverStore (serverConfig server)
+
+-- | Move a live task to 'TaskCanceled', publish the new status to its subscribers, close its stream
+-- and tell its run that it has been canceled, so a handler that reads 'jobCancelled' can stop.
+cancelTask :: Server -> Task -> IO Task
+cancelTask server task = do
+  run <- runFor server (taskId task)
+  atomically (writeTVar (runCancel run) True)
+  timestamp <- serverClock config
+  let status = TaskStatus TaskCanceled Nothing (Just timestamp)
+      updated = task {taskStatus = status}
+      event =
+        TaskStatusUpdateEvent
+          { statusUpdateTaskId = taskId task
+          , statusUpdateContextId = fromMaybe "" (taskContextId task)
+          , statusUpdateStatus = status
+          , statusUpdateMetadata = Nothing
+          }
+  taskStorePut store updated
+  Streams.publish (serverStreams server) (taskId task) (StreamStatusUpdate event)
+  Streams.close (serverStreams server) (taskId task)
+  settled <- readTVarIO (runSettled run)
+  case settled of
+    Just signal -> void (atomically (tryPutTMVar signal Nothing))
+    Nothing -> pure ()
+  pure updated
+  where
+    config = serverConfig server
+    store = serverStore config
 
 -- | Decode the parameters of a method, naming the field that could not be read.
 validateParams :: (FromJSON a) => Text -> Maybe Value -> Either RpcError a
