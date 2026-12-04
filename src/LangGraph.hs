@@ -4,11 +4,14 @@
 -- @LangGraph.Checkpoint@:
 --
 -- * @LangGraph.Checkpoint.Base@ holds the checkpoint record, its metadata, the tuple a saver
---   returns and the @CheckpointSaver@ interface of blocking 'IO' operations.
+--   returns, the delta channel history type and the @CheckpointSaver@ interface of blocking 'IO'
+--   operations.
 -- * @LangGraph.Checkpoint.Id@ generates UUID version 6 identifiers that sort by time.
 -- * @LangGraph.Checkpoint.Memory@ is the in-memory saver.
--- * @LangGraph.Checkpoint.Serde.Types@ holds delta snapshot values, @Send@, the reserved channel
---   names and the delta channel history type.
+-- * @LangGraph.Checkpoint.Serde.Base@ holds the typed serializer core: type tags, typed values,
+--   errors, the allowlist and the encode/decode functions.
+-- * @LangGraph.Checkpoint.Serde.Types@ holds delta snapshot values, @Send@ and the reserved
+--   channel names.
 module LangGraph
   (
   ) where

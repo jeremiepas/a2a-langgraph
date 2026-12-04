@@ -21,6 +21,7 @@ module LangGraph.Checkpoint.Base
   , SaverError (..)
   , PruneStrategy (..)
   , CheckpointSaver (..)
+  , checkpointSerdeConfig
   , withAllowlist
   , getCheckpointId
   , checkpointNamespace
@@ -35,6 +36,7 @@ module LangGraph.Checkpoint.Base
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as ByteString8
+import qualified Data.List as List
 import Data.Map (Map)
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
@@ -49,7 +51,9 @@ import LangGraph.Checkpoint.Serde.Base
   , SerdeType (..)
   , TypeTag (..)
   , decodeFields
+  , defaultSerdeConfig
   , encodeField
+  , withAllowedTags
   )
 import Text.Read (readMaybe)
 
@@ -155,6 +159,24 @@ data PendingWrite v = PendingWrite
     pendingValue :: v
   }
   deriving stock (Eq, Show)
+
+-- | The serializer configuration that accepts the checkpoint envelope and
+-- pending writes, on top of 'defaultSerdeConfig'.
+--
+-- Use this configuration for a saver unless you deliberately restrict the
+-- allowlist. 'defaultSerdeConfig' alone accepts the channel value types but
+-- not the checkpoint or pending-write tags, so a saver built with it stores
+-- checkpoints that fail to read back.
+checkpointSerdeConfig :: SerdeConfig
+checkpointSerdeConfig =
+  withAllowedTags
+    ( Set.unions
+        [ serdeTags (Proxy @(Checkpoint Text))
+        , serdeTags (Proxy @CheckpointMetadata)
+        , serdeTags (Proxy @(PendingWrite Text))
+        ]
+    )
+    defaultSerdeConfig
 
 -- | The part of a run configuration that addresses a checkpoint.
 data CheckpointConfig = CheckpointConfig
@@ -352,7 +374,7 @@ withCheckpointId checkpointId config =
 -- absent.
 getCheckpointMetadata :: CheckpointConfig -> CheckpointMetadata -> CheckpointMetadata
 getCheckpointMetadata config metadata =
-  foldl' applyMetadataEntry (normalizeMetadata metadata) (configurationMetadata config)
+  List.foldl' applyMetadataEntry (normalizeMetadata metadata) (configurationMetadata config)
 
 -- | The configuration metadata entries in merge order: @metadata@ first and
 -- @configurable@ second.

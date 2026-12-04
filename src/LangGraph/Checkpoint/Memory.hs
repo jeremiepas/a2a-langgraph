@@ -126,6 +126,11 @@ data MemorySaver = MemorySaver
 
 -- | Create an empty in-memory saver that serializes with the given
 -- configuration.
+--
+-- The configuration must accept the checkpoint envelope and pending-write
+-- tags; 'LangGraph.Checkpoint.Base.checkpointSerdeConfig' is the usual choice.
+-- A configuration that only accepts channel value types stores checkpoints
+-- that fail to read back.
 newMemorySaver :: SerdeConfig -> IO MemorySaver
 newMemorySaver serde = do
   state <- newTVarIO emptyMemoryState

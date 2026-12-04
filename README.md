@@ -43,15 +43,16 @@ identifiers alone.
 
 ## Checkpoints
 
-The checkpoint layer records a graph's state so a run can resume, replay or fork. It lives in four
+The checkpoint layer records a graph's state so a run can resume, replay or fork. It lives in five
 modules:
 
 - `LangGraph.Checkpoint.Base`: the checkpoint record, its metadata, the tuple a saver returns, the
-  run-configuration keys and the `CheckpointSaver` record.
+  run-configuration keys, the delta channel history type and the `CheckpointSaver` record.
 - `LangGraph.Checkpoint.Id`: UUID version 6 checkpoint identifiers that sort by time.
 - `LangGraph.Checkpoint.Memory`: the in-memory saver.
-- `LangGraph.Checkpoint.Serde.Types`: delta snapshot values, `Send`, the reserved channel names and
-  the delta channel history type.
+- `LangGraph.Checkpoint.Serde.Base`: the typed serializer core: type tags, typed values, errors, the
+  allowlist and the encode/decode functions.
+- `LangGraph.Checkpoint.Serde.Types`: delta snapshot values, `Send` and the reserved channel names.
 
 ### The record
 

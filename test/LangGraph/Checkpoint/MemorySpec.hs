@@ -27,6 +27,7 @@ import LangGraph.Checkpoint.Base
   , PruneStrategy (..)
   , SaverError (..)
   , ThreadId (..)
+  , checkpointSerdeConfig
   , rootConfig
   , withAllowlist
   , withCheckpointId
@@ -63,15 +64,29 @@ import Test.Hspec
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Memory" $ do
   it "exposes the record through memoryCheckpointSaver from one TVar" $ do
-    saver <- newMemorySaver defaultSerdeConfig
+    saver <- newMemorySaver checkpointSerdeConfig
     let checkpointSaver :: CheckpointSaver Text
         checkpointSaver = memoryCheckpointSaver saver
-    memorySerde saver `shouldBe` defaultSerdeConfig
-    saverSerde checkpointSaver `shouldBe` defaultSerdeConfig
+        config = rootConfig (ThreadId "t1")
+        identifier = CheckpointId "cp-default"
+    memorySerde saver `shouldBe` checkpointSerdeConfig
+    saverSerde checkpointSaver `shouldBe` checkpointSerdeConfig
     state <- readTVarIO (memoryState saver)
     stateCheckpoints state `shouldBe` Map.empty
     stateWrites state `shouldBe` Map.empty
     stateBlobs state `shouldBe` Map.empty
+    _ <-
+      expectRight
+        =<< saverPut
+          checkpointSaver
+          config
+          (testCheckpoint identifier 0)
+          (testMetadata 0)
+          (Map.singleton "msg" (VersionInt 1))
+    tuple <-
+      expectTuple
+        =<< saverGetTuple checkpointSaver (withCheckpointId identifier config)
+    checkpointId (tupleCheckpoint tuple) `shouldBe` identifier
 
   describe "next version" $ do
     it "In-memory version has a fixed-width integer part" $ do
@@ -700,6 +715,18 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
       state <- readTVarIO (memoryState memory)
       Map.null (stateWrites state) `shouldBe` True
 
+    it "treats an empty or unknown run list as a no-op" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let config = rootConfig (ThreadId "t1")
+      putTestCheckpointForRun checkpointSaver config (CheckpointId "cp-run1") 0 "run1"
+      expectRight =<< saverDeleteForRuns checkpointSaver []
+      expectRight =<< saverDeleteForRuns checkpointSaver ["unknown"]
+      tuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just config) Map.empty Nothing Nothing
+      map (checkpointId . tupleCheckpoint) tuples
+        `shouldBe` [CheckpointId "cp-run1"]
+
   describe "delete thread" $ do
     it "Deleting a thread removes both namespaces" $ do
       memory <- newMemorySaver testSerdeConfig
@@ -957,6 +984,31 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
           map pendingValue (deltaHistoryWrites entry)
             `shouldBe` [DeltaSnapshot "write-at-snapshot"]
 
+    it "keeps the whole chain when a delta channel has no snapshot" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let config = rootConfig (ThreadId "t1")
+          deltaMetadata step =
+            (testMetadata step)
+              { metadataCountersSinceDeltaSnapshot = Map.singleton "messages" (0, 0)
+              }
+          store identifier parent step =
+            expectRight
+              =<< saverPut
+                checkpointSaver
+                (maybe config (\parentId -> withCheckpointId parentId config) parent)
+                (testCheckpoint identifier step)
+                (deltaMetadata step)
+                (Map.singleton "messages" (VersionInt (step + 1)))
+      _ <- store (CheckpointId "cp0") Nothing 0
+      _ <- store (CheckpointId "cp1") (Just (CheckpointId "cp0")) 1
+      _ <- store (CheckpointId "cp2") (Just (CheckpointId "cp1")) 2
+      expectRight =<< saverPrune checkpointSaver [ThreadId "t1"] KeepLatest
+      tuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just config) Map.empty Nothing Nothing
+      map (checkpointId . tupleCheckpoint) tuples
+        `shouldBe` [CheckpointId "cp2", CheckpointId "cp1", CheckpointId "cp0"]
+
     it "Delete strategy empties the thread" $ do
       memory <- newMemorySaver testSerdeConfig
       let checkpointSaver :: CheckpointSaver Text
@@ -1040,15 +1092,7 @@ newTestCheckpointSaver = do
 -- | The serializer configuration that accepts the checkpoint record, its
 -- metadata and the text channel values.
 testSerdeConfig :: SerdeConfig
-testSerdeConfig =
-  withAllowedTags
-    ( Set.unions
-        [ serdeTags (Proxy @(Checkpoint Text))
-        , serdeTags (Proxy @CheckpointMetadata)
-        , serdeTags (Proxy @(PendingWrite Text))
-        ]
-    )
-    defaultSerdeConfig
+testSerdeConfig = checkpointSerdeConfig
 
 -- | A saver whose serializer accepts delta snapshots as channel values.
 newDeltaTestCheckpointSaver :: IO (CheckpointSaver (DeltaSnapshot Text))

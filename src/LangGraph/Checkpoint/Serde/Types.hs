@@ -4,7 +4,7 @@
 --
 {-# LANGUAGE ScopedTypeVariables #-}
 
--- | Delta snapshot values, @Send@, the reserved channel names and the delta channel history type.
+-- | Delta snapshot values, @Send@ and the reserved channel names.
 module LangGraph.Checkpoint.Serde.Types
   ( DeltaSnapshot (..)
   , Send (..)

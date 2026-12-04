@@ -7,10 +7,10 @@
 -- | The typed serialization contract used by the checkpoint types.
 --
 -- A value is written as a type tag and a payload, and is read back only for
--- the type the caller requests. The encoding here is a small self-contained
--- one so the checkpoint layer does not depend on a wire format it does not
--- use; every value written by 'dumpsTyped' reads back through 'loadsTyped' at
--- the same type.
+-- the type the caller requests. This module is the checkpoint package's
+-- serializer core; the richer serializer, encryption, event hooks and cache
+-- layers extend it. Every value written by 'dumpsTyped' reads back through
+-- 'loadsTyped' at the same type.
 module LangGraph.Checkpoint.Serde.Base
   ( TypeTag (..)
   , TypedValue (..)
