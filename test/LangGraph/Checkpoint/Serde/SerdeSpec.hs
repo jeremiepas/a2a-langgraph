@@ -312,6 +312,20 @@ spec = describe "LangGraph.Checkpoint.Serde.Base" $ do
       (loadsTyped config (dumpsTyped (Point 3 4)) :: Either SerdeError Point)
         `shouldBe` Right (Point 3 4)
 
+    it "blocks an unlisted type with BlockedType" $ do
+      let config = withAllowedTags (Set.singleton (TypeTag "tests.Sample")) defaultSerdeConfig
+      (loadsTyped config (dumpsTyped (Other 7)) :: Either SerdeError Other)
+        `shouldBe` Left (BlockedType (TypeTag "tests.Other"))
+
+    it "blocks a caller-declared type without an allowlist entry" $ do
+      (loadsTyped defaultSerdeConfig (dumpsTyped (Point 3 4)) :: Either SerdeError Point)
+        `shouldBe` Left (BlockedType pointTag)
+
+    it "accepts a listed type" $ do
+      let config = withAllowedTags (Set.singleton (TypeTag "tests.Sample")) defaultSerdeConfig
+      (loadsTyped config (dumpsTyped sampleRecord) :: Either SerdeError Sample)
+        `shouldBe` Right sampleRecord
+
     it "rejects an unknown wire encoding with UnknownEncoding" $ do
       let typed = TypedValue (TypeTag "pickle") (ByteString8.pack "")
       (loadsTyped defaultSerdeConfig typed :: Either SerdeError Int)
