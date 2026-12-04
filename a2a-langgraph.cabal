@@ -49,6 +49,12 @@ library
                   , LangGraph.Checkpoint.Memory
                   , LangGraph.Checkpoint.Serde.Base
                   , LangGraph.Checkpoint.Serde.Types
+                  , LangGraph.Store.Base
+                  , LangGraph.Store.Base.Embed
+                  , LangGraph.Store.Filter
+                  , LangGraph.Store.Memory
+                  , LangGraph.Store.Sqlite
+                  , LangGraph.Store.Sqlite.Schema
   other-modules:    LangGraph.Checkpoint.Conformance.Check
                   , LangGraph.Checkpoint.Conformance.Spec.CopyThread
                   , LangGraph.Checkpoint.Conformance.Spec.DeleteForRuns
@@ -62,10 +68,12 @@ library
                   , LangGraph.Checkpoint.Conformance.Validate
   build-depends:    base >=4.19 && <5
                   , aeson >=2.2 && <2.4
+                  , async >=2.2 && <2.3
                   , bytestring >=0.11 && <0.13
                   , containers >=0.6 && <0.8
                   , hspec >=2.10 && <3
                   , random >=1.2 && <1.4
+                  , sqlite-simple >=0.4 && <0.5
                   , stm >=2.5 && <2.6
                   , text >=2.0 && <2.2
                   , time >=1.12 && <1.15
@@ -98,13 +106,23 @@ test-suite spec
                   , LangGraph.Checkpoint.Conformance.TestUtilsSpec
                   , LangGraph.Checkpoint.Conformance.ValidateSpec
                   , LangGraph.Checkpoint.Conformance.ValueSpec
+                  , LangGraph.Store.BaseStoreSpec
+                  , LangGraph.Store.EmbedSpec
+                  , LangGraph.Store.FilterSpec
+                  , LangGraph.Store.LicenseSpec
+                  , LangGraph.Store.MemoryStoreSpec
+                  , LangGraph.Store.SqliteSchemaSpec
+                  , LangGraph.Store.SqliteStoreSpec
+                  , LangGraph.Store.StoreInterfaceSpec
   ghc-options:      -threaded
   build-depends:    base
                   , a2a-langgraph
                   , aeson >=2.2 && <2.4
+                  , async >=2.2 && <2.3
                   , bytestring >=0.11 && <0.13
                   , containers >=0.6 && <0.8
                   , hspec >=2.10 && <3
+                  , sqlite-simple >=0.4 && <0.5
                   , stm >=2.5 && <2.6
                   , text >=2.0 && <2.2
                   , time >=1.12 && <1.15
