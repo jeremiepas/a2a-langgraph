@@ -1,5 +1,6 @@
 module LangGraph.Store.SqliteStoreSpec (spec) where
 
+import Control.Concurrent (threadDelay)
 import Data.Aeson (object, (.=))
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Maybe (isJust)
@@ -45,6 +46,8 @@ import LangGraph.Store.Sqlite
   , newSqliteStore
   , sqliteSetup
   , sqliteSweepTTL
+  , startTTLSweeper
+  , stopTTLSweeper
   )
 import LangGraph.Store.Sqlite.Schema (formatTimestamp)
 import Test.Hspec
@@ -940,6 +943,61 @@ spec = describe "LangGraph.Store.Sqlite" $ do
                      , ("never", Nothing, Nothing)
                      ]
 
+    it "backgroundSweeperDeletes: deletes an expired item at its interval and stops" $
+      withConnection ":memory:" $ \connection -> do
+        clock <- newFakeClock fixedTime
+        store <-
+          newSqliteStore
+            connection
+            (ttlOptions clock (Just (secondsToMinutes 2)) False)
+        sweeper <- startTTLSweeper store (Just 1)
+        case sweeper of
+          Just _ -> pure ()
+          Nothing -> expectationFailure "expected a running sweeper"
+        let interface = sqliteStore store
+            namespace = Namespace ["ttl"]
+        expectRight
+          =<< storePut
+            interface
+            namespace
+            "item"
+            (object ["n" .= (1 :: Int)])
+            IndexDefault
+            Nothing
+        before <- expectRight =<< storeGet interface namespace "item" (Just False)
+        before `shouldSatisfy` isJust
+
+        advanceClock clock 4
+        deleted <- waitUntil 300 $ do
+          found <- expectRight =<< storeGet interface namespace "item" (Just False)
+          pure (found == Nothing)
+        deleted `shouldBe` True
+
+        stopTTLSweeper store
+        after <- expectRight =<< storeGet interface namespace "item" (Just False)
+        after `shouldBe` Nothing
+
+    it "noTTLConfigNoSweeper: returns no sweeper and deletes nothing without a TTL configuration" $
+      withConnection ":memory:" $ \connection -> do
+        store <- newSqliteStore connection defaultSqliteOptions
+        let interface = sqliteStore store
+            namespace = Namespace ["ttl"]
+        expectRight
+          =<< storePut
+            interface
+            namespace
+            "item"
+            (object ["n" .= (1 :: Int)])
+            IndexDefault
+            Nothing
+        sweeper <- startTTLSweeper store (Just 1)
+        case sweeper of
+          Nothing -> pure ()
+          Just _ -> expectationFailure "expected no sweeper without a TTL configuration"
+        stopTTLSweeper store
+        after <- expectRight =<< storeGet interface namespace "item" (Just False)
+        after `shouldSatisfy` isJust
+
 -- | Store one item at the namespace under a fixed key and value.
 putOne :: Store -> Namespace -> IO ()
 putOne interface namespace =
@@ -968,6 +1026,16 @@ expectRight result =
     Left failure ->
       expectationFailure ("expected a successful result, got " <> show failure)
         >> fail "unreachable after expectationFailure"
+
+-- | Poll an action until it reports success or the attempts run out.
+waitUntil :: Int -> IO Bool -> IO Bool
+waitUntil attempts action
+  | attempts <= 0 = action
+  | otherwise = do
+      done <- action
+      if done
+        then pure True
+        else threadDelay 10000 >> waitUntil (attempts - 1) action
 
 -- | Unwrap a get that found an item or fail the test.
 expectItem :: Either StoreError (Maybe Item) -> IO Item

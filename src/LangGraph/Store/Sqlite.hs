@@ -15,12 +15,15 @@ module LangGraph.Store.Sqlite
   , withSqliteStore
   , sqliteSetup
   , sqliteSweepTTL
+  , startTTLSweeper
+  , stopTTLSweeper
   ) where
 
-import Control.Concurrent.Async (Async)
-import Control.Concurrent.MVar (MVar, newMVar, withMVar)
-import Control.Exception (Exception, throwIO, try)
-import Control.Monad (forM_, unless, when)
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (Async, async, cancel, waitCatch)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
+import Control.Exception (Exception, finally, throwIO, try)
+import Control.Monad (forM_, forever, unless, void, when)
 import Data.Aeson (Value, eitherDecodeStrict', encode)
 import qualified Data.ByteString.Lazy as LazyBytes
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
@@ -58,6 +61,7 @@ import LangGraph.Store.Base
   , Store (..)
   , StoreError (..)
   , TTLConfig
+  , sweepIntervalMinutes
   , validateOp
   )
 import LangGraph.Store.Filter (Filter, filterFromValue, matchesFilter)
@@ -169,7 +173,7 @@ withSqliteStore :: FilePath -> SqliteOptions -> (Store -> IO a) -> IO a
 withSqliteStore path options action =
   withConnection path $ \connection -> do
     store <- newSqliteStore connection options
-    action (sqliteStore store)
+    action (sqliteStore store) `finally` stopTTLSweeper store
 
 -- | Create the store schema and apply the migrations that are not recorded yet.
 --
@@ -248,6 +252,65 @@ sqliteSweepTTL store = do
           (Query "DELETE FROM store WHERE prefix = ? AND key = ?")
           (prefix, key)
       pure (length expired)
+
+-- | Start a background sweeper that deletes expired items at an interval and
+-- return it, or 'Nothing' when the store has no time-to-live configuration.
+--
+-- The explicit interval is in seconds. Without one, the interval comes from
+-- 'sweepIntervalMinutes' of the store's time-to-live configuration, and
+-- without that it defaults to five minutes. A store that already runs a
+-- sweeper returns the running one instead of starting a second. Stopping the
+-- returned 'Async' or calling 'stopTTLSweeper' ends the loop.
+startTTLSweeper :: SqliteStore -> Maybe Int -> IO (Maybe (Async ()))
+startTTLSweeper store requestedInterval =
+  case sqliteTTL store of
+    Nothing -> pure Nothing
+    Just config -> do
+      let intervalSeconds = sweeperIntervalSeconds requestedInterval config
+      modifyMVar (sqliteSweeper store) $ \current ->
+        case current of
+          Just running -> pure (Just running, Just running)
+          Nothing -> do
+            running <- async (sweeperLoop store intervalSeconds)
+            pure (Just running, Just running)
+
+-- | Stop the background sweeper of a store and wait for it to finish.
+--
+-- A store that runs no sweeper is left unchanged, so stopping an already
+-- stopped sweeper succeeds.
+stopTTLSweeper :: SqliteStore -> IO ()
+stopTTLSweeper store = do
+  running <- modifyMVar (sqliteSweeper store) $ \current ->
+    pure (Nothing, current)
+  forM_ running $ \worker -> do
+    cancel worker
+    void (waitCatch worker)
+
+-- | The number of seconds a background sweeper waits between two sweeps.
+--
+-- An explicit interval is read in seconds. The configured interval is read in
+-- minutes, and the fallback is the five-minute default. Every interval is at
+-- least one second, so a zero interval cannot spin the loop.
+sweeperIntervalSeconds :: Maybe Int -> TTLConfig -> Int
+sweeperIntervalSeconds requestedInterval config =
+  case requestedInterval of
+    Just seconds -> max 1 seconds
+    Nothing ->
+      case sweepIntervalMinutes config of
+        Just minutes -> max 1 (minutes * 60)
+        Nothing -> defaultSweepIntervalSeconds
+
+-- | The interval of the background sweeper when neither the caller nor the
+-- store configuration gives one: five minutes.
+defaultSweepIntervalSeconds :: Int
+defaultSweepIntervalSeconds = 5 * 60
+
+-- | Wait one interval and sweep, until the enclosing 'Async' is cancelled.
+sweeperLoop :: SqliteStore -> Int -> IO ()
+sweeperLoop store intervalSeconds =
+  forever $ do
+    threadDelay (intervalSeconds * 1000000)
+    void (sqliteSweepTTL store)
 
 -- | Run a batch in one transaction behind the connection lock.
 --
