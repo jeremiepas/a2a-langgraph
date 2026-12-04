@@ -23,6 +23,8 @@ module LangGraph.Checkpoint.Base
   , rootConfig
   , withCheckpointId
   , getCheckpointMetadata
+  , writesIdxMap
+  , writesSortKey
   ) where
 
 import Data.Map (Map)
@@ -318,3 +320,26 @@ normalizeMetadataValue value =
 -- | Remove every NUL character from text.
 stripNul :: Text -> Text
 stripNul = Text.filter (/= '\0')
+
+-- | The negative index reserved for each special channel.
+--
+-- A write to one of these channels is stored with the mapped index instead of
+-- its position in the call, keeping it apart from ordinary writes. Every other
+-- channel uses its position in the call.
+writesIdxMap :: Map Text Int
+writesIdxMap =
+  Map.fromList
+    [ ("__error__", -1)
+    , ("__scheduled__", -2)
+    , ("__interrupt__", -3)
+    , ("__resume__", -4)
+    ]
+
+-- | The order in which the writes of one superstep are replayed.
+--
+-- Writes are ordered by task path, then task identifier, then index. A write
+-- stored without a task path has the empty path and therefore sorts before a
+-- write with one, and a smaller task path sorts before a larger path
+-- regardless of the task identifier or index.
+writesSortKey :: Text -> Text -> Int -> (Text, Text, Int)
+writesSortKey taskPath taskId idx = (taskPath, taskId, idx)

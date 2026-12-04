@@ -1,5 +1,6 @@
 module LangGraph.Checkpoint.BaseSpec (spec) where
 
+import Data.List (sort)
 import qualified Data.Map as Map
 import Data.Text (Text)
 import Data.Time.Calendar (fromGregorian)
@@ -192,6 +193,26 @@ spec = describe "LangGraph.Checkpoint.Base" $ do
       Map.lookup "label" (metadataExtra merged) `shouldBe` Just (MetaText "ab")
       Map.lookup "extra" (metadataExtra merged) `shouldBe` Just (MetaBool True)
       Map.member "thread_id" (metadataExtra merged) `shouldBe` False
+
+  describe "writesIdxMap" $ do
+    it "maps the four special channels to -1..-4" $ do
+      Map.lookup "__error__" writesIdxMap `shouldBe` Just (-1)
+      Map.lookup "__scheduled__" writesIdxMap `shouldBe` Just (-2)
+      Map.lookup "__interrupt__" writesIdxMap `shouldBe` Just (-3)
+      Map.lookup "__resume__" writesIdxMap `shouldBe` Just (-4)
+      Map.lookup "__pregel_tasks" writesIdxMap `shouldBe` Nothing
+      Map.lookup "ch" writesIdxMap `shouldBe` Nothing
+
+  describe "writesSortKey" $ do
+    it "sorts a pathless write before a task write and an earlier task path first" $ do
+      let pathless = writesSortKey "" "task1" 0
+          early = writesSortKey "~pull, 01" "task-z" 0
+          late = writesSortKey "~pull, 02" "task-a" 0
+      sort [late, pathless, early] `shouldBe` [pathless, early, late]
+      pathless `shouldSatisfy` (< early)
+      early `shouldSatisfy` (< late)
+      writesSortKey "" "task1" 0 `shouldSatisfy` (< writesSortKey "" "task2" 0)
+      writesSortKey "" "task1" 0 `shouldSatisfy` (< writesSortKey "" "task1" 1)
 
   describe "DeltaChannelHistory" $ do
     it "constructs the writes and the optional seed and updates the seed" $ do
