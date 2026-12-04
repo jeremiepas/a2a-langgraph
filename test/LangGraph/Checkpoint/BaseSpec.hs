@@ -99,6 +99,100 @@ spec = describe "LangGraph.Checkpoint.Base" $ do
       tuplePendingWrites tuple `shouldBe` Just [write]
       tupleParentConfig (tuple {tupleParentConfig = Nothing}) `shouldBe` Nothing
 
+  describe "Checkpoint configuration helpers" $ do
+    it "builds a root configuration and gets and sets its checkpoint identifier" $ do
+      let config = rootConfig (ThreadId "t1")
+          named = withCheckpointId (CheckpointId sampleCheckpointId) config
+      configThreadId config `shouldBe` ThreadId "t1"
+      configNamespace config `shouldBe` Nothing
+      configCheckpoint config `shouldBe` Nothing
+      configMetadata config `shouldBe` Map.empty
+      configExtra config `shouldBe` Map.empty
+      checkpointNamespace config `shouldBe` CheckpointNamespace ""
+      getCheckpointId config `shouldBe` Nothing
+      getCheckpointId named `shouldBe` Just (CheckpointId sampleCheckpointId)
+      configThreadId named `shouldBe` ThreadId "t1"
+      configNamespace named `shouldBe` Nothing
+      checkpointNamespace named `shouldBe` CheckpointNamespace ""
+      configMetadata named `shouldBe` Map.empty
+      configExtra named `shouldBe` Map.empty
+
+  describe "getCheckpointMetadata" $ do
+    it "merges run_id from the configuration and skips __super_private_key" $ do
+      let config =
+            (rootConfig (ThreadId "t1"))
+              { configMetadata = Map.fromList [("run_id", MetaText "my_run_id")]
+              , configExtra =
+                  Map.fromList
+                    [("__super_private_key", MetaText "super_private_value")]
+              }
+          metadata =
+            CheckpointMetadata
+              { metadataSource = Just SourceLoop
+              , metadataStep = Just 1
+              , metadataParents = Map.empty
+              , metadataRunId = Nothing
+              , metadataCountersSinceDeltaSnapshot = Map.empty
+              , metadataExtra =
+                  Map.fromList
+                    [ ("writes", MetaMap Map.empty)
+                    , ("score", MetaInt 1)
+                    ]
+              }
+          merged = getCheckpointMetadata config metadata
+      metadataSource merged `shouldBe` Just SourceLoop
+      metadataStep merged `shouldBe` Just 1
+      metadataRunId merged `shouldBe` Just "my_run_id"
+      metadataExtra merged
+        `shouldBe` Map.fromList
+          [ ("writes", MetaMap Map.empty)
+          , ("score", MetaInt 1)
+          ]
+      metadataExtra merged
+        `shouldSatisfy` Map.notMember "__super_private_key"
+
+    it "keeps source input and step -1 through the metadata merge" $ do
+      let merged = getCheckpointMetadata (rootConfig (ThreadId "t1")) sampleMetadata
+      metadataSource merged `shouldBe` Just SourceInput
+      metadataStep merged `shouldBe` Just (-1)
+      metadataRunId merged `shouldBe` Just "my_run_id"
+      metadataExtra merged `shouldBe` metadataExtra sampleMetadata
+
+    it "keeps existing keys, removes NUL from text and skips reserved keys" $ do
+      let config =
+            (rootConfig (ThreadId "t1"))
+              { configMetadata =
+                  Map.fromList
+                    [ ("score", MetaInt 99)
+                    , ("thread_id", MetaText "ignored")
+                    , ("label", MetaText "a\0b")
+                    ]
+              , configExtra =
+                  Map.fromList
+                    [ ("extra", MetaBool True)
+                    , ("label", MetaText "overridden")
+                    ]
+              }
+          metadata =
+            CheckpointMetadata
+              { metadataSource = Nothing
+              , metadataStep = Nothing
+              , metadataParents = Map.empty
+              , metadataRunId = Nothing
+              , metadataCountersSinceDeltaSnapshot = Map.empty
+              , metadataExtra =
+                  Map.fromList
+                    [ ("score", MetaInt 1)
+                    , ("text", MetaText "x\0y")
+                    ]
+              }
+          merged = getCheckpointMetadata config metadata
+      Map.lookup "score" (metadataExtra merged) `shouldBe` Just (MetaInt 1)
+      Map.lookup "text" (metadataExtra merged) `shouldBe` Just (MetaText "xy")
+      Map.lookup "label" (metadataExtra merged) `shouldBe` Just (MetaText "ab")
+      Map.lookup "extra" (metadataExtra merged) `shouldBe` Just (MetaBool True)
+      Map.member "thread_id" (metadataExtra merged) `shouldBe` False
+
   describe "DeltaChannelHistory" $ do
     it "constructs the writes and the optional seed and updates the seed" $ do
       let write :: PendingWrite Text

@@ -18,10 +18,17 @@ module LangGraph.Checkpoint.Base
   , CheckpointConfig (..)
   , CheckpointTuple (..)
   , DeltaChannelHistory (..)
+  , getCheckpointId
+  , checkpointNamespace
+  , rootConfig
+  , withCheckpointId
+  , getCheckpointMetadata
   ) where
 
 import Data.Map (Map)
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
+import qualified Data.Text as Text
 import Data.Time.Clock (UTCTime)
 
 -- | The identifier of a checkpoint: a UUID version 6 string that sorts by time.
@@ -166,3 +173,148 @@ data DeltaChannelHistory v = DeltaChannelHistory
     deltaHistorySeed :: Maybe v
   }
   deriving stock (Eq, Show)
+
+-- | Return the checkpoint identifier named by a configuration, if any.
+--
+-- A configuration without a checkpoint identifier addresses the latest
+-- checkpoint of its thread and namespace.
+getCheckpointId :: CheckpointConfig -> Maybe CheckpointId
+getCheckpointId = configCheckpoint
+
+-- | Return the namespace a configuration addresses.
+--
+-- A configuration that names no namespace addresses the root namespace, the
+-- empty namespace.
+checkpointNamespace :: CheckpointConfig -> CheckpointNamespace
+checkpointNamespace config =
+  case configNamespace config of
+    Just namespace -> namespace
+    Nothing -> CheckpointNamespace ""
+
+-- | Build a configuration for the root namespace of a thread.
+--
+-- The namespace is left absent, so the saver resolves it to the empty
+-- namespace; there is no checkpoint identifier and no extra metadata.
+rootConfig :: ThreadId -> CheckpointConfig
+rootConfig threadId =
+  CheckpointConfig
+    { configThreadId = threadId
+    , configNamespace = Nothing
+    , configCheckpoint = Nothing
+    , configMetadata = Map.empty
+    , configExtra = Map.empty
+    }
+
+-- | Return a copy of the configuration that names the given checkpoint,
+-- keeping the thread, namespace and metadata values.
+withCheckpointId :: CheckpointId -> CheckpointConfig -> CheckpointConfig
+withCheckpointId checkpointId config =
+  config {configCheckpoint = Just checkpointId}
+
+-- | Merge the run configuration's metadata values into checkpoint metadata,
+-- following @get_checkpoint_metadata@.
+--
+-- Existing keys win, the reserved keys and every key beginning with @__@ are
+-- skipped, and NUL characters are removed from text values. The @metadata@
+-- values are visited before the @configurable@ values. A configuration
+-- @run_id@ becomes the metadata's typed run identifier when that identifier is
+-- absent.
+getCheckpointMetadata :: CheckpointConfig -> CheckpointMetadata -> CheckpointMetadata
+getCheckpointMetadata config metadata =
+  foldl' applyMetadataEntry (normalizeMetadata metadata) (configurationMetadata config)
+
+-- | The configuration metadata entries in merge order: @metadata@ first and
+-- @configurable@ second.
+configurationMetadata :: CheckpointConfig -> [(Text, MetadataValue)]
+configurationMetadata config =
+  Map.toList (configMetadata config) <> Map.toList (configExtra config)
+
+-- | Merge one configuration key into metadata unless the metadata already has
+-- it or the key is reserved.
+applyMetadataEntry :: CheckpointMetadata -> (Text, MetadataValue) -> CheckpointMetadata
+applyMetadataEntry metadata (key, value)
+  | isReservedMetadataKey key = metadata
+  | metadataKeyPresent metadata key = metadata
+  | otherwise = insertMetadataKey metadata key (normalizeMetadataValue value)
+
+-- | Insert a configuration key at its typed metadata field when the value fits,
+-- and among the extra values otherwise.
+insertMetadataKey :: CheckpointMetadata -> Text -> MetadataValue -> CheckpointMetadata
+insertMetadataKey metadata key value =
+  case (key, value) of
+    ("source", MetaText source) ->
+      case parseCheckpointSource source of
+        Just checkpointSource -> metadata {metadataSource = Just checkpointSource}
+        Nothing -> insertExtra
+    ("step", MetaInt step) -> metadata {metadataStep = Just step}
+    ("run_id", MetaText runId) -> metadata {metadataRunId = Just runId}
+    ("parents", _) -> metadata
+    ("counters_since_delta_snapshot", _) -> metadata
+    _ -> insertExtra
+  where
+    insertExtra =
+      metadata {metadataExtra = Map.insert key value (metadataExtra metadata)}
+
+-- | Whether metadata already has a key, counting the typed fields as well as the
+-- extra values.
+metadataKeyPresent :: CheckpointMetadata -> Text -> Bool
+metadataKeyPresent metadata key =
+  Map.member key (metadataExtra metadata) || case key of
+    "source" -> maybe False (const True) (metadataSource metadata)
+    "step" -> maybe False (const True) (metadataStep metadata)
+    "parents" -> True
+    "run_id" -> maybe False (const True) (metadataRunId metadata)
+    "counters_since_delta_snapshot" -> True
+    _ -> False
+
+-- | Parse a metadata source string.
+parseCheckpointSource :: Text -> Maybe CheckpointSource
+parseCheckpointSource source =
+  case source of
+    "input" -> Just SourceInput
+    "loop" -> Just SourceLoop
+    "update" -> Just SourceUpdate
+    "fork" -> Just SourceFork
+    _ -> Nothing
+
+-- | The configuration keys that are never copied into checkpoint metadata.
+reservedMetadataKeys :: [Text]
+reservedMetadataKeys =
+  [ "thread_id"
+  , "checkpoint_id"
+  , "checkpoint_ns"
+  , "checkpoint_map"
+  , "langgraph_step"
+  , "langgraph_node"
+  , "langgraph_triggers"
+  , "langgraph_path"
+  , "langgraph_checkpoint_ns"
+  ]
+
+-- | Whether a configuration key is reserved or private.
+isReservedMetadataKey :: Text -> Bool
+isReservedMetadataKey key =
+  key `elem` reservedMetadataKeys || "__" `Text.isPrefixOf` key
+
+-- | Remove NUL characters from the text values of stored metadata.
+normalizeMetadata :: CheckpointMetadata -> CheckpointMetadata
+normalizeMetadata metadata =
+  metadata
+    { metadataRunId = fmap stripNul (metadataRunId metadata)
+    , metadataExtra = Map.map normalizeMetadataValue (metadataExtra metadata)
+    }
+
+-- | Remove NUL characters from one metadata value.
+normalizeMetadataValue :: MetadataValue -> MetadataValue
+normalizeMetadataValue value =
+  case value of
+    MetaText text -> MetaText (stripNul text)
+    MetaMap fields -> MetaMap (Map.map normalizeMetadataValue fields)
+    MetaList values -> MetaList (map normalizeMetadataValue values)
+    MetaInt _ -> value
+    MetaBool _ -> value
+    MetaDouble _ -> value
+
+-- | Remove every NUL character from text.
+stripNul :: Text -> Text
+stripNul = Text.filter (/= '\0')
