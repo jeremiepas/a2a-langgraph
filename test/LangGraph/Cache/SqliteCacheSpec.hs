@@ -131,7 +131,7 @@ spec = describe "LangGraph.Cache.Sqlite" $ do
           deadline `shouldSatisfy` (<= realToFrac after + 61)
         _ -> expectationFailure "expected a numeric expiry"
 
-  it "deletes an expired row when it reads it" $
+  it "Expired row is deleted on read" $
     withTempDatabasePath $ \path -> do
       let namespace = Namespace ["graph", "node"]
           key = (namespace, "ttl_key" :: Text)
@@ -169,7 +169,7 @@ spec = describe "LangGraph.Cache.Sqlite" $ do
           (Map.fromList [(commaKey, 1), (otherKey, 2)])
       sqliteClose cache
 
-  it "keeps a value across a reopen" $
+  it "Value survives a reopen" $
     withTempDatabasePath $ \path -> do
       let namespace = Namespace ["graph", "node"]
           key = (namespace, "key1" :: Text)
@@ -187,7 +187,7 @@ spec = describe "LangGraph.Cache.Sqlite" $ do
         `shouldReturn` Right (Map.singleton key value)
       sqliteClose second
 
-  it "clears one namespace and leaves the other" $
+  it "Clear namespaces in SQLite" $
     withTempDatabasePath $ \path -> do
       let firstNamespace = Namespace ["graph1", "node"]
           secondNamespace = Namespace ["graph2", "node"]
@@ -208,7 +208,7 @@ spec = describe "LangGraph.Cache.Sqlite" $ do
         `shouldReturn` Right (Map.singleton secondKey 2)
       sqliteClose cache
 
-  it "reports a corrupted payload with the full key and the decode failure" $
+  it "Corrupted entry reported" $
     withTempDatabasePath $ \path -> do
       let namespace = Namespace ["graph", "node"]
           key = (namespace, "corrupt_key" :: Text)

@@ -115,7 +115,7 @@ spec = describe "LangGraph.Checkpoint.Serde.EventHooks" $ do
       readIORef events `shouldReturn` [event]
 
   describe "loadsTypedIO" $ do
-    it "emits one blocked-type event for a tag outside the allowlist" $ do
+    it "Blocked type emits an event" $ do
       events <- newIORef []
       unregister <-
         registerSerdeEventListener $ \event ->
@@ -131,7 +131,7 @@ spec = describe "LangGraph.Checkpoint.Serde.EventHooks" $ do
         `shouldReturn` [SerdeEvent TypeBlocked "tests" "Other" Nothing]
       unregister
 
-    it "emits no event for a tag in the allowlist" $ do
+    it "Allowed type emits no event" $ do
       events <- newIORef []
       unregister <-
         registerSerdeEventListener $ \event ->
@@ -147,7 +147,7 @@ spec = describe "LangGraph.Checkpoint.Serde.EventHooks" $ do
       readIORef events `shouldReturn` []
       unregister
 
-    it "isolates a throwing listener and continues with the remaining listeners" $ do
+    it "Throwing listener does not break decoding" $ do
       events <- newIORef []
       unregisterThrowing <-
         registerSerdeEventListener $ \_ ->

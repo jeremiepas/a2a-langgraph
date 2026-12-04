@@ -243,7 +243,7 @@ spec = describe "LangGraph.Checkpoint.Serde.Base" $ do
       (loadsTyped defaultSerdeConfig (dumpsTyped value) :: Either SerdeError (Map.Map Text.Text Int))
         `shouldBe` Right value
 
-    it "round-trips a map whose keys are tuples through the CBOR encoding" $ do
+    it "Tuple-keyed map round-trips" $ do
       let value = Map.fromList [((1, 2, 3) :: (Int, Int, Int), 45 :: Int)]
       ( loadsTyped defaultSerdeConfig (dumpsTyped value)
           :: Either SerdeError (Map.Map (Int, Int, Int) Int)
@@ -274,7 +274,7 @@ spec = describe "LangGraph.Checkpoint.Serde.Base" $ do
     it "round-trips a decimal number through the CBOR encoding" $
       roundTripDefault (Decimal 5 110101 :: Decimal)
 
-    it "round-trips a record with rich fields through the CBOR encoding" $
+    it "Record with rich fields round-trips" $
       roundTripWithTags sampleRecord
 
     it "round-trips a record whose field is itself a record" $
@@ -283,7 +283,7 @@ spec = describe "LangGraph.Checkpoint.Serde.Base" $ do
     it "round-trips every constructor of an enum through the CBOR encoding" $
       mapM_ roundTripWithTags [Red, Green, Blue]
 
-    it "round-trips a byte string under the reserved bytes tag" $ do
+    it "Bytes round-trip" $ do
       let bytes = ByteString8.pack "my bytes"
           typed = dumpsTyped bytes
       typedTag typed `shouldBe` TypeTag "bytes"
@@ -291,7 +291,7 @@ spec = describe "LangGraph.Checkpoint.Serde.Base" $ do
       (loadsTyped defaultSerdeConfig typed :: Either SerdeError ByteString)
         `shouldBe` Right bytes
 
-    it "writes Nothing as the reserved null tag with an empty payload" $ do
+    it "Absent value round-trip" $ do
       let typed = dumpsTyped (Nothing :: Maybe Int)
       typedTag typed `shouldBe` TypeTag "null"
       typedPayload typed `shouldBe` ByteString8.pack ""
@@ -307,31 +307,31 @@ spec = describe "LangGraph.Checkpoint.Serde.Base" $ do
       serdeTags (Proxy @Point)
         `shouldBe` Set.fromList [pointTag, TypeTag "int"]
 
-    it "round-trips a caller-declared Point after adding its tag to the allowlist" $ do
+    it "Custom type round-trips after declaration" $ do
       let config = withAllowedTags (serdeTags (Proxy @Point)) defaultSerdeConfig
       (loadsTyped config (dumpsTyped (Point 3 4)) :: Either SerdeError Point)
         `shouldBe` Right (Point 3 4)
 
-    it "blocks an unlisted type with BlockedType" $ do
+    it "Unlisted type blocked" $ do
       let config = withAllowedTags (Set.singleton (TypeTag "tests.Sample")) defaultSerdeConfig
       (loadsTyped config (dumpsTyped (Other 7)) :: Either SerdeError Other)
         `shouldBe` Left (BlockedType (TypeTag "tests.Other"))
 
-    it "blocks a caller-declared type without an allowlist entry" $ do
+    it "Custom type blocked without allowlist entry" $ do
       (loadsTyped defaultSerdeConfig (dumpsTyped (Point 3 4)) :: Either SerdeError Point)
         `shouldBe` Left (BlockedType pointTag)
 
-    it "accepts a listed type" $ do
+    it "Listed type accepted" $ do
       let config = withAllowedTags (Set.singleton (TypeTag "tests.Sample")) defaultSerdeConfig
       (loadsTyped config (dumpsTyped sampleRecord) :: Either SerdeError Sample)
         `shouldBe` Right sampleRecord
 
-    it "rejects an unknown wire encoding with UnknownEncoding" $ do
+    it "Unknown encoding rejected" $ do
       let typed = TypedValue (TypeTag "pickle") (ByteString8.pack "")
       (loadsTyped defaultSerdeConfig typed :: Either SerdeError Int)
         `shouldBe` Left (UnknownEncoding "pickle")
 
-    it "rejects a tag for another type with UnknownTypeTag" $ do
+    it "Unknown type tag rejected" $ do
       loadsTyped defaultSerdeConfig (dumpsTyped True)
         `shouldBe` (Left (UnknownTypeTag (TypeTag "bool")) :: Either SerdeError Int)
 
@@ -342,7 +342,7 @@ spec = describe "LangGraph.Checkpoint.Serde.Base" $ do
           Left (DecodeFailed (TypeTag "int") _) -> True
           _ -> False
 
-    it "rejects a truncated payload with DecodeFailed and a truncation reason" $ do
+    it "Truncated payload rejected" $ do
       let config = withAllowedTags (serdeTags (Proxy @Sample)) defaultSerdeConfig
           firstField = encodeField (serdeEncode (sampleText sampleRecord))
           truncated = TypedValue (TypeTag "tests.Sample") firstField
@@ -352,7 +352,7 @@ spec = describe "LangGraph.Checkpoint.Serde.Base" $ do
             Text.isInfixOf "truncat" (Text.toLower reason)
           _ -> False
 
-    it "rejects a wrong field type with DecodeFailed" $ do
+    it "Wrong field type rejected" $ do
       let config = withAllowedTags (serdeTags (Proxy @Sample)) defaultSerdeConfig
           payload =
             ByteString.concat

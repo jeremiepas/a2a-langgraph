@@ -55,7 +55,7 @@ collectChannelTags channel =
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Serde.Allowlist" $ do
   describe "collectSerdeTags" $ do
-    it "collects the tags from a nested state" $ do
+    it "Tags collected from a nested state" $ do
       let stateTags = collectSerdeTags (Proxy @NestedState)
           channelTags = collectSerdeTags (Proxy @Int)
           collected = Set.union stateTags channelTags
@@ -66,7 +66,7 @@ spec = describe "LangGraph.Checkpoint.Serde.Allowlist" $ do
       collected `shouldSatisfy` Set.member (TypeTag "map")
       collected `shouldSatisfy` Set.notMember (TypeTag "Any")
 
-    it "includes a channel's update type once when value and update agree" $ do
+    it "Channel update type included" $ do
       let channel =
             Channel
               { channelValueTags = collectSerdeTags (Proxy @Int)

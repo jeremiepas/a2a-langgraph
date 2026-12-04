@@ -127,7 +127,7 @@ spec = describe "LangGraph.Checkpoint.Serde.Encrypted" $ do
         )
         validKeys
 
-    it "rejects a key of another length with SerdeConfigError" $
+    it "Wrong key length rejected" $
       mapM_
         ( \key ->
             mkAESKey key `shouldSatisfy` \case
@@ -163,7 +163,7 @@ spec = describe "LangGraph.Checkpoint.Serde.Encrypted" $ do
         validKeys
 
   describe "aesCipherFromEnv" $ do
-    it "builds the aes cipher from the environment" $
+    it "Key read from the environment" $
       withAesKeyEnv (Just "1234567890123456") $ do
         result <- aesCipherFromEnv
         case result of
@@ -210,7 +210,7 @@ spec = describe "LangGraph.Checkpoint.Serde.Encrypted" $ do
           typedPayload written `shouldNotBe` serdeEncode plaintext
 
   describe "encryptedLoadsTyped" $ do
-    it "decrypts a value written by encryptedDumpsTyped" $
+    it "Value encrypted and decrypted" $
       case encryptedSerializerFor (ByteString8.pack "1234567890123456") of
         Left reason -> expectationFailure ("valid key rejected: " <> show reason)
         Right serde -> do
@@ -218,7 +218,7 @@ spec = describe "LangGraph.Checkpoint.Serde.Encrypted" $ do
           encryptedLoadsTyped serde (encryptedDumpsTyped serde plaintext)
             `shouldReturn` Right plaintext
 
-    it "reads a plain value written by the inner serializer" $
+    it "Plain value read through encrypted serializer" $
       case encryptedSerializerFor (ByteString8.pack "1234567890123456") of
         Left reason -> expectationFailure ("valid key rejected: " <> show reason)
         Right serde -> do
@@ -231,7 +231,7 @@ spec = describe "LangGraph.Checkpoint.Serde.Encrypted" $ do
           encryptedLoadsTyped serde (dumpsTyped plainValue)
             `shouldReturn` Right plainValue
 
-    it "reports an unsupported cipher for an unknown +rot13 suffix" $
+    it "Unknown cipher rejected" $
       case encryptedSerializerFor (ByteString8.pack "1234567890123456") of
         Left reason -> expectationFailure ("valid key rejected: " <> show reason)
         Right serde -> do
@@ -280,7 +280,7 @@ spec = describe "LangGraph.Checkpoint.Serde.Encrypted" $ do
               )
           result `shouldSatisfy` isDecryptionFailure
 
-    it "rejects a flipped ciphertext byte" $
+    it "Tampered ciphertext rejected" $
       case encryptedSerializerFor (ByteString8.pack "1234567890123456") of
         Left reason -> expectationFailure ("valid key rejected: " <> show reason)
         Right serde -> do
@@ -298,7 +298,7 @@ spec = describe "LangGraph.Checkpoint.Serde.Encrypted" $ do
           result `shouldSatisfy` isDecryptionFailure
 
   describe "encryptedWithAllowlist" $ do
-    it "returns a new serializer with the same cipher and merged allowlist" $
+    it "Allowlist propagates to a new instance" $
       case encryptedSerializerFor (ByteString8.pack "1234567890123456") of
         Left reason -> expectationFailure ("valid key rejected: " <> show reason)
         Right strict -> do
