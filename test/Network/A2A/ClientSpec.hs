@@ -1,41 +1,62 @@
 -- | The tests of the client of the Agent2Agent (A2A) protocol.
 module Network.A2A.ClientSpec (spec) where
 
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (async, cancel)
 import Control.Exception (finally)
-import Data.Aeson (Value (..), eitherDecode)
+import Data.Aeson (ToJSON, Value (..), eitherDecode, encode, object, toJSON, (.=))
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (getCurrentTime)
 import Network.A2A.Client
   ( Client
   , ClientError (..)
+  , cancelTask
   , clientFromCard
   , fetchAgentCard
   , getTask
+  , listTasks
   , newClient
   , sendMessage
   , sendStreamingMessage
+  , withClientHeaders
   )
-import Network.A2A.JsonRpc (A2AError (..), RpcError (..), rpcErrorCode)
+import Network.A2A.JsonRpc (A2AError (..), RpcError (..), RpcResponse (..), errorOf, rpcErrorCode)
 import Network.A2A.Server
   ( AgentHandler (..)
+  , AgentJob (..)
   , AgentOutcome (..)
   , ServerConfig (..)
   , newServer
   , serverApplication
   )
-import Network.A2A.TaskStore (newMemoryTaskStore)
+import Network.A2A.TaskStore (TaskStore, newMemoryTaskStore, taskStorePut)
 import Network.A2A.Types
   ( AgentCapabilities (..)
   , AgentCard (..)
   , AgentInterface (..)
-  , Message
+  , Artifact (artifactId)
+  , ListTasksRequest (listPageSize, listPageToken, listStatus)
+  , ListTasksResponse (ListTasksResponse)
+  , Message (..)
   , Role (..)
+  , SendMessageConfiguration (configurationReturnImmediately)
+  , SendMessageRequest (sendConfiguration)
+  , SendMessageResponse (ResponseMessage, ResponseTask)
+  , StreamResponse (StreamArtifactUpdate)
+  , Task (..)
+  , TaskArtifactUpdateEvent (..)
+  , TaskState (..)
+  , TaskStatus (..)
+  , artifactOf
+  , defaultConfiguration
+  , defaultListTasksRequest
+  , messageText
   , newId
   , newMessage
   , noCapabilities
@@ -43,10 +64,14 @@ import Network.A2A.Types
   , textPart
   )
 import Network.HTTP.Client (Manager, defaultManagerSettings, newManager)
+import Network.HTTP.Types.Header (HeaderName, hContentType)
+import Network.HTTP.Types.Status (status200, status401, statusCode)
 import Network.Wai
   ( Application
   , Request (..)
   , RequestBodyLength (KnownLength)
+  , Response
+  , responseLBS
   , setRequestBodyChunks
   , strictRequestBody
   )
@@ -55,7 +80,11 @@ import Network.Wai.Handler.Warp
   , openFreePort
   , runSettingsSocket
   )
-import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy)
+
+-- | The request header that names the protocol version the client speaks.
+versionHeader :: HeaderName
+versionHeader = "A2A-Version"
 
 -- | A card with the given interfaces, streaming supported and the rest of its fields filled in.
 testCard :: [AgentInterface] -> AgentCard
@@ -114,11 +143,59 @@ withCapturingServer :: IORef (Maybe LBS.ByteString) -> AgentCard -> (Manager -> 
 withCapturingServer capture card =
   withWarpApp (\base -> captureBodies capture <$> serverApp card base)
 
--- | The application of the library's server, with the relative interface paths resolved against the
--- port the server listens on.
+-- | Run an action against the library's server, recording the headers of every JSON-RPC request.
+withHeaderRecordingServer :: IORef [[(HeaderName, BS.ByteString)]] -> AgentCard -> (Manager -> Text -> IO a) -> IO a
+withHeaderRecordingServer seen card =
+  withWarpApp (\base -> recordHeaders seen <$> serverApp card base)
+
+-- | Record the headers of every request to the JSON-RPC path and then replay it to the application.
+recordHeaders :: IORef [[(HeaderName, BS.ByteString)]] -> Application -> Application
+recordHeaders seen application request respond
+  | rawPathInfo request == "/rpc" = do
+      atomicModifyIORef' seen (\requests -> (requestHeaders request : requests, ()))
+      application request respond
+  | otherwise = application request respond
+
+-- | An application that answers every request with one fixed response.
+fixedApplication :: Response -> Application
+fixedApplication response _ respond = respond response
+
+-- | Run an action against a server that answers every request with one fixed response.
+withFixedApplication :: Response -> (Manager -> Text -> IO a) -> IO a
+withFixedApplication response =
+  withWarpApp (\_ -> pure (fixedApplication response))
+
+-- | A JSON answer of the protocol.
+jsonResponse :: (ToJSON a) => a -> Response
+jsonResponse value = responseLBS status200 [(hContentType, "application/json")] (encode value)
+
+-- | A client of a fake server whose JSON-RPC interface is on the path @\/rpc@.
+fakeClient :: Manager -> Text -> IO Client
+fakeClient manager base =
+  expectClient
+    ( clientFromCard
+        manager
+        (testCard [AgentInterface (base <> "/rpc") "JSONRPC" Nothing "1.0"])
+    )
+
+-- | A handler that completes every task without a final message.
+completingHandler :: AgentHandler
+completingHandler = AgentHandler (\_ -> pure (OutcomeCompleted Nothing))
+
+-- | The application of the library's server, with the default completing handler.
 serverApp :: AgentCard -> String -> IO Application
-serverApp card base = do
+serverApp = serverAppWith completingHandler
+
+-- | The application of the library's server with a handler.
+serverAppWith :: AgentHandler -> AgentCard -> String -> IO Application
+serverAppWith handler card base = do
   store <- newMemoryTaskStore
+  serverAppWithStore handler store card base
+
+-- | The application of the library's server with a handler and a store, with the relative interface
+-- paths resolved against the port the server listens on.
+serverAppWithStore :: AgentHandler -> TaskStore -> AgentCard -> String -> IO Application
+serverAppWithStore handler store card base = do
   let served =
         card
           { cardSupportedInterfaces =
@@ -127,7 +204,7 @@ serverApp card base = do
       config =
         ServerConfig
           { serverCard = served
-          , serverHandler = AgentHandler (\_ -> pure (OutcomeCompleted Nothing))
+          , serverHandler = handler
           , serverStore = store
           , serverRpcPath = "/rpc"
           , serverMaxRequestBytes = 1048576
@@ -137,6 +214,19 @@ serverApp card base = do
           }
   server <- newServer config
   pure (serverApplication server)
+
+-- | Run an action against the library's server with a handler.
+withServerHandler :: AgentCard -> AgentHandler -> (Manager -> Text -> IO a) -> IO a
+withServerHandler card handler =
+  withWarpApp (serverAppWith handler card)
+
+-- | Run an action against the library's server, with access to its store.
+withServerStore :: AgentCard -> (TaskStore -> Manager -> Text -> IO a) -> IO a
+withServerStore card action = do
+  store <- newMemoryTaskStore
+  withWarpApp
+    (serverAppWithStore completingHandler store card)
+    (\manager base -> action store manager base)
 
 -- | Resolve an interface URL that starts with a slash against the base URL of the server.
 resolveInterface :: String -> AgentInterface -> AgentInterface
@@ -194,6 +284,114 @@ expectSent (Right _) = pure ()
 -- | A message from the caller.
 callerMessage :: IO Message
 callerMessage = newMessage RoleUser [textPart "hello"]
+
+-- | A working task of the store, without history or artifacts.
+storedTask :: Text -> Task
+storedTask identifier =
+  Task
+    { taskId = identifier
+    , taskContextId = Just "c1"
+    , taskStatus = TaskStatus TaskWorking Nothing Nothing
+    , taskArtifacts = Nothing
+    , taskHistory = Nothing
+    , taskMetadata = Nothing
+    }
+
+-- | The @ErrorInfo@ detail of a task that the server does not hold.
+taskNotFoundDetail :: Text -> Value
+taskNotFoundDetail identifier =
+  toJSON
+    [ object
+        [ "@type" .= ("type.googleapis.com/google.rpc.ErrorInfo" :: Text)
+        , "reason" .= ("TASK_NOT_FOUND" :: Text)
+        , "domain" .= ("a2a-protocol.org" :: Text)
+        , "metadata" .= object ["taskId" .= identifier]
+        ]
+    ]
+
+-- | A message of the history of the task @t1@.
+historyMessage :: Text -> Message
+historyMessage identifier =
+  Message
+    { messageId = identifier
+    , messageContextId = Just "c1"
+    , messageTaskId = Just "t1"
+    , messageRole = RoleAgent
+    , messageParts = [textPart identifier]
+    , messageMetadata = Nothing
+    , messageExtensions = []
+    , messageReferenceTaskIds = []
+    }
+
+-- | A handler that publishes one artifact after 50 milliseconds and completes the task.
+artifactHandler :: AgentHandler
+artifactHandler = AgentHandler $ \job -> do
+  threadDelay 50000
+  let task = jobTask job
+      context = fromMaybe "" (taskContextId task)
+  jobEmit job
+    ( StreamArtifactUpdate
+        TaskArtifactUpdateEvent
+          { artifactUpdateTaskId = taskId task
+          , artifactUpdateContextId = context
+          , artifactUpdateArtifact = artifactOf "a1" [textPart "the result"]
+          , artifactUpdateAppend = False
+          , artifactUpdateLastChunk = True
+          , artifactUpdateMetadata = Nothing
+          }
+    )
+  pure (OutcomeCompleted Nothing)
+
+-- | A handler that answers with a direct message and creates no task.
+directHandler :: AgentHandler
+directHandler = AgentHandler $ \job ->
+  let context = taskContextId (jobTask job)
+   in pure
+        ( OutcomeMessage
+            Message
+              { messageId = "direct"
+              , messageContextId = context
+              , messageTaskId = Nothing
+              , messageRole = RoleAgent
+              , messageParts = [textPart "direct answer"]
+              , messageMetadata = Nothing
+              , messageExtensions = []
+              , messageReferenceTaskIds = []
+              }
+        )
+
+-- | The task of a send answer, or a failure.
+expectSendTask :: Either ClientError SendMessageResponse -> IO Task
+expectSendTask (Left problem) =
+  expectationFailure ("the send failed: " <> show problem) >> fail "no task"
+expectSendTask (Right (ResponseTask task)) = pure task
+expectSendTask (Right (ResponseMessage _)) =
+  expectationFailure "the answer is a message, not a task" >> fail "no task"
+
+-- | The task of a get or cancel answer, or a failure.
+expectTask :: Either ClientError Task -> IO Task
+expectTask (Left problem) =
+  expectationFailure ("the call failed: " <> show problem) >> fail "no task"
+expectTask (Right task) = pure task
+
+-- | The tasks, next token and total size of a list answer.
+expectListPage :: Either ClientError ListTasksResponse -> IO ([Task], Text, Int)
+expectListPage (Left problem) =
+  expectationFailure ("the listing failed: " <> show problem) >> fail "no listing"
+expectListPage (Right (ListTasksResponse tasks token _ total)) = pure (tasks, token, total)
+
+-- | Wait for a task to reach a wanted state, or fail the test.
+awaitState :: Client -> Text -> TaskState -> IO Task
+awaitState client identifier wanted = go (200 :: Int)
+  where
+    go attempts
+      | attempts <= 0 =
+          expectationFailure ("the task never reached " <> show wanted) >> fail "no task"
+      | otherwise = do
+          result <- getTask client identifier Nothing
+          case result of
+            Right task | statusState (taskStatus task) == wanted -> pure task
+            _ -> threadDelay 10000 >> go (attempts - 1)
 
 -- | The tests of discovery, interface selection and capability refusal.
 spec :: Spec
@@ -263,3 +461,145 @@ spec = describe "Network.A2A.Client" $ do
         other -> expectationFailure ("the streaming call was not refused locally: " <> show other)
       recorded <- readIORef capture
       recorded `shouldBe` Nothing
+
+  it "sends A2A-Version 1.0 on every request" $ do
+    seen <- newIORef []
+    withHeaderRecordingServer seen (testCard [rpcInterface Nothing]) $ \manager base -> do
+      client <- expectClient =<< newClient manager base
+      message <- callerMessage
+      expectSent =<< sendMessage client (sendRequest message)
+      _ <- getTask client "t1" Nothing
+      _ <- listTasks client defaultListTasksRequest
+      _ <- cancelTask client "t1"
+      requests <- reverse <$> readIORef seen
+      length requests `shouldBe` 4
+      map (lookup versionHeader) requests `shouldBe` replicate 4 (Just "1.0")
+      map (lookup hContentType) requests `shouldBe` replicate 4 (Just "application/json")
+
+  it "sends the caller's headers on every request" $ do
+    seen <- newIORef []
+    withHeaderRecordingServer seen (testCard [rpcInterface Nothing]) $ \manager base -> do
+      client <-
+        withClientHeaders [("Authorization", "Bearer secret")]
+          <$> (expectClient =<< newClient manager base)
+      message <- callerMessage
+      expectSent =<< sendMessage client (sendRequest message)
+      _ <- getTask client "t1" Nothing
+      _ <- listTasks client defaultListTasksRequest
+      _ <- cancelTask client "t1"
+      requests <- reverse <$> readIORef seen
+      map (lookup "Authorization") requests `shouldBe` replicate 4 (Just "Bearer secret")
+
+  it "returns the completed task of a blocking send" $
+    withServerHandler (testCard [rpcInterface Nothing]) artifactHandler $ \manager base -> do
+      client <- expectClient =<< newClient manager base
+      message <- callerMessage
+      task <- expectSendTask =<< sendMessage client (sendRequest message)
+      statusState (taskStatus task) `shouldBe` TaskCompleted
+      fmap (map artifactId) (taskArtifacts task) `shouldBe` Just ["a1"]
+
+  it "returns at once for returnImmediately and a later get is completed" $
+    withServerHandler (testCard [rpcInterface Nothing]) artifactHandler $ \manager base -> do
+      client <- expectClient =<< newClient manager base
+      message <- callerMessage
+      let configuration = defaultConfiguration {configurationReturnImmediately = True}
+      task <- expectSendTask =<< sendMessage client ((sendRequest message) {sendConfiguration = Just configuration})
+      statusState (taskStatus task) `shouldSatisfy` (`elem` [TaskSubmitted, TaskWorking])
+      completed <- awaitState client (taskId task) TaskCompleted
+      statusState (taskStatus completed) `shouldBe` TaskCompleted
+
+  it "returns the direct message and no task" $
+    withServerHandler (testCard [rpcInterface Nothing]) directHandler $ \manager base -> do
+      client <- expectClient =<< newClient manager base
+      message <- callerMessage
+      result <- sendMessage client (sendRequest message)
+      case result of
+        Right (ResponseMessage answer) -> messageText answer `shouldBe` "direct answer"
+        other -> expectationFailure ("the answer is not a direct message: " <> show other)
+
+  it "reports the server's -32001 TASK_NOT_FOUND" $
+    withServer (testCard [rpcInterface Nothing]) $ \manager base -> do
+      client <- expectClient =<< newClient manager base
+      message <- callerMessage
+      let named = message {messageTaskId = Just "nonexistent-task-id"}
+      result <- sendMessage client (sendRequest named)
+      case result of
+        Left (ClientRpcError failure) -> do
+          rpcErrorCode failure `shouldBe` -32001
+          errorOf failure `shouldBe` Just TaskNotFoundError
+          rpcErrorData failure `shouldBe` Just (taskNotFoundDetail "nonexistent-task-id")
+        other -> expectationFailure ("the error was not reported: " <> show other)
+
+  it "trims a get to its last two messages" $
+    withServerStore (testCard [rpcInterface Nothing]) $ \store manager base -> do
+      let task = (storedTask "t1") {taskHistory = Just (map historyMessage ["m1", "m2", "m3", "m4"])}
+      taskStorePut store task
+      client <- expectClient =<< newClient manager base
+      got <- expectTask =<< getTask client "t1" (Just 2)
+      fmap (map messageId) (taskHistory got) `shouldBe` Just ["m3", "m4"]
+
+  it "pages five tasks two at a time with totalSize five" $
+    withServerStore (testCard [rpcInterface Nothing]) $ \store manager base -> do
+      mapM_ (taskStorePut store) (map storedTask ["t1", "t2", "t3", "t4", "t5"])
+      client <- expectClient =<< newClient manager base
+      let firstRequest =
+            defaultListTasksRequest
+              { listStatus = Just TaskWorking
+              , listPageSize = Just 2
+              }
+      (firstTasks, token, firstTotal) <- expectListPage =<< listTasks client firstRequest
+      length firstTasks `shouldBe` 2
+      firstTotal `shouldBe` 5
+      T.null token `shouldBe` False
+      second <- listTasks client (firstRequest {listPageToken = Just token})
+      (secondTasks, _, secondTotal) <- expectListPage second
+      length secondTasks `shouldBe` 2
+      secondTotal `shouldBe` 5
+
+  it "returns the canceled task" $
+    withServerStore (testCard [rpcInterface Nothing]) $ \store manager base -> do
+      taskStorePut store (storedTask "t1")
+      client <- expectClient =<< newClient manager base
+      canceled <- expectTask =<< cancelTask client "t1"
+      statusState (taskStatus canceled) `shouldBe` TaskCanceled
+
+  it "reports status, transport, RPC, decode and stream failures distinctly" $ do
+    withFixedApplication (responseLBS status401 [] "") $ \manager base -> do
+      client <- fakeClient manager base
+      result <- getTask client "t1" Nothing
+      case result of
+        Left (ClientStatusError status _) -> statusCode status `shouldBe` 401
+        other -> expectationFailure ("the status failure was not reported: " <> show other)
+    transportManager <- newManager defaultManagerSettings
+    transportClient <-
+      expectClient
+        ( clientFromCard
+            transportManager
+            (testCard [AgentInterface "http://127.0.0.1:1/rpc" "JSONRPC" Nothing "1.0"])
+        )
+    transport <- getTask transportClient "t1" Nothing
+    case transport of
+      Left (ClientTransportError _) -> pure ()
+      other -> expectationFailure ("the transport failure was not reported: " <> show other)
+    let rpcFailure = RpcFailure (Number 1) (RpcError (-32603) "Internal error" Nothing)
+    withFixedApplication (jsonResponse rpcFailure) $ \manager base -> do
+      client <- fakeClient manager base
+      result <- getTask client "t1" Nothing
+      case result of
+        Left (ClientRpcError failure) -> rpcErrorCode failure `shouldBe` -32603
+        other -> expectationFailure ("the RPC failure was not reported: " <> show other)
+    withFixedApplication (jsonResponse (RpcResult (Number 1) (Number 42))) $ \manager base -> do
+      client <- fakeClient manager base
+      result <- getTask client "t1" Nothing
+      case result of
+        Left (ClientDecodeError _) -> pure ()
+        other -> expectationFailure ("the decode failure was not reported: " <> show other)
+    let truncated =
+          "data: {\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": null}\n"
+    withFixedApplication (responseLBS status200 [(hContentType, "text/event-stream")] truncated) $ \manager base -> do
+      client <- fakeClient manager base
+      message <- callerMessage
+      result <- sendStreamingMessage client (sendRequest message) (\_ -> pure ())
+      case result of
+        Left (ClientStreamError _) -> pure ()
+        other -> expectationFailure ("the stream failure was not reported: " <> show other)

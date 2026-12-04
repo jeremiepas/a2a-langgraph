@@ -17,6 +17,7 @@ module Network.A2A.Client
   , fetchAgentCard
   , clientFromCard
   , newClient
+  , withClientHeaders
 
     -- * Sending messages
   , sendMessage
@@ -171,6 +172,12 @@ newClient :: Manager -> Text -> IO (Either ClientError Client)
 newClient manager base = do
   fetched <- fetchAgentCard manager base
   pure (fetched >>= clientFromCard manager)
+
+-- | Add headers the caller needs, such as @Authorization@, to every request the client makes. When
+-- the client already has a header of the same name, the one added here wins.
+withClientHeaders :: [(HeaderName, ByteString)] -> Client -> Client
+withClientHeaders headers client =
+  client {clientHeaders = headers <> clientHeaders client}
 
 -- | The first interface of the card the client can speak, or 'Nothing' when there is none.
 selectedEndpoint :: AgentCard -> Maybe Endpoint
