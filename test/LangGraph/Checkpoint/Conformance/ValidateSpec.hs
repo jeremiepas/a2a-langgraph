@@ -73,7 +73,7 @@ spec = describe "validate" $ do
     map resultTestsFailed (Map.elems (reportResults report))
       `shouldBe` replicate 9 0
 
-  it "runs all nine capabilities without selection" $ do
+  it "A run without selection covers nine capabilities" $ do
     created <- newIORef (0 :: Int)
     let registration =
           ( checkpointerTest
@@ -123,7 +123,7 @@ spec = describe "validate" $ do
     length names `shouldBe` 92
     length (nub names) `shouldBe` 92
 
-  it "selects get_tuple only and skips the other eight" $ do
+  it "Selecting one capability skips the others" $ do
     created <- newIORef (0 :: Int)
     let registration =
           ( checkpointerTest
@@ -151,7 +151,7 @@ spec = describe "validate" $ do
     map resultPassed (filter (not . resultDetected) results)
       `shouldBe` replicate 8 Nothing
 
-  it "records an undeclared copy_thread as not implemented without creating a saver" $ do
+  it "A missing capability runs no check" $ do
     created <- newIORef (0 :: Int)
     let registration =
           checkpointerTest
@@ -193,7 +193,7 @@ spec = describe "validate" $ do
         resultPassed result `shouldBe` Nothing
         resultTestsSkipped result `shouldBe` 1
 
-  it "records one failing list check as 15 passed and 1 failed" $ do
+  it "A failing check fails its capability" $ do
     saver <- newTestSaver
     let registration =
           ( checkpointerTest

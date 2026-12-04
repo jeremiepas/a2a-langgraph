@@ -51,7 +51,7 @@ import Test.Hspec
 -- | The @copy_thread@ checks and the behavior of the scenarios they pin.
 spec :: Spec
 spec = describe "copy_thread" $ do
-  it "copies three checkpoints with their identifiers and order" $ do
+  it "Three checkpoints are copied with their identifiers" $ do
     saver <- newTestSaver
     seed <- generateConfig Nothing Nothing Nothing
     targetSeed <- generateConfig Nothing Nothing Nothing
@@ -76,7 +76,7 @@ spec = describe "copy_thread" $ do
     map (configCheckpoint . tupleConfig) sourceAfter
       `shouldBe` map (configCheckpoint . tupleConfig) before
 
-  it "copies one checkpoint per namespace" $ do
+  it "One checkpoint per namespace is copied" $ do
     saver <- newTestSaver
     seed <- generateConfig Nothing Nothing Nothing
     targetSeed <- generateConfig Nothing Nothing Nothing
@@ -98,7 +98,7 @@ spec = describe "copy_thread" $ do
     map (configCheckpoint . tupleConfig) childTuples
       `shouldBe` [configCheckpoint childStored]
 
-  it "copies the newest checkpoint's pending write" $ do
+  it "Pending writes are copied" $ do
     saver <- newTestSaver
     seed <- generateConfig Nothing Nothing Nothing
     targetSeed <- generateConfig Nothing Nothing Nothing

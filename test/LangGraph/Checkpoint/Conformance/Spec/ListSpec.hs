@@ -47,7 +47,7 @@ import Test.Hspec
 -- | The @list@ checks and the behavior of the scenarios they pin.
 spec :: Spec
 spec = describe "list" $ do
-  it "lists four checkpoints newest first" $ do
+  it "Four checkpoints are listed newest first" $ do
     saver <- newTestSaver
     let thread = ThreadId "list-ordering"
     configs <- storeListThread saver thread
@@ -58,7 +58,7 @@ spec = describe "list" $ do
     map (checkpointId . tupleCheckpoint) tuples
       `shouldBe` reverse (mapMaybe configCheckpoint configs)
 
-  it "filters on the source metadata key" $ do
+  it "The source filter keeps two checkpoints" $ do
     saver <- newTestSaver
     let thread = ThreadId "list-source"
     _ <- storeListThread saver thread
@@ -75,7 +75,7 @@ spec = describe "list" $ do
     map (metadataSource . tupleMetadata) tuples
       `shouldBe` [Just SourceInput, Just SourceInput]
 
-  it "pages with a before cursor and a limit" $ do
+  it "A cursor and a limit page through the thread" $ do
     saver <- newTestSaver
     let thread = ThreadId "list-cursor"
     configs <- storeListThread saver thread
@@ -92,7 +92,7 @@ spec = describe "list" $ do
           (Just 1)
     map (checkpointId . tupleCheckpoint) tuples `shouldBe` [ids !! 2]
 
-  it "requires both metadata keys to match" $ do
+  it "Two metadata keys must both match" $ do
     saver <- newTestSaver
     let thread = ThreadId "list-two-keys"
     _ <- storeWith saver thread SourceInput 1

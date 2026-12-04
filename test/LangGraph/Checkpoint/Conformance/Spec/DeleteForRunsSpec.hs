@@ -54,7 +54,7 @@ import Test.Hspec
 -- | The @delete_for_runs@ checks and the behavior of the scenarios they pin.
 spec :: Spec
 spec = describe "delete_for_runs" $ do
-  it "removes only the named run" $ do
+  it "Only the named run is removed" $ do
     saver <- newTestSaver
     seed <- generateConfig Nothing Nothing Nothing
     let thread = configThreadId seed
@@ -117,7 +117,7 @@ spec = describe "delete_for_runs" $ do
     after <- expectRight =<< saverGetTuple saver stored
     after `shouldBe` Nothing
 
-  it "accepts an empty run list" $ do
+  it "An empty run list is a no-operation" $ do
     saver <- newTestSaver
     result <- saverDeleteForRuns saver []
     result `shouldBe` Right ()
@@ -128,7 +128,7 @@ spec = describe "delete_for_runs" $ do
     result <- saverDeleteForRuns saver [unknown]
     result `shouldBe` Right ()
 
-  it "removes a run in every namespace" $ do
+  it "A run is removed in both namespaces" $ do
     saver <- newTestSaver
     seed <- generateConfig Nothing Nothing Nothing
     let thread = configThreadId seed

@@ -51,7 +51,7 @@ import Test.Hspec
 -- pin.
 spec :: Spec
 spec = describe "delta_channel_history" $ do
-  it "returns writes oldest first" $ do
+  it "Writes are returned oldest first" $ do
     saver <- newTestSaver
     thread <- freshThread
     configs <-
@@ -61,7 +61,7 @@ spec = describe "delta_channel_history" $ do
     map pendingValue (deltaHistoryWrites history)
       `shouldBe` [valueInt 1, valueInt 2, valueInt 3]
 
-  it "takes the seed from the nearest stored value" $ do
+  it "The seed is the nearest stored value" $ do
     saver <- newTestSaver
     thread <- freshThread
     configs <-
@@ -72,7 +72,7 @@ spec = describe "delta_channel_history" $ do
     map pendingValue (deltaHistoryWrites history)
       `shouldBe` [valueInt 4]
 
-  it "stops each channel at its own stored value" $ do
+  it "Two channels stop at their own stored value" $ do
     saver <- newTestSaver
     thread <- freshThread
     configs <-
@@ -94,7 +94,7 @@ spec = describe "delta_channel_history" $ do
     values "a" `shouldBe` [valueInt 1, valueInt 2, valueInt 3]
     values "b" `shouldBe` [valueInt 3]
 
-  it "replays the seed ancestor's own writes" $ do
+  it "The seed ancestor's own writes are replayed" $ do
     saver <- newTestSaver
     thread <- freshThread
     let valuesByStep =
@@ -118,7 +118,7 @@ spec = describe "delta_channel_history" $ do
     map pendingValue (deltaHistoryWrites history)
       `shouldBe` [valueText "at-seed", valueText "after-seed"]
 
-  it "orders parallel writes by task path" $ do
+  it "Parallel writes replay by task path" $ do
     saver <- newTestSaver
     thread <- freshThread
     configs <-

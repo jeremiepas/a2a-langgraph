@@ -50,7 +50,7 @@ import Test.Hspec
 spec :: Spec
 spec = describe "test utils" $ do
   describe "generateCheckpoint" $ do
-    it "builds a checkpoint with empty maps by default" $ do
+    it "A builder with no supplied value has empty maps" $ do
       before <- getCurrentTime
       checkpoint <-
         generateCheckpoint Nothing Nothing Nothing Nothing
@@ -136,7 +136,7 @@ spec = describe "test utils" $ do
       metadataExtra metadata `shouldBe` Map.empty
 
   describe "putTestCheckpoint" $ do
-    it "derives version one for supplied channel values" $ do
+    it "A stored checkpoint derives version one for its values" $ do
       saver <- newTestSaver
       stored <-
         expectRight
@@ -178,7 +178,7 @@ spec = describe "test utils" $ do
       metadataStep (tupleMetadata tuple) `shouldBe` Just 7
 
   describe "putTestCheckpoints" $ do
-    it "returns four configs and chains each parent" $ do
+    it "A chain names its predecessor as parent" $ do
       saver <- newTestSaver
       stored <- expectRight =<< putTestCheckpoints saver 2 1 2
       length stored `shouldBe` 4
@@ -242,7 +242,7 @@ spec = describe "test utils" $ do
               `shouldBe` configCheckpoint (configs !! (step - 1))
 
   describe "comparisons" $ do
-    it "names channel_values in a comparison failure" $ do
+    it "A differing channel value is named" $ do
       let identifier = CheckpointId "cp1"
           versions = Map.fromList [("msg", VersionInt 1)]
       expected <-

@@ -48,7 +48,7 @@ import Test.Hspec
 -- | The @put@ checks and the behavior of the scenarios they pin.
 spec :: Spec
 spec = describe "put" $ do
-  it "round-trips the identifier, channel value and channel version" $ do
+  it "Values and versions survive a put and a read" $ do
     saver <- newTestSaver
     config <- generateConfig Nothing Nothing Nothing
     checkpoint <-
@@ -73,7 +73,7 @@ spec = describe "put" $ do
     Map.lookup "msg" (checkpointChannelVersions (tupleCheckpoint tuple))
       `shouldBe` Just (VersionInt 1)
 
-  it "rebuilds the unchanged channel from its prior version" $ do
+  it "An incremental update keeps the unchanged channel" $ do
     saver <- newTestSaver
     let thread = ThreadId "put-incremental"
         values1 =
@@ -115,7 +115,7 @@ spec = describe "put" $ do
     Map.lookup "a" (checkpointValues (tupleCheckpoint tuple1))
       `shouldBe` Just "v1"
 
-  it "omits a dropped channel from the loaded values" $ do
+  it "A dropped channel is absent" $ do
     saver <- newTestSaver
     let thread = ThreadId "put-channel-removed"
         values1 =

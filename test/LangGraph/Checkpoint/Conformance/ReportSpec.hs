@@ -36,7 +36,7 @@ spec = describe "report" $ do
     passedAll report `shouldBe` True
     conformanceLevel report `shouldBe` "FULL"
 
-  it "computes BASE+PARTIAL for a failing detected extended capability" $ do
+  it "A failing extended capability gives BASE+PARTIAL" $ do
     let report =
           allPassing
             { reportResults =
@@ -77,7 +77,7 @@ spec = describe "report" $ do
     passedAll report `shouldBe` False
     conformanceLevel report `shouldBe` "NONE"
 
-  it "renders the sections and (not implemented) for an undetected copy_thread" $ do
+  it "A missing capability prints as not implemented" $ do
     let report =
           allPassing
             { reportResults =
@@ -96,7 +96,7 @@ spec = describe "report" $ do
     last (Text.lines (renderReport allPassing))
       `shouldBe` "Result: FULL (9/9)"
 
-  it "renders the saver name, FULL and all nine capabilities in JSON" $ do
+  it "The report names the saver in JSON" $ do
     let json =
           TextLazy.toStrict (encodeToLazyText (reportToJSON allPassing))
     json `shouldSatisfy` Text.isInfixOf "\"InMemorySaver\""
@@ -109,7 +109,7 @@ spec = describe "report" $ do
       )
       (Set.toList allCapabilities)
 
-  it "writes nothing in quiet mode" $ do
+  it "The quiet mode writes nothing" $ do
     output <- newIORef ([] :: [Text])
     let progress = quietProgress
     progressCapabilityStart progress CapList True
@@ -118,7 +118,7 @@ spec = describe "report" $ do
     progressCapabilityEnd progress CapList
     readIORef output `shouldReturn` []
 
-  it "writes four dots and one F in dot mode" $ do
+  it "The dot mode writes one mark per check" $ do
     output <- newIORef ([] :: [Text])
     let progress = dotProgress (\text -> modifyIORef' output (<> [text]))
     progressCapabilityStart progress CapList True
@@ -129,7 +129,7 @@ spec = describe "report" $ do
     progressCapabilityEnd progress CapList
     readIORef output `shouldReturn` [".", ".", ".", ".", "F", "\n"]
 
-  it "writes the crossed name and indented error in verbose mode" $ do
+  it "The verbose mode names a failing check and its error" $ do
     output <- newIORef ([] :: [Text])
     let progress = verboseProgress (\text -> modifyIORef' output (<> [text]))
     progressCapabilityStart progress CapList True

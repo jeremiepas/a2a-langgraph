@@ -34,7 +34,7 @@ import Test.Hspec (Spec, describe, it, shouldBe)
 -- passes the complete validation.
 spec :: Spec
 spec = describe "self-check" $ do
-  it "passes 92 checks with nine detected capabilities and FULL" $ do
+  it "The in-memory saver passes the whole suite" $ do
     let registration =
           declaring
             (Set.toList allCapabilities)

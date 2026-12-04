@@ -47,7 +47,7 @@ import Test.Hspec
 -- | The @get_tuple@ checks and the behavior of the scenarios they pin.
 spec :: Spec
 spec = describe "get_tuple" $ do
-  it "returns the newest checkpoint when no identifier is given" $ do
+  it "The newest checkpoint is returned without an identifier" $ do
     saver <- newTestSaver
     let thread = ThreadId "get-tuple-latest"
     configs <- storeChain saver thread 3
@@ -57,7 +57,7 @@ spec = describe "get_tuple" $ do
       `shouldBe` configCheckpoint (last configs)
     metadataStep (tupleMetadata tuple) `shouldBe` Just 2
 
-  it "returns no tuple for a missing identifier" $ do
+  it "A missing checkpoint identifier returns no tuple" $ do
     saver <- newTestSaver
     stored <- storeFresh saver
     missing <-
@@ -78,7 +78,7 @@ spec = describe "get_tuple" $ do
     (tupleParentConfig second >>= configCheckpoint)
       `shouldBe` configCheckpoint (configs !! 0)
 
-  it "orders pending writes by task path" $ do
+  it "Pending writes are ordered by task path" $ do
     saver <- newTestSaver
     stored <- storeFresh saver
     _ <-

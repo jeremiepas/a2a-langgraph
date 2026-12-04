@@ -53,7 +53,7 @@ import Test.Hspec
 -- | The @put_writes@ checks and the behavior of the scenarios they pin.
 spec :: Spec
 spec = describe "put_writes" $ do
-  it "does not duplicate a repeated write" $ do
+  it "Two writes on one checkpoint" $ do
     saver <- newTestSaver
     let taskId = "task-idempotent"
     stored <- storeFresh saver
@@ -66,7 +66,7 @@ spec = describe "put_writes" $ do
     map pendingChannel writes `shouldBe` ["ch"]
     map pendingValue writes `shouldBe` ["val"]
 
-  it "preserves the __error__ and __interrupt__ values" $ do
+  it "Special channels keep their values" $ do
     saver <- newTestSaver
     let taskId = "task-special"
         errorValue = "something went wrong" :: Text
@@ -116,7 +116,7 @@ spec = describe "put_writes" $ do
     map pendingValue (pendingWrites rootTuple) `shouldBe` ["root_val"]
     map pendingValue (pendingWrites childTuple) `shouldBe` ["child_val"]
 
-  it "starts a new checkpoint with no pending writes" $ do
+  it "A new checkpoint has no pending writes" $ do
     saver <- newTestSaver
     first <- storeFresh saver
     _ <- expectRight =<< saverPutWrites saver first [("ch", "old_write")] "task-old" ""

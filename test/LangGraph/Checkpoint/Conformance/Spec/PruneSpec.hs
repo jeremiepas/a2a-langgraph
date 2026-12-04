@@ -49,7 +49,7 @@ import Test.Hspec
 -- | The @prune@ checks and the behavior of the scenarios they pin.
 spec :: Spec
 spec = describe "prune" $ do
-  it "keeps the newest checkpoint and its pending write" $ do
+  it "Keep the latest checkpoint and its write" $ do
     saver <- newTestSaver
     seed <- generateConfig Nothing Nothing Nothing
     let thread = configThreadId seed
@@ -77,7 +77,7 @@ spec = describe "prune" $ do
         expectationFailure
           ("expected 1 pending write, got " <> show (length writes))
 
-  it "keeps the newest checkpoint per namespace" $ do
+  it "Keep the latest checkpoint per namespace" $ do
     saver <- newTestSaver
     seed <- generateConfig Nothing Nothing Nothing
     let thread = configThreadId seed
@@ -95,7 +95,7 @@ spec = describe "prune" $ do
     map (configCheckpoint . tupleConfig) childTuples
       `shouldBe` [configCheckpoint (last childStored)]
 
-  it "empties the thread with the delete strategy" $ do
+  it "The delete strategy empties the thread" $ do
     saver <- newTestSaver
     seed <- generateConfig Nothing Nothing Nothing
     let thread = configThreadId seed
@@ -104,7 +104,7 @@ spec = describe "prune" $ do
     after <- listAll saver thread Nothing
     after `shouldBe` []
 
-  it "leaves an unlisted thread untouched" $ do
+  it "An unlisted thread is untouched" $ do
     saver <- newTestSaver
     firstSeed <- generateConfig Nothing Nothing Nothing
     secondSeed <- generateConfig Nothing Nothing Nothing

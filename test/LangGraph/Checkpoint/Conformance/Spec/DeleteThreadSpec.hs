@@ -47,7 +47,7 @@ import Test.Hspec
 -- | The @delete_thread@ checks and the behavior of the scenarios they pin.
 spec :: Spec
 spec = describe "delete_thread" $ do
-  it "removes both namespaces of a thread" $ do
+  it "Both namespaces of a thread are removed" $ do
     saver <- newTestSaver
     seed <- generateConfig Nothing Nothing Nothing
     let thread = configThreadId seed
@@ -71,7 +71,7 @@ spec = describe "delete_thread" $ do
     configCheckpoint (tupleConfig remaining)
       `shouldBe` configCheckpoint otherStored
 
-  it "removes a thread's pending write" $ do
+  it "Deleting a thread removes its write" $ do
     saver <- newTestSaver
     seed <- generateConfig Nothing Nothing Nothing
     let thread = configThreadId seed
@@ -103,7 +103,7 @@ spec = describe "delete_thread" $ do
     configCheckpoint (tupleConfig secondAfter)
       `shouldBe` configCheckpoint secondStored
 
-  it "deletes an unknown thread without an error" $ do
+  it "Deleting an unknown thread does nothing" $ do
     saver <- newTestSaver
     unknown <- generateConfig Nothing Nothing Nothing
     result <- saverDeleteThread saver (configThreadId unknown)

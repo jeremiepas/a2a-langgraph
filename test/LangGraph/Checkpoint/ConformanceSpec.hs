@@ -65,7 +65,7 @@ spec = describe "conformance" $ do
                  , Just "differs"
                  ]
 
-  it "creates one fresh saver per declared capability group" $ do
+  it "One fresh saver per capability group" $ do
     created <- newIORef (0 :: Int)
     let registration =
           ( checkpointerTest
@@ -79,7 +79,7 @@ spec = describe "conformance" $ do
     hspec (conformanceSpec registration)
     readIORef created `shouldReturn` 3
 
-  it "runs the lifespan once around the whole suite" $ do
+  it "The lifespan runs once around the whole suite" $ do
     events <- newIORef ([] :: [String])
     let lifespan = do
           modifyIORef' events (<> ["start"])
@@ -98,7 +98,7 @@ spec = describe "conformance" $ do
     readIORef events
       `shouldReturn` ["start", "saver", "saver", "saver", "end"]
 
-  it "has no block and creates no saver for a skipped capability" $ do
+  it "A skipped capability has no block" $ do
     created <- newIORef (0 :: Int)
     let registration =
           ( checkpointerTest
