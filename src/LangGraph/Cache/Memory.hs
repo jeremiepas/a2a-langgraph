@@ -132,11 +132,16 @@ setEntries store entries = do
   pure (Right ())
 
 -- | Serialize one value and compute its expiry instant from its time to live.
+--
+-- The value is serialized as the entry is written, so the stored entry is a
+-- snapshot that does not change when the caller changes its own value.
 storeEntry :: SerdeType v => UTCTime -> (v, Maybe Int) -> (TypedValue, Maybe UTCTime)
 storeEntry now (value, timeToLive) =
-  ( dumpsTyped value
-  , fmap (\seconds -> addUTCTime (fromIntegral seconds) now) timeToLive
-  )
+  let typed = dumpsTyped value
+   in typed
+        `seq` ( typed
+              , fmap (\seconds -> addUTCTime (fromIntegral seconds) now) timeToLive
+              )
 
 -- | Insert every serialized entry into the store.
 insertEntries :: Map FullKey (TypedValue, Maybe UTCTime) -> MemoryStore -> MemoryStore

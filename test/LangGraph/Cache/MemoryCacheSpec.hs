@@ -1,22 +1,74 @@
 module LangGraph.Cache.MemoryCacheSpec (spec) where
 
 import Control.Concurrent (threadDelay)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import qualified Data.Text as Text
 import LangGraph.Cache.Base (Cache (..), FullKey, Namespace (..))
 import LangGraph.Cache.Memory (newInMemoryCache)
-import LangGraph.Checkpoint.Serde.Base (defaultSerdeConfig)
-import Test.Hspec (Spec, describe, it, shouldReturn)
+import LangGraph.Checkpoint.Serde.Base
+  ( SerdeConfig
+  , SerdeType (..)
+  , TypeTag (..)
+  , defaultSerdeConfig
+  , withAllowedTags
+  )
+import LangGraph.Checkpoint.Serde.JsonPlus (recordSerdeTags)
+import System.IO.Unsafe (unsafePerformIO)
+import Test.Hspec
+  ( Spec
+  , describe
+  , expectationFailure
+  , it
+  , shouldReturn
+  )
 
 -- | A full key under the @graph@ namespace, as the cache scenarios write them.
 fullKey :: Text -> Text -> FullKey
 fullKey namespace name =
   (Namespace [Text.pack "graph", namespace], name)
 
+-- | A full key under exactly the given namespace segments.
+fullKeyIn :: [Text] -> Text -> FullKey
+fullKeyIn segments name = (Namespace segments, name)
+
 -- | Wait past the one-second time to live used by the expiry scenarios.
 waitPastOneSecond :: IO ()
 waitPastOneSecond = threadDelay 1100000
+
+-- | A record with a mutable field, so the caller can change its value after
+-- writing it.
+newtype CachedRecord = CachedRecord
+  { cachedCount :: IORef Int
+  }
+
+-- | Read the mutable field for the serializer.
+readCachedCount :: IORef Int -> Int
+readCachedCount ref = unsafePerformIO (readIORef ref)
+{-# NOINLINE readCachedCount #-}
+
+-- | Build a record whose mutable field holds the decoded count.
+newCachedRecord :: Int -> CachedRecord
+newCachedRecord count = unsafePerformIO (CachedRecord <$> newIORef count)
+{-# NOINLINE newCachedRecord #-}
+
+-- | The serializer declaration of 'CachedRecord'.
+instance SerdeType CachedRecord where
+  serdeTag _ = TypeTag "tests.CachedRecord"
+  serdeTags _ =
+    recordSerdeTags
+      (serdeTag (Proxy @CachedRecord))
+      [serdeTags (Proxy @Int)]
+  serdeEncode record = serdeEncode (readCachedCount (cachedCount record))
+  serdeDecode bytes = newCachedRecord <$> serdeDecode bytes
+
+-- | The serializer configuration that accepts 'CachedRecord'.
+cachedRecordConfig :: SerdeConfig
+cachedRecordConfig =
+  withAllowedTags (serdeTags (Proxy @CachedRecord)) defaultSerdeConfig
 
 -- | The tests of the in-memory task cache.
 spec :: Spec
@@ -40,6 +92,82 @@ spec = describe "LangGraph.Cache.Memory" $ do
     it "returns an empty map for an empty list of keys" $ do
       cache <- newInMemoryCache defaultSerdeConfig :: IO (Cache Int)
       cacheGet cache [] `shouldReturn` Right Map.empty
+
+  describe "namespaces" $ do
+    it "keeps the same key in two namespaces apart" $ do
+      cache <- newInMemoryCache defaultSerdeConfig :: IO (Cache (Map Text Int))
+      let firstKey =
+            fullKeyIn
+              [Text.pack "graph1", Text.pack "node"]
+              (Text.pack "same_key")
+          secondKey =
+            fullKeyIn
+              [Text.pack "graph2", Text.pack "node"]
+              (Text.pack "same_key")
+          firstValue = Map.singleton (Text.pack "graph") 1
+          secondValue = Map.singleton (Text.pack "graph") 2
+      cacheSet
+        cache
+        ( Map.fromList
+            [ (firstKey, (firstValue, Nothing))
+            , (secondKey, (secondValue, Nothing))
+            ]
+        )
+        `shouldReturn` Right ()
+      cacheGet cache [firstKey, secondKey]
+        `shouldReturn` Right
+          ( Map.fromList
+              [ (firstKey, firstValue)
+              , (secondKey, secondValue)
+              ]
+          )
+
+    it "clears one namespace and leaves the other" $ do
+      cache <- newInMemoryCache defaultSerdeConfig :: IO (Cache Int)
+      let graph1Namespace = Namespace [Text.pack "graph1", Text.pack "node"]
+          graph2Namespace = Namespace [Text.pack "graph2", Text.pack "node"]
+          graph1Key = (graph1Namespace, Text.pack "key")
+          graph2Key = (graph2Namespace, Text.pack "key")
+      cacheSet
+        cache
+        ( Map.fromList
+            [ (graph1Key, (1, Nothing))
+            , (graph2Key, (2, Nothing))
+            ]
+        )
+        `shouldReturn` Right ()
+      cacheClear
+        cache
+        ( Just
+            [ graph1Namespace
+            , Namespace [Text.pack "graph1", Text.pack "other"]
+            ]
+        )
+        `shouldReturn` Right ()
+      cacheGet cache [graph1Key] `shouldReturn` Right Map.empty
+      cacheGet cache [graph2Key]
+        `shouldReturn` Right (Map.singleton graph2Key 2)
+
+  describe "serialized values" $ do
+    it "keeps the value written after the caller changes its record" $ do
+      cache <- newInMemoryCache cachedRecordConfig :: IO (Cache CachedRecord)
+      let key =
+            fullKeyIn
+              [Text.pack "graph", Text.pack "node"]
+              (Text.pack "record_key")
+      count <- newIORef 1
+      cacheSet cache (Map.singleton key (CachedRecord count, Nothing))
+        `shouldReturn` Right ()
+      writeIORef count 2
+      result <- cacheGet cache [key]
+      case result of
+        Left err ->
+          expectationFailure ("unexpected cache error: " <> show err)
+        Right entries ->
+          case Map.lookup key entries of
+            Nothing -> expectationFailure "expected the record in the cache"
+            Just (CachedRecord storedCount) ->
+              readIORef storedCount `shouldReturn` 1
 
   describe "time to live" $ do
     it "expires an entry with a one-second time to live" $ do
