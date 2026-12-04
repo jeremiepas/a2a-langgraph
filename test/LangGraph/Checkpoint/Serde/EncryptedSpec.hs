@@ -1,7 +1,9 @@
 module LangGraph.Checkpoint.Serde.EncryptedSpec (spec) where
 
 import Control.Exception (bracket)
+import Data.Bits (xor)
 import Data.ByteString (ByteString)
+import qualified Data.ByteString as ByteString
 import qualified Data.ByteString.Char8 as ByteString8
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
@@ -9,6 +11,7 @@ import LangGraph.Checkpoint.Serde.Base
   ( SerdeError (..)
   , SerdeType (serdeEncode)
   , TypeTag (..)
+  , TypedValue (..)
   , defaultSerdeConfig
   , dumpsTyped
   , typedPayload
@@ -72,6 +75,22 @@ encryptedSerializerFor :: ByteString -> Either SerdeError EncryptedSerializer
 encryptedSerializerFor key = do
   aesKey <- mkAESKey key
   pure (EncryptedSerializer (newAesCipher aesKey) defaultSerde)
+
+-- | Flip one byte of a payload, so a test can tamper with a ciphertext or its
+-- authentication tag.
+flipByteAt :: Int -> ByteString -> ByteString
+flipByteAt position bytes =
+  let (before, after) = ByteString.splitAt position bytes
+   in case ByteString.uncons after of
+        Nothing -> bytes
+        Just (byte, rest) ->
+          before <> ByteString.singleton (byte `xor` 0xff) <> rest
+
+-- | Whether a read failed because its ciphertext could not be decrypted.
+isDecryptionFailure :: Either SerdeError a -> Bool
+isDecryptionFailure = \case
+  Left (DecryptionFailed _) -> True
+  _ -> False
 
 -- | The tests of the AES key and cipher constructors.
 spec :: Spec
@@ -187,3 +206,69 @@ spec = describe "LangGraph.Checkpoint.Serde.Encrypted" $ do
                   :: Map.Map Text.Text Text.Text
           encryptedLoadsTyped serde (dumpsTyped plainValue)
             `shouldReturn` Right plainValue
+
+    it "reports an unsupported cipher for an unknown +rot13 suffix" $
+      case encryptedSerializerFor (ByteString8.pack "1234567890123456") of
+        Left reason -> expectationFailure ("valid key rejected: " <> show reason)
+        Right serde -> do
+          let plaintext = "secret" :: Text.Text
+              written = encryptedDumpsTyped serde plaintext
+              innerTag =
+                Text.dropEnd
+                  (Text.length "+aes")
+                  (unTypeTag (typedTag written))
+              tampered =
+                TypedValue
+                  (TypeTag (innerTag <> "+rot13"))
+                  (typedPayload written)
+          ( encryptedLoadsTyped serde tampered
+              :: IO (Either SerdeError Text.Text)
+            )
+            `shouldReturn` Left (UnsupportedCipher "rot13")
+
+    it "reports a decryption failure for a payload shorter than 28 bytes" $
+      case encryptedSerializerFor (ByteString8.pack "1234567890123456") of
+        Left reason -> expectationFailure ("valid key rejected: " <> show reason)
+        Right serde -> do
+          let short =
+                TypedValue
+                  (TypeTag "str+aes")
+                  (ByteString8.pack "short")
+          result <-
+            ( encryptedLoadsTyped serde short
+                :: IO (Either SerdeError Text.Text)
+              )
+          result `shouldSatisfy` isDecryptionFailure
+
+    it "rejects a bad authentication tag" $
+      case encryptedSerializerFor (ByteString8.pack "1234567890123456") of
+        Left reason -> expectationFailure ("valid key rejected: " <> show reason)
+        Right serde -> do
+          let plaintext = "secret" :: Text.Text
+              written = encryptedDumpsTyped serde plaintext
+              tampered =
+                TypedValue
+                  (typedTag written)
+                  (flipByteAt 12 (typedPayload written))
+          result <-
+            ( encryptedLoadsTyped serde tampered
+                :: IO (Either SerdeError Text.Text)
+              )
+          result `shouldSatisfy` isDecryptionFailure
+
+    it "rejects a flipped ciphertext byte" $
+      case encryptedSerializerFor (ByteString8.pack "1234567890123456") of
+        Left reason -> expectationFailure ("valid key rejected: " <> show reason)
+        Right serde -> do
+          let plaintext = "secret" :: Text.Text
+              written = encryptedDumpsTyped serde plaintext
+              payload = typedPayload written
+              tampered =
+                TypedValue
+                  (typedTag written)
+                  (flipByteAt (ByteString.length payload - 1) payload)
+          result <-
+            ( encryptedLoadsTyped serde tampered
+                :: IO (Either SerdeError Text.Text)
+              )
+          result `shouldSatisfy` isDecryptionFailure

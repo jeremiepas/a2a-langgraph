@@ -213,10 +213,10 @@ encryptedLoadsTyped serde typed =
   case splitEncryptedTag (typedTag typed) of
     Nothing -> loadsTypedIO (encryptedInner serde) typed
     Just (innerTag, cipherName)
-      | innerTag /= serdeTag (Proxy @a) ->
-          pure (Left (UnknownTypeTag (typedTag typed)))
       | cipherName /= aesCipherName (encryptedCipher serde) ->
           pure (Left (UnsupportedCipher cipherName))
+      | innerTag /= serdeTag (Proxy @a) ->
+          pure (Left (UnknownTypeTag (typedTag typed)))
       | otherwise ->
           case decryptPayload (encryptedCipher serde) (typedPayload typed) of
             Left reason -> pure (Left reason)
