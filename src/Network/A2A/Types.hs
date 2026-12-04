@@ -23,15 +23,23 @@ module Network.A2A.Types
     -- * Role
   , Role (..)
   , roleName
+
+    -- * Messages
+  , Message (..)
+  , messageText
+  , newMessage
+  , newId
   ) where
 
-import Data.Aeson (FromJSON (..), Object, ToJSON (..), Value, withObject, (.:?))
+import Data.Aeson (FromJSON (..), Object, ToJSON (..), Value (..), withObject, withText, (.:), (.:?))
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString (ByteString)
 import Data.ByteString.Base64 qualified as Base64
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
+import Data.UUID qualified as UUID
+import Data.UUID.V4 qualified as UUID
 import Network.A2A.Internal.Json
 
 -- | The state of a task, as named by the protocol.
@@ -119,6 +127,17 @@ roleName = \case
   RoleUser -> "ROLE_USER"
   RoleAgent -> "ROLE_AGENT"
 
+instance ToJSON Role where
+  toJSON = String . roleName
+
+instance FromJSON Role where
+  parseJSON = withText "Role" $ \name ->
+    case name of
+      "ROLE_UNSPECIFIED" -> pure RoleUnspecified
+      "ROLE_USER" -> pure RoleUser
+      "ROLE_AGENT" -> pure RoleAgent
+      _ -> fail ("unknown role: " <> T.unpack name)
+
 -- | What a part holds: exactly one of a text, bytes, an address, or a JSON value.
 data PartContent
   = -- | A text.
@@ -194,3 +213,73 @@ instance FromJSON Part where
         let standard = T.map (\c -> case c of '-' -> '+'; '_' -> '/'; other -> other) text
             padded = standard <> T.replicate ((4 - T.length standard `mod` 4) `mod` 4) "="
          in either (\problem -> fail ("raw is not base64: " <> problem)) pure (Base64.decode (encodeUtf8 padded))
+
+-- | One message of a conversation.
+data Message = Message
+  { messageId :: Text
+  -- ^ Chosen by whoever wrote the message.
+  , messageContextId :: Maybe Text
+  -- ^ The conversation the message belongs to.
+  , messageTaskId :: Maybe Text
+  -- ^ The task the message continues.
+  , messageRole :: Role
+  -- ^ Who wrote the message.
+  , messageParts :: [Part]
+  -- ^ The content of the message.
+  , messageMetadata :: Maybe Object
+  -- ^ Metadata of the message, kept as the JSON it was received as.
+  , messageExtensions :: [Text]
+  -- ^ The extension URIs the message uses.
+  , messageReferenceTaskIds :: [Text]
+  -- ^ The tasks the message refers to.
+  }
+  deriving stock (Eq, Show)
+
+-- | The texts of the parts of a message, one per line. Parts that hold something else are left out.
+messageText :: Message -> Text
+messageText = partsText . messageParts
+
+-- | A new identifier for a task, a message or a context: a random UUID.
+newId :: IO Text
+newId = UUID.toText <$> UUID.nextRandom
+
+-- | A message with a new identifier, outside any task and any conversation.
+newMessage :: Role -> [Part] -> IO Message
+newMessage role parts = do
+  identifier <- newId
+  pure
+    Message
+      { messageId = identifier
+      , messageContextId = Nothing
+      , messageTaskId = Nothing
+      , messageRole = role
+      , messageParts = parts
+      , messageMetadata = Nothing
+      , messageExtensions = []
+      , messageReferenceTaskIds = []
+      }
+
+instance ToJSON Message where
+  toJSON message =
+    objectOf
+      [ "messageId" .=! messageId message
+      , "contextId" .=? messageContextId message
+      , "taskId" .=? messageTaskId message
+      , "role" .=! messageRole message
+      , "parts" .=! messageParts message
+      , "metadata" .=? messageMetadata message
+      , "extensions" .=* messageExtensions message
+      , "referenceTaskIds" .=* messageReferenceTaskIds message
+      ]
+
+instance FromJSON Message where
+  parseJSON = withObject "Message" $ \o ->
+    Message
+      <$> o .: "messageId"
+      <*> optTextField o "contextId"
+      <*> optTextField o "taskId"
+      <*> o .: "role"
+      <*> listField o "parts"
+      <*> o .:? "metadata"
+      <*> listField o "extensions"
+      <*> listField o "referenceTaskIds"

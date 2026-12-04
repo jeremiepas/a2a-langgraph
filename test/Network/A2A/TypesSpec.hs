@@ -1,18 +1,22 @@
 -- | The tests of the data model of the Agent2Agent (A2A) protocol.
 module Network.A2A.TypesSpec (spec) where
 
-import Data.Aeson (Value (..), decode, encode, object, (.=))
+import Data.Aeson (Value (..), decode, encode, object, toJSON, (.=))
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.ByteString qualified as ByteString
 import Data.Text (Text)
 import Network.A2A.Types
-  ( Part (..)
+  ( Message (..)
+  , Part (..)
   , PartContent (..)
   , Role (..)
   , TaskState (..)
   , dataPart
   , isInterrupted
   , isTerminal
+  , messageText
+  , newId
+  , newMessage
   , partsText
   , rawPart
   , roleName
@@ -98,6 +102,45 @@ spec = describe "Network.A2A.Types" $ do
       `shouldBe` Just (Part (PartRaw (ByteString.pack [0xFB, 0xFF])) Nothing Nothing Nothing)
     rawField (rawPart "application/octet-stream" (ByteString.pack [0x00, 0x01, 0x02]))
       `shouldBe` Just (String "AAEC")
+
+  it "writes camelCase names and protocol enumeration names" $ do
+    let message =
+          Message
+            { messageId = "m1"
+            , messageContextId = Nothing
+            , messageTaskId = Nothing
+            , messageRole = RoleUser
+            , messageParts = [textPart "hi"]
+            , messageMetadata = Nothing
+            , messageExtensions = []
+            , messageReferenceTaskIds = ["t2"]
+            }
+        fields = case decode (encode message) of
+          Just (Object value) -> value
+          _ -> KeyMap.empty
+    KeyMap.lookup "messageId" fields `shouldBe` Just (String "m1")
+    KeyMap.lookup "role" fields `shouldBe` Just (String "ROLE_USER")
+    KeyMap.lookup "referenceTaskIds" fields `shouldBe` Just (toJSON (["t2"] :: [Text]))
+    KeyMap.member "message_id" fields `shouldBe` False
+
+  it "defaults absent optional fields and ignores unknown fields" $
+    decode "{\"messageId\": \"m1\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hi\"}], \"unknownField\": 7}"
+      `shouldBe` Just (Message "m1" Nothing Nothing RoleUser [textPart "hi"] Nothing [] [])
+
+  it "creates a message with a fresh identifier and reads the text of its parts" $ do
+    firstId <- newId
+    secondId <- newId
+    (firstId == secondId) `shouldBe` False
+    (firstId == "") `shouldBe` False
+    first <- newMessage RoleUser [textPart "Hello", dataPart (object [])]
+    second <- newMessage RoleAgent [textPart "Hi"]
+    (messageId first == messageId second) `shouldBe` False
+    messageContextId first `shouldBe` Nothing
+    messageTaskId first `shouldBe` Nothing
+    messageMetadata first `shouldBe` Nothing
+    messageExtensions first `shouldBe` []
+    messageReferenceTaskIds first `shouldBe` []
+    messageText first `shouldBe` "Hello"
 
 -- | The value of the @raw@ member of the JSON encoding of a part.
 rawField :: Part -> Maybe Value
