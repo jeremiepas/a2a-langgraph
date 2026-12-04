@@ -9,3 +9,4 @@ breaks, `C` when something is added and `D` for a fix.
 - First version, extracted from two applications that each had their own copy of this code.
 - Add the checkpoint model, the saver interface and the in-memory saver.
 - Add a checkpoint saver conformance suite.
+- Add the typed serializer (`LangGraph.Checkpoint.Serde.*`) and the task cache (`LangGraph.Cache.*`).
