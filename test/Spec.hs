@@ -1,5 +1,6 @@
 module Main (main) where
 
+import LangGraph.Checkpoint.Conformance.Spec.GetTupleSpec qualified as GetTupleSpec
 import LangGraph.Checkpoint.Conformance.Spec.PutSpec qualified as PutSpec
 import LangGraph.Checkpoint.Conformance.Spec.PutWritesSpec qualified as PutWritesSpec
 import LangGraph.Checkpoint.Conformance.TestUtilsSpec qualified as TestUtilsSpec
@@ -9,6 +10,7 @@ import Test.Hspec (hspec)
 main :: IO ()
 main = hspec $ do
   ConformanceSpec.spec
+  GetTupleSpec.spec
   PutSpec.spec
   PutWritesSpec.spec
   TestUtilsSpec.spec
