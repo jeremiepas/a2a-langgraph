@@ -76,6 +76,8 @@ test-suite spec
   hs-source-dirs:   test
   main-is:          Spec.hs
   other-modules:    LangGraph.Checkpoint.ConformanceSpec
+                  , LangGraph.Checkpoint.Conformance.CapabilitiesSpec
+                  , LangGraph.Checkpoint.Conformance.InitializerSpec
                   , LangGraph.Checkpoint.Conformance.Spec.CopyThreadSpec
                   , LangGraph.Checkpoint.Conformance.Spec.DeleteForRunsSpec
                   , LangGraph.Checkpoint.Conformance.Spec.DeleteThreadSpec
@@ -89,6 +91,7 @@ test-suite spec
                   , LangGraph.Checkpoint.Conformance.SelfCheckSpec
                   , LangGraph.Checkpoint.Conformance.TestUtilsSpec
                   , LangGraph.Checkpoint.Conformance.ValidateSpec
+                  , LangGraph.Checkpoint.Conformance.ValueSpec
   ghc-options:      -threaded
   build-depends:    base
                   , a2a-langgraph

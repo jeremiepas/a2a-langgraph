@@ -6,8 +6,10 @@ import Data.List (nub)
 import Data.Map qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text qualified as Text
 import LangGraph.Checkpoint.Base
-  ( CheckpointSaver
+  ( CheckpointSaver (..)
+  , CheckpointTuple (..)
   , checkpointSerdeConfig
   )
 import LangGraph.Checkpoint.Conformance.Capabilities
@@ -36,7 +38,14 @@ import LangGraph.Checkpoint.Memory
   ( memoryCheckpointSaver
   , newMemorySaver
   )
-import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn)
+import Test.Hspec
+  ( Spec
+  , describe
+  , it
+  , shouldBe
+  , shouldReturn
+  , shouldSatisfy
+  )
 
 -- | The validation run: its entries, selection, fresh savers and lifespan.
 spec :: Spec
@@ -63,6 +72,26 @@ spec = describe "validate" $ do
       `shouldBe` 92
     map resultTestsFailed (Map.elems (reportResults report))
       `shouldBe` replicate 9 0
+
+  it "runs all nine capabilities without selection" $ do
+    created <- newIORef (0 :: Int)
+    let registration =
+          ( checkpointerTest
+              "NoSelectionSaver"
+              (modifyIORef' created (+ 1) >> newTestSaver)
+          )
+            { registeredCapabilities = allCapabilities
+            , registeredSkipped = Set.empty
+            }
+    report <- validate registration defaultValidateOptions
+    readIORef created `shouldReturn` 9
+    Map.size (reportResults report) `shouldBe` 9
+    map resultDetected (Map.elems (reportResults report))
+      `shouldBe` replicate 9 True
+    sum (map resultTestsPassed (Map.elems (reportResults report)))
+      `shouldBe` 92
+    sum (map resultTestsFailed (Map.elems (reportResults report)))
+      `shouldBe` 0
 
   it "counts the shared checks per capability" $ do
     let checks :: Capability -> [Check (CheckpointSaver Text)]
@@ -114,6 +143,8 @@ spec = describe "validate" $ do
     let results = Map.elems (reportResults report)
         selected = Map.lookup CapGetTuple (reportResults report)
     fmap resultDetected selected `shouldBe` Just True
+    fmap resultPassed selected `shouldBe` Just (Just True)
+    fmap resultTestsPassed selected `shouldBe` Just 11
     fmap resultTestsSkipped selected `shouldBe` Just 0
     length (filter ((== 1) . resultTestsSkipped) results) `shouldBe` 8
     length (filter (not . resultDetected) results) `shouldBe` 8
@@ -139,6 +170,56 @@ spec = describe "validate" $ do
         resultPassed result `shouldBe` Nothing
         resultTestsSkipped result `shouldBe` 1
 
+  it "records a skipped capability as not implemented without creating a saver" $ do
+    created <- newIORef (0 :: Int)
+    let registration =
+          ( checkpointerTest
+              "SkippingSaver"
+              (modifyIORef' created (+ 1) >> newTestSaver)
+          )
+            { registeredCapabilities = allCapabilities
+            , registeredSkipped = Set.singleton CapPrune
+            }
+        options =
+          defaultValidateOptions
+            { validateSelection = Just (Set.singleton CapPrune)
+            }
+    report <- validate registration options
+    readIORef created `shouldReturn` 0
+    case Map.lookup CapPrune (reportResults report) of
+      Nothing -> fail "expected a prune entry"
+      Just result -> do
+        resultDetected result `shouldBe` False
+        resultPassed result `shouldBe` Nothing
+        resultTestsSkipped result `shouldBe` 1
+
+  it "records one failing list check as 15 passed and 1 failed" $ do
+    saver <- newTestSaver
+    let registration =
+          ( checkpointerTest
+              "BrokenListSaver"
+              (pure (dropPendingWrites saver))
+          )
+            { registeredCapabilities = allCapabilities
+            , registeredSkipped = Set.empty
+            }
+        options =
+          defaultValidateOptions
+            { validateSelection = Just (Set.singleton CapList)
+            }
+    report <- validate registration options
+    case Map.lookup CapList (reportResults report) of
+      Nothing -> fail "expected a list entry"
+      Just result -> do
+        resultDetected result `shouldBe` True
+        resultPassed result `shouldBe` Just False
+        resultTestsPassed result `shouldBe` 15
+        resultTestsFailed result `shouldBe` 1
+        resultTestsSkipped result `shouldBe` 0
+        length (resultFailures result) `shouldBe` 1
+        mconcat (resultFailures result)
+          `shouldSatisfy` Text.isInfixOf "list_includes_pending_writes"
+
   it "runs the lifespan once around the whole run" $ do
     events <- newIORef ([] :: [String])
     let lifespan = do
@@ -159,6 +240,22 @@ spec = describe "validate" $ do
             }
     _ <- validate registration options
     readIORef events `shouldReturn` ["start", "saver", "end"]
+
+-- | A saver that lists tuples without their pending writes.
+--
+-- Only the @list_includes_pending_writes@ check inspects the pending writes of
+-- a listed tuple, so this breaks exactly one of the sixteen @list@ checks.
+dropPendingWrites :: CheckpointSaver Text -> CheckpointSaver Text
+dropPendingWrites saver =
+  saver
+    { saverList = \config metadataFilter before limit -> do
+        result <- saverList saver config metadataFilter before limit
+        pure
+          ( fmap
+              (map (\tuple -> tuple {tuplePendingWrites = Nothing}))
+              result
+          )
+    }
 
 -- | The in-memory saver the counting registrations use.
 newTestSaver :: IO (CheckpointSaver Text)
