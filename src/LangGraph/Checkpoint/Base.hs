@@ -222,8 +222,9 @@ data PruneStrategy
 -- | The blocking 'IO' interface every checkpoint saver implements.
 --
 -- Each operation returns its result in 'Either', so a serializer or backend
--- failure is a value rather than an exception. There is no asynchronous twin:
--- a caller that needs concurrency runs these actions on its own executor. The
+-- failure is a value rather than an exception. There is no separate
+-- non-blocking twin: a caller that needs concurrency runs these actions on its
+-- own executor. The
 -- record is parameterized by the channel value @v@, so one implementation
 -- serves every graph value type.
 data CheckpointSaver v = CheckpointSaver
