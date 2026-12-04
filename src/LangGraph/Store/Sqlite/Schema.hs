@@ -8,6 +8,10 @@
 module LangGraph.Store.Sqlite.Schema
   ( storeMigrations
   , vectorMigrations
+  , namespaceToText
+  , namespaceFromText
+  , formatTimestamp
+  , parseTimestamp
   , escapeGlobLiteral
   , namespacePrefixCondition
   , namespaceMatchPattern
@@ -22,7 +26,9 @@ import Database.SQLite.Simple (SQLData (..))
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
-import LangGraph.Store.Base (MatchType (..), StoreError (..))
+import Data.Time.Clock (UTCTime)
+import Data.Time.Format.ISO8601 (iso8601ParseM, iso8601Show)
+import LangGraph.Store.Base (MatchType (..), Namespace (..), StoreError (..))
 import LangGraph.Store.Filter (FilterOperator (..))
 
 -- | The migrations that create the @store@ table and its indexes.
@@ -70,6 +76,33 @@ vectorMigrations =
       , ")"
       ]
   ]
+
+-- | Serialise a namespace as the dot-joined text the @store.prefix@ column
+-- holds.
+namespaceToText :: Namespace -> Text
+namespaceToText (Namespace labels) = Text.intercalate "." labels
+
+-- | Read the dot-joined text of a @store.prefix@ column back into a namespace.
+--
+-- The empty text is the empty namespace; a stored prefix otherwise splits on
+-- its period separators.
+namespaceFromText :: Text -> Namespace
+namespaceFromText text
+  | Text.null text = Namespace []
+  | otherwise = Namespace (Text.splitOn "." text)
+
+-- | Format a time as the ISO-8601 UTC text the store writes to its @created_at@
+-- and @updated_at@ columns.
+formatTimestamp :: UTCTime -> Text
+formatTimestamp = Text.pack . iso8601Show
+
+-- | Parse the ISO-8601 UTC text of a @created_at@ or @updated_at@ column.
+parseTimestamp :: Text -> Either StoreError UTCTime
+parseTimestamp text =
+  case iso8601ParseM (Text.unpack text) :: Maybe UTCTime of
+    Just time -> Right time
+    Nothing ->
+      Left (StoreBackendError ("invalid ISO-8601 timestamp: " <> text))
 
 -- | Escape the GLOB metacharacters of a literal text.
 --
