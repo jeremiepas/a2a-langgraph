@@ -11,12 +11,28 @@ module Network.A2A.Types
   , isTerminal
   , isInterrupted
 
+    -- * Parts
+  , Part (..)
+  , PartContent (..)
+  , textPart
+  , dataPart
+  , urlPart
+  , rawPart
+  , partsText
+
     -- * Role
   , Role (..)
   , roleName
   ) where
 
+import Data.Aeson (FromJSON (..), Object, ToJSON (..), Value, withObject, (.:?))
+import Data.Aeson.KeyMap qualified as KM
+import Data.ByteString (ByteString)
+import Data.ByteString.Base64 qualified as Base64
 import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding (decodeUtf8, encodeUtf8)
+import Network.A2A.Internal.Json
 
 -- | The state of a task, as named by the protocol.
 data TaskState
@@ -102,3 +118,79 @@ roleName = \case
   RoleUnspecified -> "ROLE_UNSPECIFIED"
   RoleUser -> "ROLE_USER"
   RoleAgent -> "ROLE_AGENT"
+
+-- | What a part holds: exactly one of a text, bytes, an address, or a JSON value.
+data PartContent
+  = -- | A text.
+    PartText Text
+  | -- | The bytes of a file, sent in base64.
+    PartRaw ByteString
+  | -- | The address of a file.
+    PartUrl Text
+  | -- | Any JSON value.
+    PartData Value
+  deriving stock (Eq, Show)
+
+-- | One piece of a message or of an artifact.
+data Part = Part
+  { partContent :: PartContent
+  -- ^ The content the part holds.
+  , partMetadata :: Maybe Object
+  -- ^ Metadata of the part, kept as the JSON it was received as.
+  , partFilename :: Maybe Text
+  -- ^ The name of the file the part holds.
+  , partMediaType :: Maybe Text
+  -- ^ The media type of the content, for example @text/plain@ or @image/png@.
+  }
+  deriving stock (Eq, Show)
+
+-- | A part that holds a text and nothing else.
+textPart :: Text -> Part
+textPart text = Part (PartText text) Nothing Nothing Nothing
+
+-- | A part that holds a JSON value, with the media type @application/json@.
+dataPart :: Value -> Part
+dataPart value = Part (PartData value) Nothing Nothing (Just "application/json")
+
+-- | A part that points to a file by its address.
+urlPart :: Text -> Part
+urlPart url = Part (PartUrl url) Nothing Nothing Nothing
+
+-- | A part that holds the bytes of a file, with its media type.
+rawPart :: Text -> ByteString -> Part
+rawPart mediaType bytes = Part (PartRaw bytes) Nothing Nothing (Just mediaType)
+
+-- | The texts of the parts, one per line. Parts that hold something else are left out.
+partsText :: [Part] -> Text
+partsText parts = T.intercalate "\n" [text | Part {partContent = PartText text} <- parts]
+
+instance ToJSON Part where
+  toJSON part =
+    objectOf
+      [ content
+      , "metadata" .=? partMetadata part
+      , "filename" .=? partFilename part
+      , "mediaType" .=? partMediaType part
+      ]
+    where
+      content = case partContent part of
+        PartText text -> "text" .=! text
+        PartRaw bytes -> "raw" .=! decodeUtf8 (Base64.encode bytes)
+        PartUrl url -> "url" .=! url
+        PartData value -> "data" .=! value
+
+instance FromJSON Part where
+  parseJSON = withObject "Part" $ \o -> do
+    content <- case (KM.lookup "text" o, KM.lookup "raw" o, KM.lookup "url" o, KM.lookup "data" o) of
+      (Just text, _, _, _) -> PartText <$> parseJSON text
+      (_, Just raw, _, _) -> PartRaw <$> (parseJSON raw >>= fromBase64)
+      (_, _, Just url, _) -> PartUrl <$> parseJSON url
+      (_, _, _, Just value) -> pure (PartData value)
+      _ -> fail "a part holds none of text, raw, url and data"
+    Part content <$> o .:? "metadata" <*> optTextField o "filename" <*> optTextField o "mediaType"
+    where
+      -- Both alphabets of base64 are read, with or without padding.
+      fromBase64 text =
+        let standard = T.map (\c -> case c of '-' -> '+'; '_' -> '/'; other -> other) text
+            padded = standard <> T.replicate ((4 - T.length standard `mod` 4) `mod` 4) "="
+         in either (\problem -> fail ("raw is not base64: " <> problem)) pure (Base64.decode (encodeUtf8 padded))

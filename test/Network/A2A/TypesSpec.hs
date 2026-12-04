@@ -1,15 +1,25 @@
 -- | The tests of the data model of the Agent2Agent (A2A) protocol.
 module Network.A2A.TypesSpec (spec) where
 
+import Data.Aeson (Value (..), decode, encode, object, (.=))
+import Data.Aeson.KeyMap qualified as KeyMap
+import Data.ByteString qualified as ByteString
 import Data.Text (Text)
 import Network.A2A.Types
-  ( Role (..)
+  ( Part (..)
+  , PartContent (..)
+  , Role (..)
   , TaskState (..)
+  , dataPart
   , isInterrupted
   , isTerminal
+  , partsText
+  , rawPart
   , roleName
   , taskStateFromName
   , taskStateName
+  , textPart
+  , urlPart
   )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -61,3 +71,36 @@ spec = describe "Network.A2A.Types" $ do
       `shouldBe` [False, False, False, False]
     map isTerminal [TaskInputRequired, TaskAuthRequired]
       `shouldBe` [False, False]
+
+  it "decodes and encodes the four kinds of part" $ do
+    decode "{\"text\": \"Analyze this image\", \"mediaType\": \"text/plain\"}"
+      `shouldBe` Just (Part (PartText "Analyze this image") Nothing Nothing (Just "text/plain"))
+    let raw =
+          Part
+            (PartRaw (ByteString.pack [0x00, 0x01, 0x02]))
+            Nothing
+            (Just "input_image.png")
+            (Just "image/png")
+    decode "{\"raw\": \"AAEC\", \"filename\": \"input_image.png\", \"mediaType\": \"image/png\"}"
+      `shouldBe` Just raw
+    decode (encode raw) `shouldBe` Just raw
+    rawField raw `shouldBe` Just (String "AAEC")
+    decode "{\"url\": \"https://example.com/report.pdf\"}"
+      `shouldBe` Just (urlPart "https://example.com/report.pdf")
+    let coordinates = object ["latitude" .= (37.7749 :: Double), "longitude" .= (-122.4194 :: Double)]
+    decode "{\"data\": {\"latitude\": 37.7749, \"longitude\": -122.4194}}"
+      `shouldBe` Just (Part (PartData coordinates) Nothing Nothing Nothing)
+    partMediaType (dataPart coordinates) `shouldBe` Just "application/json"
+    partsText [textPart "first", urlPart "second", textPart "third"] `shouldBe` "first\nthird"
+
+  it "round-trips bytes as base64, including URL-safe unpadded input" $ do
+    decode "{\"raw\": \"-_8\"}"
+      `shouldBe` Just (Part (PartRaw (ByteString.pack [0xFB, 0xFF])) Nothing Nothing Nothing)
+    rawField (rawPart "application/octet-stream" (ByteString.pack [0x00, 0x01, 0x02]))
+      `shouldBe` Just (String "AAEC")
+
+-- | The value of the @raw@ member of the JSON encoding of a part.
+rawField :: Part -> Maybe Value
+rawField part = case decode (encode part) of
+  Just (Object fields) -> KeyMap.lookup "raw" fields
+  _ -> Nothing
