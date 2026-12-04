@@ -7,7 +7,9 @@
 -- Entries live in one transaction variable, so a read, write or clear is safe
 -- to use from several threads. A value is serialized when it is written and
 -- decoded when it is read; a read that finds an expired entry removes it from
--- the store.
+-- the store. A stored payload that does not decode, or a type the serializer
+-- refuses, fails the read with a 'CacheDecodeError' carrying the full key and
+-- the serializer error.
 module LangGraph.Cache.Memory
   ( -- * In-memory cache
     newInMemoryCache
@@ -66,7 +68,8 @@ newInMemoryCache serde = do
 -- | Read the live entries among the requested keys.
 --
 -- The read removes every requested entry whose expiry has passed, and reports
--- a stored value that does not decode as a 'CacheDecodeError'.
+-- a stored value that does not decode, or a stored type the serializer refuses,
+-- as a 'CacheDecodeError' naming the full key and the serializer error.
 getEntries
   :: SerdeType v
   => SerdeConfig

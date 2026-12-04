@@ -7,10 +7,16 @@ import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import qualified Data.Text as Text
-import LangGraph.Cache.Base (Cache (..), FullKey, Namespace (..))
+import LangGraph.Cache.Base
+  ( Cache (..)
+  , CacheError (..)
+  , FullKey
+  , Namespace (..)
+  )
 import LangGraph.Cache.Memory (newInMemoryCache)
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeConfig
+  , SerdeError (..)
   , SerdeType (..)
   , TypeTag (..)
   , defaultSerdeConfig
@@ -23,7 +29,9 @@ import Test.Hspec
   , describe
   , expectationFailure
   , it
+  , shouldBe
   , shouldReturn
+  , shouldSatisfy
   )
 
 -- | A full key under the @graph@ namespace, as the cache scenarios write them.
@@ -69,6 +77,29 @@ instance SerdeType CachedRecord where
 cachedRecordConfig :: SerdeConfig
 cachedRecordConfig =
   withAllowedTags (serdeTags (Proxy @CachedRecord)) defaultSerdeConfig
+
+-- | A record whose serializer writes a payload its decoder rejects, standing in
+-- for an entry whose stored bytes were corrupted.
+newtype CorruptRecord = CorruptRecord
+  { corruptCount :: Int
+  }
+  deriving stock (Eq, Show)
+
+-- | The serializer declaration of 'CorruptRecord': it writes the bytes
+-- @not-cbor@ and refuses to read them back.
+instance SerdeType CorruptRecord where
+  serdeTag _ = TypeTag "tests.CorruptRecord"
+  serdeTags _ =
+    recordSerdeTags
+      (serdeTag (Proxy @CorruptRecord))
+      [serdeTags (Proxy @Int)]
+  serdeEncode _ = "not-cbor"
+  serdeDecode _ = Left "stored payload is not valid CBOR"
+
+-- | The serializer configuration that accepts 'CorruptRecord'.
+corruptRecordConfig :: SerdeConfig
+corruptRecordConfig =
+  withAllowedTags (serdeTags (Proxy @CorruptRecord)) defaultSerdeConfig
 
 -- | The tests of the in-memory task cache.
 spec :: Spec
@@ -168,6 +199,38 @@ spec = describe "LangGraph.Cache.Memory" $ do
             Nothing -> expectationFailure "expected the record in the cache"
             Just (CachedRecord storedCount) ->
               readIORef storedCount `shouldReturn` 1
+
+    it "reports the blocked-type error when the stored type is outside the allowlist" $ do
+      cache <- newInMemoryCache defaultSerdeConfig :: IO (Cache CachedRecord)
+      let key =
+            fullKeyIn
+              [Text.pack "graph", Text.pack "node"]
+              (Text.pack "blocked_key")
+      count <- newIORef 1
+      cacheSet cache (Map.singleton key (CachedRecord count, Nothing))
+        `shouldReturn` Right ()
+      result <- cacheGet cache [key]
+      case result of
+        Left (CacheDecodeError failedKey (BlockedType tag)) ->
+          (failedKey, tag) `shouldBe` (key, TypeTag "tests.CachedRecord")
+        _ -> expectationFailure "expected a blocked-type cache error"
+
+    it "reports a corrupted payload with the full key and the decode failure" $ do
+      cache <- newInMemoryCache corruptRecordConfig :: IO (Cache CorruptRecord)
+      let key =
+            fullKeyIn
+              [Text.pack "graph", Text.pack "node"]
+              (Text.pack "corrupt_key")
+      cacheSet cache (Map.singleton key (CorruptRecord 1, Nothing))
+        `shouldReturn` Right ()
+      result <- cacheGet cache [key]
+      result
+        `shouldSatisfy` \case
+          Left (CacheDecodeError failedKey (DecodeFailed tag reason)) ->
+            failedKey == key
+              && tag == TypeTag "tests.CorruptRecord"
+              && reason == "stored payload is not valid CBOR"
+          _ -> False
 
   describe "time to live" $ do
     it "expires an entry with a one-second time to live" $ do
