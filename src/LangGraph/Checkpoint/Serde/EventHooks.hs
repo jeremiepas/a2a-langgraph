@@ -4,46 +4,59 @@
 --
 {-# LANGUAGE ScopedTypeVariables #-}
 
--- | The listener registry that observes serializer allowlist decisions.
+-- | The listener registry that observes serializer allowlist decisions and the
+-- IO-facing serializer that emits them.
 --
--- A listener is a callback that receives one 'SerdeEvent' for each decision a
+-- A listener is a callback that receives one @SerdeEvent@ for each decision a
 -- read makes. Registration returns the action that removes the listener
 -- again, so a caller can observe a region and stop observing it afterwards.
--- The registry is process-global and safe to use from several threads.
+-- 'loadsTypedIO' runs the pure decoder and passes each event it returns to the
+-- serializer's 'serdeEmit' action. The registry is process-global and safe to
+-- use from several threads.
 module LangGraph.Checkpoint.Serde.EventHooks
   ( SerdeEventKind (..)
   , SerdeEvent (..)
+  , Serde (..)
   , registerSerdeEventListener
   , emitSerdeEvent
+  , loadsTypedIO
   , serdeEventListenerCount
   ) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, withMVar)
-import Data.Text (Text)
+import LangGraph.Checkpoint.Serde.Base
+  ( SerdeConfig
+  , SerdeError
+  , SerdeEvent (..)
+  , SerdeEventKind (..)
+  , SerdeType
+  , TypedValue
+  , loadsTypedWithEvents
+  )
 import System.IO.Unsafe (unsafePerformIO)
 
--- | The kind of an allowlist decision recorded by a read.
-data SerdeEventKind
-  = -- | The value's tag is outside the serializer's allowlist.
-    TypeBlocked
-  | -- | The value's tag is declared by a type but outside the graph allowlist.
-    TypeUnregistered
-  | -- | A method named by the value is refused by the serializer.
-    MethodBlocked
-  deriving stock (Eq, Show)
-
--- | One allowlist decision, as observed by a listener.
-data SerdeEvent = SerdeEvent
-  { -- | The kind of the decision.
-    serdeEventKind :: !SerdeEventKind
-  , -- | The module part of the tag, empty when the tag has no dot.
-    serdeEventModule :: !Text
-  , -- | The name part of the tag.
-    serdeEventName :: !Text
-  , -- | The method name, for a method decision.
-    serdeEventMethod :: !(Maybe Text)
+-- | The IO-facing serializer: a configuration and the action that emits the
+-- events a read returns.
+data Serde = Serde
+  { -- | The type tags a read may decode.
+    serdeConfig :: !SerdeConfig
+  , -- | How a read emits its allowlist events.
+    serdeEmit :: SerdeEvent -> IO ()
   }
-  deriving stock (Eq, Show)
+
+-- | Decode a value and emit the allowlist events of the pure decoder.
+--
+-- The result is the one the pure decoder returns; each event that
+-- 'loadsTypedWithEvents' returns is passed to 'serdeEmit' in order.
+loadsTypedIO
+  :: forall a. SerdeType a
+  => Serde
+  -> TypedValue
+  -> IO (Either SerdeError a)
+loadsTypedIO serde typed = do
+  let (result, events) = loadsTypedWithEvents (serdeConfig serde) typed
+  mapM_ (serdeEmit serde) events
+  pure result
 
 -- | A registered listener, with the identifier that unregisters it.
 data Listener = Listener

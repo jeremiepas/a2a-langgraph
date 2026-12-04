@@ -47,7 +47,6 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
-import LangGraph.Checkpoint.Serde.EventHooks (SerdeEvent (..), SerdeEventKind (..))
 import Text.Read (readMaybe)
 
 -- | The stable identifier of a serialized type.
@@ -56,6 +55,29 @@ newtype TypeTag = TypeTag
     unTypeTag :: Text
   }
   deriving stock (Eq, Ord, Show)
+
+-- | The kind of an allowlist decision recorded by a read.
+data SerdeEventKind
+  = -- | The value's tag is outside the serializer's allowlist.
+    TypeBlocked
+  | -- | The value's tag is declared by a type but outside the graph allowlist.
+    TypeUnregistered
+  | -- | A method named by the value is refused by the serializer.
+    MethodBlocked
+  deriving stock (Eq, Show)
+
+-- | One allowlist decision, as observed by a listener.
+data SerdeEvent = SerdeEvent
+  { -- | The kind of the decision.
+    serdeEventKind :: !SerdeEventKind
+  , -- | The module part of the tag, empty when the tag has no dot.
+    serdeEventModule :: !Text
+  , -- | The name part of the tag.
+    serdeEventName :: !Text
+  , -- | The method name, for a method decision.
+    serdeEventMethod :: !(Maybe Text)
+  }
+  deriving stock (Eq, Show)
 
 -- | A serialized value: its type tag and its payload.
 data TypedValue = TypedValue

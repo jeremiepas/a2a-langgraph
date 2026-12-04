@@ -1,14 +1,43 @@
 module LangGraph.Checkpoint.Serde.EventHooksSpec (spec) where
 
+import qualified Data.ByteString.Char8 as ByteString8
 import Data.IORef (modifyIORef', newIORef, readIORef)
+import qualified Data.Set as Set
+import LangGraph.Checkpoint.Serde.Base
+  ( SerdeError (..)
+  , SerdeType (..)
+  , TypeTag (..)
+  , defaultSerdeConfig
+  , dumpsTyped
+  , withAllowedTags
+  )
 import LangGraph.Checkpoint.Serde.EventHooks
-  ( SerdeEvent (..)
+  ( Serde (..)
+  , SerdeEvent (..)
   , SerdeEventKind (..)
   , emitSerdeEvent
+  , loadsTypedIO
   , registerSerdeEventListener
   , serdeEventListenerCount
   )
 import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn)
+
+-- | A caller-declared type whose tag names a module and a type.
+newtype Other = Other Int
+  deriving stock (Eq, Show)
+
+-- | The tag of 'Other'.
+otherTag :: TypeTag
+otherTag = TypeTag "tests.Other"
+
+-- | The serializer declaration of 'Other', with a raw payload pair.
+instance SerdeType Other where
+  serdeTag _ = otherTag
+  serdeEncode (Other number) = ByteString8.pack (show number)
+  serdeDecode bytes =
+    case reads (ByteString8.unpack bytes) of
+      [(number, "")] -> Right (Other number)
+      _ -> Left "invalid Other"
 
 -- | The test helper that observes how many listeners the registry holds.
 registeredListenerCount :: IO Int
@@ -65,3 +94,36 @@ spec = describe "LangGraph.Checkpoint.Serde.EventHooks" $ do
       unregister
       emitSerdeEvent event
       readIORef events `shouldReturn` [event]
+
+  describe "loadsTypedIO" $ do
+    it "emits one blocked-type event for a tag outside the allowlist" $ do
+      events <- newIORef []
+      unregister <-
+        registerSerdeEventListener $ \event ->
+          modifyIORef' events (<> [event])
+      result <-
+        ( loadsTypedIO
+            (Serde defaultSerdeConfig emitSerdeEvent)
+            (dumpsTyped (Other 7))
+            :: IO (Either SerdeError Other)
+        )
+      result `shouldBe` Left (BlockedType otherTag)
+      readIORef events
+        `shouldReturn` [SerdeEvent TypeBlocked "tests" "Other" Nothing]
+      unregister
+
+    it "emits no event for a tag in the allowlist" $ do
+      events <- newIORef []
+      unregister <-
+        registerSerdeEventListener $ \event ->
+          modifyIORef' events (<> [event])
+      let config = withAllowedTags (Set.singleton otherTag) defaultSerdeConfig
+      result <-
+        ( loadsTypedIO
+            (Serde config emitSerdeEvent)
+            (dumpsTyped (Other 7))
+            :: IO (Either SerdeError Other)
+        )
+      result `shouldBe` Right (Other 7)
+      readIORef events `shouldReturn` []
+      unregister
