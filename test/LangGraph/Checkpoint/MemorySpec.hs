@@ -247,6 +247,121 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
           , Just (CheckpointNamespace "inner")
           ]
 
+  describe "put" $ do
+    it "returns a configuration for the stored checkpoint and round-trips its value" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let config = rootConfig (ThreadId "t1")
+          identifier = CheckpointId "cp1"
+          checkpoint =
+            (testCheckpoint identifier 0)
+              { checkpointValues = Map.singleton "k" "v"
+              , checkpointChannelVersions = Map.singleton "k" (VersionInt 1)
+              }
+      stored <-
+        expectRight
+          =<< saverPut
+            checkpointSaver
+            config
+            checkpoint
+            (testMetadata 0)
+            (Map.singleton "k" (VersionInt 1))
+      configThreadId stored `shouldBe` ThreadId "t1"
+      configNamespace stored `shouldBe` Just (CheckpointNamespace "")
+      configCheckpoint stored `shouldBe` Just identifier
+      tuple <-
+        expectTuple
+          =<< saverGetTuple
+            checkpointSaver
+            (withCheckpointId identifier config)
+      Map.lookup "k" (checkpointValues (tupleCheckpoint tuple))
+        `shouldBe` Just "v"
+      Map.lookup "k" (checkpointChannelVersions (tupleCheckpoint tuple))
+        `shouldBe` Just (VersionInt 1)
+      configCheckpoint (tupleConfig tuple) `shouldBe` Just identifier
+
+    it "merges configuration metadata and skips reserved and __ keys" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let config =
+            (rootConfig (ThreadId "t1"))
+              { configMetadata =
+                  Map.fromList
+                    [ ("run_id", MetaText "my_run_id")
+                    , ("thread_id", MetaText "ignored")
+                    ]
+              , configExtra =
+                  Map.fromList
+                    [ ("__super_private_key", MetaText "super_private_value")
+                    , ("extra", MetaText "kept")
+                    ]
+              }
+          identifier = CheckpointId "cp-meta"
+          metadata =
+            (testMetadata 1)
+              { metadataExtra =
+                  Map.fromList
+                    [ ("writes", MetaMap Map.empty)
+                    , ("score", MetaInt 1)
+                    ]
+              }
+      _ <-
+        expectRight
+          =<< saverPut
+            checkpointSaver
+            config
+            (testCheckpoint identifier 1)
+            metadata
+            (Map.singleton "msg" (VersionInt 2))
+      tuple <-
+        expectTuple
+          =<< saverGetTuple
+            checkpointSaver
+            (withCheckpointId identifier config)
+      metadataSource (tupleMetadata tuple) `shouldBe` Just SourceLoop
+      metadataStep (tupleMetadata tuple) `shouldBe` Just 1
+      metadataRunId (tupleMetadata tuple) `shouldBe` Just "my_run_id"
+      Map.lookup "score" (metadataExtra (tupleMetadata tuple))
+        `shouldBe` Just (MetaInt 1)
+      Map.lookup "writes" (metadataExtra (tupleMetadata tuple))
+        `shouldBe` Just (MetaMap Map.empty)
+      Map.lookup "extra" (metadataExtra (tupleMetadata tuple))
+        `shouldBe` Just (MetaText "kept")
+      Map.member "__super_private_key" (metadataExtra (tupleMetadata tuple))
+        `shouldBe` False
+      Map.member "thread_id" (metadataExtra (tupleMetadata tuple))
+        `shouldBe` False
+
+    it "records the parent and returns the stored checkpoint's own identifier" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let config = rootConfig (ThreadId "t1")
+          firstConfig = withCheckpointId (CheckpointId "cp1") config
+          secondConfig = withCheckpointId (CheckpointId "cp2") config
+      _ <-
+        expectRight
+          =<< saverPut
+            checkpointSaver
+            config
+            (testCheckpoint (CheckpointId "cp1") 0)
+            (testMetadata 0)
+            (Map.singleton "msg" (VersionInt 1))
+      secondStored <-
+        expectRight
+          =<< saverPut
+            checkpointSaver
+            firstConfig
+            (testCheckpoint (CheckpointId "cp2") 1)
+            (testMetadata 1)
+            (Map.singleton "msg" (VersionInt 2))
+      configThreadId secondStored `shouldBe` ThreadId "t1"
+      configNamespace secondStored `shouldBe` Just (CheckpointNamespace "")
+      configCheckpoint secondStored `shouldBe` Just (CheckpointId "cp2")
+      secondTuple <- expectTuple =<< saverGetTuple checkpointSaver secondConfig
+      case tupleParentConfig secondTuple of
+        Nothing -> expectationFailure "expected the second checkpoint to have a parent"
+        Just parent -> do
+          configThreadId parent `shouldBe` ThreadId "t1"
+          configNamespace parent `shouldBe` Just (CheckpointNamespace "")
+          configCheckpoint parent `shouldBe` Just (CheckpointId "cp1")
+
 -- | Store four checkpoints at steps 0 to 3 on one thread.
 putFourCheckpoints :: CheckpointSaver Text -> CheckpointConfig -> IO ()
 putFourCheckpoints checkpointSaver config =
