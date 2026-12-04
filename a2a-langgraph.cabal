@@ -72,6 +72,7 @@ test-suite spec
                   , LangGraph.Checkpoint.PutWritesSpec
                   , LangGraph.Store.BaseStoreSpec
                   , LangGraph.Store.EmbedSpec
+                  , LangGraph.Store.FilterSpec
                   , LangGraph.Store.LicenseSpec
   ghc-options:      -threaded
   build-depends:    base
