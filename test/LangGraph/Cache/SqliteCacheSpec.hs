@@ -2,17 +2,33 @@ module LangGraph.Cache.SqliteCacheSpec (spec) where
 
 import Control.Exception (IOException, bracket, try)
 import Control.Monad (void)
+import Data.Aeson (decodeStrict)
+import Data.ByteString (ByteString)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
+import Data.Text.Encoding (encodeUtf8)
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import qualified Database.SQLite.Simple as Sqlite
 import LangGraph.Cache.Base (Cache (..), Namespace (..))
 import LangGraph.Cache.Sqlite (SqliteCache (..), openSqliteCache)
-import LangGraph.Checkpoint.Serde.Base (defaultSerdeConfig)
+import LangGraph.Checkpoint.Serde.Base
+  ( TypedValue (..)
+  , defaultSerdeConfig
+  , dumpsTyped
+  )
 import LangGraph.Checkpoint.Serde.JsonPlus ()
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.IO (hClose, openTempFile)
-import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn)
+import Test.Hspec
+  ( Spec
+  , describe
+  , expectationFailure
+  , it
+  , shouldBe
+  , shouldReturn
+  , shouldSatisfy
+  )
 
 -- | Run the action with a path that does not exist yet, so opening the cache
 -- creates the file. The file and its WAL sidecars are removed afterwards.
@@ -62,6 +78,73 @@ spec = describe "LangGraph.Cache.Sqlite" $ do
         Sqlite.query_ connection "PRAGMA journal_mode" :: IO [Sqlite.Only Text]
       Sqlite.close connection
       modes `shouldBe` [Sqlite.Only ("wal" :: Text)]
+
+  it "stores the namespace as JSON and the tag, payload and expiry in their columns" $
+    withTempDatabasePath $ \path -> do
+      let namespace = Namespace ["graph,node", "child"]
+          key = (namespace, "key1" :: Text)
+          value = 42 :: Int
+      cache <- openSqliteCache path defaultSerdeConfig :: IO (SqliteCache Int)
+      cacheSet (sqliteCache cache) (Map.singleton key (value, Nothing))
+        `shouldReturn` Right ()
+      sqliteClose cache
+      connection <- Sqlite.open path
+      rows <-
+        Sqlite.query_
+          connection
+          "SELECT ns, key, expiry, encoding, val FROM cache" ::
+          IO [(Text, Text, Maybe Double, Text, ByteString)]
+      Sqlite.close connection
+      case rows of
+        [(namespaceJson, storedKey, expiry, encoding, payload)] -> do
+          (decodeStrict (encodeUtf8 namespaceJson) :: Maybe [Text])
+            `shouldBe` Just ["graph,node", "child"]
+          storedKey `shouldBe` "key1"
+          expiry `shouldBe` Nothing
+          encoding `shouldBe` "int"
+          payload `shouldBe` typedPayload (dumpsTyped value)
+        _ -> expectationFailure "expected exactly one cache row"
+
+  it "stores a time to live as a Unix-seconds expiry" $
+    withTempDatabasePath $ \path -> do
+      let namespace = Namespace ["graph", "node"]
+          key = (namespace, "ttl_key" :: Text)
+      before <- getPOSIXTime
+      cache <- openSqliteCache path defaultSerdeConfig :: IO (SqliteCache Int)
+      cacheSet (sqliteCache cache) (Map.singleton key (7 :: Int, Just 60))
+        `shouldReturn` Right ()
+      sqliteClose cache
+      after <- getPOSIXTime
+      connection <- Sqlite.open path
+      rows <-
+        Sqlite.query_
+          connection
+          "SELECT expiry FROM cache" ::
+          IO [Sqlite.Only (Maybe Double)]
+      Sqlite.close connection
+      case rows of
+        [Sqlite.Only (Just deadline)] -> do
+          deadline `shouldSatisfy` (>= realToFrac before + 59)
+          deadline `shouldSatisfy` (<= realToFrac after + 61)
+        _ -> expectationFailure "expected a numeric expiry"
+
+  it "reads back namespace segments that contain a comma" $
+    withTempDatabasePath $ \path -> do
+      let commaNamespace = Namespace ["graph,node", "child,segment"]
+          otherNamespace = Namespace ["graph", "node,child"]
+          commaKey = (commaNamespace, "comma_key" :: Text)
+          otherKey = (otherNamespace, "other_key" :: Text)
+          entries =
+            Map.fromList
+              [ (commaKey, (1 :: Int, Nothing))
+              , (otherKey, (2, Nothing))
+              ]
+      cache <- openSqliteCache path defaultSerdeConfig :: IO (SqliteCache Int)
+      cacheSet (sqliteCache cache) entries `shouldReturn` Right ()
+      cacheGet (sqliteCache cache) [commaKey, otherKey]
+        `shouldReturn` Right
+          (Map.fromList [(commaKey, 1), (otherKey, 2)])
+      sqliteClose cache
 
   it "keeps a value across a reopen" $
     withTempDatabasePath $ \path -> do

@@ -197,7 +197,11 @@ lookupEntry serde connection now fullKey@(namespace, name) = do
               Left serdeError -> Left (CacheDecodeError fullKey serdeError)
               Right value -> Right (Just value)
 
--- | Serialize and store each entry with its expiry as Unix seconds.
+-- | Serialize and store each entry.
+--
+-- The namespace is written as a JSON array in @ns@, the type tag as
+-- @encoding@ and the payload as @val@. The expiry is Unix seconds in @expiry@,
+-- or null when the entry never expires.
 setEntries
   :: forall v. SerdeType v
   => Connection
