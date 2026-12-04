@@ -18,15 +18,23 @@ module LangGraph.Checkpoint.Conformance.Report
 
     -- * Conformance level
   , conformanceLevel
+
+    -- * Progress
+  , Progress (..)
+  , quietProgress
+  , dotProgress
+  , verboseProgress
   ) where
 
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text qualified as Text
 import LangGraph.Checkpoint.Conformance.Capabilities
   ( Capability
   , baseCapabilities
+  , capabilityName
   )
 
 -- | The outcome of one capability group in a conformance run.
@@ -107,3 +115,68 @@ conformanceLevel report
   | passedAllBase report = "BASE+PARTIAL"
   | anyBasePassed report = "BASE"
   | otherwise = "NONE"
+
+-- | The callbacks a validation run uses to report its progress.
+--
+-- The run announces the start of a capability with its name and whether it
+-- was detected, the result of each check with its capability, its name,
+-- whether it passed and the optional failure message, and the end of a
+-- capability with its name.
+data Progress = Progress
+  { -- | Start a capability, with its name and whether it was detected.
+    progressCapabilityStart :: Capability -> Bool -> IO ()
+  , -- | Report one check: its capability, its name, whether it passed and the
+    -- optional failure message.
+    progressCheckResult :: Capability -> Text -> Bool -> Maybe Text -> IO ()
+  , -- | End a capability, with its name.
+    progressCapabilityEnd :: Capability -> IO ()
+  }
+
+-- | A progress mode that writes nothing.
+quietProgress :: Progress
+quietProgress =
+  Progress
+    { progressCapabilityStart = \_ _ -> pure ()
+    , progressCheckResult = \_ _ _ _ -> pure ()
+    , progressCapabilityEnd = \_ -> pure ()
+    }
+
+-- | A progress mode that writes one mark per check: @.@ for a pass and @F@
+-- for a failure, then a newline at the end of the capability. A capability
+-- that was not detected is written as @⊘ <name> (not implemented)@.
+dotProgress :: (Text -> IO ()) -> Progress
+dotProgress write =
+  Progress
+    { progressCapabilityStart = \capability detected ->
+        if detected then pure () else write (missingCapability capability)
+    , progressCheckResult = \_ _ passed _ ->
+        write (if passed then "." else "F")
+    , progressCapabilityEnd = \_ -> write "\n"
+    }
+
+-- | A progress mode that writes one line per check, @✓ <name>@ for a pass and
+-- @✗ <name>@ for a failure, and indents each line of a failure message below
+-- it. A capability that was not detected is written as
+-- @⊘ <name> (not implemented)@.
+verboseProgress :: (Text -> IO ()) -> Progress
+verboseProgress write =
+  Progress
+    { progressCapabilityStart = \capability detected ->
+        if detected
+          then pure ()
+          else write (missingCapability capability <> "\n")
+    , progressCheckResult = \_ name passed failure -> do
+        if passed
+          then write ("✓ " <> name <> "\n")
+          else do
+            write ("✗ " <> name <> "\n")
+            mapM_
+              (\line -> write ("    " <> line <> "\n"))
+              (maybe [] Text.lines failure)
+    , progressCapabilityEnd = \_ -> pure ()
+    }
+
+-- | The dot-mode marker of a capability no saver detected.
+missingCapability :: Capability -> Text
+missingCapability capability =
+  "⊘ " <> capabilityName capability <> " (not implemented)"

@@ -1,19 +1,26 @@
 module LangGraph.Checkpoint.Conformance.ReportSpec (spec) where
 
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Map qualified as Map
 import Data.Set qualified as Set
+import Data.Text (Text)
+import Data.Text qualified as Text
 import LangGraph.Checkpoint.Conformance.Capabilities
-  ( Capability (CapPrune, CapPut, CapPutWrites)
+  ( Capability (CapList, CapPrune, CapPut, CapPutWrites)
   , allCapabilities
   )
 import LangGraph.Checkpoint.Conformance.Report
   ( CapabilityReport (..)
   , CapabilityResult (..)
+  , Progress (..)
   , conformanceLevel
+  , dotProgress
   , passedAll
   , passedAllBase
+  , quietProgress
+  , verboseProgress
   )
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn)
 
 -- | The pass predicates and the four conformance levels.
 spec :: Spec
@@ -64,6 +71,41 @@ spec = describe "report" $ do
     passedAllBase report `shouldBe` False
     passedAll report `shouldBe` False
     conformanceLevel report `shouldBe` "NONE"
+
+  it "writes nothing in quiet mode" $ do
+    output <- newIORef ([] :: [Text])
+    let progress = quietProgress
+    progressCapabilityStart progress CapList True
+    progressCheckResult progress CapList "passes" True Nothing
+    progressCheckResult progress CapList "fails" False (Just "a failure")
+    progressCapabilityEnd progress CapList
+    readIORef output `shouldReturn` []
+
+  it "writes four dots and one F in dot mode" $ do
+    output <- newIORef ([] :: [Text])
+    let progress = dotProgress (\text -> modifyIORef' output (<> [text]))
+    progressCapabilityStart progress CapList True
+    mapM_
+      (\name -> progressCheckResult progress CapList name True Nothing)
+      ["first", "second", "third", "fourth"]
+    progressCheckResult progress CapList "fifth" False (Just "a failure")
+    progressCapabilityEnd progress CapList
+    readIORef output `shouldReturn` [".", ".", ".", ".", "F", "\n"]
+
+  it "writes the crossed name and indented error in verbose mode" $ do
+    output <- newIORef ([] :: [Text])
+    let progress = verboseProgress (\text -> modifyIORef' output (<> [text]))
+    progressCapabilityStart progress CapList True
+    progressCheckResult
+      progress
+      CapList
+      "list orders newest first"
+      False
+      (Just "expected cp3 first")
+    progressCapabilityEnd progress CapList
+    Text.concat
+      <$> readIORef output
+      `shouldReturn` "✗ list orders newest first\n    expected cp3 first\n"
 
 -- | A report in which every capability is detected and passes.
 allPassing :: CapabilityReport
