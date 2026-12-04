@@ -8,9 +8,11 @@
 -- holds the 'MVar' around it, so reads and writes from several threads do not
 -- interleave. The connection enables WAL mode and creates the @cache@ table
 -- when it opens a new file. A stored value is serialized when it is written
--- and decoded when it is read; a read that finds an expired row deletes it. A
--- payload that does not decode fails the read with a 'CacheDecodeError'
--- carrying the full key and the serializer error, and a SQLite failure is a
+-- and decoded when it is read; a read that finds an expired row deletes it,
+-- and an entry written with no time to live has a null expiry and remains
+-- indefinitely. Reading an empty list of keys returns an empty map. A payload
+-- that does not decode fails the read with a 'CacheDecodeError' carrying the
+-- full key and the serializer error, and a SQLite failure is a
 -- 'CacheBackendError'; no exception escapes the cache operations.
 module LangGraph.Cache.Sqlite
   ( -- * SQLite cache

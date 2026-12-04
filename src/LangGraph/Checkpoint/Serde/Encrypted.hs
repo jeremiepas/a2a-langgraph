@@ -13,7 +13,10 @@
 -- before any value is written. 'newAesCipher' turns a validated key into the
 -- cipher named @aes@, whose GCM mode is used by the encrypted serializer.
 -- 'encryptedDumpsTyped' writes a value under the inner tag with a @+aes@
--- suffix and 'encryptedLoadsTyped' reads it back.
+-- suffix; its payload is @nonce || authentication tag || ciphertext@, made of
+-- a 12-byte GCM nonce, a 16-byte authentication tag and the ciphertext.
+-- 'encryptedLoadsTyped' reads it back, delegating a tag without @+@ unchanged
+-- to the inner serializer.
 module LangGraph.Checkpoint.Serde.Encrypted
   ( -- * Keys
     AESKey
@@ -176,7 +179,9 @@ aesCipherFromEnv = do
 -- | A cipher wrapped around an inner serializer.
 --
 -- The cipher encrypts the payload of a write and names the @+@ suffix of its
--- tag; the inner serializer reads plain values and the decrypted payload.
+-- tag: a written value carries the inner tag followed by @+aes@. The inner
+-- serializer reads plain values and the decrypted payload, and it keeps the
+-- allowlist that 'encryptedWithAllowlist' widens.
 data EncryptedSerializer = EncryptedSerializer
   { -- | The cipher that encrypts each payload.
     encryptedCipher :: !AesCipher

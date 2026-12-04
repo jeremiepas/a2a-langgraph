@@ -7,9 +7,10 @@
 -- Entries live in one transaction variable, so a read, write or clear is safe
 -- to use from several threads. A value is serialized when it is written and
 -- decoded when it is read; a read that finds an expired entry removes it from
--- the store. A stored payload that does not decode, or a type the serializer
--- refuses, fails the read with a 'CacheDecodeError' carrying the full key and
--- the serializer error.
+-- the store, while an entry written with no time to live remains indefinitely.
+-- Reading an empty list of keys returns an empty map. A stored payload that
+-- does not decode, or a type the serializer refuses, fails the read with a
+-- 'CacheDecodeError' carrying the full key and the serializer error.
 module LangGraph.Cache.Memory
   ( -- * In-memory cache
     newInMemoryCache

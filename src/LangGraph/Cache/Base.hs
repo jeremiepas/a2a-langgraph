@@ -4,6 +4,17 @@
 --
 -- | The task cache contract: namespaces, full keys and the get, set and clear
 -- operations.
+--
+-- A key is a namespace, a list of text segments, paired with a text key.
+-- Writing takes an optional time to live in seconds; 'Nothing' never expires.
+-- Reading a list of keys returns only the entries that exist and have not
+-- expired, keyed by their full key, and an empty key list returns an empty map.
+-- Clearing 'Nothing' removes every entry, while a list of namespaces removes
+-- only those namespaces.
+--
+-- Failures are returned as values rather than thrown: 'CacheBackendError'
+-- reports a storage failure and 'CacheDecodeError' carries the full key and the
+-- serializer error of a stored value that cannot be decoded.
 module LangGraph.Cache.Base
   ( Namespace (..)
   , FullKey
@@ -16,16 +27,23 @@ import Data.Text (Text)
 import LangGraph.Checkpoint.Serde.Base (SerdeError)
 
 -- | The namespace a cache entry lives under: a list of text segments.
+--
+-- Two entries with the same text key but different namespaces are distinct, so
+-- clearing one namespace leaves the other in place.
 newtype Namespace = Namespace [Text]
   deriving stock (Eq, Ord, Show)
 
 -- | The full address of a cache entry: its namespace and a text key.
+--
+-- The namespace is the first component and the text key is the second.
 type FullKey = (Namespace, Text)
 
 -- | A cache operation failure.
 --
 -- Failures are returned as values; no cache operation throws an exception
--- through the interface.
+-- through the interface. A stored value that cannot be decoded, including a
+-- type the serializer's allowlist blocks, is reported with the full key and
+-- the serializer error instead of being treated as an absent key.
 data CacheError
   = -- | The storage backend failed.
     CacheBackendError !Text

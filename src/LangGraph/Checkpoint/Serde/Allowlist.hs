@@ -10,8 +10,11 @@
 -- allowlist builder consumes: the built-in containers union the tags of their
 -- element types, a record or an enum adds its own tag, and a type outside the
 -- serializer, such as @Any@ or a literal, contributes nothing. The collected
--- sets seed 'buildSerdeAllowlist', which adds the built-in safe tags and
--- returns the configuration a graph's serializer uses.
+-- sets seed 'buildSerdeAllowlist', which adds the built-in safe tags (the
+-- reserved @null@ and @bytes@ tags and the primitive value tags) and returns
+-- the configuration a graph's serializer uses. A tag that is not collected is
+-- not admitted, so the allowlist is exactly the declared types plus that safe
+-- set.
 module LangGraph.Checkpoint.Serde.Allowlist
   ( SerdeTagCollection (..)
   , collectSerdeTags

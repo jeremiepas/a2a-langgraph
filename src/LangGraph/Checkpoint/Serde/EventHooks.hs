@@ -11,8 +11,10 @@
 -- read makes. Registration returns the action that removes the listener
 -- again, so a caller can observe a region and stop observing it afterwards.
 -- 'loadsTypedIO' runs the pure decoder and passes each event it returns to the
--- serializer's 'serdeEmit' action. The registry is process-global and safe to
--- use from several threads.
+-- serializer's 'serdeEmit' action. A tag in the built-in safe set or in the
+-- allowlist makes no decision that needs reporting, so it emits no event; a
+-- blocked tag or a refused method emits exactly one event. The registry is
+-- process-global and safe to use from several threads.
 module LangGraph.Checkpoint.Serde.EventHooks
   ( SerdeEventKind (..)
   , SerdeEvent (..)

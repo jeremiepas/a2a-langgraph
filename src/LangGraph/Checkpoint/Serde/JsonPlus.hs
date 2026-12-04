@@ -14,6 +14,14 @@
 -- be a tuple. Dates, timestamps, time zones, UUIDs and decimals each carry a
 -- stable scalar tag, and a caller declares a record or an enum with an
 -- ordinary 'SerdeType' instance.
+--
+-- The built-in tags are @list@, @map@, @tuple@, @set@ and @seq@ for the
+-- containers and @date@, @timestamp@, @timezone@, @uuid@ and @decimal@ for the
+-- scalar values; the primitive tags @bool@, @int@, @float@, @str@, @bytes@ and
+-- @null@ come from "LangGraph.Checkpoint.Serde.Base". A caller's record or
+-- enum uses its declared tag, normally a qualified name such as
+-- @my.app.Point@, so a read at that type is admitted only once the tag is in
+-- the serializer allowlist.
 module LangGraph.Checkpoint.Serde.JsonPlus
   ( recordSerdeTags
   ) where

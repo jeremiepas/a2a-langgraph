@@ -13,8 +13,10 @@
 -- 'loadsTyped' at the same type.
 --
 -- The tag is a stable text name such as @int@ or @str@; the reserved @null@
--- carries an absent value and @bytes@ a 'ByteString'. A read succeeds only when
--- the requested type's tag matches the value and the tag is in
+-- carries an absent value and @bytes@ a 'ByteString'. A caller-declared type
+-- uses a qualified name such as @my.app.Point@, and an encrypted value adds the
+-- cipher suffix @+aes@ to its inner tag. A read succeeds only when the
+-- requested type's tag matches the value and the tag is in
 -- 'serdeAllowedTags'. 'defaultSerdeConfig' always accepts the built-in safe
 -- tags, and 'withAllowedTags' adds a graph's own tags.
 module LangGraph.Checkpoint.Serde.Base
@@ -53,6 +55,10 @@ import qualified Data.Text as Text
 import Text.Read (readMaybe)
 
 -- | The stable identifier of a serialized type.
+--
+-- A built-in tag is a bare name such as @int@ or @bytes@; a caller-declared
+-- type uses a qualified name such as @my.app.Point@. An encrypted value adds
+-- the cipher suffix @+aes@ to the tag of its inner value.
 newtype TypeTag = TypeTag
   { -- | The text written alongside the payload.
     unTypeTag :: Text
@@ -112,6 +118,10 @@ data SerdeError
   deriving stock (Eq, Show)
 
 -- | The serializer configuration: the set of type tags a read may decode.
+--
+-- A tag is admitted only when it is a member of 'serdeAllowedTags'.
+-- 'defaultSerdeConfig' always contains the built-in safe tags, so a graph only
+-- adds the tags of its own state and channel types.
 newtype SerdeConfig = SerdeConfig
   { -- | The type tags the serializer accepts.
     serdeAllowedTags :: Set TypeTag
@@ -200,8 +210,10 @@ withAllowedTags tags config =
 
 -- | Encode a value as its type tag and payload.
 --
--- The payload is the raw payload of 'serdeEncode', so a 'ByteString' writes
--- its own bytes and an absent value writes an empty payload.
+-- The tag is 'serdeTag' of the requested type and the payload is the raw
+-- payload of 'serdeEncode', so a 'ByteString' writes its own bytes under the
+-- reserved @bytes@ tag and an absent value writes an empty payload under the
+-- reserved @null@ tag.
 dumpsTyped :: forall a. SerdeType a => a -> TypedValue
 dumpsTyped value =
   TypedValue
@@ -211,9 +223,12 @@ dumpsTyped value =
 
 -- | Decode a value at the requested type.
 --
--- A tag the serializer does not recognize is 'UnknownEncoding'; a tag for
--- another declared type is 'UnknownTypeTag'; a tag outside the configuration
--- is 'BlockedType'; a payload that does not decode is 'DecodeFailed'.
+-- The tag is admitted only when it is in 'serdeAllowedTags'; the built-in safe
+-- tags of 'defaultSerdeConfig' are always admitted. A tag the serializer does
+-- not recognize is 'UnknownEncoding'; a tag for another declared type is
+-- 'UnknownTypeTag'; a tag outside the configuration is 'BlockedType'; a
+-- payload that does not decode is 'DecodeFailed'. No partial value is
+-- returned for any of these failures.
 loadsTyped :: forall a. SerdeType a => SerdeConfig -> TypedValue -> Either SerdeError a
 loadsTyped config typed = fst (loadsTypedWithEvents config typed)
 
