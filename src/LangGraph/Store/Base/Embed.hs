@@ -8,10 +8,20 @@
 module LangGraph.Store.Base.Embed
   ( PathToken (..)
   , tokenizePath
+  , getTextAtPath
   ) where
 
+import Data.Aeson (Value (..))
+import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KeyMap
+import qualified Data.ByteString.Lazy as LazyByteString
+import Data.Foldable (toList)
+import Data.List (sortOn)
+import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
+import qualified Data.Text.Encoding as Text.Encoding
 import LangGraph.Store.Base (StoreError (..))
 import Text.Read (readMaybe)
 
@@ -95,3 +105,99 @@ tokenizePath path
 
     invalidPath :: Text -> Either StoreError a
     invalidPath message = Left (StoreEmbeddingError ("invalid index path: " <> message))
+
+-- | Extract the texts that an index path selects from a JSON value.
+--
+-- The path is tokenized with 'tokenizePath'. A string, a number or a boolean
+-- contributes its text form, a list or an object contributes compact JSON with
+-- its keys sorted, and a null, a missing field or an invalid index contributes
+-- nothing. An empty path and @$@ both address the whole value and return it as
+-- one JSON text. A malformed path gives no text.
+getTextAtPath :: Value -> Text -> [Text]
+getTextAtPath value path
+  | Text.null path || path == "$" = [encodeJson value]
+  | otherwise =
+      case tokenizePath path of
+        Left _ -> []
+        Right tokens -> mapMaybe stringifyValue (extract value tokens)
+  where
+    extract :: Value -> [PathToken] -> [Value]
+    extract current tokens = case tokens of
+      [] -> [current]
+      token : rest -> case token of
+        PathField field -> case current of
+          Object fields ->
+            maybe [] (\nested -> extract nested rest) (KeyMap.lookup (Key.fromText field) fields)
+          _ -> []
+        PathIndex index -> case current of
+          Array values ->
+            let items = toList values
+                position = if index < 0 then length items + index else index
+             in if position < 0 || position >= length items
+                  then []
+                  else extract (items !! position) rest
+          _ -> []
+        PathArrayWildcard -> case current of
+          Array values -> concatMap (\item -> extract item rest) (toList values)
+          _ -> []
+        PathWildcard -> case current of
+          Object fields ->
+            concatMap
+              (\(_, nested) -> extract nested rest)
+              (sortOn (Key.toText . fst) (KeyMap.toList fields))
+          _ -> []
+        PathFields fields -> concatMap (extractField current rest) fields
+
+    -- A multi-field selection applies each field path at the current value and
+    -- then continues with the rest of the outer path.
+    extractField :: Value -> [PathToken] -> Text -> [Value]
+    extractField current rest field =
+      case tokenizePath field of
+        Left _ -> []
+        Right fieldTokens -> extract current (fieldTokens <> rest)
+
+-- | Turn one selected value into its text form, or nothing when it is null.
+stringifyValue :: Value -> Maybe Text
+stringifyValue value = case value of
+  Null -> Nothing
+  String text -> Just text
+  Bool True -> Just "True"
+  Bool False -> Just "False"
+  Number number -> Just (encodeNumberValue (Number number))
+  Array _ -> Just (encodeJson value)
+  Object _ -> Just (encodeJson value)
+
+-- | Encode a value as compact JSON with the keys of every object sorted.
+encodeJson :: Value -> Text
+encodeJson value = case value of
+  Null -> "null"
+  Bool True -> "true"
+  Bool False -> "false"
+  Number number -> encodeNumberValue (Number number)
+  String text -> encodeString text
+  Array values -> "[" <> Text.intercalate "," (map encodeJson (toList values)) <> "]"
+  Object fields ->
+    "{"
+      <> Text.intercalate
+        ","
+        [ encodeString (Key.toText key) <> ":" <> encodeJson nested
+        | (key, nested) <- sortOn (Key.toText . fst) (KeyMap.toList fields)
+        ]
+      <> "}"
+
+-- | Encode a text as a JSON string, with the quoting and escaping of JSON.
+encodeString :: Text -> Text
+encodeString = encodeScalar . String
+
+-- | Encode a numeric value in its shortest decimal form.
+--
+-- Aeson renders an integral number with a trailing @.0@ in some cases; the
+-- text form drops it, so a JSON @25@ gives @\"25\"@ as the Python source does.
+encodeNumberValue :: Value -> Text
+encodeNumberValue value =
+  let encoded = encodeScalar value
+   in maybe encoded id (Text.stripSuffix ".0" encoded)
+
+-- | The scalar values Aeson can encode without any object key.
+encodeScalar :: Value -> Text
+encodeScalar = Text.Encoding.decodeUtf8 . LazyByteString.toStrict . Aeson.encode

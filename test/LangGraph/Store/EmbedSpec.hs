@@ -1,7 +1,9 @@
 module LangGraph.Store.EmbedSpec (spec) where
 
+import Data.Aeson (Value (..), object, toJSON, (.=))
+import Data.Text (Text)
 import LangGraph.Store.Base (StoreError (..))
-import LangGraph.Store.Base.Embed (PathToken (..), tokenizePath)
+import LangGraph.Store.Base.Embed (PathToken (..), getTextAtPath, tokenizePath)
 import Test.Hspec
   ( Spec
   , describe
@@ -55,6 +57,60 @@ spec = do
     it "rejects a missing closing bracket and a missing closing brace" $ do
       shouldBePathError (tokenizePath "items[0")
       shouldBePathError (tokenizePath "{name")
+
+  describe "LangGraph.Store.Base.Embed.getTextAtPath" $ do
+    it "extracts a field, an array index, a negative index and an array wildcard" $ do
+      getTextAtPath extractionValue "info.age" `shouldBe` ["25"]
+      getTextAtPath extractionValue "items[0].value" `shouldBe` ["first"]
+      getTextAtPath extractionValue "items[-1].value" `shouldBe` ["third"]
+      getTextAtPath extractionValue "items[*].value"
+        `shouldBe` ["first", "second", "third"]
+
+    it "extracts several field paths in order" $ do
+      let value =
+            object
+              [ "name" .= ("test" :: Text)
+              , "info" .= object ["age" .= (25 :: Int)]
+              ]
+      getTextAtPath value "{name,info.age}" `shouldBe` ["test", "25"]
+
+    it "gives nothing for null, a missing field and an invalid index" $ do
+      let value =
+            object
+              [ "empty" .= Null
+              , "empty_list" .= toJSON ([] :: [Int])
+              , "empty_dict" .= object []
+              ]
+      getTextAtPath value "empty" `shouldBe` []
+      getTextAtPath value "nonexistent" `shouldBe` []
+      getTextAtPath value "items[abc].value" `shouldBe` []
+
+    it "encodes an empty list and an empty object as compact JSON" $ do
+      let value =
+            object
+              [ "empty_list" .= toJSON ([] :: [Int])
+              , "empty_dict" .= object []
+              ]
+      getTextAtPath value "empty_list" `shouldBe` ["[]"]
+      getTextAtPath value "empty_dict" `shouldBe` ["{}"]
+
+    it "gives the whole value as sorted-key JSON at the empty path and at $" $ do
+      let value = object ["b" .= (1 :: Int), "a" .= (2 :: Int)]
+      getTextAtPath value "" `shouldBe` ["{\"a\":2,\"b\":1}"]
+      getTextAtPath value "$" `shouldBe` ["{\"a\":2,\"b\":1}"]
+
+-- | The value the text extraction cases read fields, indexes and arrays from.
+extractionValue :: Value
+extractionValue =
+  object
+    [ "name" .= ("test" :: Text)
+    , "info" .= object ["age" .= (25 :: Int)]
+    , "items"
+        .= [ object ["value" .= ("first" :: Text)]
+           , object ["value" .= ("second" :: Text)]
+           , object ["value" .= ("third" :: Text)]
+           ]
+    ]
 
 -- | Assert that tokenizing a path failed with an embedding error.
 shouldBePathError :: Either StoreError [PathToken] -> IO ()
