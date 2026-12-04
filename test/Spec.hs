@@ -1,5 +1,6 @@
 module Main (main) where
 
+import LangGraph.Checkpoint.Conformance.Spec.DeleteThreadSpec qualified as DeleteThreadSpec
 import LangGraph.Checkpoint.Conformance.Spec.GetTupleSpec qualified as GetTupleSpec
 import LangGraph.Checkpoint.Conformance.Spec.ListSpec qualified as ListSpec
 import LangGraph.Checkpoint.Conformance.Spec.PutSpec qualified as PutSpec
@@ -11,6 +12,7 @@ import Test.Hspec (hspec)
 main :: IO ()
 main = hspec $ do
   ConformanceSpec.spec
+  DeleteThreadSpec.spec
   GetTupleSpec.spec
   ListSpec.spec
   PutSpec.spec
