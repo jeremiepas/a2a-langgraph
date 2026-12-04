@@ -6,6 +6,23 @@ import Data.Text (Text)
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
 import LangGraph.Checkpoint.Base
+import LangGraph.Checkpoint.Serde.Base
+  ( TypeTag (..)
+  , TypedValue (..)
+  , defaultSerdeConfig
+  , dumpsTyped
+  , loadsTyped
+  )
+import LangGraph.Checkpoint.Serde.Types
+  ( DeltaSnapshot (..)
+  , Send (..)
+  , errorChannel
+  , interruptChannel
+  , reservedChannels
+  , resumeChannel
+  , scheduledChannel
+  , tasksChannel
+  )
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 
 spec :: Spec
@@ -234,6 +251,36 @@ spec = describe "LangGraph.Checkpoint.Base" $ do
       deltaHistorySeed history `shouldBe` Just "seed"
       deltaHistoryWrites seedless `shouldBe` [write]
       deltaHistorySeed seedless `shouldBe` Nothing
+
+  describe "Delta channel values" $ do
+    it "round-trips DeltaSnapshot 3 through the serializer at the same type" $ do
+      let typed = dumpsTyped (DeltaSnapshot (3 :: Int))
+      typedTag typed
+        `shouldBe` TypeTag "LangGraph.Checkpoint.Serde.Types.DeltaSnapshot"
+      loadsTyped defaultSerdeConfig typed
+        `shouldBe` Right (DeltaSnapshot (3 :: Int))
+
+    it "round-trips Send \"agent\" 42 through the serializer" $ do
+      let typed = dumpsTyped (Send "agent" (42 :: Int))
+      typedTag typed
+        `shouldBe` TypeTag "LangGraph.Checkpoint.Serde.Types.Send"
+      loadsTyped defaultSerdeConfig typed
+        `shouldBe` Right (Send "agent" (42 :: Int))
+
+    it "exposes the five reserved channel names" $ do
+      reservedChannels
+        `shouldBe`
+          [ "__error__"
+          , "__scheduled__"
+          , "__interrupt__"
+          , "__resume__"
+          , "__pregel_tasks"
+          ]
+      errorChannel `shouldBe` "__error__"
+      scheduledChannel `shouldBe` "__scheduled__"
+      interruptChannel `shouldBe` "__interrupt__"
+      resumeChannel `shouldBe` "__resume__"
+      tasksChannel `shouldBe` "__pregel_tasks"
 
   describe "CheckpointSource and ChannelVersion" $ do
     it "keeps the four sources distinct and orders channel versions" $ do

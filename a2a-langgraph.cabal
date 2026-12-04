@@ -40,6 +40,7 @@ library
                   , LangGraph.Checkpoint.Base
                   , LangGraph.Checkpoint.Id
                   , LangGraph.Checkpoint.Memory
+                  , LangGraph.Checkpoint.Serde.Base
                   , LangGraph.Checkpoint.Serde.Types
   build-depends:    base >=4.19 && <5
                   , bytestring >=0.11 && <0.13
