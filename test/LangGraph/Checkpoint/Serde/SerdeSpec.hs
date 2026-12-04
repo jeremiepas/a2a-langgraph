@@ -2,13 +2,35 @@ module LangGraph.Checkpoint.Serde.SerdeSpec (spec) where
 
 import qualified Data.ByteString.Char8 as ByteString8
 import qualified Data.Set as Set
+import qualified Data.Text as Text
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeConfig (..)
   , SerdeError (..)
+  , SerdeEvent (..)
+  , SerdeEventKind (..)
+  , SerdeType (..)
   , TypeTag (..)
   , TypedValue (..)
+  , defaultSerdeConfig
+  , dumpsTyped
+  , loadsTyped
+  , loadsTypedWithEvents
+  , withAllowedTags
   )
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
+
+-- | A caller-declared type that defines only the raw payload pair.
+newtype Other = Other Int
+  deriving stock (Eq, Show)
+
+-- | The tag of 'Other' names a module and a type, as a record tag does.
+instance SerdeType Other where
+  serdeTag _ = TypeTag "tests.Other"
+  serdeEncode (Other number) = ByteString8.pack (show number)
+  serdeDecode bytes =
+    case reads (ByteString8.unpack bytes) of
+      [(number, "")] -> Right (Other number)
+      _ -> Left "invalid Other"
 
 -- | The tests of the serializer core definitions.
 spec :: Spec
@@ -38,3 +60,48 @@ spec = describe "LangGraph.Checkpoint.Serde.Base" $ do
     it "compares an UnknownEncoding error by its encoding name" $ do
       UnknownEncoding "pickle" `shouldBe` UnknownEncoding "pickle"
       UnknownEncoding "pickle" `shouldSatisfy` (/= UnknownEncoding "cbor")
+
+  describe "dumpsTyped and loadsTyped" $ do
+    it "round-trips a boolean through the CBOR encoding" $ do
+      (loadsTyped defaultSerdeConfig (dumpsTyped True) :: Either SerdeError Bool)
+        `shouldBe` Right True
+
+    it "round-trips an integer through the CBOR encoding" $ do
+      (loadsTyped defaultSerdeConfig (dumpsTyped (42 :: Int)) :: Either SerdeError Int)
+        `shouldBe` Right 42
+
+    it "round-trips a floating-point number through the CBOR encoding" $ do
+      (loadsTyped defaultSerdeConfig (dumpsTyped (1.5 :: Double)) :: Either SerdeError Double)
+        `shouldBe` Right 1.5
+
+    it "round-trips text through the CBOR encoding" $ do
+      (loadsTyped defaultSerdeConfig (dumpsTyped (Text.pack "hello")) :: Either SerdeError Text.Text)
+        `shouldBe` Right (Text.pack "hello")
+
+    it "round-trips a caller-declared type that defines only the raw payload pair" $ do
+      let config = withAllowedTags (Set.singleton (TypeTag "tests.Other")) defaultSerdeConfig
+      (loadsTyped config (dumpsTyped (Other 7)) :: Either SerdeError Other)
+        `shouldBe` Right (Other 7)
+
+    it "rejects a tag for another type" $ do
+      loadsTyped defaultSerdeConfig (dumpsTyped True)
+        `shouldBe` (Left (UnknownTypeTag (TypeTag "bool")) :: Either SerdeError Int)
+
+    it "reports a payload that cannot be decoded as DecodeFailed" $ do
+      let typed = TypedValue (TypeTag "int") (ByteString8.pack "not-cbor")
+      (loadsTyped defaultSerdeConfig typed :: Either SerdeError Int)
+        `shouldSatisfy` \case
+          Left (DecodeFailed (TypeTag "int") _) -> True
+          _ -> False
+
+  describe "loadsTypedWithEvents" $ do
+    it "emits one blocked-type event for a tag outside the allowlist" $ do
+      (loadsTypedWithEvents defaultSerdeConfig (dumpsTyped (Other 7)) :: (Either SerdeError Other, [SerdeEvent]))
+        `shouldBe` ( Left (BlockedType (TypeTag "tests.Other"))
+                   , [SerdeEvent TypeBlocked "tests" "Other" Nothing]
+                   )
+
+    it "emits no event for a type in the allowlist" $ do
+      let config = withAllowedTags (Set.singleton (TypeTag "tests.Other")) defaultSerdeConfig
+      (loadsTypedWithEvents config (dumpsTyped (Other 7)) :: (Either SerdeError Other, [SerdeEvent]))
+        `shouldBe` (Right (Other 7), [])

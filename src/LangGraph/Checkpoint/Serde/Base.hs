@@ -23,23 +23,30 @@ module LangGraph.Checkpoint.Serde.Base
   , SerdeError (..)
   , SerdeConfig (..)
   , SerdeType (..)
+  , SerdeEventKind (..)
+  , SerdeEvent (..)
   , defaultSerdeConfig
   , withAllowedTags
   , dumpsTyped
   , loadsTyped
+  , loadsTypedWithEvents
   , encodeField
   , decodeFields
   ) where
 
+import Codec.CBOR.Decoding (Decoder, decodeBool, decodeBytes, decodeDouble, decodeInt, decodeString)
+import Codec.CBOR.Encoding (Encoding, encodeBool, encodeBytes, encodeDouble, encodeInt, encodeString)
+import Codec.CBOR.Read (deserialiseFromBytes)
+import Codec.CBOR.Write (toStrictByteString)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as ByteString
 import qualified Data.ByteString.Char8 as ByteString8
+import qualified Data.ByteString.Lazy as ByteStringLazy
 import Data.Proxy (Proxy (..))
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
-import qualified Data.Text.Encoding as TextEncoding
 import Text.Read (readMaybe)
 
 -- | The stable identifier of a serialized type.
@@ -85,7 +92,34 @@ newtype SerdeConfig = SerdeConfig
   }
   deriving stock (Eq, Show)
 
+-- | The kind of an allowlist decision recorded by a read.
+data SerdeEventKind
+  = -- | The value's tag is outside the serializer's allowlist.
+    TypeBlocked
+  | -- | The value's tag is declared by a type but outside the graph allowlist.
+    TypeUnregistered
+  | -- | A method named by the value is refused by the serializer.
+    MethodBlocked
+  deriving stock (Eq, Show)
+
+-- | One allowlist decision, as observed by a listener.
+data SerdeEvent = SerdeEvent
+  { -- | The kind of the decision.
+    serdeEventKind :: !SerdeEventKind
+  , -- | The module part of the tag, empty when the tag has no dot.
+    serdeEventModule :: !Text
+  , -- | The name part of the tag.
+    serdeEventName :: !Text
+  , -- | The method name, for a method decision.
+    serdeEventMethod :: !(Maybe Text)
+  }
+  deriving stock (Eq, Show)
+
 -- | A type that can be written and read by the serializer.
+--
+-- An instance defines at least one of the two encoding pairs: the CBOR pair
+-- ('serdePut' and 'serdeGet') or the raw-payload pair ('serdeEncode' and
+-- 'serdeDecode'). The other pair is derived from it.
 class SerdeType a where
   -- | The stable tag of the type.
   serdeTag :: Proxy a -> TypeTag
@@ -94,11 +128,39 @@ class SerdeType a where
   serdeTags :: Proxy a -> Set TypeTag
   serdeTags proxy = Set.singleton (serdeTag proxy)
 
+  -- | Encode a value as a CBOR term.
+  --
+  -- The default wraps the raw payload of 'serdeEncode' as a CBOR byte string.
+  serdePut :: a -> Encoding
+  serdePut = encodeBytes . serdeEncode
+
+  -- | Decode a value from its CBOR term.
+  --
+  -- The default unwraps a CBOR byte string and hands it to 'serdeDecode'.
+  serdeGet :: forall s. Decoder s a
+  serdeGet = do
+    payload <- decodeBytes
+    case serdeDecode payload of
+      Left reason -> fail (Text.unpack reason)
+      Right value -> pure value
+
   -- | Encode a value into its payload.
+  --
+  -- The default serializes the CBOR term of 'serdePut'.
   serdeEncode :: a -> ByteString
+  serdeEncode = toStrictByteString . serdePut
 
   -- | Decode a payload at this type.
+  --
+  -- The default deserializes the CBOR term of 'serdeGet' and rejects trailing
+  -- bytes, so a payload with more than one value does not decode.
   serdeDecode :: ByteString -> Either Text a
+  serdeDecode bytes =
+    case deserialiseFromBytes serdeGet (ByteStringLazy.fromStrict bytes) of
+      Left reason -> Left (Text.pack (show reason))
+      Right (remaining, value)
+        | ByteStringLazy.null remaining -> Right value
+        | otherwise -> Left "trailing bytes after value"
 
 -- | The serializer configuration that accepts the built-in tags, the two
 -- delta channel values and @Send@.
@@ -124,11 +186,13 @@ withAllowedTags tags config =
   config {serdeAllowedTags = Set.union tags (serdeAllowedTags config)}
 
 -- | Encode a value as its type tag and payload.
+--
+-- The payload is the CBOR term of 'serdePut'.
 dumpsTyped :: forall a. SerdeType a => a -> TypedValue
 dumpsTyped value =
   TypedValue
     { typedTag = serdeTag (Proxy @a)
-    , typedPayload = serdeEncode value
+    , typedPayload = toStrictByteString (serdePut value)
     }
 
 -- | Decode a value at the requested type.
@@ -136,15 +200,50 @@ dumpsTyped value =
 -- A tag for another type is 'UnknownTypeTag'; a tag outside the configuration
 -- is 'BlockedType'; a payload that does not decode is 'DecodeFailed'.
 loadsTyped :: forall a. SerdeType a => SerdeConfig -> TypedValue -> Either SerdeError a
-loadsTyped config typed
+loadsTyped config typed = fst (loadsTypedWithEvents config typed)
+
+-- | Decode a value at the requested type and report the allowlist events.
+--
+-- The result is the same as 'loadsTyped'. A tag outside the allowlist adds one
+-- 'TypeBlocked' event; a tag in the built-in safe set or in the allowlist adds
+-- no event. A tag for another type and a payload that does not decode add no
+-- event.
+loadsTypedWithEvents
+  :: forall a. SerdeType a
+  => SerdeConfig
+  -> TypedValue
+  -> (Either SerdeError a, [SerdeEvent])
+loadsTypedWithEvents config typed
   | typedTag typed /= serdeTag (Proxy @a) =
-      Left (UnknownTypeTag (typedTag typed))
+      (Left (UnknownTypeTag (typedTag typed)), [])
   | not (Set.member (typedTag typed) (serdeAllowedTags config)) =
-      Left (BlockedType (typedTag typed))
+      (Left (BlockedType (typedTag typed)), [blockedTypeEvent (typedTag typed)])
   | otherwise =
-      case serdeDecode (typedPayload typed) of
-        Left reason -> Left (DecodeFailed (typedTag typed) reason)
-        Right value -> Right value
+      case deserialiseFromBytes serdeGet (ByteStringLazy.fromStrict (typedPayload typed)) of
+        Left reason ->
+          (Left (DecodeFailed (typedTag typed) (Text.pack (show reason))), [])
+        Right (remaining, value)
+          | ByteStringLazy.null remaining -> (Right value, [])
+          | otherwise ->
+              (Left (DecodeFailed (typedTag typed) "trailing bytes after value"), [])
+
+-- | Build the event of a blocked type from its tag.
+blockedTypeEvent :: TypeTag -> SerdeEvent
+blockedTypeEvent tag =
+  let (moduleName, name) = splitTag (unTypeTag tag)
+   in SerdeEvent
+        { serdeEventKind = TypeBlocked
+        , serdeEventModule = moduleName
+        , serdeEventName = name
+        , serdeEventMethod = Nothing
+        }
+
+-- | Split a tag into its module part and its name part at the last dot.
+splitTag :: Text -> (Text, Text)
+splitTag tag =
+  case Text.breakOnEnd "." tag of
+    ("", name) -> ("", name)
+    (prefix, name) -> (Text.dropEnd 1 prefix, name)
 
 -- | Prefix a payload with its length, so two fields can share one payload.
 encodeField :: ByteString -> ByteString
@@ -172,42 +271,32 @@ decodeFields bytes
                   let (field, remaining) = ByteString.splitAt lengthValue afterSeparator
                   (field :) <$> decodeFields remaining
 
--- | An integer payload.
+-- | An integer payload, encoded as a CBOR integer.
 instance SerdeType Int where
   serdeTag _ = TypeTag "int"
-  serdeEncode = ByteString8.pack . show
-  serdeDecode bytes =
-    maybe (Left "invalid integer") Right (readMaybe (ByteString8.unpack bytes))
+  serdePut = encodeInt
+  serdeGet = decodeInt
 
--- | A floating-point payload.
+-- | A floating-point payload, encoded as a CBOR double.
 instance SerdeType Double where
   serdeTag _ = TypeTag "float"
-  serdeEncode = ByteString8.pack . show
-  serdeDecode bytes =
-    maybe (Left "invalid floating-point number") Right (readMaybe (ByteString8.unpack bytes))
+  serdePut = encodeDouble
+  serdeGet = decodeDouble
 
--- | A boolean payload.
+-- | A boolean payload, encoded as a CBOR boolean.
 instance SerdeType Bool where
   serdeTag _ = TypeTag "bool"
-  serdeEncode True = ByteString8.pack "true"
-  serdeEncode False = ByteString8.pack "false"
-  serdeDecode bytes =
-    case ByteString8.unpack bytes of
-      "true" -> Right True
-      "false" -> Right False
-      other -> Left ("invalid boolean: " <> Text.pack other)
+  serdePut = encodeBool
+  serdeGet = decodeBool
 
--- | A text payload.
+-- | A text payload, encoded as a CBOR text string.
 instance SerdeType Text where
   serdeTag _ = TypeTag "str"
-  serdeEncode = TextEncoding.encodeUtf8
-  serdeDecode bytes =
-    case TextEncoding.decodeUtf8' bytes of
-      Left exception -> Left (Text.pack (show exception))
-      Right text -> Right text
+  serdePut = encodeString
+  serdeGet = decodeString
 
--- | A raw byte payload.
+-- | A raw byte payload, encoded as a CBOR byte string.
 instance SerdeType ByteString where
   serdeTag _ = TypeTag "bytes"
-  serdeEncode = id
-  serdeDecode = Right
+  serdePut = encodeBytes
+  serdeGet = decodeBytes
