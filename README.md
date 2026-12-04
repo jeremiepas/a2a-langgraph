@@ -493,6 +493,68 @@ then applies the filter, the offset and the limit and sets the score on each res
 vector of 32-bit floats per indexed text, stores no vector for an item put with the index disabled,
 and deletes the vectors of an item when the item is deleted. Only items that have at least one vector
 appear in a search with a query.
+## Tools
+
+The library now includes a *Tool Framework* that allows you to define, invoke, and convert
+tools to the format expected by the OpenAI function calling API.
+
+- `LangGraph.Core.Tools.Base` defines the core data types: 
+  `BaseTool`, `ArgSpec`, `ArgsSchema`, `InjectedArg`, `ResponseFormat`,
+  `ToolException`, `ToolFailure`, `ToolErrorHandler`,
+  `ValidationErrorHandler`, `ToolRun`, etc.
+
+- `LangGraph.Core.Tools` is the umbrella that re‑exports the core types and the 
+  constructor and conversion functions.
+
+- The framework supports two response formats:
+  1. `Content` – the result is returned directly as message content.  
+  2. `ContentAndArtifact` – the result is a pair `(content, artifact)` that becomes message
+     content and artifact respectively.
+
+- Tools are constructed either by hand or via the helper functions `simpleTool`,
+  `structuredTool`, `tool`, `toolWith`.  
+  * `simpleTool` builds a single‑argument tool;  
+  * `structuredTool` builds a multi‑argument tool with a *JSON schema* for the arguments.
+
+- Tool execution returns either a `ToolMessage` (with a call identifier) or ordinary
+  values that are normalised into message content.  Errors during execution can be
+  handled using `handle_tool_error` and `handle_validation_error` settings
+  (`ToolErrorHandler`, `ValidationErrorHandler`).
+
+- Conversion helpers `convertToOpenAIFunction` and `convertToOpenAITool`
+  produce the JSON‑function format expected by OpenAI, optionally with
+  `strict = True` to disable extra properties.
+
+- Dereferencing JSON schema references is performed by `dereferenceRefs`.
+
+- Rendering a list of tools for a prompt is done by `renderTextDescription` and
+  `renderTextDescriptionAndArgs`.
+
+These helpers allow a user to create tools that can be passed to an LLM via the
+function‑calling interface, handle errors gracefully, and work with existing
+OpenAI payloads. 
+
+### Example
+
+```haskell
+import LangGraph.Core.Tools
+
+addTool :: BaseTool
+addTool =
+  structuredTool
+    (name        "add")
+    (description "Adds two integers.")
+    [intArg "a" (help "First operand")
+    ,intArg "b" (help "Second operand")]
+    Content
+
+main = do
+  let result = invokeTool addTool (JsonArgs ["a" .= (1 :: Int), "b" .= (2 :: Int)])
+  print result   -- 3
+```
+
+More detailed usage and examples can be found in the `test` folder.
+
 ## Agent2Agent protocol
 
 The library also speaks version 1.0 of the [Agent2Agent](https://a2a-protocol.org) (A2A) protocol
