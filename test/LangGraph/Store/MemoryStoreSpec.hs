@@ -22,6 +22,11 @@ import LangGraph.Store.Base
   , defaultNamespacesQuery
   , defaultPutOp
   , defaultSearchQuery
+  , namespacesDepth
+  , namespacesLimit
+  , namespacesOffset
+  , namespacesPrefix
+  , namespacesSuffix
   , storeDelete
   , storeGet
   , storeListNamespaces
@@ -246,6 +251,185 @@ spec = describe "LangGraph.Store.Memory" $ do
           itemKey second `shouldBe` "key1"
           itemValue second `shouldBe` firstValue
       _ -> expectationFailure ("unexpected batch results: " <> show results)
+
+  it "prefixSuffixAndBoth: lists namespaces by prefix, suffix and both" $ do
+    store <- newMemoryStore Nothing
+    let interface = memoryStore store
+        namespaces =
+          [ Namespace ["a", "b", "c"]
+          , Namespace ["a", "b", "d", "e"]
+          , Namespace ["a", "b", "d", "i"]
+          , Namespace ["a", "b", "f"]
+          , Namespace ["a", "c", "f"]
+          , Namespace ["b", "a", "f"]
+          , Namespace ["users", "123"]
+          , Namespace ["users", "456", "settings"]
+          , Namespace ["admin", "users", "789"]
+          ]
+        put namespace =
+          expectRight
+            =<< storePut
+              interface
+              namespace
+              "item"
+              (object ["key" .= ("prefix suffix" :: Text)])
+              IndexDefault
+              Nothing
+    mapM_ put namespaces
+    listedPrefixAB <-
+      expectRight
+        =<< storeListNamespaces
+          interface
+          (defaultNamespacesQuery
+            { namespacesPrefix = Just ["a", "b"] })
+    listedPrefixAB `shouldBe`
+      [ Namespace ["a", "b", "c"]
+      , Namespace ["a", "b", "d", "e"]
+      , Namespace ["a", "b", "d", "i"]
+      , Namespace ["a", "b", "f"]
+      ]
+    listedSuffixF <-
+      expectRight
+        =<< storeListNamespaces
+          interface
+          (defaultNamespacesQuery {namespacesSuffix = Just ["f"]})
+    listedSuffixF `shouldBe`
+      [ Namespace ["a", "b", "f"]
+      , Namespace ["a", "c", "f"]
+      , Namespace ["b", "a", "f"]
+      ]
+    listedBoth <-
+      expectRight
+        =<< storeListNamespaces
+          interface
+          (defaultNamespacesQuery
+            { namespacesPrefix = Just ["a"]
+            , namespacesSuffix = Just ["f"] })
+    listedBoth `shouldBe`
+      [ Namespace ["a", "b", "f"]
+      , Namespace ["a", "c", "f"]
+      ]
+
+  it "wildcardMatchesOneLabel: matches exactly one label with the wildcard" $ do
+    store <- newMemoryStore Nothing
+    let interface = memoryStore store
+        namespaces =
+          [ Namespace ["users", "123"]
+          , Namespace ["users", "456"]
+          , Namespace ["users", "789", "settings"]
+          , Namespace ["admin", "users", "789"]
+          , Namespace ["guests", "123"]
+          , Namespace ["guests", "456", "preferences"]
+          ]
+        put namespace =
+          expectRight
+            =<< storePut
+              interface
+              namespace
+              "item"
+              (object ["key" .= ("wild" :: Text)])
+              IndexDefault
+              Nothing
+    mapM_ put namespaces
+    prefixUsersStar <-
+      expectRight
+        =<< storeListNamespaces
+          interface
+          (defaultNamespacesQuery
+            { namespacesPrefix = Just ["users", "*"] })
+    prefixUsersStar `shouldBe`
+      [ Namespace ["users", "123"]
+      , Namespace ["users", "456"]
+      , Namespace ["users", "789", "settings"]
+      ]
+    suffixStarPreferences <-
+      expectRight
+        =<< storeListNamespaces
+          interface
+          (defaultNamespacesQuery
+            { namespacesSuffix = Just ["*", "preferences"] })
+    suffixStarPreferences `shouldBe`
+      [ Namespace ["guests", "456", "preferences"] ]
+
+  it "maxDepthTruncatesAndDedupes: truncates every result and removes the duplicates" $ do
+    store <- newMemoryStore Nothing
+    let interface = memoryStore store
+        namespaces =
+          [ Namespace ["a", "b", "c", "d"]
+          , Namespace ["a", "b", "c", "e"]
+          , Namespace ["a", "b", "f"]
+          , Namespace ["a", "g"]
+          , Namespace ["h", "i", "j", "k"]
+          ]
+        put namespace =
+          expectRight
+            =<< storePut
+              interface
+              namespace
+              "item"
+              (object ["key" .= ("maxdepth" :: Text)])
+              IndexDefault
+              Nothing
+    mapM_ put namespaces
+    truncated <-
+      expectRight
+        =<< storeListNamespaces
+          interface
+          (defaultNamespacesQuery {namespacesDepth = Just 2})
+    truncated `shouldBe`
+      [ Namespace ["a", "b"]
+      , Namespace ["a", "g"]
+      , Namespace ["h", "i"]
+      ]
+
+  it "listingPagination: follows the sorted order with the limit and the offset" $ do
+    store <- newMemoryStore Nothing
+    let interface = memoryStore store
+        namespaces =
+          [ Namespace ["a", "b", "c"]
+          , Namespace ["a", "b", "d", "e"]
+          , Namespace ["a", "b", "d", "i"]
+          , Namespace ["a", "b", "f"]
+          ]
+        put namespace =
+          expectRight
+            =<< storePut
+              interface
+              namespace
+              "item"
+              (object ["key" .= ("pagination" :: Text)])
+              IndexDefault
+              Nothing
+    mapM_ put namespaces
+    limited <-
+      expectRight
+        =<< storeListNamespaces
+          interface
+          (defaultNamespacesQuery
+            { namespacesPrefix = Just ["a", "b"]
+            , namespacesLimit = 2 })
+    limited `shouldBe`
+      [ Namespace ["a", "b", "c"]
+      , Namespace ["a", "b", "d", "e"]
+      ]
+    offset <-
+      expectRight
+        =<< storeListNamespaces
+          interface
+          (defaultNamespacesQuery
+            { namespacesPrefix = Just ["a", "b"]
+            , namespacesOffset = 2 })
+    offset `shouldBe`
+      [ Namespace ["a", "b", "d", "i"]
+      , Namespace ["a", "b", "f"]
+      ]
+
+  it "emptyStoreListsNothing: lists no namespace on a store that holds no item" $ do
+    store <- newMemoryStore Nothing
+    let interface = memoryStore store
+    namespaces <-
+      expectRight =<< storeListNamespaces interface defaultNamespacesQuery
+    namespaces `shouldBe` []
 
   it "starts empty and keeps separate stores apart" $ do
     firstStore <- newMemoryStore Nothing

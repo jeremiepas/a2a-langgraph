@@ -22,6 +22,8 @@ import LangGraph.Store.Base
   , IndexConfig
   , Item (..)
   , ListNamespacesOp (..)
+  , MatchCondition (..)
+  , MatchType (..)
   , Namespace (..)
   , Op (..)
   , PutOp (..)
@@ -197,8 +199,13 @@ toSearchItem item =
     , searchItemScore = Nothing
     }
 
--- | List the namespaces that hold at least one item, sorted, with the listing
--- pagination applied.
+-- | List the namespaces that hold at least one item.
+--
+-- A namespace must satisfy every prefix and suffix condition, comparing whole
+-- labels, where @*@ matches exactly one label. A maximum depth truncates every
+-- result to that many labels and removes the duplicates; without one the full
+-- paths are kept. The namespaces are sorted, the first offset is skipped and at
+-- most the limit is returned. An empty store gives an empty list.
 listNamespaces ::
   ListNamespacesOp ->
   Map (Namespace, Text) Item ->
@@ -208,4 +215,35 @@ listNamespaces op current =
     . drop (max 0 (listOffset op))
     . Set.toList
     . Set.fromList
+    . map truncateNamespace
+    . filter matchesConditions
     $ [namespace | ((namespace, _), _) <- Map.toList current]
+  where
+    matchesConditions namespace =
+      all (`matchesNamespace` namespace) (listConditions op)
+    truncateNamespace (Namespace labels) =
+      case listMaxDepth op of
+        Nothing -> Namespace labels
+        Just depth -> Namespace (take (max 0 depth) labels)
+
+-- | Whether a namespace satisfies a listing condition, comparing whole labels.
+--
+-- A prefix compares from the start of the namespace, a suffix from its end, and
+-- @*@ matches exactly one label in either direction. A namespace shorter than
+-- the pattern cannot satisfy it.
+matchesNamespace :: MatchCondition -> Namespace -> Bool
+matchesNamespace condition (Namespace labels) =
+  case matchType condition of
+    MatchPrefix -> matchesPath (matchPath condition) labels
+    MatchSuffix ->
+      matchesPath (matchPath condition) (drop (length labels - length pattern) labels)
+  where
+    pattern = matchPath condition
+
+-- | Whether the labels of a namespace match a pattern label by label.
+matchesPath :: [Text] -> [Text] -> Bool
+matchesPath pattern labels =
+  length labels >= length pattern
+    && and (zipWith matchesLabel pattern labels)
+  where
+    matchesLabel patternLabel label = patternLabel == "*" || patternLabel == label
