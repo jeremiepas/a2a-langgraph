@@ -12,9 +12,12 @@ import Network.A2A.Types
   , Part (..)
   , PartContent (..)
   , Role (..)
+  , StreamResponse (..)
   , Task (..)
+  , TaskArtifactUpdateEvent (..)
   , TaskState (..)
   , TaskStatus (..)
+  , TaskStatusUpdateEvent (..)
   , artifactOf
   , dataPart
   , isInterrupted
@@ -208,11 +211,69 @@ spec = describe "Network.A2A.Types" $ do
     artifactName artifact `shouldBe` Nothing
     taskText task `shouldBe` "one\ntwo"
 
+  it "decodes an artifact chunk with append and lastChunk and defaults the absent flags to false" $ do
+    let artifact = artifactOf "a1" [textPart "part one "]
+        chunk = TaskArtifactUpdateEvent "t1" "c1" artifact True False Nothing
+        withoutFlags = chunk {artifactUpdateAppend = False}
+        chunkDocument =
+          "{\"taskId\": \"t1\", \"contextId\": \"c1\", \"artifact\": {\"artifactId\": \"a1\", \"parts\": [{\"text\": \"part one \"}]}, \"append\": true, \"lastChunk\": false}"
+        flagsAbsentDocument =
+          "{\"taskId\": \"t1\", \"contextId\": \"c1\", \"artifact\": {\"artifactId\": \"a1\", \"parts\": [{\"text\": \"part one \"}]}}"
+    decode chunkDocument `shouldBe` Just chunk
+    decode flagsAbsentDocument `shouldBe` Just withoutFlags
+    artifactUpdateTaskId chunk `shouldBe` "t1"
+    artifactUpdateContextId chunk `shouldBe` "c1"
+    artifactId (artifactUpdateArtifact chunk) `shouldBe` "a1"
+    artifactParts (artifactUpdateArtifact chunk) `shouldBe` [textPart "part one "]
+    artifactUpdateAppend chunk `shouldBe` True
+    artifactUpdateLastChunk chunk `shouldBe` False
+    artifactUpdateAppend withoutFlags `shouldBe` False
+    artifactUpdateLastChunk withoutFlags `shouldBe` False
+    decode (encode chunk) `shouldBe` Just chunk
+    let fields = valueFields (toJSON chunk)
+    KeyMap.lookup "append" fields `shouldBe` Just (Bool True)
+    KeyMap.lookup "lastChunk" fields `shouldBe` Nothing
+
+  it "reads a stream response as exactly one payload and prefers task over message" $ do
+    let status = TaskStatus TaskWorking Nothing Nothing
+        update = TaskStatusUpdateEvent "t1" "c1" status Nothing
+        task = Task "t1" Nothing status Nothing Nothing Nothing
+        message = Message "m1" Nothing Nothing RoleUser [textPart "hi"] Nothing [] []
+        artifactUpdate = TaskArtifactUpdateEvent "t1" "c1" (artifactOf "a1" [textPart "part"]) False False Nothing
+        statusDocument =
+          "{\"statusUpdate\": {\"taskId\": \"t1\", \"contextId\": \"c1\", \"status\": {\"state\": \"TASK_STATE_WORKING\"}}}"
+        taskDocument = "{\"task\": {\"id\": \"t1\", \"status\": {\"state\": \"TASK_STATE_WORKING\"}}}"
+        messageDocument =
+          "{\"message\": {\"messageId\": \"m1\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hi\"}]}}"
+        artifactDocument =
+          "{\"artifactUpdate\": {\"taskId\": \"t1\", \"contextId\": \"c1\", \"artifact\": {\"artifactId\": \"a1\", \"parts\": [{\"text\": \"part\"}]}}}"
+        bothDocument =
+          "{\"task\": {\"id\": \"t1\", \"status\": {\"state\": \"TASK_STATE_WORKING\"}}, \"message\": {\"messageId\": \"m1\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hi\"}]}}"
+        responses =
+          [ (StreamTask task, "task", taskDocument)
+          , (StreamMessage message, "message", messageDocument)
+          , (StreamStatusUpdate update, "statusUpdate", statusDocument)
+          , (StreamArtifactUpdate artifactUpdate, "artifactUpdate", artifactDocument)
+          ]
+    mapM_ (\(response, _, document) -> decode document `shouldBe` Just response) responses
+    mapM_ (\(response, member, _) -> KeyMap.member member (valueFields (toJSON response)) `shouldBe` True) responses
+    mapM_ (\(response, _, _) -> decode (encode response) `shouldBe` Just response) responses
+    decode bothDocument `shouldBe` Just (StreamTask task)
+
+  it "rejects a stream response with no payload" $ do
+    (decode "{}" :: Maybe StreamResponse) `shouldBe` Nothing
+    (decode "{\"unknownField\": 7}" :: Maybe StreamResponse) `shouldBe` Nothing
+
 -- | The JSON object a task encodes to.
 taskFields :: Task -> KeyMap.KeyMap Value
 taskFields task = case decode (encode task) of
-  Just (Object fields) -> fields
-  _ -> KeyMap.empty
+  Just value -> valueFields value
+  Nothing -> KeyMap.empty
+
+-- | The JSON object a value encodes to, when it encodes to an object.
+valueFields :: Value -> KeyMap.KeyMap Value
+valueFields (Object fields) = fields
+valueFields _ = KeyMap.empty
 
 -- | The value of the @raw@ member of the JSON encoding of a part.
 rawField :: Part -> Maybe Value

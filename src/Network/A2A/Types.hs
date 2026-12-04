@@ -38,6 +38,11 @@ module Network.A2A.Types
     -- * Artifacts
   , Artifact (..)
   , artifactOf
+
+    -- * Stream events
+  , TaskStatusUpdateEvent (..)
+  , TaskArtifactUpdateEvent (..)
+  , StreamResponse (..)
   ) where
 
 import Data.Aeson (FromJSON (..), Object, ToJSON (..), Value (..), withObject, withText, (.:), (.:?))
@@ -439,3 +444,100 @@ instance FromJSON Task where
       <*> o .:? "artifacts"
       <*> o .:? "history"
       <*> o .:? "metadata"
+
+-- | A status update of a task, as sent in a stream.
+data TaskStatusUpdateEvent = TaskStatusUpdateEvent
+  { statusUpdateTaskId :: Text
+  -- ^ The task the update belongs to; required.
+  , statusUpdateContextId :: Text
+  -- ^ The conversation the task belongs to; required.
+  , statusUpdateStatus :: TaskStatus
+  -- ^ The state the task has reached; required.
+  , statusUpdateMetadata :: Maybe Object
+  -- ^ Metadata of the update, kept as the JSON it was received as.
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON TaskStatusUpdateEvent where
+  toJSON event =
+    objectOf
+      [ "taskId" .=! statusUpdateTaskId event
+      , "contextId" .=! statusUpdateContextId event
+      , "status" .=! statusUpdateStatus event
+      , "metadata" .=? statusUpdateMetadata event
+      ]
+
+instance FromJSON TaskStatusUpdateEvent where
+  parseJSON = withObject "TaskStatusUpdateEvent" $ \o ->
+    TaskStatusUpdateEvent
+      <$> o .: "taskId"
+      <*> o .: "contextId"
+      <*> o .: "status"
+      <*> o .:? "metadata"
+
+-- | An artifact update of a task, as sent in a stream.
+data TaskArtifactUpdateEvent = TaskArtifactUpdateEvent
+  { artifactUpdateTaskId :: Text
+  -- ^ The task the update belongs to; required.
+  , artifactUpdateContextId :: Text
+  -- ^ The conversation the task belongs to; required.
+  , artifactUpdateArtifact :: Artifact
+  -- ^ The artifact, or the part of it added to the artifact already sent; required.
+  , artifactUpdateAppend :: Bool
+  -- ^ The parts are added to the artifact of the same identifier instead of replacing it.
+  , artifactUpdateLastChunk :: Bool
+  -- ^ Nothing more will be added to this artifact.
+  , artifactUpdateMetadata :: Maybe Object
+  -- ^ Metadata of the update, kept as the JSON it was received as.
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON TaskArtifactUpdateEvent where
+  toJSON event =
+    objectOf
+      [ "taskId" .=! artifactUpdateTaskId event
+      , "contextId" .=! artifactUpdateContextId event
+      , "artifact" .=! artifactUpdateArtifact event
+      , flagField "append" (artifactUpdateAppend event)
+      , flagField "lastChunk" (artifactUpdateLastChunk event)
+      , "metadata" .=? artifactUpdateMetadata event
+      ]
+
+instance FromJSON TaskArtifactUpdateEvent where
+  parseJSON = withObject "TaskArtifactUpdateEvent" $ \o ->
+    TaskArtifactUpdateEvent
+      <$> o .: "taskId"
+      <*> o .: "contextId"
+      <*> o .: "artifact"
+      <*> boolField o "append"
+      <*> boolField o "lastChunk"
+      <*> o .:? "metadata"
+
+-- | One element of a stream: exactly one of a task, a direct message, a status update and an
+-- artifact update. A document that holds several of them is read as the first that is present.
+data StreamResponse
+  = -- | The task itself, at the start of a stream.
+    StreamTask Task
+  | -- | The direct message an agent answered with.
+    StreamMessage Message
+  | -- | A status update of a task.
+    StreamStatusUpdate TaskStatusUpdateEvent
+  | -- | An artifact update of a task.
+    StreamArtifactUpdate TaskArtifactUpdateEvent
+  deriving stock (Eq, Show)
+
+instance ToJSON StreamResponse where
+  toJSON = \case
+    StreamTask task -> objectOf ["task" .=! task]
+    StreamMessage message -> objectOf ["message" .=! message]
+    StreamStatusUpdate event -> objectOf ["statusUpdate" .=! event]
+    StreamArtifactUpdate event -> objectOf ["artifactUpdate" .=! event]
+
+instance FromJSON StreamResponse where
+  parseJSON = withObject "StreamResponse" $ \o ->
+    case (KM.lookup "task" o, KM.lookup "message" o, KM.lookup "statusUpdate" o, KM.lookup "artifactUpdate" o) of
+      (Just task, _, _, _) -> StreamTask <$> parseJSON task
+      (_, Just message, _, _) -> StreamMessage <$> parseJSON message
+      (_, _, Just event, _) -> StreamStatusUpdate <$> parseJSON event
+      (_, _, _, Just event) -> StreamArtifactUpdate <$> parseJSON event
+      _ -> fail "a stream response holds none of task, message, statusUpdate and artifactUpdate"
