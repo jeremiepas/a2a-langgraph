@@ -74,6 +74,7 @@ test-suite spec
                   , LangGraph.Store.EmbedSpec
                   , LangGraph.Store.FilterSpec
                   , LangGraph.Store.LicenseSpec
+                  , LangGraph.Store.MemoryStoreSpec
                   , LangGraph.Store.SqliteSchemaSpec
   ghc-options:      -threaded
   build-depends:    base
