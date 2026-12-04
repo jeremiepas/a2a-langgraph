@@ -2,6 +2,8 @@ module LangGraph.Store.SqliteStoreSpec (spec) where
 
 import Control.Concurrent (threadDelay)
 import Data.Aeson (object, (.=))
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as ByteString
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Maybe (isJust)
 import qualified Data.Set as Set
@@ -38,6 +40,7 @@ import LangGraph.Store.Base
   , storePut
   , storeSearch
   )
+import LangGraph.Store.Base.Embed (decodeVector32)
 import LangGraph.Store.Sqlite
   ( SqliteOptions (..)
   , SqliteStore (..)
@@ -56,6 +59,7 @@ import Test.Hspec
   , expectationFailure
   , it
   , shouldBe
+  , shouldReturn
   , shouldSatisfy
   )
 
@@ -470,6 +474,305 @@ spec = describe "LangGraph.Store.Sqlite" $ do
               { queryFilter = Just (object ["score" .= object ["$foo" .= (1 :: Int)]])
               }
         shouldBeFilterError result
+
+  describe "vector search" $ do
+    it "storesVectorsAsFloat32: writes one 32-bit float vector per indexed text" $
+      withConnection ":memory:" $ \connection -> do
+        store <-
+          newSqliteStore
+            connection
+            defaultSqliteOptions
+              { sqliteOptionsIndex =
+                  Just (bagIndex ["items[*].value"] ["alpha", "beta"])
+              }
+        let interface = sqliteStore store
+            value =
+              object
+                [ "items"
+                    .= [ object ["value" .= ("alpha" :: Text)]
+                       , object ["value" .= ("beta" :: Text)]
+                       ]
+                ]
+        expectRight
+          =<< storePut interface (Namespace ["docs"]) "doc" value IndexDefault Nothing
+        blobs <- vectorBlobs connection
+        length blobs `shouldBe` 2
+        map ByteString.length blobs
+          `shouldBe` replicate 2 (4 * vectorDimensions)
+        map decodeVector32 blobs
+          `shouldSatisfy` all (\vector -> length vector == vectorDimensions)
+        map (take 2 . decodeVector32) blobs
+          `shouldBe` [[1, 0], [0, 1]]
+
+    it "closestRanksFirstCosine: ranks the closest red item first and bounds every score" $
+      withConnection ":memory:" $ \connection -> do
+        store <-
+          newSqliteStore
+            connection
+            defaultSqliteOptions
+              { sqliteOptionsIndex =
+                  Just (bagIndex ["text"] ["red", "apple", "car", "green", "blue"])
+              }
+        let interface = sqliteStore store
+            namespace = Namespace ["cars"]
+            put :: Text -> Text -> Text -> IO ()
+            put key text color =
+              expectRight
+                =<< storePut
+                  interface
+                  namespace
+                  key
+                  (object ["text" .= text, "color" .= color])
+                  IndexDefault
+                  Nothing
+        put "red-apple" "red apple" "red"
+        put "red-car" "red car" "red"
+        put "green-apple" "green apple" "green"
+        put "blue-car" "blue car" "blue"
+        results <-
+          expectRight
+            =<< storeSearch
+              interface
+              namespace
+              defaultSearchQuery
+                { queryText = Just "apple"
+                , queryFilter = Just (object ["color" .= ("red" :: Text)])
+                , queryLimit = 10
+                }
+        length results `shouldBe` 2
+        map searchItemKey results `shouldBe` ["red-apple", "red-car"]
+        map searchItemScore results `shouldSatisfy` all isBoundedScore
+
+    it "fieldPathLimitsIndexedText: indexes only the configured field paths" $
+      withConnection ":memory:" $ \connection -> do
+        store <-
+          newSqliteStore
+            connection
+            defaultSqliteOptions
+              { sqliteOptionsIndex =
+                  Just (bagIndex ["key0", "key1", "key3"] ["xxx", "yyy", "zzz"])
+              }
+        let interface = sqliteStore store
+            namespace = Namespace ["docs"]
+            value =
+              object
+                [ "key1" .= ("xxx" :: Text)
+                , "key2" .= ("yyy" :: Text)
+                , "key3" .= ("zzz" :: Text)
+                ]
+            search :: Text -> IO [SearchItem]
+            search query =
+              expectRight
+                =<< storeSearch
+                  interface
+                  namespace
+                  defaultSearchQuery {queryText = Just query, queryLimit = 10}
+        expectRight
+          =<< storePut interface namespace "doc" value IndexDefault Nothing
+        matching <- search "xxx"
+        matching `shouldSatisfy` ((> 0.9) . scoreOfOnly)
+        notIndexed <- search "yyy"
+        notIndexed `shouldSatisfy` ((< 0.9) . scoreOfOnly)
+
+    it "indexDisabledHasNoVector: leaves an unindexed item out of a query search" $
+      withConnection ":memory:" $ \connection -> do
+        store <-
+          newSqliteStore
+            connection
+            defaultSqliteOptions
+              { sqliteOptionsIndex = Just (bagIndex ["text"] ["alpha", "beta"])
+              }
+        let interface = sqliteStore store
+            namespace = Namespace ["docs"]
+            put :: Text -> IndexSpec -> IO ()
+            put key index =
+              expectRight
+                =<< storePut
+                  interface
+                  namespace
+                  key
+                  (object ["text" .= ("alpha beta" :: Text)])
+                  index
+                  Nothing
+        put "indexed0" IndexDefault
+        put "indexed1" IndexDefault
+        put "unindexed" IndexDisabled
+        length <$> vectorBlobs connection `shouldReturn` 2
+        queryResults <-
+          expectRight
+            =<< storeSearch
+              interface
+              namespace
+              defaultSearchQuery {queryText = Just "alpha beta", queryLimit = 10}
+        map searchItemKey queryResults `shouldBe` ["indexed0", "indexed1"]
+        map searchItemScore queryResults `shouldSatisfy` all isBoundedScore
+        plainResults <-
+          expectRight
+            =<< storeSearch
+              interface
+              namespace
+              defaultSearchQuery {queryLimit = 10}
+        length plainResults `shouldBe` 3
+        scoreFor "unindexed" plainResults `shouldBe` Just Nothing
+
+    it "updateReplacesVectors: replaces the vectors of an updated value" $
+      withConnection ":memory:" $ \connection -> do
+        store <-
+          newSqliteStore
+            connection
+            defaultSqliteOptions
+              { sqliteOptionsIndex =
+                  Just
+                    ( bagIndex
+                        ["text"]
+                        ["zany", "zebra", "xerxes", "new", "text", "about", "dogs"]
+                    )
+              }
+        let interface = sqliteStore store
+            namespace = Namespace ["docs"]
+            key = "doc"
+            search query =
+              expectRight
+                =<< storeSearch
+                  interface
+                  namespace
+                  defaultSearchQuery {queryText = Just query, queryLimit = 10}
+        expectRight
+          =<< storePut
+            interface
+            namespace
+            key
+            (object ["text" .= ("zany zebra Xerxes" :: Text)])
+            IndexDefault
+            Nothing
+        before <- search "Zany Xerxes"
+        let scoreBefore = scoreFor key before
+        scoreBefore `shouldSatisfy` isJust
+        expectRight
+          =<< storePut
+            interface
+            namespace
+            key
+            (object ["text" .= ("new text about dogs" :: Text)])
+            IndexDefault
+            Nothing
+        afterOldQuery <- search "Zany Xerxes"
+        afterNewQuery <- search "new text about dogs"
+        let scoreAfterUpdate = scoreFor key afterOldQuery
+            scoreNew = scoreFor key afterNewQuery
+        case (scoreBefore, scoreAfterUpdate, scoreNew) of
+          (Just (Just beforeScore), Just (Just loweredScore), Just (Just newScore)) -> do
+            loweredScore `shouldSatisfy` (< beforeScore)
+            newScore `shouldSatisfy` (> loweredScore)
+          _ ->
+            expectationFailure
+              ( "expected three scores, got "
+                  <> show (scoreBefore, scoreAfterUpdate, scoreNew)
+              )
+
+    it "semanticPagination: paginates a ranked search without changing the order" $
+      withConnection ":memory:" $ \connection -> do
+        store <-
+          newSqliteStore
+            connection
+            defaultSqliteOptions
+              { sqliteOptionsIndex =
+                  Just
+                    ( bagIndex
+                        ["text"]
+                        ["test", "alpha", "beta", "gamma", "zzz"]
+                    )
+              }
+        let interface = sqliteStore store
+            namespace = Namespace ["docs"]
+            texts :: [Text]
+            texts =
+              [ "test"
+              , "test alpha"
+              , "test alpha beta"
+              , "test alpha beta gamma"
+              , "zzz"
+              ]
+            put :: (Int, Text) -> IO ()
+            put (index, text) =
+              expectRight
+                =<< storePut
+                  interface
+                  namespace
+                  ("doc" <> Text.pack (show index))
+                  (object ["text" .= text])
+                  IndexDefault
+                  Nothing
+        mapM_ put (zip [0 :: Int ..] texts)
+        firstPage <-
+          expectRight
+            =<< storeSearch
+              interface
+              namespace
+              defaultSearchQuery {queryText = Just "test", queryLimit = 2}
+        secondPage <-
+          expectRight
+            =<< storeSearch
+              interface
+              namespace
+              defaultSearchQuery
+                { queryText = Just "test"
+                , queryLimit = 2
+                , queryOffset = 2
+                }
+        length firstPage `shouldBe` 2
+        length secondPage `shouldBe` 2
+        Set.disjoint
+          (Set.fromList (map searchItemKey firstPage))
+          (Set.fromList (map searchItemKey secondPage))
+          `shouldBe` True
+        scoresNonIncreasing firstPage
+        scoresNonIncreasing secondPage
+        everyResult <-
+          expectRight
+            =<< storeSearch
+              interface
+              namespace
+              defaultSearchQuery {queryText = Just "test", queryLimit = 10}
+        length everyResult `shouldBe` 5
+
+    it "deleteRemovesStoredVectors: deletes and replaces the vectors of an item" $
+      withConnection ":memory:" $ \connection -> do
+        store <-
+          newSqliteStore
+            connection
+            defaultSqliteOptions
+              { sqliteOptionsIndex = Just (bagIndex ["text"] ["alpha", "gamma"])
+              }
+        let interface = sqliteStore store
+            namespace = Namespace ["docs"]
+        expectRight
+          =<< storePut
+            interface
+            namespace
+            "doc"
+            (object ["text" .= ("alpha" :: Text)])
+            IndexDefault
+            Nothing
+        length <$> vectorBlobs connection `shouldReturn` 1
+        expectRight
+          =<< storePut
+            interface
+            namespace
+            "doc"
+            (object ["text" .= ("gamma" :: Text)])
+            IndexDefault
+            Nothing
+        length <$> vectorBlobs connection `shouldReturn` 1
+        expectRight =<< storeDelete interface namespace "doc"
+        length <$> vectorBlobs connection `shouldReturn` 0
+        queryResults <-
+          expectRight
+            =<< storeSearch
+              interface
+              namespace
+              defaultSearchQuery {queryText = Just "gamma", queryLimit = 10}
+        queryResults `shouldBe` []
 
   describe "namespace matching" $ do
     it "prefixStopsAtLabelBoundary: does not let the prefix foo match foobar or foo2" $
@@ -1101,6 +1404,67 @@ secondsToMinutes = (/ 60)
 expiryAt :: Double -> Text
 expiryAt minutes =
   formatTimestamp (addUTCTime (realToFrac (minutes * 60)) fixedTime)
+
+-- | The number of dimensions of the vectors the vector tests index.
+vectorDimensions :: Int
+vectorDimensions = 500
+
+-- | An index configuration over the given field paths whose embedding is a bag
+-- of words over the given vocabulary, padded to 'vectorDimensions'.
+bagIndex :: [Text] -> [Text] -> IndexConfig
+bagIndex fields vocabulary =
+  IndexConfig
+    { indexDims = vectorDimensions
+    , indexEmbed = \texts -> pure (map vector texts)
+    , indexFields = fields
+    }
+  where
+    vector text =
+      let wordsInText = Text.words (Text.toLower text)
+          counts =
+            [ fromIntegral (length (filter (== word) wordsInText))
+            | word <- vocabulary
+            ]
+       in counts
+            <> replicate (max 0 (vectorDimensions - length counts)) 0
+
+-- | Read the raw embedding blobs stored for every vector row.
+vectorBlobs :: Connection -> IO [ByteString]
+vectorBlobs connection =
+  map fromOnly
+    <$> ( query_
+            connection
+            "SELECT embedding FROM store_vectors ORDER BY field_name" ::
+            IO [Only ByteString]
+        )
+
+-- | Whether a search result carries a score in the closed interval @[-1, 1]@.
+isBoundedScore :: Maybe Double -> Bool
+isBoundedScore (Just score) = score >= -1 && score <= 1
+isBoundedScore Nothing = False
+
+-- | The score of the only result of a search.
+scoreOfOnly :: [SearchItem] -> Double
+scoreOfOnly [result] =
+  maybe (error "expected a scored result") id (searchItemScore result)
+scoreOfOnly results =
+  error ("expected exactly one scored result, got " <> show results)
+
+-- | The score a search gave to the result at the given key.
+scoreFor :: Text -> [SearchItem] -> Maybe (Maybe Double)
+scoreFor key results =
+  case filter ((== key) . searchItemKey) results of
+    result : _ -> Just (searchItemScore result)
+    [] -> Nothing
+
+-- | Assert that every result carries a score and that the scores never rise.
+scoresNonIncreasing :: [SearchItem] -> IO ()
+scoresNonIncreasing results =
+  case traverse searchItemScore results of
+    Just scores ->
+      and (zipWith (>=) scores (drop 1 scores)) `shouldBe` True
+    Nothing ->
+      expectationFailure "expected every ranked result to carry a score"
 
 -- | An index configuration whose embedding function is never called by the
 -- set-up; only its presence enables the vector migrations.

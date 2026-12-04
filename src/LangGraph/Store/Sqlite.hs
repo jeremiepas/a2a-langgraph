@@ -25,9 +25,13 @@ import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
 import Control.Exception (Exception, finally, throwIO, try)
 import Control.Monad (forM_, forever, unless, void, when)
 import Data.Aeson (Value, eitherDecodeStrict', encode)
+import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy as LazyBytes
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (sortOn)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -38,7 +42,7 @@ import Database.SQLite.Simple
   ( Connection
   , Only (..)
   , Query (..)
-  , SQLData
+  , SQLData (..)
   , SQLError
   , execute
   , execute_
@@ -49,7 +53,8 @@ import Database.SQLite.Simple
   )
 import LangGraph.Store.Base
   ( GetOp (..)
-  , IndexConfig
+  , IndexConfig (..)
+  , IndexSpec (..)
   , Item (..)
   , ListNamespacesOp (..)
   , Namespace (..)
@@ -63,6 +68,13 @@ import LangGraph.Store.Base
   , TTLConfig
   , sweepIntervalMinutes
   , validateOp
+  )
+import LangGraph.Store.Base.Embed
+  ( cosineSimilarity
+  , decodeVector32
+  , encodeVector32
+  , ensureEmbeddings
+  , extractTexts
   )
 import LangGraph.Store.Filter (Filter, filterFromValue, matchesFilter)
 import LangGraph.Store.Sqlite.Schema
@@ -373,6 +385,7 @@ runSqliteOp store connection = \case
   OpPut op ->
     case putValue op of
       Nothing -> do
+        deleteStoredVectors store connection (putNamespace op) (putKey op)
         execute
           connection
           (Query "DELETE FROM store WHERE prefix = ? AND key = ?")
@@ -380,6 +393,7 @@ runSqliteOp store connection = \case
         pure (ResultItems [])
       Just value -> do
         now <- currentTime (sqliteClock store)
+        itemVectors <- either throwStoreError pure =<< embedPutVectors store (putIndex op) value
         let ttlMinutes = resolvePutTTL (sqliteTTL store) (putTTL op)
             expiresAt = expiryFromTTL now ttlMinutes
         execute
@@ -393,6 +407,7 @@ runSqliteOp store connection = \case
           , fmap formatTimestamp expiresAt
           , ttlMinutes
           )
+        replaceStoredVectors store connection now (putNamespace op) (putKey op) itemVectors
         pure (ResultItems [])
   OpSearch op -> do
     results <- either throwStoreError pure =<< searchStoredItems store connection op
@@ -415,6 +430,81 @@ upsertItemStatement =
     , "  expires_at = excluded.expires_at,"
     , "  ttl_minutes = excluded.ttl_minutes"
     ]
+
+-- | The field paths a put indexes, or 'Nothing' when it stores no vector.
+--
+-- A disabled index stores nothing. With the default index the fields come from
+-- the store configuration, and an explicit field list replaces them; both are
+-- ignored when the store has no index configuration.
+indexFieldsFor :: Maybe IndexConfig -> IndexSpec -> Maybe [Text]
+indexFieldsFor _ IndexDisabled = Nothing
+indexFieldsFor Nothing _ = Nothing
+indexFieldsFor (Just config) IndexDefault = Just (indexFields config)
+indexFieldsFor (Just _) (IndexFields fields) = Just fields
+
+-- | Embed the texts a put selects and pair each vector with a unique field
+-- name for the @store_vectors@ row.
+--
+-- The field names are @field_0@, @field_1@ and so on, because the primary key
+-- of @store_vectors@ holds one row per indexed text and a wildcard path can
+-- select several texts from one field. The function returns one row per text,
+-- or an embedding error when the embedding function returns a different number
+-- of vectors.
+embedPutVectors ::
+  SqliteStore ->
+  IndexSpec ->
+  Value ->
+  IO (Either StoreError [(Text, [Double])])
+embedPutVectors store indexSpec value =
+  case (indexFieldsFor (sqliteIndex store) indexSpec, sqliteIndex store) of
+    (Just fields, Just config) -> do
+      embeddings <- ensureEmbeddings (indexEmbed config) (extractTexts fields value)
+      pure (fmap (zip fieldNames) embeddings)
+    _ -> pure (Right [])
+  where
+    fieldNames = ["field_" <> Text.pack (show index) | index <- [0 :: Int ..]]
+
+-- | Delete every vector stored for one item.
+--
+-- The cascade delete of the @store_vectors@ foreign key already removes the
+-- rows with the item; the explicit delete also clears the vectors when an item
+-- is replaced, or when a database opened by a caller has foreign keys off.
+deleteStoredVectors :: SqliteStore -> Connection -> Namespace -> Text -> IO ()
+deleteStoredVectors store connection namespace key =
+  when (isJust (sqliteIndex store)) $
+    execute
+      connection
+      (Query "DELETE FROM store_vectors WHERE prefix = ? AND key = ?")
+      (namespaceToText namespace, key)
+
+-- | Replace the vectors stored for one item with the vectors of its new value.
+--
+-- An item put with the index disabled has an empty row list, so its previous
+-- vectors are removed and no new row is written.
+replaceStoredVectors ::
+  SqliteStore ->
+  Connection ->
+  UTCTime ->
+  Namespace ->
+  Text ->
+  [(Text, [Double])] ->
+  IO ()
+replaceStoredVectors store connection now namespace key itemVectors = do
+  deleteStoredVectors store connection namespace key
+  when (isJust (sqliteIndex store)) $
+    forM_ itemVectors $ \(fieldName, vector) ->
+      execute
+        connection
+        ( Query
+            "INSERT INTO store_vectors (prefix, key, field_name, embedding, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)"
+        )
+        ( namespaceToText namespace
+        , key
+        , fieldName
+        , SQLBlob (encodeVector32 vector)
+        , formatTimestamp now
+        , formatTimestamp now
+        )
 
 -- | Read the stored row of an item as its JSON text and its two timestamps.
 lookupStoredItem ::
@@ -462,9 +552,13 @@ refreshStoredItemTTL store connection refresh namespace key maybeTTL =
 -- The prefix condition compares whole labels and the filter contributes the SQL
 -- fragment that narrows the scan. The decoded items are filtered again with the
 -- parsed filter, so an exact object or array is compared structurally, then
--- sorted by namespace and key and paginated. A plain search sets no score. A
--- search that refreshes moves the expiry of every returned item that has a time
--- to live to the current time plus that time to live.
+-- sorted by namespace and key. A plain search keeps every item and sets no
+-- score. A search with a query and an index embeds the query, scores every item
+-- that has a stored vector by its best cosine similarity, keeps only the scored
+-- items and sorts them by descending score; an item without a vector does not
+-- appear. The page then applies the offset and the limit. A search that
+-- refreshes moves the expiry of every returned item that has a time to live to
+-- the current time plus that time to live.
 searchStoredItems :: SqliteStore -> Connection -> SearchOp -> IO (Either StoreError [SearchItem])
 searchStoredItems store connection op =
   case compileSearch op of
@@ -478,20 +572,120 @@ searchStoredItems store connection op =
         Right storedItems -> do
           let matching = filter (matchesStoredFilter maybeFilter . fst) storedItems
               ordered = sortOn (\(item, _) -> (itemNamespace item, itemKey item)) matching
-              page =
-                take (max 0 (searchLimit op))
-                  . drop (max 0 (searchOffset op))
-                  $ ordered
-              refresh (item, storedTTL) =
-                refreshStoredItemTTL
-                  store
-                  connection
-                  (searchRefreshTTL op)
-                  (itemNamespace item)
-                  (itemKey item)
-                  storedTTL
-          mapM_ refresh page
-          pure (Right (map (searchItemFromItem . fst) page))
+          queryVector <- queryVectorFor store op
+          case queryVector of
+            Left failure -> pure (Left failure)
+            Right Nothing -> do
+              let page = paginate (searchLimit op) (searchOffset op) ordered
+              refreshStoredItems store connection op page
+              pure (Right (map (searchItemFromItem . fst) page))
+            Right (Just vector) -> do
+              storedVectors <- readStoredVectors connection op
+              let page =
+                    paginate
+                      (searchLimit op)
+                      (searchOffset op)
+                      (rankStoredItems vector storedVectors ordered)
+              refreshStoredItems store connection op (map fst page)
+              pure
+                ( Right
+                    [ (searchItemFromItem item) {searchItemScore = Just score}
+                    | ((item, _), score) <- page
+                    ]
+                )
+
+-- | Embed the query of a search when the store has an index and the query is
+-- not empty. A store without an index, or a search without a query, returns
+-- 'Nothing' and behaves like a plain search.
+queryVectorFor :: SqliteStore -> SearchOp -> IO (Either StoreError (Maybe [Double]))
+queryVectorFor store op =
+  case searchQuery op of
+    Just requestedQuery
+      | not (Text.null requestedQuery) ->
+          case sqliteIndex store of
+            Nothing -> pure (Right Nothing)
+            Just config -> do
+              embedded <- ensureEmbeddings (indexEmbed config) [requestedQuery]
+              pure $ case embedded of
+                Left failure -> Left failure
+                Right (vector : _) -> Right (Just vector)
+                Right [] -> Right Nothing
+    _ -> pure (Right Nothing)
+
+-- | Read the vectors of every item under the search prefix, grouped by the
+-- namespace and key of their item.
+--
+-- The table holds one row per indexed text, so an item can carry several
+-- vectors and its best similarity is the largest of their scores.
+readStoredVectors ::
+  Connection ->
+  SearchOp ->
+  IO (Map (Namespace, Text) [[Double]])
+readStoredVectors connection op = do
+  let (condition, parameters) =
+        namespacePrefixCondition (unNamespace (searchNamespace op))
+  rows <-
+    query
+      connection
+      (Query ("SELECT prefix, key, embedding FROM store_vectors WHERE " <> condition))
+      parameters ::
+      IO [(Text, Text, ByteString)]
+  pure
+    ( Map.fromListWith
+        (++)
+        [ ((namespaceFromText prefix, key), [decodeVector32 blob])
+        | (prefix, key, blob) <- rows
+        ]
+    )
+
+-- | Assign every item its best cosine score and sort the scored items by
+-- descending score.
+--
+-- An item without a stored vector is dropped, because only items with at least
+-- one vector appear in a search with a query. Ties keep the namespace-then-key
+-- order of the candidates, so pagination is stable.
+rankStoredItems ::
+  [Double] ->
+  Map (Namespace, Text) [[Double]] ->
+  [(Item, Maybe Double)] ->
+  [((Item, Maybe Double), Double)]
+rankStoredItems queryEmbedding vectors items =
+  sortOn
+    (\((item, _), score) -> (negate score, itemNamespace item, itemKey item))
+    [ (itemWithTTL, best)
+    | itemWithTTL@(item, _) <- items
+    , Just best <- [bestScore item]
+    ]
+  where
+    bestScore item =
+      case Map.lookup (itemNamespace item, itemKey item) vectors of
+        Just vectorsForItem ->
+          case map (cosineSimilarity queryEmbedding) vectorsForItem of
+            [] -> Nothing
+            scores -> Just (maximum scores)
+        Nothing -> Nothing
+
+-- | Keep at most a limit of items after skipping an offset.
+paginate :: Int -> Int -> [a] -> [a]
+paginate limit offset =
+  take (max 0 limit) . drop (max 0 offset)
+
+-- | Refresh the expiry of the returned items that have a time to live.
+refreshStoredItems ::
+  SqliteStore ->
+  Connection ->
+  SearchOp ->
+  [(Item, Maybe Double)] ->
+  IO ()
+refreshStoredItems store connection op =
+  mapM_ $ \(item, storedTTL) ->
+    refreshStoredItemTTL
+      store
+      connection
+      (searchRefreshTTL op)
+      (itemNamespace item)
+      (itemKey item)
+      storedTTL
 
 -- | Compile a plain search into its SQL statement, its parameters and the
 -- filter the decoded items are checked against.

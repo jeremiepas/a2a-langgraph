@@ -10,6 +10,8 @@ module LangGraph.Store.Base.Embed
   , ensureEmbeddings
   , extractTexts
   , cosineSimilarity
+  , encodeVector32
+  , decodeVector32
   , PathToken (..)
   , tokenizePath
   , getTextAtPath
@@ -19,6 +21,9 @@ import Data.Aeson (Value (..))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
+import Data.Bits (shiftL, shiftR, (.|.))
+import qualified Data.ByteString as ByteString
+import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy as LazyByteString
 import Data.Foldable (toList)
 import Data.List (sortOn)
@@ -26,6 +31,8 @@ import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text.Encoding
+import Data.Word (Word32, Word8)
+import qualified GHC.Float as Float
 import LangGraph.Store.Base (StoreError (..))
 import Text.Read (readMaybe)
 
@@ -71,6 +78,43 @@ cosineSimilarity left right
     dotProduct = sum (zipWith (*) left right)
     leftNorm = sqrt (sum (map (\component -> component * component) left))
     rightNorm = sqrt (sum (map (\component -> component * component) right))
+
+-- | Encode a vector as the little-endian sequence of 32-bit floats a
+-- @store_vectors.embedding@ column holds.
+--
+-- Every component is rounded to single precision first, so a vector of @n@
+-- components always takes exactly @4 * n@ bytes. The SQLite store reads the
+-- bytes back with 'decodeVector32'.
+encodeVector32 :: [Double] -> ByteString
+encodeVector32 = ByteString.pack . concatMap encodeComponent
+  where
+    encodeComponent component =
+      let word = Float.castFloatToWord32 (realToFrac component) :: Word32
+       in [ fromIntegral (word `shiftR` shift) :: Word8
+          | shift <- [0, 8, 16, 24]
+          ]
+
+-- | Decode a little-endian sequence of 32-bit floats into a vector.
+--
+-- The sequence is read in groups of four bytes. A trailing group that is too
+-- short to hold a float is ignored, so a malformed blob never crashes a read.
+decodeVector32 :: ByteString -> [Double]
+decodeVector32 = go . ByteString.unpack
+  where
+    go (first : second : third : fourth : rest) =
+      decodeWord first second third fourth : go rest
+    go _ = []
+
+-- | Decode one little-endian 32-bit float from its four bytes.
+decodeWord :: Word8 -> Word8 -> Word8 -> Word8 -> Double
+decodeWord first second third fourth =
+  realToFrac (Float.castWord32ToFloat word)
+  where
+    word =
+      (fromIntegral first :: Word32)
+        .|. (fromIntegral second `shiftL` 8)
+        .|. (fromIntegral third `shiftL` 16)
+        .|. (fromIntegral fourth `shiftL` 24)
 
 -- | One token of an index path, the unit 'tokenizePath' splits a path into.
 data PathToken
