@@ -6,6 +6,7 @@ import qualified LangGraph.Checkpoint.DeltaHistorySpec as DeltaHistorySpec
 import qualified LangGraph.Checkpoint.IdSpec as IdSpec
 import qualified LangGraph.Checkpoint.MemorySpec as MemorySpec
 import qualified LangGraph.Checkpoint.PutWritesSpec as PutWritesSpec
+import qualified Network.A2A.ClientSpec as ClientSpec
 import qualified Network.A2A.Internal.JsonSpec as JsonSpec
 import qualified Network.A2A.Internal.SseSpec as SseSpec
 import qualified Network.A2A.JsonRpcSpec as JsonRpcSpec
@@ -22,6 +23,7 @@ main = hspec $ do
   IdSpec.spec
   MemorySpec.spec
   PutWritesSpec.spec
+  ClientSpec.spec
   JsonSpec.spec
   SseSpec.spec
   JsonRpcSpec.spec

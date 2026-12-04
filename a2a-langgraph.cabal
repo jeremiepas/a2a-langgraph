@@ -76,6 +76,7 @@ test-suite spec
                   , LangGraph.Checkpoint.IdSpec
                   , LangGraph.Checkpoint.MemorySpec
                   , LangGraph.Checkpoint.PutWritesSpec
+                  , Network.A2A.ClientSpec
                   , Network.A2A.Internal.JsonSpec
                   , Network.A2A.Internal.SseSpec
                   , Network.A2A.JsonRpcSpec
@@ -95,4 +96,5 @@ test-suite spec
                   , stm >=2.5 && <2.6
                   , text >=2.0 && <2.2
                   , time >=1.12 && <1.15
+                  , wai >=3.2 && <3.3
                   , warp >=3.3 && <3.5
