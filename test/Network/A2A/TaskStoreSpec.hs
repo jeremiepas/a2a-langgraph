@@ -9,7 +9,7 @@ import Network.A2A.TaskStore
   ( TaskFilter (..)
   , TaskPage (..)
   , TaskStore (..)
-  , TaskStoreError
+  , TaskStoreError (..)
   , newMemoryTaskStore
   )
 import Network.A2A.Types (Task (..), TaskState (..), TaskStatus (..))
@@ -147,3 +147,40 @@ spec = describe "Network.A2A.TaskStore" $ do
     map taskId (pageTasks page) `shouldBe` ["t2"]
     pageTotalSize page `shouldBe` 2
     T.null (pageNextToken page) `shouldBe` False
+
+  it "keeps the cursor stable when a newer task is written between pages" $ do
+    store <- newMemoryTaskStore
+    mapM_
+      (taskStorePut store)
+      [ taskAt "t1" "c1" TaskWorking (at 10)
+      , taskAt "t2" "c1" TaskWorking (at 11)
+      , taskAt "t3" "c1" TaskWorking (at 12)
+      , taskAt "t4" "c1" TaskWorking (at 13)
+      , taskAt "t5" "c1" TaskWorking (at 14)
+      ]
+    first <- expectPage =<< taskStoreList store (TaskFilter Nothing Nothing Nothing) 2 Nothing
+    map taskId (pageTasks first) `shouldBe` ["t5", "t4"]
+    T.null (pageNextToken first) `shouldBe` False
+    taskStorePut store (taskAt "t6" "c1" TaskWorking (at 15))
+    second <-
+      expectPage
+        =<< taskStoreList store (TaskFilter Nothing Nothing Nothing) 3 (Just (pageNextToken first))
+    map taskId (pageTasks second) `shouldBe` ["t3", "t2", "t1"]
+    pageNextToken second `shouldBe` ""
+    pageTotalSize second `shouldBe` 6
+    fresh <- expectPage =<< taskStoreList store (TaskFilter Nothing Nothing Nothing) 10 Nothing
+    map taskId (pageTasks fresh) `shouldBe` ["t6", "t5", "t4", "t3", "t2", "t1"]
+
+  it "refuses a page size of 0 or 101" $ do
+    store <- newMemoryTaskStore
+    taskStorePut store (sampleTask "t1" TaskWorking)
+    below <- taskStoreList store (TaskFilter Nothing Nothing Nothing) 0 Nothing
+    above <- taskStoreList store (TaskFilter Nothing Nothing Nothing) 101 Nothing
+    below `shouldBe` Left (TaskPageSizeOutOfRange 0)
+    above `shouldBe` Left (TaskPageSizeOutOfRange 101)
+
+  it "refuses a token it did not issue" $ do
+    store <- newMemoryTaskStore
+    taskStorePut store (sampleTask "t1" TaskWorking)
+    refused <- taskStoreList store (TaskFilter Nothing Nothing Nothing) 10 (Just "not-a-token")
+    refused `shouldBe` Left (TaskBadPageToken "not-a-token")

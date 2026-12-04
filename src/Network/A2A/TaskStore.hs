@@ -150,7 +150,9 @@ encodeCursor :: (Down (Maybe UTCTime), Text) -> Text
 encodeCursor (Down timestamp, identifier) =
   base64UrlEncode (encodeUtf8 (maybe "" formatTimestamp timestamp <> "\n" <> identifier))
 
--- | The sort key a page token names, or the refusal of a token the store did not issue.
+-- | The sort key a page token names, or the refusal of a token the store did not issue. Only the
+-- canonical base64url encoding of a sort key counts as a token of this store, so an arbitrary text
+-- that happens to decode to a sort key is refused.
 decodeCursor :: Text -> Either TaskStoreError (Down (Maybe UTCTime), Text)
 decodeCursor token = do
   bytes <- maybe (Left (TaskBadPageToken token)) Right (decodeBase64Url token)
@@ -163,7 +165,10 @@ decodeCursor token = do
     (False, False) ->
       maybe (Left (TaskBadPageToken token)) (Right . Just) (parseTimestamp timestampText)
     _ -> Left (TaskBadPageToken token)
-  pure (Down timestamp, T.drop 1 rest)
+  let cursor = (Down timestamp, T.drop 1 rest)
+  if encodeCursor cursor == token
+    then Right cursor
+    else Left (TaskBadPageToken token)
 
 -- | The URL-safe alphabet of base64, without padding.
 base64UrlEncode :: ByteString -> Text
