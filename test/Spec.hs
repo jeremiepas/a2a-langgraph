@@ -10,6 +10,7 @@ import qualified LangGraph.Store.BaseStoreSpec as BaseStoreSpec
 import qualified LangGraph.Store.EmbedSpec as EmbedSpec
 import qualified LangGraph.Store.FilterSpec as FilterSpec
 import qualified LangGraph.Store.LicenseSpec as LicenseSpec
+import qualified LangGraph.Store.SqliteSchemaSpec as SqliteSchemaSpec
 import Test.Hspec (hspec)
 
 main :: IO ()
@@ -23,4 +24,5 @@ main = hspec $ do
   BaseStoreSpec.spec
   EmbedSpec.spec
   FilterSpec.spec
+  SqliteSchemaSpec.spec
   LicenseSpec.spec
