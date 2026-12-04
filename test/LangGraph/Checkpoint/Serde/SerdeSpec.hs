@@ -1,5 +1,6 @@
 module LangGraph.Checkpoint.Serde.SerdeSpec (spec) where
 
+import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as ByteString8
 import qualified Data.Set as Set
 import qualified Data.Text as Text
@@ -77,6 +78,21 @@ spec = describe "LangGraph.Checkpoint.Serde.Base" $ do
     it "round-trips text through the CBOR encoding" $ do
       (loadsTyped defaultSerdeConfig (dumpsTyped (Text.pack "hello")) :: Either SerdeError Text.Text)
         `shouldBe` Right (Text.pack "hello")
+
+    it "round-trips a byte string under the reserved bytes tag" $ do
+      let bytes = ByteString8.pack "my bytes"
+          typed = dumpsTyped bytes
+      typedTag typed `shouldBe` TypeTag "bytes"
+      typedPayload typed `shouldBe` bytes
+      (loadsTyped defaultSerdeConfig typed :: Either SerdeError ByteString)
+        `shouldBe` Right bytes
+
+    it "writes Nothing as the reserved null tag with an empty payload" $ do
+      let typed = dumpsTyped (Nothing :: Maybe Int)
+      typedTag typed `shouldBe` TypeTag "null"
+      typedPayload typed `shouldBe` ByteString8.pack ""
+      (loadsTyped defaultSerdeConfig typed :: Either SerdeError (Maybe Int))
+        `shouldBe` Right Nothing
 
     it "round-trips a caller-declared type that defines only the raw payload pair" $ do
       let config = withAllowedTags (Set.singleton (TypeTag "tests.Other")) defaultSerdeConfig

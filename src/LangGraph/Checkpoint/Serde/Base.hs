@@ -187,12 +187,13 @@ withAllowedTags tags config =
 
 -- | Encode a value as its type tag and payload.
 --
--- The payload is the CBOR term of 'serdePut'.
+-- The payload is the raw payload of 'serdeEncode', so a 'ByteString' writes
+-- its own bytes and an absent value writes an empty payload.
 dumpsTyped :: forall a. SerdeType a => a -> TypedValue
 dumpsTyped value =
   TypedValue
     { typedTag = serdeTag (Proxy @a)
-    , typedPayload = toStrictByteString (serdePut value)
+    , typedPayload = serdeEncode value
     }
 
 -- | Decode a value at the requested type.
@@ -219,13 +220,9 @@ loadsTypedWithEvents config typed
   | not (Set.member (typedTag typed) (serdeAllowedTags config)) =
       (Left (BlockedType (typedTag typed)), [blockedTypeEvent (typedTag typed)])
   | otherwise =
-      case deserialiseFromBytes serdeGet (ByteStringLazy.fromStrict (typedPayload typed)) of
-        Left reason ->
-          (Left (DecodeFailed (typedTag typed) (Text.pack (show reason))), [])
-        Right (remaining, value)
-          | ByteStringLazy.null remaining -> (Right value, [])
-          | otherwise ->
-              (Left (DecodeFailed (typedTag typed) "trailing bytes after value"), [])
+      case serdeDecode (typedPayload typed) of
+        Left reason -> (Left (DecodeFailed (typedTag typed) reason), [])
+        Right value -> (Right value, [])
 
 -- | Build the event of a blocked type from its tag.
 blockedTypeEvent :: TypeTag -> SerdeEvent
@@ -295,8 +292,24 @@ instance SerdeType Text where
   serdePut = encodeString
   serdeGet = decodeString
 
--- | A raw byte payload, encoded as a CBOR byte string.
+-- | An absent value writes the reserved @null@ tag and an empty payload; a
+-- present value writes its inner payload under the same tag.
+instance SerdeType a => SerdeType (Maybe a) where
+  serdeTag _ = TypeTag "null"
+  serdeTags _ = Set.insert (TypeTag "null") (serdeTags (Proxy @a))
+  serdeEncode Nothing = ByteString.empty
+  serdeEncode (Just value) = encodeField (serdeEncode value)
+  serdeDecode bytes
+    | ByteString.null bytes = Right Nothing
+    | otherwise = do
+        fields <- decodeFields bytes
+        case fields of
+          [payload] -> Just <$> serdeDecode payload
+          _ -> Left "Maybe payload must contain exactly one field"
+
+-- | A raw byte payload, written as its own bytes under the reserved @bytes@
+-- tag.
 instance SerdeType ByteString where
   serdeTag _ = TypeTag "bytes"
-  serdePut = encodeBytes
-  serdeGet = decodeBytes
+  serdeEncode = id
+  serdeDecode = Right
