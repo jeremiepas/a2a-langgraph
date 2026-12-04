@@ -32,10 +32,11 @@ import Control.Concurrent.STM
   , writeTVar
   )
 import Control.Exception (SomeException, displayException, finally, try)
-import Control.Monad (void)
+import Control.Monad (void, when)
 import Data.Aeson (FromJSON, Result (..), Value (..), eitherDecodeStrict', encode, fromJSON, toJSON)
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString (ByteString)
+import Data.ByteString.Builder (Builder)
 import Data.ByteString.Char8 qualified as BC
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -45,6 +46,9 @@ import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8', decodeUtf8With, encodeUtf8)
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time (UTCTime)
+import Network.A2A.Internal.Sse (encodeEvent)
+import Network.A2A.Internal.Streams (Streams, Subscriber)
+import Network.A2A.Internal.Streams qualified as Streams
 import Network.A2A.JsonRpc
   ( A2AError (..)
   , RpcError
@@ -70,7 +74,7 @@ import Network.A2A.Types
   , SendMessageRequest (..)
   , SendMessageResponse (..)
   , StreamResponse (..)
-  , SubscribeToTaskRequest
+  , SubscribeToTaskRequest (..)
   , Task (..)
   , TaskArtifactUpdateEvent (..)
   , TaskState (..)
@@ -107,6 +111,7 @@ import Network.Wai
   , requestHeaders
   , requestMethod
   , responseLBS
+  , responseStream
   )
 import System.Timeout (timeout)
 
@@ -205,13 +210,16 @@ data Server = Server
   -- ^ The configuration the server was built from.
   , serverRuns :: TVar (Map Text Run)
   -- ^ The bookkeeping of one task identifier, kept for the life of the task.
+  , serverStreams :: Streams
+  -- ^ The subscribers of the events of every task.
   }
 
 -- | Build a server from its configuration.
 newServer :: ServerConfig -> IO Server
 newServer config = do
   runs <- newTVarIO Map.empty
-  pure Server {serverConfig = config, serverRuns = runs}
+  streams <- Streams.newStreams
+  pure Server {serverConfig = config, serverRuns = runs, serverStreams = streams}
 
 -- | The bookkeeping of a task, made when its first message arrives and kept for the life of the task.
 runFor :: Server -> Text -> IO Run
@@ -283,14 +291,17 @@ emitEvent server settled task = \case
         | not (isTerminal (statusState (taskStatus current))) -> do
             timestamp <- serverClock config
             let eventStatus = statusUpdateStatus event
+                publishedStatus = eventStatus {statusTimestamp = Just timestamp}
                 published = fmap (attachToTask (taskId current) (taskContextId current)) (statusMessage eventStatus)
                 history = fromMaybe [] (taskHistory current)
                 updated =
                   current
-                    { taskStatus = eventStatus {statusTimestamp = Just timestamp}
+                    { taskStatus = publishedStatus
                     , taskHistory = maybe (taskHistory current) (\message -> Just (history <> [message])) published
                     }
             taskStorePut store updated
+            Streams.publish (serverStreams server) (taskId current) (StreamStatusUpdate (event {statusUpdateStatus = publishedStatus}))
+            when (isTerminal (statusState publishedStatus)) (Streams.close (serverStreams server) (taskId current))
             signalSettled settled updated
       _ -> pure ()
   StreamArtifactUpdate event -> do
@@ -305,6 +316,7 @@ emitEvent server settled task = \case
                         Just (mergeArtifact (artifactUpdateAppend event) (artifactUpdateArtifact event) artifacts)
                     }
             taskStorePut store updated
+            Streams.publish (serverStreams server) (taskId current) (StreamArtifactUpdate event)
       _ -> pure ()
   _ -> pure ()
   where
@@ -334,6 +346,8 @@ mergeArtifact append artifact artifacts =
 applyOutcome :: Server -> TMVar (Maybe Message) -> Task -> AgentOutcome -> IO ()
 applyOutcome server settled task = \case
   OutcomeMessage message -> do
+    Streams.publish (serverStreams server) (taskId task) (StreamMessage message)
+    Streams.close (serverStreams server) (taskId task)
     void (taskStoreDelete store (taskId task))
     void (atomically (tryPutTMVar settled (Just message)))
   OutcomeCompleted message -> settle TaskCompleted message
@@ -367,12 +381,22 @@ putStatus server task state message timestamp = do
       | not (isTerminal (statusState (taskStatus current))) -> do
           let attached = fmap (attachToTask (taskId current) (taskContextId current)) message
               history = fromMaybe [] (taskHistory current)
+              status = TaskStatus state attached (Just timestamp)
               updated =
                 current
-                  { taskStatus = TaskStatus state attached (Just timestamp)
+                  { taskStatus = status
                   , taskHistory = maybe (taskHistory current) (\published -> Just (history <> [published])) attached
                   }
+              event =
+                TaskStatusUpdateEvent
+                  { statusUpdateTaskId = taskId current
+                  , statusUpdateContextId = fromMaybe "" (taskContextId current)
+                  , statusUpdateStatus = status
+                  , statusUpdateMetadata = Nothing
+                  }
           taskStorePut store updated
+          Streams.publish (serverStreams server) (taskId current) (StreamStatusUpdate event)
+          when (isTerminal state) (Streams.close (serverStreams server) (taskId current))
     _ -> pure ()
   where
     store = serverStore (serverConfig server)
@@ -498,8 +522,26 @@ serverApplication server request respond
       | requestMethod request == methodPost = rpcRoute server request >>= respond
       | otherwise = respond (responseLBS status405 [] "")
 
+-- | What the JSON-RPC route answers with: one JSON document, or an event stream.
+data RpcAnswer
+  = -- | One JSON-RPC answer.
+    JsonAnswer RpcResponse
+  | -- | An event stream: the identifier of the call, the mode of the stream, its subscriber and the
+    -- task the stream begins with.
+    StreamAnswer Value StreamMode Subscriber Task
+
+-- | The events a stream sends before the events the registry publishes. A send first decides whether
+-- the agent answered with a task or with a direct message; a subscription always begins with the
+-- current task.
+data StreamMode
+  = -- | A stream of a send: the task, or the single message of a direct answer.
+    SendStream
+  | -- | A stream of a subscription: the current task, then the updates that follow.
+    SubscribeStream
+
 -- | The JSON-RPC route: read a body no larger than the configured bound and answer it with one
--- JSON-RPC object. A body above the bound is refused with 413 before it is read.
+-- JSON-RPC object or with an event stream. A body above the bound is refused with 413 before it is
+-- read.
 rpcRoute :: Server -> Request -> IO Response
 rpcRoute server request = do
   body <- readRequestBytes (serverMaxRequestBytes (serverConfig server)) request
@@ -507,7 +549,42 @@ rpcRoute server request = do
     Nothing -> pure (responseLBS status413 [] "")
     Just bytes -> do
       answer <- answerBody server (requestGates request) bytes
-      pure (responseLBS status200 [(hContentType, "application/json")] (encode answer))
+      pure (answerResponse answer)
+
+-- | The WAI response of an answer: a JSON document, or an event stream whose every event is one
+-- JSON-RPC answer.
+answerResponse :: RpcAnswer -> Response
+answerResponse = \case
+  JsonAnswer answer ->
+    responseLBS status200 [(hContentType, "application/json")] (encode answer)
+  StreamAnswer identifier mode subscriber task ->
+    responseStream
+      status200
+      [(hContentType, "text/event-stream")]
+      (streamBody identifier mode subscriber task)
+
+-- | Write the events of a stream, one @data:@ field each, in the order they were generated, and stop
+-- when the registry closes the subscriber. A send begins with the task unless the agent answered
+-- with a direct message, in which case the message is the only event.
+streamBody :: Value -> StreamMode -> Subscriber -> Task -> (Builder -> IO ()) -> IO () -> IO ()
+streamBody identifier mode subscriber task send flush =
+  (case mode of
+     SubscribeStream -> emit (StreamTask task) >> consume
+     SendStream -> do
+       first <- Streams.nextEvent subscriber
+       case first of
+         Just (StreamMessage message) -> emit (StreamMessage message)
+         Just event -> emit (StreamTask task) >> emit event >> consume
+         Nothing -> emit (StreamTask task))
+    `finally` Streams.unsubscribe subscriber
+  where
+    emit event = do
+      send (encodeEvent (encode (RpcResult identifier (toJSON event))))
+      flush
+
+    consume = Streams.nextEvent subscriber >>= \case
+      Nothing -> pure ()
+      Just event -> emit event >> consume
 
 -- | Read the version and the extensions a request names, from its headers and its query.
 requestGates :: Request -> RequestGates
@@ -556,35 +633,35 @@ readRequestBytes limit request
                 else go (chunk : chunks) total'
 
 -- | Read a body as a JSON-RPC request and answer it, or answer what is wrong with it.
-answerBody :: Server -> RequestGates -> ByteString -> IO RpcResponse
+answerBody :: Server -> RequestGates -> ByteString -> IO RpcAnswer
 answerBody server gates bytes =
   case eitherDecodeStrict' bytes :: Either String Value of
-    Left _ -> pure (failureResponse Null JsonParseError)
+    Left _ -> pure (JsonAnswer (failureResponse Null JsonParseError))
     Right value -> answerValue server gates value
 
 -- | Answer one decoded JSON value: the version and the extensions are checked before the JSON-RPC
 -- envelope and the method, and an object that is not a JSON-RPC 2.0 request is refused.
-answerValue :: Server -> RequestGates -> Value -> IO RpcResponse
+answerValue :: Server -> RequestGates -> Value -> IO RpcAnswer
 answerValue server gates = \case
   Object object -> do
     let identifier = fromMaybe Null (KM.lookup "id" object)
     case negotiate (gatesVersionHeader gates) (gatesVersionParameter gates) of
-      Left failure -> pure (failureResponse identifier failure)
+      Left failure -> pure (JsonAnswer (failureResponse identifier failure))
       Right _ -> answerCall server gates identifier object
-  _ -> pure (failureResponse Null InvalidRequestError)
+  _ -> pure (JsonAnswer (failureResponse Null InvalidRequestError))
 
 -- | Answer a JSON-RPC 2.0 object: the required extensions are checked, then the method must be a
 -- text, and dispatch decides the rest.
-answerCall :: Server -> RequestGates -> Value -> KM.KeyMap Value -> IO RpcResponse
+answerCall :: Server -> RequestGates -> Value -> KM.KeyMap Value -> IO RpcAnswer
 answerCall server gates identifier object =
   case KM.lookup "jsonrpc" object of
     Just (String "2.0") ->
       case missingRequiredExtension (serverCard (serverConfig server)) (gatesExtensions gates) of
-        Just _ -> pure (failureResponse identifier ExtensionSupportRequiredError)
+        Just _ -> pure (JsonAnswer (failureResponse identifier ExtensionSupportRequiredError))
         Nothing -> case KM.lookup "method" object of
           Just (String method) -> dispatch server identifier method (KM.lookup "params" object)
-          _ -> pure (failureResponse identifier InvalidRequestError)
-    _ -> pure (failureResponse identifier InvalidRequestError)
+          _ -> pure (JsonAnswer (failureResponse identifier InvalidRequestError))
+    _ -> pure (JsonAnswer (failureResponse identifier InvalidRequestError))
 
 -- | The first required extension of the card that the request does not name, when there is one.
 missingRequiredExtension :: AgentCard -> [Text] -> Maybe Text
@@ -598,37 +675,37 @@ missingRequiredExtension card announced =
 
 -- | Dispatch a method: the capability of the card is checked before the parameters are read, and an
 -- unknown method answers before any parameter is read at all.
-dispatch :: Server -> Value -> Text -> Maybe Value -> IO RpcResponse
+dispatch :: Server -> Value -> Text -> Maybe Value -> IO RpcAnswer
 dispatch server identifier method params = case method of
   "CreateTaskPushNotificationConfig" -> pushNotification
   "GetTaskPushNotificationConfig" -> pushNotification
   "ListTaskPushNotificationConfigs" -> pushNotification
   "DeleteTaskPushNotificationConfig" -> pushNotification
   "GetExtendedAgentCard" -> extendedAgentCard
-  "GetTask" -> handleGetTask server identifier params
-  "SendMessage" -> handleSendMessage server identifier params
-  "SendStreamingMessage" -> streaming (notImplemented (validateParams @SendMessageRequest "message" params))
+  "GetTask" -> JsonAnswer <$> handleGetTask server identifier params
+  "SendMessage" -> JsonAnswer <$> handleSendMessage server identifier params
+  "SendStreamingMessage" -> streaming (handleSendStreaming server identifier params)
   "ListTasks" -> notImplemented (validateParams @ListTasksRequest "params" params)
   "CancelTask" -> notImplemented (validateParams @CancelTaskRequest "id" params)
-  "SubscribeToTask" -> streaming (notImplemented (validateParams @SubscribeToTaskRequest "id" params))
-  _ -> pure (failureResponse identifier MethodNotFoundError)
+  "SubscribeToTask" -> streaming (handleSubscribe server identifier params)
+  _ -> pure (JsonAnswer (failureResponse identifier MethodNotFoundError))
   where
     capabilities = cardCapabilities (serverCard (serverConfig server))
 
-    pushNotification = pure (failureResponse identifier PushNotificationNotSupportedError)
+    pushNotification = pure (JsonAnswer (failureResponse identifier PushNotificationNotSupportedError))
 
     streaming action
       | capabilityStreaming capabilities == Just True = action
-      | otherwise = pure (failureResponse identifier UnsupportedOperationError)
+      | otherwise = pure (JsonAnswer (failureResponse identifier UnsupportedOperationError))
 
     extendedAgentCard
       | capabilityExtendedAgentCard capabilities == Just True =
-          pure (failureResponse identifier ExtendedAgentCardNotConfiguredError)
-      | otherwise = pure (failureResponse identifier UnsupportedOperationError)
+          pure (JsonAnswer (failureResponse identifier ExtendedAgentCardNotConfiguredError))
+      | otherwise = pure (JsonAnswer (failureResponse identifier UnsupportedOperationError))
 
     notImplemented checked = case checked of
-      Left failure -> pure (RpcFailure identifier failure)
-      Right _ -> pure (failureResponse identifier InternalError)
+      Left failure -> pure (JsonAnswer (RpcFailure identifier failure))
+      Right _ -> pure (JsonAnswer (failureResponse identifier InternalError))
 
 -- | Answer @SendMessage@: open or continue the task, start its run in its own thread, and answer with
 -- the task once the run settles or, when the request asks to return immediately, as soon as the task
@@ -648,6 +725,61 @@ handleSendMessage server identifier params =
           if returnImmediately (sendConfiguration request)
             then answerImmediately server identifier historyLength task runSettledSignal
             else answerSettled server identifier historyLength task runSettledSignal
+
+-- | Answer @SendStreamingMessage@: open or continue the task, subscribe to its events before the run
+-- starts, and answer with a stream that begins with the task, or with the single message of a direct
+-- answer, and closes when the task reaches a terminal state.
+handleSendStreaming :: Server -> Value -> Maybe Value -> IO RpcAnswer
+handleSendStreaming server identifier params =
+  case validateParams @SendMessageRequest "message" params of
+    Left failure -> pure (JsonAnswer (RpcFailure identifier failure))
+    Right request -> do
+      resolved <- resolveIncoming server (sendMessage request)
+      case resolved of
+        Left failure -> pure (JsonAnswer (RpcFailure identifier failure))
+        Right (task, incoming) -> do
+          subscriber <- Streams.subscribe (serverStreams server) (taskId task)
+          _ <- startRun server task incoming (sendConfiguration request)
+          let historyLength = configurationHistoryLength =<< sendConfiguration request
+              first = trimTask historyLength True task
+          pure (StreamAnswer identifier SendStream subscriber first)
+
+-- | Answer @SubscribeToTask@: refuse a task the server does not hold with @-32001@ and a task in a
+-- terminal state with @-32004@, both as one JSON answer; otherwise subscribe and answer with a stream
+-- that begins with the current task.
+handleSubscribe :: Server -> Value -> Maybe Value -> IO RpcAnswer
+handleSubscribe server identifier params =
+  case validateParams @SubscribeToTaskRequest "id" params of
+    Left failure -> pure (JsonAnswer (RpcFailure identifier failure))
+    Right request -> do
+      let wanted = subscribeTaskId request
+      found <- taskStoreGet store wanted
+      case found of
+        Nothing -> pure (JsonAnswer (taskError TaskNotFoundError identifier wanted))
+        Just task
+          | isTerminal (statusState (taskStatus task)) ->
+              pure (JsonAnswer (taskError UnsupportedOperationError identifier wanted))
+          | otherwise -> do
+              subscriber <- Streams.subscribe (serverStreams server) wanted
+              confirmed <- taskStoreGet store wanted
+              case confirmed of
+                Nothing -> refuse subscriber (taskError TaskNotFoundError identifier wanted)
+                Just current
+                  | isTerminal (statusState (taskStatus current)) ->
+                      refuse subscriber (taskError UnsupportedOperationError identifier wanted)
+                  | otherwise ->
+                      pure (StreamAnswer identifier SubscribeStream subscriber current)
+  where
+    store = serverStore (serverConfig server)
+    refuse subscriber failure = do
+      Streams.unsubscribe subscriber
+      pure (JsonAnswer failure)
+
+-- | The error of a subscription or of a task identifier the server does not hold, with the task
+-- identifier as its metadata.
+taskError :: A2AError -> Value -> Text -> RpcResponse
+taskError failure identifier taskIdentifier =
+  RpcFailure identifier (rpcErrorWith failure (standardMessage failure) [("taskId", String taskIdentifier)])
 
 -- | Whether a send asks the server to answer as soon as the task exists.
 returnImmediately :: Maybe SendMessageConfiguration -> Bool

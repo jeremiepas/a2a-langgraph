@@ -1,9 +1,9 @@
 -- | The tests of the WAI server of the Agent2Agent (A2A) protocol.
 module Network.A2A.ServerSpec (spec) where
 
-import Control.Concurrent (newEmptyMVar, putMVar, takeMVar, threadDelay)
+import Control.Concurrent (MVar, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Concurrent.Async (async, wait)
-import Data.Aeson (Result (..), Value (..), decode, fromJSON, object, toJSON, (.=))
+import Data.Aeson (Result (..), Value (..), decode, eitherDecodeStrict', fromJSON, object, toJSON, (.=))
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as LBS
@@ -11,6 +11,8 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (getCurrentTime)
+import Network.A2A.Internal.Sse (feed)
+import Network.A2A.Internal.Streams qualified as Streams
 import Network.A2A.JsonRpc (A2AError (..), RpcError (..), RpcResponse (..), errorOf)
 import Network.A2A.Server
   ( AgentHandler (..)
@@ -206,6 +208,15 @@ sendStreamingBody =
   bytes
     "{\"jsonrpc\": \"2.0\", \"id\": \"s1\", \"method\": \"SendStreamingMessage\", \"params\": {\"message\": {\"messageId\": \"m1\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hi\"}]}}}"
 
+-- | A @SubscribeToTask@ call for the task of that identifier.
+subscribeBody :: Text -> LBS.ByteString
+subscribeBody identifier =
+  bytes
+    ( "{\"jsonrpc\": \"2.0\", \"id\": \"sub1\", \"method\": \"SubscribeToTask\", \"params\": {\"id\": \""
+        <> T.unpack identifier
+        <> "\"}}"
+    )
+
 -- | A @SendMessage@ call that opens a new task in the context @c1@.
 sendMessageBody :: LBS.ByteString
 sendMessageBody =
@@ -289,7 +300,7 @@ newTaskHandler = AgentHandler $ \job -> do
   let task = jobTask job
       context = fromMaybe "" (taskContextId task)
       artifact = artifactOf "a1" [textPart "the result"]
-      artifactEvent =
+      artifactUpdate =
         TaskArtifactUpdateEvent
           { artifactUpdateTaskId = taskId task
           , artifactUpdateContextId = context
@@ -309,15 +320,15 @@ newTaskHandler = AgentHandler $ \job -> do
           , messageExtensions = []
           , messageReferenceTaskIds = []
           }
-      statusEvent =
+      statusUpdate =
         TaskStatusUpdateEvent
           { statusUpdateTaskId = taskId task
           , statusUpdateContextId = context
           , statusUpdateStatus = TaskStatus TaskWorking (Just done) Nothing
           , statusUpdateMetadata = Nothing
           }
-  jobEmit job (StreamArtifactUpdate artifactEvent)
-  jobEmit job (StreamStatusUpdate statusEvent)
+  jobEmit job (StreamArtifactUpdate artifactUpdate)
+  jobEmit job (StreamStatusUpdate statusUpdate)
   pure (OutcomeCompleted Nothing)
 
 -- | A handler that asks for input on the first message and completes the task on the next.
@@ -368,6 +379,126 @@ directHandler = AgentHandler $ \job ->
               , messageReferenceTaskIds = []
               }
         )
+
+-- | Publish a working status and an artifact on the task of a job.
+publishWorkingAndArtifact :: AgentJob -> IO ()
+publishWorkingAndArtifact job = do
+  let task = jobTask job
+      context = fromMaybe "" (taskContextId task)
+  jobEmit job
+    ( StreamStatusUpdate
+        TaskStatusUpdateEvent
+          { statusUpdateTaskId = taskId task
+          , statusUpdateContextId = context
+          , statusUpdateStatus = TaskStatus TaskWorking Nothing Nothing
+          , statusUpdateMetadata = Nothing
+          }
+    )
+  jobEmit job
+    ( StreamArtifactUpdate
+        TaskArtifactUpdateEvent
+          { artifactUpdateTaskId = taskId task
+          , artifactUpdateContextId = context
+          , artifactUpdateArtifact = artifactOf "a1" [textPart "the result"]
+          , artifactUpdateAppend = False
+          , artifactUpdateLastChunk = True
+          , artifactUpdateMetadata = Nothing
+          }
+    )
+
+-- | A handler that publishes a working status and an artifact, then completes the task.
+streamingHandler :: AgentHandler
+streamingHandler = AgentHandler $ \job -> do
+  publishWorkingAndArtifact job
+  pure (OutcomeCompleted Nothing)
+
+-- | A handler that waits for the test before it publishes a working status and an artifact and
+-- completes the task.
+controlledStreamingHandler :: MVar () -> MVar () -> AgentHandler
+controlledStreamingHandler started proceed = AgentHandler $ \job -> do
+  putMVar started ()
+  takeMVar proceed
+  publishWorkingAndArtifact job
+  pure (OutcomeCompleted Nothing)
+
+-- | The task state a status update event carries, when the event is one.
+eventState :: StreamResponse -> Maybe TaskState
+eventState = \case
+  StreamStatusUpdate event -> Just (statusState (statusUpdateStatus event))
+  _ -> Nothing
+
+-- | The kind of an event, to compare the shape of a stream.
+eventKind :: StreamResponse -> Text
+eventKind = \case
+  StreamTask _ -> "task"
+  StreamMessage _ -> "message"
+  StreamStatusUpdate _ -> "status"
+  StreamArtifactUpdate _ -> "artifact"
+
+-- | A status update event of the task.
+statusEvent :: Text -> TaskState -> StreamResponse
+statusEvent identifier state =
+  StreamStatusUpdate
+    TaskStatusUpdateEvent
+      { statusUpdateTaskId = identifier
+      , statusUpdateContextId = "c1"
+      , statusUpdateStatus = TaskStatus state Nothing Nothing
+      , statusUpdateMetadata = Nothing
+      }
+
+-- | An artifact update event of the task.
+artifactEvent :: Text -> StreamResponse
+artifactEvent identifier =
+  StreamArtifactUpdate
+    TaskArtifactUpdateEvent
+      { artifactUpdateTaskId = identifier
+      , artifactUpdateContextId = "c1"
+      , artifactUpdateArtifact = artifactOf "a1" [textPart "the result"]
+      , artifactUpdateAppend = False
+      , artifactUpdateLastChunk = True
+      , artifactUpdateMetadata = Nothing
+      }
+
+-- | Read the events of a streaming answer, in order.
+expectStream :: Response LBS.ByteString -> IO [StreamResponse]
+expectStream response = do
+  statusCode (responseStatus response) `shouldBe` 200
+  headerValue hContentType response `shouldBe` Just "text/event-stream"
+  let (chunks, pending) = feed "" (LBS.toStrict (responseBody response))
+  pending `shouldBe` ""
+  mapM decodeEvent chunks
+  where
+    decodeEvent chunk =
+      case eitherDecodeStrict' chunk :: Either String RpcResponse of
+        Right (RpcResult _ result) ->
+          case fromJSON result :: Result StreamResponse of
+            Success event -> pure event
+            Error problem -> fail problem
+        _ -> fail "a stream event is not a JSON-RPC result"
+
+-- | Read every event of a subscriber until its stream closes.
+drainSubscriber :: Streams.Subscriber -> IO [StreamResponse]
+drainSubscriber = go []
+  where
+    go found subscriber = Streams.nextEvent subscriber >>= \case
+      Nothing -> pure (reverse found)
+      Just event -> go (event : found) subscriber
+
+-- | Write a task in a state to the store and return it.
+insertStoredTask :: TaskStore -> TaskState -> IO Task
+insertStoredTask store state = do
+  identifier <- newId
+  let task =
+        Task
+          { taskId = identifier
+          , taskContextId = Just "c1"
+          , taskStatus = TaskStatus state Nothing Nothing
+          , taskArtifacts = Nothing
+          , taskHistory = Just []
+          , taskMetadata = Nothing
+          }
+  taskStorePut store task
+  pure task
 
 -- | A card that declares no optional capability.
 cardWithoutCapabilities :: AgentCard
@@ -770,6 +901,128 @@ spec = describe "Network.A2A.Server" $ do
         case listing of
           Left problem -> expectationFailure ("the store cannot be listed: " <> show problem)
           Right page -> pageTotalSize page `shouldBe` 0
+
+  describe "the event streams" $ do
+    it "delivers the same three events to two subscribers in the same order" $ do
+      started <- newEmptyMVar
+      proceed <- newEmptyMVar
+      withTestServerHandler (controlledStreamingHandler started proceed) $ \store manager base -> do
+        task <- insertStoredTask store TaskWorking
+        first <- async (post manager (base <> "/rpc") (subscribeBody (taskId task)))
+        second <- async (post manager (base <> "/rpc") (subscribeBody (taskId task)))
+        threadDelay 200000
+        trigger <- async (post manager (base <> "/rpc") (sendMessageToTaskBody (taskId task) "m2"))
+        takeMVar started
+        threadDelay 50000
+        putMVar proceed ()
+        firstResponse <- within "the first subscriber" (wait first)
+        secondResponse <- within "the second subscriber" (wait second)
+        _ <- wait trigger
+        firstEvents <- expectStream firstResponse
+        secondEvents <- expectStream secondResponse
+        firstEvents `shouldBe` secondEvents
+        map eventKind firstEvents `shouldBe` ["task", "status", "artifact", "status"]
+        case firstEvents of
+          StreamTask streamed : working : artifact : completed : [] -> do
+            taskId streamed `shouldBe` taskId task
+            eventState working `shouldBe` Just TaskWorking
+            eventKind artifact `shouldBe` "artifact"
+            eventState completed `shouldBe` Just TaskCompleted
+          _ -> expectationFailure "the stream does not hold the task and the three events"
+
+    it "ends a streaming send at the terminal state with no fourth event" $
+      withTestServerHandler streamingHandler $ \_ manager base -> do
+        response <- post manager (base <> "/rpc") sendStreamingBody
+        events <- expectStream response
+        map eventKind events `shouldBe` ["task", "status", "artifact", "status"]
+        case events of
+          StreamTask task : working : artifact : completed : [] -> do
+            taskId task `shouldSatisfy` (not . T.null)
+            eventState working `shouldBe` Just TaskWorking
+            eventKind artifact `shouldBe` "artifact"
+            eventState completed `shouldBe` Just TaskCompleted
+          _ -> expectationFailure "the stream does not hold the task and the three events"
+
+    it "streams the single message of a direct answer" $
+      withTestServerHandler directHandler $ \_ manager base -> do
+        response <- post manager (base <> "/rpc") sendStreamingBody
+        events <- expectStream response
+        case events of
+          [StreamMessage message] -> messageText message `shouldBe` "direct answer"
+          _ -> expectationFailure "a direct answer does not stream exactly one message"
+
+    it "answers a subscription to an unknown task as a JSON -32001" $
+      withTestServer $ \manager base -> do
+        response <- post manager (base <> "/rpc") (subscribeBody "nonexistent-task-id")
+        failure <- expectRpcFailure (-32001) response
+        headerValue hContentType response `shouldBe` Just "application/json"
+        errorOf failure `shouldBe` Just TaskNotFoundError
+
+    it "answers a subscription to a completed task as a JSON -32004" $
+      withTestServerStore $ \store manager base -> do
+        task <- insertStoredTask store TaskCompleted
+        response <- post manager (base <> "/rpc") (subscribeBody (taskId task))
+        failure <- expectRpcFailure (-32004) response
+        headerValue hContentType response `shouldBe` Just "application/json"
+        errorOf failure `shouldBe` Just UnsupportedOperationError
+
+  describe "the stream registry" $ do
+    it "publishes each event to every subscriber in order" $ do
+      streams <- Streams.newStreams
+      first <- Streams.subscribe streams "t1"
+      second <- Streams.subscribe streams "t1"
+      let events =
+            [ statusEvent "t1" TaskWorking
+            , artifactEvent "t1"
+            , statusEvent "t1" TaskCompleted
+            ]
+      mapM_ (Streams.publish streams "t1") events
+      Streams.close streams "t1"
+      firstEvents <- drainSubscriber first
+      secondEvents <- drainSubscriber second
+      firstEvents `shouldBe` events
+      secondEvents `shouldBe` events
+
+    it "delivers the same three events to two subscribers and survives one closing" $ do
+      streams <- Streams.newStreams
+      first <- Streams.subscribe streams "t1"
+      second <- Streams.subscribe streams "t1"
+      let firstEvent = statusEvent "t1" TaskWorking
+          events =
+            [ firstEvent
+            , artifactEvent "t1"
+            , statusEvent "t1" TaskCompleted
+            ]
+      Streams.publish streams "t1" firstEvent
+      firstSeen <- Streams.nextEvent first
+      firstSeen `shouldBe` Just firstEvent
+      Streams.unsubscribe first
+      mapM_ (Streams.publish streams "t1") (drop 1 events)
+      Streams.close streams "t1"
+      secondEvents <- drainSubscriber second
+      secondEvents `shouldBe` events
+      firstAfterClose <- Streams.nextEvent first
+      firstAfterClose `shouldBe` Nothing
+
+    it "closes one subscriber without touching another" $ do
+      streams <- Streams.newStreams
+      first <- Streams.subscribe streams "t1"
+      second <- Streams.subscribe streams "t1"
+      Streams.unsubscribe first
+      Streams.publish streams "t1" (statusEvent "t1" TaskWorking)
+      Streams.close streams "t1"
+      firstAfterClose <- Streams.nextEvent first
+      firstAfterClose `shouldBe` Nothing
+      secondEvents <- drainSubscriber second
+      secondEvents `shouldBe` [statusEvent "t1" TaskWorking]
+
+-- | Run an action, failing after two seconds when it has not finished.
+within :: String -> IO a -> IO a
+within what action = do
+  result <- timeout 2000000 action
+  case result of
+    Just value -> pure value
+    Nothing -> fail ("timed out waiting for " <> what)
 
 -- | Poll a task until it reaches 'TaskCompleted'.
 awaitCompleted :: Manager -> String -> Text -> IO Task
