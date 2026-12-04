@@ -236,6 +236,127 @@ the channel; a plain value stored before the delta channel works as a seed. Writ
 path, then task identifier, then index, so a write without a task path comes first and parallel
 tasks replay in path order.
 
+## Serialization
+
+The serializer writes a value as a type tag and a payload of bytes and reads it back only for a
+declared type. `LangGraph.Checkpoint.Serde.Base` holds the core the checkpoint layer already uses;
+this change adds the richer encoding, the allowlist, the event hooks and the AES layer:
+
+- `LangGraph.Checkpoint.Serde.JsonPlus`: the default serializer. It covers the value types of the
+  Python `jsonplus` serializer and is the one to use for a graph.
+- `LangGraph.Checkpoint.Serde.Allowlist`: collects the type tags reachable from a state record and
+  its channels and builds a serializer allowlist from them.
+- `LangGraph.Checkpoint.Serde.Encrypted`: the AES-GCM serializer.
+- `LangGraph.Checkpoint.Serde.EventHooks`: the listener registry and the events a read emits.
+
+### The typed serializer
+
+`dumpsTyped` writes a value as a `TypedValue`: the tag of its type and its payload. `loadsTyped`
+reads a `TypedValue` at the type the caller asks for, and only at that type. A `ByteString` is
+written under the reserved `bytes` tag and read back unchanged; `Nothing` is written under the
+reserved `null` tag with an empty payload.
+
+The default instances cover booleans, integers, floating-point numbers, text, bytes, lists, maps,
+sets, sequences, tuples, dates, times, time zones, UUIDs, decimal numbers, records and enums. A
+value written and read back at the same type is equal to the original, including a map whose keys
+are tuples and a record whose fields are themselves records.
+
+A tag the serializer does not recognize is an error and never a fallback. An unknown wire encoding
+is an `UnknownEncoding`, an unknown type tag is an `UnknownTypeTag`, and a payload that cannot be
+decoded is a `DecodeFailed` that carries the tag and a short reason. A truncated payload, a field of
+the wrong type or a record whose constructor rejects its fields yields no partial value and no raw
+payload.
+
+### Declaring a state type
+
+A caller makes its own state type serializable by defining a `SerdeType` instance: a stable tag, an
+encoder and a decoder, and the tags its fields reach. Writing needs no further registration; reading
+also needs the tag in the serializer allowlist. A declaration exposes its field tags through
+`serdeTags` so the allowlist can collect them.
+
+### The allowlist
+
+The serializer decodes only types declared for the graph. Its `SerdeConfig` carries the set of tags
+a read may decode; a tag outside the set is a `BlockedType` and the payload is never used to
+construct a value. The built-in safe tags (`null`, `bytes` and the primitive value tags) are always
+allowed, and `withAllowedTags` adds the graph's own tags.
+
+`collectSerdeTags` walks a state record and the value and update types of its channels, recursing
+through `Maybe`, lists, sequences, sets, maps and tuples. It includes the tag of each record or enum
+it meets and stops at `Any` and literal types. `buildSerdeAllowlist` unions the collected tags with
+the built-in safe tags and returns a `SerdeConfig` that can be used directly as an allowlist.
+
+### Event hooks
+
+`LangGraph.Checkpoint.Serde.EventHooks` holds a registry of listeners. Registering a listener returns
+an action that unregisters it. Every allowlist decision emits one `SerdeEvent` with a
+`SerdeEventKind`, a module and a name, and, for a method decision, the method name: `TypeBlocked` for
+a tag outside the allowlist, `TypeUnregistered` for a declared tag outside the graph allowlist, and
+`MethodBlocked` for a refused method. A type in the built-in safe set or in the allowlist emits no
+event. The IO-facing `Serde` record and `loadsTypedIO` emit the events the pure decoder returns. A
+listener that throws is caught and written to standard error; the other listeners still receive the
+event and the read returns its normal result.
+
+### Encryption
+
+`LangGraph.Checkpoint.Serde.Encrypted` implements the encrypted serializer with AES in GCM mode,
+named `aes`. The cipher is built by `newAesCipher` from an `AESKey`: `mkAESKey` builds a key from an
+explicit argument and `aesCipherFromEnv` from the `LANGGRAPH_AES_KEY` environment variable. A key
+must be 16, 24 or 32 bytes long; a missing or wrong-length key is a `SerdeConfigError` before any
+value is written.
+
+`encryptedDumpsTyped` writes the inner type tag followed by `+aes` and a payload of a 12-byte nonce,
+a 16-byte authentication tag and the ciphertext. `encryptedLoadsTyped` reads it back, and a tag
+without `+` is delegated to the inner serializer, so a plain value still reads. A value whose cipher
+is unknown is an `UnsupportedCipher`, and a payload shorter than the 28-byte nonce and tag, a bad
+authentication tag or altered ciphertext is a `DecryptionFailed`; no ciphertext, plaintext or default
+value is returned on failure. `encryptedWithAllowlist` returns a new encrypted serializer that shares
+the cipher and merges the tag into the inner allowlist, and the original keeps its old allowlist.
+
+## Caches
+
+The cache layer stores serialized values under a namespace and a key, in process memory or in a
+SQLite file. It lives in three modules:
+
+- `LangGraph.Cache.Base`: the namespace, full key, error and `Cache` contract.
+- `LangGraph.Cache.Memory`: the in-memory cache.
+- `LangGraph.Cache.Sqlite`: the SQLite cache.
+
+### The cache contract
+
+A `Namespace` is a list of text segments, and a `FullKey` pairs a `Namespace` with a text key. A
+`Cache v` holds `cacheGet`, `cacheSet` and `cacheClear`, each returning an `Either CacheError`.
+
+`cacheSet` takes an optional time to live in seconds; a write with no time to live never expires,
+and a time to live of `n` seconds expires the entry `n` seconds after the write. `cacheGet` takes a
+list of full keys and returns a map keyed by the full key that holds only the entries that exist and
+have not expired; an empty list returns an empty map, and an expired entry is removed from the store
+when the read finds it. `cacheClear` with no namespace removes every entry, and with a list of
+namespaces removes only those namespaces.
+
+A stored value is written through the configured serializer and read back through the same
+serializer. A stored payload the serializer cannot decode is a `CacheDecodeError` that names the full
+key and the serializer error; it is never silently dropped as if the key were absent.
+
+### The in-memory cache
+
+`newInMemoryCache` keeps its entries in process memory and is safe to use from several threads. Two
+namespaces with the same key hold different values, and clearing one namespace leaves the other
+untouched. Each value is written through the serializer at write time, so changing the caller's value
+afterwards does not change the stored entry. A serializer that blocks the stored type makes the read
+fail with its `BlockedType` error rather than return a value.
+
+### The SQLite cache
+
+`openSqliteCache` opens a cache in a file at a caller-supplied path, and `sqliteClose` closes it. It
+creates the `cache` table when it opens a new file and stores each entry with its namespace, key,
+expiry, encoding and serialized value. Closing the cache and opening a new one at the same path
+returns the entries written before. The namespace is stored as a JSON array, so a segment that
+contains a comma keeps its place. The get, set and clear operations have the same semantics as the
+in-memory cache, including deleting an expired row during the read that finds it. A SQLite failure is
+a `CacheBackendError`, and a stored value that does not decode is a `CacheDecodeError`; no exception
+escapes the interface.
+
 ## Build and test
 
 The compiler and cabal are pinned with [devenv](https://devenv.sh):

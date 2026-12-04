@@ -11,6 +11,12 @@
 -- serializer core; the richer serializer, encryption, event hooks and cache
 -- layers extend it. Every value written by 'dumpsTyped' reads back through
 -- 'loadsTyped' at the same type.
+--
+-- The tag is a stable text name such as @int@ or @str@; the reserved @null@
+-- carries an absent value and @bytes@ a 'ByteString'. A read succeeds only when
+-- the requested type's tag matches the value and the tag is in
+-- 'serdeAllowedTags'. 'defaultSerdeConfig' always accepts the built-in safe
+-- tags, and 'withAllowedTags' adds a graph's own tags.
 module LangGraph.Checkpoint.Serde.Base
   ( TypeTag (..)
   , TypedValue (..)
