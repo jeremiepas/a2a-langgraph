@@ -3,8 +3,10 @@ module LangGraph.Checkpoint.IdSpec (spec) where
 import Data.Bits ((.&.))
 import qualified Data.Text as Text
 import Data.Text (Text)
+import Data.Time.Calendar (fromGregorian)
+import Data.Time.Clock (UTCTime (..), addUTCTime)
 import LangGraph.Checkpoint.Base (CheckpointId (..))
-import LangGraph.Checkpoint.Id (newCheckpointId)
+import LangGraph.Checkpoint.Id (newCheckpointId, newCheckpointIdAt)
 import Numeric (readHex)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 
@@ -30,6 +32,13 @@ spec = describe "LangGraph.Checkpoint.Id" $ do
   it "carries clock sequence 7 in the low 14 bits" $ do
     checkpoint <- newCheckpointId (Just 7)
     clockSequenceField (unCheckpointId checkpoint) `shouldBe` 7
+
+  it "orders newCheckpointIdAt by fixed time" $ do
+    let earlier = UTCTime (fromGregorian 2024 1 1) 0
+        later = addUTCTime 1 earlier
+    first <- newCheckpointIdAt earlier Nothing
+    second <- newCheckpointIdAt later Nothing
+    first `shouldSatisfy` (< second)
 
 -- | Whether every element is strictly less than the one that follows it.
 strictlyIncreasing :: Ord a => [a] -> Bool

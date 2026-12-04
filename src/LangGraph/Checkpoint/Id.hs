@@ -5,13 +5,14 @@
 -- | Generation of checkpoint identifiers: UUID version 6 strings that sort by time.
 module LangGraph.Checkpoint.Id
   ( newCheckpointId
+  , newCheckpointIdAt
   ) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import Data.Bits ((.&.), (.|.), shiftL, shiftR)
 import Data.Text (Text)
 import qualified Data.Text as Text
-import Data.Time.Clock (getCurrentTime)
+import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import LangGraph.Checkpoint.Base (CheckpointId (..))
 import Numeric (showHex)
@@ -27,7 +28,26 @@ import System.Random (randomRIO)
 -- greater than the previous one, so text order is generation order.
 newCheckpointId :: Maybe Int -> IO CheckpointId
 newCheckpointId clockSeq = do
-  timestamp <- monotonicTimestamp
+  time <- getCurrentTime
+  newCheckpointIdAt time clockSeq
+
+-- | Generate a checkpoint identifier for a fixed time.
+--
+-- This is like 'newCheckpointId', but the time field comes from the given
+-- 'UTCTime' rather than the current time, which makes it suitable for
+-- deterministic tests and fixtures. The process-wide guard still applies, so
+-- identifiers generated in call order compare in that order even when the
+-- fixed times do not increase. The clock sequence and node still default to
+-- random values.
+newCheckpointIdAt :: UTCTime -> Maybe Int -> IO CheckpointId
+newCheckpointIdAt time clockSeq = do
+  timestamp <- monotonicTimestampAt (timestampAt time)
+  generateCheckpointId timestamp clockSeq
+
+-- | Build an identifier from a timestamp in 100-nanosecond intervals since
+-- 1582-10-15 and the optional 14-bit clock sequence.
+generateCheckpointId :: Integer -> Maybe Int -> IO CheckpointId
+generateCheckpointId timestamp clockSeq = do
   sequenceNumber <- case clockSeq of
     Just given -> pure (given .&. clockSequenceMask)
     Nothing -> randomRIO (0, clockSequenceMask)
@@ -52,22 +72,20 @@ lastTimestamp :: MVar (Maybe Integer)
 lastTimestamp = unsafePerformIO (newMVar Nothing)
 {-# NOINLINE lastTimestamp #-}
 
--- | The current time in 100-nanosecond intervals since 1582-10-15.
-currentTimestamp :: IO Integer
-currentTimestamp = do
-  now <- getCurrentTime
-  let unixIntervals = floor (toRational (utcTimeToPOSIXSeconds now) * 10000000)
-  pure (unixIntervals + uuidEpochOffset)
+-- | The given time in 100-nanosecond intervals since 1582-10-15.
+timestampAt :: UTCTime -> Integer
+timestampAt time =
+  let unixIntervals = floor (toRational (utcTimeToPOSIXSeconds time) * 10000000)
+   in unixIntervals + uuidEpochOffset
 
--- | The timestamp for the next identifier, strictly greater than the last one
--- this process handed out.
+-- | The timestamp for the next identifier at a given time, strictly greater
+-- than the last one this process handed out.
 --
 -- The update runs under the process-global 'lastTimestamp' lock, so two
 -- identifiers generated within the same 100-nanosecond interval, or after the
 -- clock moves backwards, still compare in generation order.
-monotonicTimestamp :: IO Integer
-monotonicTimestamp = do
-  now <- currentTimestamp
+monotonicTimestampAt :: Integer -> IO Integer
+monotonicTimestampAt now =
   modifyMVar lastTimestamp $ \latest ->
     let next = case latest of
           Just previous | now <= previous -> previous + 1

@@ -60,3 +60,4 @@ test-suite spec
                   , a2a-langgraph
                   , hspec >=2.10 && <3
                   , text >=2.0 && <2.2
+                  , time >=1.12 && <1.15
