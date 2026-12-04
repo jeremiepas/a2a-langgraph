@@ -20,6 +20,7 @@ import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVa
 import Data.ByteString (ByteString)
 import Data.ByteString.Base64 qualified as Base64
 import Data.List (sortOn)
+import Data.List qualified as List
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Ord (Down (..))
@@ -143,7 +144,7 @@ sortKey task = (Down (statusTimestamp (taskStatus task)), taskId task)
 
 -- | The last element of a list, when there is one.
 lastOf :: [a] -> Maybe a
-lastOf = foldl' (\_ value -> Just value) Nothing
+lastOf = List.foldl' (\_ value -> Just value) Nothing
 
 -- | The token of the next page: the sort key of the last task of this page, base64url-encoded.
 encodeCursor :: (Down (Maybe UTCTime), Text) -> Text
