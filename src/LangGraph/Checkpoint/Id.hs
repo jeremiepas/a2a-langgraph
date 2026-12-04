@@ -27,7 +27,7 @@ import System.Random (randomRIO)
 -- greater than the previous one, so text order is generation order.
 newCheckpointId :: Maybe Int -> IO CheckpointId
 newCheckpointId clockSeq = do
-  timestamp <- currentTimestamp >>= nextTimestamp
+  timestamp <- monotonicTimestamp
   sequenceNumber <- case clockSeq of
     Just given -> pure (given .&. clockSequenceMask)
     Nothing -> randomRIO (0, clockSequenceMask)
@@ -59,10 +59,15 @@ currentTimestamp = do
   let unixIntervals = floor (toRational (utcTimeToPOSIXSeconds now) * 10000000)
   pure (unixIntervals + uuidEpochOffset)
 
--- | Make a timestamp strictly greater than the last one, even when two
--- identifiers are generated within the same 100-nanosecond interval.
-nextTimestamp :: Integer -> IO Integer
-nextTimestamp now =
+-- | The timestamp for the next identifier, strictly greater than the last one
+-- this process handed out.
+--
+-- The update runs under the process-global 'lastTimestamp' lock, so two
+-- identifiers generated within the same 100-nanosecond interval, or after the
+-- clock moves backwards, still compare in generation order.
+monotonicTimestamp :: IO Integer
+monotonicTimestamp = do
+  now <- currentTimestamp
   modifyMVar lastTimestamp $ \latest ->
     let next = case latest of
           Just previous | now <= previous -> previous + 1

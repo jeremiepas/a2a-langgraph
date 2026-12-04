@@ -23,9 +23,17 @@ spec = describe "LangGraph.Checkpoint.Id" $ do
     variantNibble secondText `shouldSatisfy` (`elem` ("89ab" :: String))
     second `shouldSatisfy` (> first)
 
+  it "generates each identifier greater than the one before it" $ do
+    identifiers <- mapM (const (newCheckpointId Nothing)) [1 .. 64 :: Int]
+    identifiers `shouldSatisfy` strictlyIncreasing
+
   it "carries clock sequence 7 in the low 14 bits" $ do
     checkpoint <- newCheckpointId (Just 7)
     clockSequenceField (unCheckpointId checkpoint) `shouldBe` 7
+
+-- | Whether every element is strictly less than the one that follows it.
+strictlyIncreasing :: Ord a => [a] -> Bool
+strictlyIncreasing values = and (zipWith (<) values (drop 1 values))
 
 -- | The dash-separated fields of an identifier.
 fields :: Text -> [Text]
