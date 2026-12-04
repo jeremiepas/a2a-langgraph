@@ -6,14 +6,17 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as ByteString
 import qualified Data.ByteString.Char8 as ByteString8
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import qualified Data.Text as Text
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeError (..)
-  , SerdeType (serdeEncode)
+  , SerdeType (..)
   , TypeTag (..)
   , TypedValue (..)
+  , decodeFields
   , defaultSerdeConfig
   , dumpsTyped
+  , encodeField
   , typedPayload
   , typedTag
   )
@@ -25,6 +28,7 @@ import LangGraph.Checkpoint.Serde.Encrypted
   , aesKeyBytes
   , encryptedDumpsTyped
   , encryptedLoadsTyped
+  , encryptedWithAllowlist
   , mkAESKey
   , newAesCipher
   )
@@ -69,6 +73,26 @@ validKeys =
 -- | An inner serializer with the default allowlist that reports no events.
 defaultSerde :: Serde
 defaultSerde = Serde defaultSerdeConfig (const (pure ()))
+
+-- | A caller-declared type with a stable tag, used by the allowlist scenario.
+data Point = Point Int Int
+  deriving stock (Eq, Show)
+
+-- | The stable tag of 'Point'.
+pointTag :: TypeTag
+pointTag = TypeTag "my.app.Point"
+
+-- | The serializer declaration of 'Point', with an explicit encoder and
+-- decoder.
+instance SerdeType Point where
+  serdeTag _ = pointTag
+  serdeEncode (Point x y) =
+    encodeField (serdeEncode x) <> encodeField (serdeEncode y)
+  serdeDecode bytes = do
+    fields <- decodeFields bytes
+    case fields of
+      [xField, yField] -> Point <$> serdeDecode xField <*> serdeDecode yField
+      _ -> Left "Point payload must contain exactly two fields"
 
 -- | Build an encrypted serializer from an explicit key.
 encryptedSerializerFor :: ByteString -> Either SerdeError EncryptedSerializer
@@ -272,3 +296,26 @@ spec = describe "LangGraph.Checkpoint.Serde.Encrypted" $ do
                 :: IO (Either SerdeError Text.Text)
               )
           result `shouldSatisfy` isDecryptionFailure
+
+  describe "encryptedWithAllowlist" $ do
+    it "returns a new serializer with the same cipher and merged allowlist" $
+      case encryptedSerializerFor (ByteString8.pack "1234567890123456") of
+        Left reason -> expectationFailure ("valid key rejected: " <> show reason)
+        Right strict -> do
+          let widened = encryptedWithAllowlist (Set.singleton pointTag) strict
+          encryptedCipher widened `shouldBe` encryptedCipher strict
+          serdeConfig (encryptedInner widened)
+            `shouldNotBe` serdeConfig (encryptedInner strict)
+          encryptedLoadsTyped widened
+            (encryptedDumpsTyped widened (Point 3 4))
+            `shouldReturn` Right (Point 3 4)
+
+    it "keeps the original serializer blocking the added tag" $
+      case encryptedSerializerFor (ByteString8.pack "1234567890123456") of
+        Left reason -> expectationFailure ("valid key rejected: " <> show reason)
+        Right strict -> do
+          let widened = encryptedWithAllowlist (Set.singleton pointTag) strict
+              written = encryptedDumpsTyped widened (Point 3 4)
+          encryptedLoadsTyped strict written
+            `shouldReturn` (Left (BlockedType pointTag) :: Either SerdeError Point)
+

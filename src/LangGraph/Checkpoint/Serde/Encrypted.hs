@@ -29,6 +29,7 @@ module LangGraph.Checkpoint.Serde.Encrypted
   , EncryptedSerializer (..)
   , encryptedDumpsTyped
   , encryptedLoadsTyped
+  , encryptedWithAllowlist
   ) where
 
 import Crypto.Cipher.AES (AES128, AES192, AES256)
@@ -46,6 +47,7 @@ import Data.ByteArray (convert)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as ByteString
 import Data.Proxy (Proxy (..))
+import Data.Set (Set)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
@@ -55,8 +57,9 @@ import LangGraph.Checkpoint.Serde.Base
   , TypeTag (..)
   , TypedValue (..)
   , dumpsTyped
+  , withAllowedTags
   )
-import LangGraph.Checkpoint.Serde.EventHooks (Serde, loadsTypedIO)
+import LangGraph.Checkpoint.Serde.EventHooks (Serde (..), loadsTypedIO)
 import System.Environment (lookupEnv)
 import System.IO.Unsafe (unsafePerformIO)
 
@@ -227,6 +230,27 @@ encryptedLoadsTyped serde typed =
                   { typedTag = innerTag
                   , typedPayload = plaintext
                   }
+
+-- | Return a new encrypted serializer that also accepts the given tags.
+--
+-- The cipher is copied from the original serializer, and the tags are merged
+-- into the inner serializer's allowlist. The original serializer keeps its
+-- own allowlist, so a blocked type stays blocked on it.
+encryptedWithAllowlist
+  :: Set TypeTag
+  -> EncryptedSerializer
+  -> EncryptedSerializer
+encryptedWithAllowlist extraTags serde =
+  EncryptedSerializer
+    { encryptedCipher = encryptedCipher serde
+    , encryptedInner =
+        inner
+          { serdeConfig =
+              withAllowedTags extraTags (serdeConfig inner)
+          }
+    }
+  where
+    inner = encryptedInner serde
 
 -- | Split an encrypted tag into its inner tag and cipher name at the last
 -- @+@. A tag without @+@ has no encrypted part.
