@@ -14,7 +14,9 @@
 -- be a tuple. Dates, timestamps, time zones, UUIDs and decimals each carry a
 -- stable scalar tag, and a caller declares a record or an enum with an
 -- ordinary 'SerdeType' instance.
-module LangGraph.Checkpoint.Serde.JsonPlus () where
+module LangGraph.Checkpoint.Serde.JsonPlus
+  ( recordSerdeTags
+  ) where
 
 import Codec.CBOR.Decoding
   ( decodeBool
@@ -59,6 +61,30 @@ import LangGraph.Checkpoint.Serde.Base
   ( SerdeType (..)
   , TypeTag (..)
   )
+
+-- | Fill a record's 'serdeTags' from its own tag and the tag sets of its
+-- fields.
+--
+-- A caller declares a record with a stable tag and an explicit encoder and
+-- decoder; this helper makes the allowlist collector reach every field:
+--
+-- @
+-- data Point = Point Int Int
+--
+-- instance 'SerdeType' Point where
+--   serdeTag _ = TypeTag "my.app.Point"
+--   serdeTags _ =
+--     'recordSerdeTags'
+--       (TypeTag "my.app.Point")
+--       [serdeTags (Proxy \@Int), serdeTags (Proxy \@Int)]
+--   serdePut (Point x y) =
+--     'encodeListLen' 2 <> 'encodeInt' x <> 'encodeInt' y
+--   serdeGet = do
+--     'decodeListLenOf' 2
+--     Point \<$\> 'decodeInt' \<*\> 'decodeInt'
+-- @
+recordSerdeTags :: TypeTag -> [Set TypeTag] -> Set TypeTag
+recordSerdeTags tag fieldTags = Set.insert tag (Set.unions fieldTags)
 
 -- | The stable serializer tag of a list.
 listTag :: TypeTag

@@ -30,7 +30,7 @@ import LangGraph.Checkpoint.Serde.Base
   , loadsTypedWithEvents
   , withAllowedTags
   )
-import LangGraph.Checkpoint.Serde.JsonPlus ()
+import LangGraph.Checkpoint.Serde.JsonPlus (recordSerdeTags)
 import Test.Hspec (Expectation, Spec, describe, it, shouldBe, shouldSatisfy)
 
 -- | A caller-declared type that defines only the raw payload pair.
@@ -45,6 +45,31 @@ instance SerdeType Other where
     case reads (ByteString8.unpack bytes) of
       [(number, "")] -> Right (Other number)
       _ -> Left "invalid Other"
+
+-- | A caller-declared record whose tag set is filled by 'recordSerdeTags'.
+data Point = Point Int Int
+  deriving stock (Eq, Show)
+
+-- | The stable tag of 'Point'.
+pointTag :: TypeTag
+pointTag = TypeTag "my.app.Point"
+
+-- | The serializer declaration of 'Point', with its fields collected by
+-- 'recordSerdeTags' and an explicit encoder and decoder.
+instance SerdeType Point where
+  serdeTag _ = pointTag
+  serdeTags _ =
+    recordSerdeTags pointTag
+      [ serdeTags (Proxy @Int)
+      , serdeTags (Proxy @Int)
+      ]
+  serdeEncode (Point x y) =
+    encodeField (serdeEncode x) <> encodeField (serdeEncode y)
+  serdeDecode bytes = do
+    fields <- decodeFields bytes
+    case fields of
+      [xField, yField] -> Point <$> serdeDecode xField <*> serdeDecode yField
+      _ -> Left "Point payload must contain exactly two fields"
 
 -- | A record field whose value is itself a record.
 newtype Inner = Inner
@@ -274,6 +299,15 @@ spec = describe "LangGraph.Checkpoint.Serde.Base" $ do
       let config = withAllowedTags (Set.singleton (TypeTag "tests.Other")) defaultSerdeConfig
       (loadsTyped config (dumpsTyped (Other 7)) :: Either SerdeError Other)
         `shouldBe` Right (Other 7)
+
+    it "collects a record's own tag and field tags with recordSerdeTags" $
+      serdeTags (Proxy @Point)
+        `shouldBe` Set.fromList [pointTag, TypeTag "int"]
+
+    it "round-trips a caller-declared Point after adding its tag to the allowlist" $ do
+      let config = withAllowedTags (serdeTags (Proxy @Point)) defaultSerdeConfig
+      (loadsTyped config (dumpsTyped (Point 3 4)) :: Either SerdeError Point)
+        `shouldBe` Right (Point 3 4)
 
     it "rejects a tag for another type" $ do
       loadsTyped defaultSerdeConfig (dumpsTyped True)
