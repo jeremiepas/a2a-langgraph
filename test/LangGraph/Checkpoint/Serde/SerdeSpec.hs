@@ -2,9 +2,18 @@ module LangGraph.Checkpoint.Serde.SerdeSpec (spec) where
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as ByteString8
+import Data.Decimal (Decimal, DecimalRaw (..))
 import qualified Data.Map as Map
+import Data.Proxy (Proxy (..))
+import Data.Sequence (Seq)
+import qualified Data.Sequence as Seq
 import qualified Data.Set as Set
 import qualified Data.Text as Text
+import Data.Time.Calendar (Day, fromGregorian)
+import Data.Time.Clock (UTCTime (..))
+import Data.Time.LocalTime (TimeZone (..))
+import Data.UUID (UUID)
+import qualified Data.UUID as UUID
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeConfig (..)
   , SerdeError (..)
@@ -13,14 +22,16 @@ import LangGraph.Checkpoint.Serde.Base
   , SerdeType (..)
   , TypeTag (..)
   , TypedValue (..)
+  , decodeFields
   , defaultSerdeConfig
   , dumpsTyped
+  , encodeField
   , loadsTyped
   , loadsTypedWithEvents
   , withAllowedTags
   )
 import LangGraph.Checkpoint.Serde.JsonPlus ()
-import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
+import Test.Hspec (Expectation, Spec, describe, it, shouldBe, shouldSatisfy)
 
 -- | A caller-declared type that defines only the raw payload pair.
 newtype Other = Other Int
@@ -34,6 +45,120 @@ instance SerdeType Other where
     case reads (ByteString8.unpack bytes) of
       [(number, "")] -> Right (Other number)
       _ -> Left "invalid Other"
+
+-- | A record field whose value is itself a record.
+newtype Inner = Inner
+  { innerLabel :: Text.Text
+  }
+  deriving stock (Eq, Show)
+
+-- | The serializer declaration of 'Inner'.
+instance SerdeType Inner where
+  serdeTag _ = TypeTag "tests.Inner"
+  serdeEncode (Inner label) = serdeEncode label
+  serdeDecode bytes = Inner <$> serdeDecode bytes
+
+-- | A record with a text, an integer, a date, a UUID, a decimal, a set and a
+-- nested record, as the rich-field scenario requires.
+data Sample = Sample
+  { sampleText :: Text.Text
+  , sampleCount :: Int
+  , sampleDay :: Day
+  , sampleId :: UUID
+  , sampleAmount :: Decimal
+  , sampleNumbers :: Set.Set Int
+  , sampleInner :: Inner
+  }
+  deriving stock (Eq, Show)
+
+-- | The serializer declaration of 'Sample'.
+instance SerdeType Sample where
+  serdeTag _ = TypeTag "tests.Sample"
+  serdeTags _ =
+    Set.insert
+      (TypeTag "tests.Sample")
+      ( Set.unions
+          [ serdeTags (Proxy @Text.Text)
+          , serdeTags (Proxy @Int)
+          , serdeTags (Proxy @Day)
+          , serdeTags (Proxy @UUID)
+          , serdeTags (Proxy @Decimal)
+          , serdeTags (Proxy @(Set.Set Int))
+          , serdeTags (Proxy @Inner)
+          ]
+      )
+  serdeEncode sample =
+    encodeField (serdeEncode (sampleText sample))
+      <> encodeField (serdeEncode (sampleCount sample))
+      <> encodeField (serdeEncode (sampleDay sample))
+      <> encodeField (serdeEncode (sampleId sample))
+      <> encodeField (serdeEncode (sampleAmount sample))
+      <> encodeField (serdeEncode (sampleNumbers sample))
+      <> encodeField (serdeEncode (sampleInner sample))
+  serdeDecode bytes = do
+    fields <- decodeFields bytes
+    case fields of
+      [textField, countField, dayField, idField, amountField, numbersField, innerField] ->
+        Sample
+          <$> serdeDecode textField
+          <*> serdeDecode countField
+          <*> serdeDecode dayField
+          <*> serdeDecode idField
+          <*> serdeDecode amountField
+          <*> serdeDecode numbersField
+          <*> serdeDecode innerField
+      _ -> Left "Sample payload must contain exactly seven fields"
+
+-- | An enumeration with three nullary constructors.
+data Color = Red | Green | Blue
+  deriving stock (Eq, Show, Enum, Bounded)
+
+-- | The serializer declaration of 'Color'.
+instance SerdeType Color where
+  serdeTag _ = TypeTag "tests.Color"
+  serdeEncode color = serdeEncode (Text.pack (show color))
+  serdeDecode bytes = do
+    name <- serdeDecode bytes
+    case (name :: Text.Text) of
+      "Red" -> Right Red
+      "Green" -> Right Green
+      "Blue" -> Right Blue
+      _ -> Left "invalid Color"
+
+-- | The record used by the rich-field scenario.
+sampleRecord :: Sample
+sampleRecord =
+  Sample
+    { sampleText = Text.pack "foo"
+    , sampleCount = 1
+    , sampleDay = fromGregorian 2024 4 19
+    , sampleId = sampleUuid
+    , sampleAmount = Decimal 5 110101
+    , sampleNumbers = Set.fromList [1, 2, 3]
+    , sampleInner = Inner (Text.pack "hello")
+    }
+
+-- | The UUID @00000000-0000-0000-0000-000000000001@.
+sampleUuid :: UUID
+sampleUuid =
+  case UUID.fromString "00000000-0000-0000-0000-000000000001" of
+    Just identifier -> identifier
+    Nothing -> error "invalid sample UUID"
+
+-- | Write a value and read it back at the same type through the default
+-- configuration.
+roundTripDefault :: forall a. (Eq a, Show a, SerdeType a) => a -> Expectation
+roundTripDefault value =
+  (loadsTyped defaultSerdeConfig (dumpsTyped value) :: Either SerdeError a)
+    `shouldBe` Right value
+
+-- | Write a value and read it back at the same type, widening the allowlist to
+-- the tags the type declares.
+roundTripWithTags :: forall a. (Eq a, Show a, SerdeType a) => a -> Expectation
+roundTripWithTags value =
+  let typed = dumpsTyped value
+      config = withAllowedTags (serdeTags (Proxy @a)) defaultSerdeConfig
+   in loadsTyped config typed `shouldBe` Right value
 
 -- | The tests of the serializer core definitions.
 spec :: Spec
@@ -96,6 +221,39 @@ spec = describe "LangGraph.Checkpoint.Serde.Base" $ do
           :: Either SerdeError (Map.Map (Int, Int, Int) Int)
         )
         `shouldBe` Right value
+
+    it "round-trips a set through the CBOR encoding" $
+      roundTripDefault (Set.fromList [1, 2, 3] :: Set.Set Int)
+
+    it "round-trips a sequence through the CBOR encoding" $
+      roundTripDefault (Seq.fromList [1, 2, 3] :: Seq Int)
+
+    it "round-trips a four-element tuple through the CBOR encoding" $
+      roundTripDefault ((1, "two", True, 4.5) :: (Int, Text.Text, Bool, Double))
+
+    it "round-trips a date through the CBOR encoding" $
+      roundTripDefault (fromGregorian 2024 4 19 :: Day)
+
+    it "round-trips an instant through the CBOR encoding" $
+      roundTripDefault (UTCTime (fromGregorian 2024 4 19) 3600 :: UTCTime)
+
+    it "round-trips a time zone through the CBOR encoding" $
+      roundTripDefault (TimeZone (-300) False "EST" :: TimeZone)
+
+    it "round-trips a UUID through the CBOR encoding" $
+      roundTripDefault sampleUuid
+
+    it "round-trips a decimal number through the CBOR encoding" $
+      roundTripDefault (Decimal 5 110101 :: Decimal)
+
+    it "round-trips a record with rich fields through the CBOR encoding" $
+      roundTripWithTags sampleRecord
+
+    it "round-trips a record whose field is itself a record" $
+      roundTripWithTags (Inner (Text.pack "nested"))
+
+    it "round-trips every constructor of an enum through the CBOR encoding" $
+      mapM_ roundTripWithTags [Red, Green, Blue]
 
     it "round-trips a byte string under the reserved bytes tag" $ do
       let bytes = ByteString8.pack "my bytes"

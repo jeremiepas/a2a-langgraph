@@ -179,6 +179,13 @@ defaultTags =
   , TypeTag "list"
   , TypeTag "map"
   , TypeTag "tuple"
+  , TypeTag "set"
+  , TypeTag "seq"
+  , TypeTag "date"
+  , TypeTag "timestamp"
+  , TypeTag "timezone"
+  , TypeTag "uuid"
+  , TypeTag "decimal"
   , TypeTag "LangGraph.Checkpoint.Serde.Types.DeltaSnapshot"
   , TypeTag "LangGraph.Checkpoint.Serde.Types.Send"
   ]
