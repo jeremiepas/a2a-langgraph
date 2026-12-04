@@ -42,6 +42,12 @@ library
                   , LangGraph.Checkpoint.Memory
                   , LangGraph.Checkpoint.Serde.Base
                   , LangGraph.Checkpoint.Serde.Types
+                  , LangGraph.Store.Base
+                  , LangGraph.Store.Base.Embed
+                  , LangGraph.Store.Filter
+                  , LangGraph.Store.Memory
+                  , LangGraph.Store.Sqlite
+                  , LangGraph.Store.Sqlite.Schema
   build-depends:    base >=4.19 && <5
                   , aeson >=2.2 && <2.4
                   , async >=2.2 && <2.3
