@@ -52,30 +52,30 @@ newtype TypeTag = TypeTag
 -- | A serialized value: its type tag and its payload.
 data TypedValue = TypedValue
   { -- | The tag that identifies the type of the payload.
-    typedTag :: TypeTag
+    typedTag :: !TypeTag
   , -- | The encoded value itself.
-    typedPayload :: ByteString
+    typedPayload :: !ByteString
   }
   deriving stock (Eq, Show)
 
 -- | A serialization failure.
 data SerdeError
   = -- | The encoding named by the value is not supported.
-    UnknownEncoding Text
+    UnknownEncoding !Text
   | -- | The tag does not name a type the caller requested.
-    UnknownTypeTag TypeTag
+    UnknownTypeTag !TypeTag
   | -- | The tag is not in the serializer's allowlist.
-    BlockedType TypeTag
+    BlockedType !TypeTag
   | -- | The payload cannot be decoded at the requested type.
-    DecodeFailed TypeTag Text
+    DecodeFailed !TypeTag !Text
   | -- | The value cannot be encoded.
-    EncodeFailed TypeTag Text
+    EncodeFailed !TypeTag !Text
   | -- | The serializer configuration is invalid.
-    SerdeConfigError Text
+    SerdeConfigError !Text
   | -- | The encrypted value names an unsupported cipher.
-    UnsupportedCipher Text
+    UnsupportedCipher !Text
   | -- | The encrypted payload cannot be decrypted.
-    DecryptionFailed Text
+    DecryptionFailed !Text
   deriving stock (Eq, Show)
 
 -- | The serializer configuration: the set of type tags a read may decode.
