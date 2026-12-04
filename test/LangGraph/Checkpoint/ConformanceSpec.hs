@@ -5,7 +5,8 @@ import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Set qualified as Set
 import LangGraph.Checkpoint.Conformance (conformanceSpec)
 import LangGraph.Checkpoint.Conformance.Capabilities
-  ( Capability (CapGetTuple, CapList, CapPut)
+  ( Capability (CapGetTuple, CapList, CapPrune, CapPut)
+  , allCapabilities
   )
 import LangGraph.Checkpoint.Conformance.Initializer
   ( CheckpointerTest (..)
@@ -82,3 +83,16 @@ spec = describe "conformance" $ do
     hspec (conformanceSpec registration)
     readIORef events
       `shouldReturn` ["start", "saver", "saver", "saver", "end"]
+
+  it "has no block and creates no saver for a skipped capability" $ do
+    created <- newIORef (0 :: Int)
+    let registration =
+          ( checkpointerTest
+              "SkippingSaver"
+              (modifyIORef' created (+ 1) >> pure (0 :: Int))
+          )
+            { registeredCapabilities = allCapabilities
+            , registeredSkipped = Set.singleton CapPrune
+            }
+    hspec (conformanceSpec registration)
+    readIORef created `shouldReturn` 8
