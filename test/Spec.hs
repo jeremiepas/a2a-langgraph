@@ -23,6 +23,7 @@ import LangGraph.Checkpoint.Conformance.TestUtilsSpec qualified as TestUtilsSpec
 import LangGraph.Checkpoint.Conformance.ValidateSpec qualified as ValidateSpec
 import LangGraph.Checkpoint.Conformance.ValueSpec qualified as ValueSpec
 import LangGraph.Checkpoint.ConformanceSpec qualified as ConformanceSpec
+import LangGraph.LicenseSpec qualified as LicenseSpec
 import Test.Hspec (hspec)
 
 main :: IO ()
@@ -50,3 +51,4 @@ main = hspec $ do
   TestUtilsSpec.spec
   ValidateSpec.spec
   ValueSpec.spec
+  LicenseSpec.spec
