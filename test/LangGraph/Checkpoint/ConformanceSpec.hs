@@ -2,7 +2,13 @@ module LangGraph.Checkpoint.ConformanceSpec (spec) where
 
 import Control.Exception (Exception (..), throwIO)
 import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.List (nub)
 import Data.Set qualified as Set
+import Data.Text (Text)
+import LangGraph.Checkpoint.Base
+  ( CheckpointSaver
+  , checkpointSerdeConfig
+  )
 import LangGraph.Checkpoint.Conformance (conformanceSpec)
 import LangGraph.Checkpoint.Conformance.Capabilities
   ( Capability (CapGetTuple, CapList, CapPrune, CapPut)
@@ -12,7 +18,15 @@ import LangGraph.Checkpoint.Conformance.Initializer
   ( CheckpointerTest (..)
   , checkpointerTest
   )
-import LangGraph.Checkpoint.Conformance.Spec (Check (..), runCheck)
+import LangGraph.Checkpoint.Conformance.Spec
+  ( Check (..)
+  , checksFor
+  , runCheck
+  )
+import LangGraph.Checkpoint.Memory
+  ( memoryCheckpointSaver
+  , newMemorySaver
+  )
 import Test.Hspec (Spec, describe, hspec, it, shouldBe, shouldReturn)
 
 -- | An exception with a known rendering.
@@ -56,7 +70,7 @@ spec = describe "conformance" $ do
     let registration =
           ( checkpointerTest
               "CountingSaver"
-              (modifyIORef' created (+ 1) >> pure (0 :: Int))
+              (modifyIORef' created (+ 1) >> newTestSaver)
           )
             { registeredCapabilities =
                 Set.fromList [CapPut, CapGetTuple, CapList]
@@ -73,7 +87,7 @@ spec = describe "conformance" $ do
         registration =
           ( checkpointerTest
               "LifespanSaver"
-              (modifyIORef' events (<> ["saver"]) >> pure (0 :: Int))
+              (modifyIORef' events (<> ["saver"]) >> newTestSaver)
           )
             { registeredCapabilities =
                 Set.fromList [CapPut, CapGetTuple, CapList]
@@ -89,10 +103,32 @@ spec = describe "conformance" $ do
     let registration =
           ( checkpointerTest
               "SkippingSaver"
-              (modifyIORef' created (+ 1) >> pure (0 :: Int))
+              (modifyIORef' created (+ 1) >> newTestSaver)
           )
             { registeredCapabilities = allCapabilities
             , registeredSkipped = Set.singleton CapPrune
             }
     hspec (conformanceSpec registration)
     readIORef created `shouldReturn` 8
+
+  -- conformanceSpec renders one describe block per capability and builds its
+  -- examples from checksFor, so a unique check name lands in exactly one block.
+  it "builds one block per capability from the 92 shared checks" $ do
+    let checks :: Capability -> [Check (CheckpointSaver Text)]
+        checks = checksFor
+        capabilities = Set.toAscList allCapabilities
+        names =
+          concatMap
+            (map checkName . checks)
+            capabilities
+    [capability | capability <- capabilities, not (null (checks capability))]
+      `shouldBe` capabilities
+    length names `shouldBe` 92
+    length (nub names) `shouldBe` 92
+    map checkCapability (concatMap checks capabilities)
+      `shouldBe` concatMap (\capability -> replicate (length (checks capability)) capability) capabilities
+
+-- | The in-memory saver the counting registrations use.
+newTestSaver :: IO (CheckpointSaver Text)
+newTestSaver =
+  memoryCheckpointSaver <$> newMemorySaver checkpointSerdeConfig

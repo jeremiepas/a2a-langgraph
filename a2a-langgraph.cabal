@@ -40,6 +40,7 @@ library
                   , LangGraph.Checkpoint.Base
                   , LangGraph.Checkpoint.Conformance
                   , LangGraph.Checkpoint.Conformance.Capabilities
+                  , LangGraph.Checkpoint.Conformance.Check
                   , LangGraph.Checkpoint.Conformance.Initializer
                   , LangGraph.Checkpoint.Conformance.Report
                   , LangGraph.Checkpoint.Conformance.Spec

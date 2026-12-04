@@ -20,6 +20,7 @@ import Data.Maybe (isNothing)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import LangGraph.Checkpoint.Base (CheckpointSaver)
 import LangGraph.Checkpoint.Conformance.Capabilities
   ( Capability
   , allCapabilities
@@ -37,6 +38,9 @@ import LangGraph.Checkpoint.Conformance.Spec
   ( Check (..)
   , checksFor
   , runCheck
+  )
+import LangGraph.Checkpoint.Conformance.Value
+  ( ConformanceValue
   )
 
 -- | The options of a validation run.
@@ -65,7 +69,11 @@ defaultValidateOptions =
 -- passed and skipped, and creates no saver. The report always holds one entry
 -- for each of the nine capabilities, and the registration's lifespan starts
 -- once before the first group and ends once after the last.
-validate :: CheckpointerTest v -> ValidateOptions -> IO CapabilityReport
+validate ::
+  ConformanceValue v =>
+  CheckpointerTest (CheckpointSaver v) ->
+  ValidateOptions ->
+  IO CapabilityReport
 validate registration options =
   withLifespan (registeredLifespan registration) $ do
     results <- mapM runCapability (Set.toAscList allCapabilities)

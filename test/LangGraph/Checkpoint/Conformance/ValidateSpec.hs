@@ -1,10 +1,17 @@
 module LangGraph.Checkpoint.Conformance.ValidateSpec (spec) where
 
+import Control.Monad (forM_)
 import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.List (nub)
 import Data.Map qualified as Map
 import Data.Set qualified as Set
+import Data.Text (Text)
+import LangGraph.Checkpoint.Base
+  ( CheckpointSaver
+  , checkpointSerdeConfig
+  )
 import LangGraph.Checkpoint.Conformance.Capabilities
-  ( Capability (CapCopyThread, CapGetTuple)
+  ( Capability (..)
   , allCapabilities
   )
 import LangGraph.Checkpoint.Conformance.Initializer
@@ -16,10 +23,18 @@ import LangGraph.Checkpoint.Conformance.Report
   , CapabilityResult (..)
   , passedAll
   )
+import LangGraph.Checkpoint.Conformance.Spec
+  ( Check (..)
+  , checksFor
+  )
 import LangGraph.Checkpoint.Conformance.Validate
   ( ValidateOptions (..)
   , defaultValidateOptions
   , validate
+  )
+import LangGraph.Checkpoint.Memory
+  ( memoryCheckpointSaver
+  , newMemorySaver
   )
 import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn)
 
@@ -31,7 +46,7 @@ spec = describe "validate" $ do
     let registration =
           ( checkpointerTest
               "AllNineSaver"
-              (modifyIORef' created (+ 1) >> pure ())
+              (modifyIORef' created (+ 1) >> newTestSaver)
           )
             { registeredCapabilities = allCapabilities
             , registeredSkipped = Set.empty
@@ -44,13 +59,47 @@ spec = describe "validate" $ do
     map resultDetected (Map.elems (reportResults report))
       `shouldBe` replicate 9 True
     passedAll report `shouldBe` True
+    sum (map resultTestsPassed (Map.elems (reportResults report)))
+      `shouldBe` 92
+    map resultTestsFailed (Map.elems (reportResults report))
+      `shouldBe` replicate 9 0
+
+  it "counts the shared checks per capability" $ do
+    let checks :: Capability -> [Check (CheckpointSaver Text)]
+        checks = checksFor
+        capabilities = Set.toAscList allCapabilities
+        expected =
+          Map.fromList
+            [ (CapPut, 17)
+            , (CapPutWrites, 10)
+            , (CapGetTuple, 11)
+            , (CapList, 16)
+            , (CapDeleteThread, 5)
+            , (CapDeleteForRuns, 7)
+            , (CapCopyThread, 8)
+            , (CapPrune, 8)
+            , (CapDeltaChannelHistory, 10)
+            ]
+        actual =
+          Map.fromList
+            [ (capability, length (checks capability))
+            | capability <- capabilities
+            ]
+    actual `shouldBe` expected
+    sum (Map.elems actual) `shouldBe` 92
+    forM_ capabilities $ \capability ->
+      map checkCapability (checks capability)
+        `shouldBe` replicate (expected Map.! capability) capability
+    let names = concatMap (map checkName . checks) capabilities
+    length names `shouldBe` 92
+    length (nub names) `shouldBe` 92
 
   it "selects get_tuple only and skips the other eight" $ do
     created <- newIORef (0 :: Int)
     let registration =
           ( checkpointerTest
               "SelectedSaver"
-              (modifyIORef' created (+ 1) >> pure ())
+              (modifyIORef' created (+ 1) >> newTestSaver)
           )
             { registeredCapabilities = allCapabilities
             , registeredSkipped = Set.empty
@@ -76,7 +125,7 @@ spec = describe "validate" $ do
     let registration =
           checkpointerTest
             "BaseOnlySaver"
-            (modifyIORef' created (+ 1) >> pure ())
+            (modifyIORef' created (+ 1) >> newTestSaver)
         options =
           defaultValidateOptions
             { validateSelection = Just (Set.singleton CapCopyThread)
@@ -98,7 +147,7 @@ spec = describe "validate" $ do
         registration =
           ( checkpointerTest
               "LifespanSaver"
-              (modifyIORef' events (<> ["saver"]) >> pure ())
+              (modifyIORef' events (<> ["saver"]) >> newTestSaver)
           )
             { registeredCapabilities = allCapabilities
             , registeredSkipped = Set.empty
@@ -110,3 +159,8 @@ spec = describe "validate" $ do
             }
     _ <- validate registration options
     readIORef events `shouldReturn` ["start", "saver", "end"]
+
+-- | The in-memory saver the counting registrations use.
+newTestSaver :: IO (CheckpointSaver Text)
+newTestSaver =
+  memoryCheckpointSaver <$> newMemorySaver checkpointSerdeConfig

@@ -30,7 +30,7 @@ import LangGraph.Checkpoint.Base
 import LangGraph.Checkpoint.Conformance.Capabilities
   ( Capability (CapGetTuple)
   )
-import LangGraph.Checkpoint.Conformance.Spec
+import LangGraph.Checkpoint.Conformance.Check
   ( Check (..)
   )
 import LangGraph.Checkpoint.Conformance.TestUtils
