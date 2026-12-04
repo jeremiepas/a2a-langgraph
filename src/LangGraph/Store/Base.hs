@@ -21,15 +21,25 @@ module LangGraph.Store.Base
   , PutOp (..)
   , ListNamespacesOp (..)
   , QueryResult (..)
+  , Store (..)
+  , SearchQuery (..)
+  , NamespacesQuery (..)
   , defaultGetOp
   , defaultSearchOp
   , defaultPutOp
   , defaultListNamespacesOp
+  , defaultSearchQuery
+  , defaultNamespacesQuery
+  , storeGet
+  , storeSearch
+  , storePut
+  , storeDelete
+  , storeListNamespaces
   , validateLabels
   , validatePutTarget
   ) where
 
-import Data.Aeson (Value)
+import Data.Aeson (Value (..))
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Time.Clock (UTCTime)
@@ -234,6 +244,63 @@ data QueryResult
     ResultNamespaces ![Namespace]
   deriving stock (Eq, Show)
 
+-- | The blocking 'IO' interface every store implements.
+--
+-- Each operation returns its result in 'Either', so a namespace, filter,
+-- embedding, time-to-live or backend failure is a value rather than an
+-- exception. A batch returns one result per operation, at the same position:
+-- a get gives a 'ResultItem', a search gives 'ResultItems', a put gives
+-- 'ResultItems' with no item and a listing gives 'ResultNamespaces'.
+data Store = Store
+  { -- | Execute a list of operations in one batch and return one result for
+    -- each, in the order the operations were given.
+    storeBatch :: [Op] -> IO (Either StoreError [QueryResult])
+  , -- | Whether the store accepts an explicit time to live.
+    storeSupportsTTL :: !Bool
+  , -- | The time-to-live configuration of the store, or 'Nothing' when the
+    -- store has no time-to-live behaviour.
+    storeTTLConfig :: !(Maybe TTLConfig)
+  }
+
+-- | The optional arguments of a search: the filter, the natural-language
+-- query, the pagination and the refresh of the returned items.
+--
+-- A 'queryRefresh' of 'Nothing' takes the default of the store's time-to-live
+-- configuration, which is to refresh when the configuration asks for it.
+data SearchQuery = SearchQuery
+  { -- | The JSON filter to apply, or 'Nothing' to keep every item.
+    queryFilter :: !(Maybe Value)
+  , -- | The natural-language query, or 'Nothing' for a plain search.
+    queryText :: !(Maybe Text)
+  , -- | The maximum number of results to return; the default is 10.
+    queryLimit :: !Int
+  , -- | The number of matching items to skip; the default is 0.
+    queryOffset :: !Int
+  , -- | Whether a returned item with a time-to-live refreshes its expiry, or
+    -- 'Nothing' to use the store's default.
+    queryRefresh :: !(Maybe Bool)
+  }
+  deriving stock (Eq, Show)
+
+-- | The arguments of a namespace listing: the prefix and suffix conditions,
+-- the maximum depth and the pagination.
+data NamespacesQuery = NamespacesQuery
+  { -- | The labels every listed namespace must start with, or 'Nothing' for
+    -- no prefix condition.
+    namespacesPrefix :: !(Maybe [Text])
+  , -- | The labels every listed namespace must end with, or 'Nothing' for no
+    -- suffix condition.
+    namespacesSuffix :: !(Maybe [Text])
+  , -- | The maximum number of labels to keep in each result, or 'Nothing' for
+    -- the full namespace.
+    namespacesDepth :: !(Maybe Int)
+  , -- | The maximum number of namespaces to return; the default is 100.
+    namespacesLimit :: !Int
+  , -- | The number of sorted namespaces to skip; the default is 0.
+    namespacesOffset :: !Int
+  }
+  deriving stock (Eq, Show)
+
 -- | A get operation with the Python defaults: it refreshes the expiry of the
 -- returned item.
 defaultGetOp :: Namespace -> Text -> GetOp
@@ -279,6 +346,177 @@ defaultListNamespacesOp =
     , listLimit = 100
     , listOffset = 0
     }
+
+-- | A search query with the Python defaults: no filter, no query, a limit of
+-- 10, an offset of 0 and a refresh taken from the store's configuration.
+defaultSearchQuery :: SearchQuery
+defaultSearchQuery =
+  SearchQuery
+    { queryFilter = Nothing
+    , queryText = Nothing
+    , queryLimit = 10
+    , queryOffset = 0
+    , queryRefresh = Nothing
+    }
+
+-- | A namespace listing with the Python defaults: no prefix or suffix, no
+-- maximum depth, a limit of 100 and an offset of 0.
+defaultNamespacesQuery :: NamespacesQuery
+defaultNamespacesQuery =
+  NamespacesQuery
+    { namespacesPrefix = Nothing
+    , namespacesSuffix = Nothing
+    , namespacesDepth = Nothing
+    , namespacesLimit = 100
+    , namespacesOffset = 0
+    }
+
+-- | Retrieve the item at a namespace and key, or 'Nothing' when no item is
+-- stored there.
+--
+-- The optional refresh flag selects whether a returned item with a
+-- time-to-live refreshes its expiry; 'Nothing' takes the store's default.
+storeGet ::
+  Store ->
+  Namespace ->
+  Text ->
+  Maybe Bool ->
+  IO (Either StoreError (Maybe Item))
+storeGet store namespace key refresh =
+  runOne store (OpGet (GetOp namespace key (effectiveRefresh store refresh))) $ \case
+    ResultItem found -> Right found
+    other -> Left (unexpectedResult "get" other)
+
+-- | Search a namespace prefix with the filter, query and pagination of a
+-- search query.
+storeSearch ::
+  Store ->
+  Namespace ->
+  SearchQuery ->
+  IO (Either StoreError [SearchItem])
+storeSearch store namespace query =
+  runOne store (OpSearch searchOp) $ \case
+    ResultItems found -> Right found
+    other -> Left (unexpectedResult "search" other)
+  where
+    searchOp =
+      (defaultSearchOp namespace)
+        { searchFilter = queryFilter query
+        , searchLimit = queryLimit query
+        , searchOffset = queryOffset query
+        , searchQuery = queryText query
+        , searchRefreshTTL = effectiveRefresh store (queryRefresh query)
+        }
+
+-- | Store, replace or delete the item at a namespace and key.
+--
+-- A value is always stored; use 'storeDelete' to remove an item. The index
+-- argument selects the fields to index and the time-to-live argument keeps the
+-- three Python states: 'Nothing' uses the store default, @Just Nothing@ stores
+-- no expiry and @Just (Just minutes)@ stores that many minutes.
+storePut ::
+  Store ->
+  Namespace ->
+  Text ->
+  Value ->
+  IndexSpec ->
+  Maybe (Maybe Double) ->
+  IO (Either StoreError ())
+storePut store namespace key value index ttl =
+  runVoid store (OpPut putOp)
+  where
+    putOp =
+      (defaultPutOp namespace key value)
+        { putIndex = index
+        , putTTL = ttl
+        }
+
+-- | Delete the item at a namespace and key.
+storeDelete :: Store -> Namespace -> Text -> IO (Either StoreError ())
+storeDelete store namespace key =
+  runVoid store (OpPut putOp)
+  where
+    putOp =
+      (defaultPutOp namespace key Null)
+        { putValue = Nothing
+        , putTTL = Nothing
+        }
+
+-- | List the namespaces that hold at least one item, with the prefix, suffix,
+-- depth and pagination of a namespaces query.
+storeListNamespaces ::
+  Store ->
+  NamespacesQuery ->
+  IO (Either StoreError [Namespace])
+storeListNamespaces store query =
+  runOne store (OpListNamespaces listOp) $ \case
+    ResultNamespaces found -> Right found
+    other -> Left (unexpectedResult "namespace listing" other)
+  where
+    listOp =
+      (defaultListNamespacesOp)
+        { listConditions = namespaceConditions query
+        , listMaxDepth = namespacesDepth query
+        , listLimit = namespacesLimit query
+        , listOffset = namespacesOffset query
+        }
+
+-- | Run one operation and extract its single result.
+runOne ::
+  Store ->
+  Op ->
+  (QueryResult -> Either StoreError a) ->
+  IO (Either StoreError a)
+runOne store op extract = do
+  result <- storeBatch store [op]
+  pure $ case result of
+    Left failure -> Left failure
+    Right [value] -> extract value
+    Right values ->
+      Left
+        ( StoreBackendError
+            ("expected one result for a store operation, got " <> Text.pack (show (length values)))
+        )
+
+-- | Run one operation whose result carries nothing, such as a put or a delete.
+runVoid :: Store -> Op -> IO (Either StoreError ())
+runVoid store op = do
+  result <- storeBatch store [op]
+  pure $ case result of
+    Left failure -> Left failure
+    Right [_] -> Right ()
+    Right values ->
+      Left
+        ( StoreBackendError
+            ("expected one result for a store operation, got " <> Text.pack (show (length values)))
+        )
+
+-- | Describe a result that does not have the shape the wrapper expected.
+unexpectedResult :: Text -> QueryResult -> StoreError
+unexpectedResult operation result =
+  StoreBackendError
+    ("unexpected result for " <> operation <> ": " <> Text.pack (show result))
+
+-- | Resolve the refresh flag of a read: an explicit value wins, otherwise the
+-- store's configuration decides and a store without one refreshes.
+effectiveRefresh :: Store -> Maybe Bool -> Bool
+effectiveRefresh store requested =
+  case requested of
+    Just value -> value
+    Nothing -> maybe True refreshOnRead (storeTTLConfig store)
+
+-- | Build the listing conditions from the prefix and the suffix of a query.
+namespaceConditions :: NamespacesQuery -> [MatchCondition]
+namespaceConditions query = prefixConditions <> suffixConditions
+  where
+    prefixConditions =
+      case namespacesPrefix query of
+        Just path | not (null path) -> [MatchCondition MatchPrefix path]
+        _ -> []
+    suffixConditions =
+      case namespacesSuffix query of
+        Just path | not (null path) -> [MatchCondition MatchSuffix path]
+        _ -> []
 
 -- | Check the labels of a namespace against the namespace rules.
 --

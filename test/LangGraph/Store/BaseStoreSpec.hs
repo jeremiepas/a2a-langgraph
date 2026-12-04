@@ -1,7 +1,9 @@
 module LangGraph.Store.BaseStoreSpec (spec) where
 
 import Data.Aeson (object, (.=))
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Text (Text)
+import Data.Time.Clock (UTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import LangGraph.Store.Base
   ( GetOp (..)
@@ -12,17 +14,27 @@ import LangGraph.Store.Base
   , MatchCondition (..)
   , MatchType (..)
   , Namespace (..)
+  , NamespacesQuery (..)
   , Op (..)
   , PutOp (..)
   , QueryResult (..)
   , SearchItem (..)
   , SearchOp (..)
+  , SearchQuery (..)
+  , Store (..)
   , StoreError (..)
   , TTLConfig (..)
   , defaultGetOp
   , defaultListNamespacesOp
+  , defaultNamespacesQuery
   , defaultPutOp
   , defaultSearchOp
+  , defaultSearchQuery
+  , storeDelete
+  , storeGet
+  , storeListNamespaces
+  , storePut
+  , storeSearch
   , validateLabels
   , validatePutTarget
   )
@@ -229,6 +241,149 @@ spec = do
         ResultNamespaces found -> found `shouldBe` [Namespace ["users", "123"]]
         _ -> expectationFailure "expected a namespace-list result"
 
+  describe "LangGraph.Store.Base.SearchQuery" $ do
+    it "defaults to a limit of 10, an offset of 0 and the store refresh" $ do
+      queryFilter defaultSearchQuery `shouldBe` Nothing
+      queryText defaultSearchQuery `shouldBe` Nothing
+      queryLimit defaultSearchQuery `shouldBe` 10
+      queryOffset defaultSearchQuery `shouldBe` 0
+      queryRefresh defaultSearchQuery `shouldBe` Nothing
+
+  describe "LangGraph.Store.Base.NamespacesQuery" $ do
+    it "defaults to no conditions, no depth, a limit of 100 and an offset of 0" $ do
+      namespacesPrefix defaultNamespacesQuery `shouldBe` Nothing
+      namespacesSuffix defaultNamespacesQuery `shouldBe` Nothing
+      namespacesDepth defaultNamespacesQuery `shouldBe` Nothing
+      namespacesLimit defaultNamespacesQuery `shouldBe` 100
+      namespacesOffset defaultNamespacesQuery `shouldBe` 0
+
+  describe "LangGraph.Store.Base.Store wrappers" $ do
+    it "wraps a get and records the default operation" $ do
+      (operations, store) <- newStubStore Nothing
+      result <- storeGet store (Namespace ["users", "123"]) "prefs" Nothing
+      result `shouldBe` Right (Just sampleItem)
+      recorded <- readIORef operations
+      recorded `shouldBe` [OpGet (defaultGetOp (Namespace ["users", "123"]) "prefs")]
+
+    it "takes the default refresh of a get from the TTL configuration" $ do
+      let ttl =
+            TTLConfig
+              { refreshOnRead = False
+              , omitExpired = False
+              , defaultTTL = Nothing
+              , sweepIntervalMinutes = Nothing
+              }
+      (operations, store) <- newStubStore (Just ttl)
+      _ <- storeGet store (Namespace ["users"]) "prefs" Nothing
+      recorded <- readIORef operations
+      recorded
+        `shouldBe` [OpGet ((defaultGetOp (Namespace ["users"]) "prefs") {getRefreshTTL = False})]
+
+    it "wraps a search with the default query" $ do
+      (operations, store) <- newStubStore Nothing
+      result <- storeSearch store (Namespace ["users"]) defaultSearchQuery
+      result `shouldBe` Right [sampleSearchItem]
+      recorded <- readIORef operations
+      recorded `shouldBe` [OpSearch (defaultSearchOp (Namespace ["users"]))]
+
+    it "carries the filter, query, pagination and refresh of a search" $ do
+      let query =
+            defaultSearchQuery
+              { queryFilter = Just (object ["theme" .= ("dark" :: Text)])
+              , queryText = Just "dark"
+              , queryLimit = 3
+              , queryOffset = 2
+              , queryRefresh = Just False
+              }
+          expected =
+            (defaultSearchOp (Namespace ["users"]))
+              { searchFilter = Just (object ["theme" .= ("dark" :: Text)])
+              , searchQuery = Just "dark"
+              , searchLimit = 3
+              , searchOffset = 2
+              , searchRefreshTTL = False
+              }
+      (operations, store) <- newStubStore Nothing
+      _ <- storeSearch store (Namespace ["users"]) query
+      recorded <- readIORef operations
+      recorded `shouldBe` [OpSearch expected]
+
+    it "wraps a put with the default index and TTL" $ do
+      let value = object ["theme" .= ("dark" :: Text)]
+          namespace = Namespace ["users", "123"]
+      (operations, store) <- newStubStore Nothing
+      result <- storePut store namespace "prefs" value IndexDefault Nothing
+      result `shouldBe` Right ()
+      recorded <- readIORef operations
+      recorded `shouldBe` [OpPut (defaultPutOp namespace "prefs" value)]
+
+    it "carries an explicit index and TTL on a put" $ do
+      let value = object ["memory" .= ("Will likes ai" :: Text)]
+          namespace = Namespace ["users", "123"]
+      (operations, store) <- newStubStore Nothing
+      _ <- storePut store namespace "prefs" value (IndexFields ["memory"]) (Just (Just 1))
+      recorded <- readIORef operations
+      recorded
+        `shouldBe` [ OpPut
+                       ((defaultPutOp namespace "prefs" value) {putIndex = IndexFields ["memory"], putTTL = Just (Just 1)})
+                   ]
+
+    it "wraps a delete as a put without a value" $ do
+      let namespace = Namespace ["users", "123"]
+          expected =
+            PutOp
+              { putNamespace = namespace
+              , putKey = "prefs"
+              , putValue = Nothing
+              , putIndex = IndexDefault
+              , putTTL = Nothing
+              }
+      (operations, store) <- newStubStore Nothing
+      result <- storeDelete store namespace "prefs"
+      result `shouldBe` Right ()
+      recorded <- readIORef operations
+      recorded `shouldBe` [OpPut expected]
+
+    it "wraps a namespace listing with the default query" $ do
+      (operations, store) <- newStubStore Nothing
+      result <- storeListNamespaces store defaultNamespacesQuery
+      result `shouldBe` Right [Namespace ["users"]]
+      recorded <- readIORef operations
+      recorded `shouldBe` [OpListNamespaces defaultListNamespacesOp]
+
+    it "carries the prefix, suffix, depth, limit and offset of a listing" $ do
+      let query =
+            defaultNamespacesQuery
+              { namespacesPrefix = Just ["a"]
+              , namespacesSuffix = Just ["f"]
+              , namespacesDepth = Just 2
+              , namespacesLimit = 5
+              , namespacesOffset = 3
+              }
+          expected =
+            defaultListNamespacesOp
+              { listConditions =
+                  [ MatchCondition {matchType = MatchPrefix, matchPath = ["a"]}
+                  , MatchCondition {matchType = MatchSuffix, matchPath = ["f"]}
+                  ]
+              , listMaxDepth = Just 2
+              , listLimit = 5
+              , listOffset = 3
+              }
+      (operations, store) <- newStubStore Nothing
+      _ <- storeListNamespaces store query
+      recorded <- readIORef operations
+      recorded `shouldBe` [OpListNamespaces expected]
+
+    it "returns the failure of a batch unchanged" $ do
+      operations <- newIORef []
+      let store =
+            (stubStore operations)
+              { storeBatch = \_ -> pure (Left (StoreNamespaceError "bad namespace"))
+              }
+      result <- storeGet store (Namespace ["users"]) "prefs" Nothing
+      result `shouldBe` Left (StoreNamespaceError "bad namespace")
+
   describe "LangGraph.Store.Base.validateLabels" $ do
     it "rejects a label containing a period" $ do
       shouldBeNamespaceError (validateLabels (Namespace ["foo.bar"]))
@@ -276,3 +431,56 @@ shouldBeNamespaceError result =
       expectationFailure ("expected a namespace error, got " <> show other)
     Right _ ->
       expectationFailure "expected a namespace error, got a successful validation"
+
+-- | An empty stub store whose batch records every operation it receives and
+-- answers each kind with a fixed result.
+newStubStore :: Maybe TTLConfig -> IO (IORef [Op], Store)
+newStubStore ttlConfig = do
+  operations <- newIORef []
+  pure (operations, (stubStore operations) {storeTTLConfig = ttlConfig})
+
+-- | A stub store that appends its operations to the given reference.
+stubStore :: IORef [Op] -> Store
+stubStore operations =
+  Store
+    { storeBatch = \ops -> do
+        modifyIORef' operations (<> ops)
+        pure (Right (map stubResult ops))
+    , storeSupportsTTL = False
+    , storeTTLConfig = Nothing
+    }
+
+-- | The fixed result a stub store returns for one operation.
+stubResult :: Op -> QueryResult
+stubResult = \case
+  OpGet _ -> ResultItem (Just sampleItem)
+  OpSearch _ -> ResultItems [sampleSearchItem]
+  OpPut _ -> ResultItems []
+  OpListNamespaces _ -> ResultNamespaces [Namespace ["users"]]
+
+-- | A fixed item returned by the stub's get.
+sampleItem :: Item
+sampleItem =
+  Item
+    { itemNamespace = Namespace ["users", "123"]
+    , itemKey = "prefs"
+    , itemValue = object ["theme" .= ("dark" :: Text)]
+    , itemCreatedAt = sampleTime
+    , itemUpdatedAt = sampleTime
+    }
+
+-- | A fixed search result returned by the stub's search.
+sampleSearchItem :: SearchItem
+sampleSearchItem =
+  SearchItem
+    { searchItemNamespace = Namespace ["users", "123"]
+    , searchItemKey = "prefs"
+    , searchItemValue = object ["theme" .= ("dark" :: Text)]
+    , searchItemCreatedAt = sampleTime
+    , searchItemUpdatedAt = sampleTime
+    , searchItemScore = Nothing
+    }
+
+-- | The timestamp of the stub's items.
+sampleTime :: UTCTime
+sampleTime = posixSecondsToUTCTime 0
