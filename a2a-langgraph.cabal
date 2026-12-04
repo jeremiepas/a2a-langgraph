@@ -37,6 +37,9 @@ library
   import:           shared
   hs-source-dirs:   src
   exposed-modules:  LangGraph
+                  , LangGraph.Cache.Base
+                  , LangGraph.Cache.Memory
+                  , LangGraph.Cache.Sqlite
                   , LangGraph.Checkpoint.Base
                   , LangGraph.Checkpoint.Conformance
                   , LangGraph.Checkpoint.Conformance.Capabilities
@@ -47,7 +50,11 @@ library
                   , LangGraph.Checkpoint.Conformance.Value
                   , LangGraph.Checkpoint.Id
                   , LangGraph.Checkpoint.Memory
+                  , LangGraph.Checkpoint.Serde.Allowlist
                   , LangGraph.Checkpoint.Serde.Base
+                  , LangGraph.Checkpoint.Serde.Encrypted
+                  , LangGraph.Checkpoint.Serde.EventHooks
+                  , LangGraph.Checkpoint.Serde.JsonPlus
                   , LangGraph.Checkpoint.Serde.Types
   other-modules:    LangGraph.Checkpoint.Conformance.Check
                   , LangGraph.Checkpoint.Conformance.Spec.CopyThread
