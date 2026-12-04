@@ -29,6 +29,7 @@ module LangGraph.Checkpoint.Base
   , getCheckpointMetadata
   , writesIdxMap
   , writesSortKey
+  , defaultDeltaChannelHistory
   ) where
 
 import Data.ByteString (ByteString)
@@ -467,6 +468,107 @@ writesIdxMap =
 -- regardless of the task identifier or index.
 writesSortKey :: Text -> Text -> Int -> (Text, Text, Int)
 writesSortKey taskPath taskId idx = (taskPath, taskId, idx)
+
+-- | Return the delta history of each requested channel by walking the parent
+-- chain of the target checkpoint.
+--
+-- The walk starts at the target checkpoint's parent, so the target's own
+-- writes are excluded. Every ancestor is read once with 'saverGetTuple' and the
+-- walk continues through 'tupleParentConfig' until each channel has found the
+-- nearest ancestor whose channel values contain it. That value becomes the
+-- channel's seed. Writes are collected oldest first; a channel whose walk
+-- reaches the root without a stored value has no seed. An empty channel list
+-- returns an empty map without reading a tuple.
+defaultDeltaChannelHistory ::
+  CheckpointSaver v ->
+  CheckpointConfig ->
+  [Text] ->
+  IO (Either SaverError (Map Text (DeltaChannelHistory v)))
+defaultDeltaChannelHistory saver config channels
+  | null channels = pure (Right Map.empty)
+  | otherwise = do
+      target <- saverGetTuple saver config
+      case target of
+        Left failure -> pure (Left failure)
+        Right Nothing -> pure (Right (buildDeltaHistories channels Map.empty Map.empty))
+        Right (Just tuple) ->
+          walk
+            (tupleParentConfig tuple)
+            Map.empty
+            Map.empty
+            (Set.fromList channels)
+  where
+    walk cursor collected seeds remaining =
+      case cursor of
+        Nothing -> pure (Right (buildDeltaHistories channels collected seeds))
+        Just parent
+          | Set.null remaining ->
+              pure (Right (buildDeltaHistories channels collected seeds))
+          | otherwise -> do
+              result <- saverGetTuple saver parent
+              case result of
+                Left failure -> pure (Left failure)
+                Right Nothing ->
+                  pure (Right (buildDeltaHistories channels collected seeds))
+                Right (Just tuple) ->
+                  let hereWrites =
+                        filter
+                          (\write -> Set.member (pendingChannel write) remaining)
+                          (tupleWrites tuple)
+                      collected' = addDeltaWrites collected hereWrites
+                      seeded =
+                        Map.foldlWithKey'
+                          ( \found channel value ->
+                              if Set.member channel remaining
+                                then Map.insert channel value found
+                                else found
+                          )
+                          Map.empty
+                          (checkpointValues (tupleCheckpoint tuple))
+                      seeds' = Map.union seeded seeds
+                      remaining' = Set.difference remaining (Map.keysSet seeded)
+                   in walk (tupleParentConfig tuple) collected' seeds' remaining'
+
+-- | The pending writes of a tuple, treating an absent list as empty.
+tupleWrites :: CheckpointTuple v -> [PendingWrite v]
+tupleWrites tuple =
+  case tuplePendingWrites tuple of
+    Nothing -> []
+    Just writes -> writes
+
+-- | Prepend one checkpoint's writes to the collected chain.
+--
+-- The order inside a checkpoint is preserved and an older checkpoint's writes
+-- are placed before the writes of a newer one, so the result is oldest first.
+addDeltaWrites ::
+  Map Text [PendingWrite v] ->
+  [PendingWrite v] ->
+  Map Text [PendingWrite v]
+addDeltaWrites collected = foldr addWrite collected
+  where
+    addWrite write found =
+      Map.insertWith
+        (\newer older -> newer <> older)
+        (pendingChannel write)
+        [write]
+        found
+
+-- | Build the result map with an entry for every requested channel.
+buildDeltaHistories ::
+  [Text] ->
+  Map Text [PendingWrite v] ->
+  Map Text v ->
+  Map Text (DeltaChannelHistory v)
+buildDeltaHistories channels collected seeds =
+  Map.fromList
+    [ ( channel
+      , DeltaChannelHistory
+          { deltaHistoryWrites = Map.findWithDefault [] channel collected
+          , deltaHistorySeed = Map.lookup channel seeds
+          }
+      )
+    | channel <- channels
+    ]
 
 -- | The stable serializer tag of @Checkpoint@.
 checkpointTag :: TypeTag

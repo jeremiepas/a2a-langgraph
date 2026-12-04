@@ -57,6 +57,7 @@ test-suite spec
   main-is:          Spec.hs
   other-modules:    LangGraph.Checkpoint.BaseSpec
                   , LangGraph.Checkpoint.DeltaFixtures
+                  , LangGraph.Checkpoint.DeltaHistorySpec
                   , LangGraph.Checkpoint.IdSpec
                   , LangGraph.Checkpoint.MemorySpec
                   , LangGraph.Checkpoint.PutWritesSpec

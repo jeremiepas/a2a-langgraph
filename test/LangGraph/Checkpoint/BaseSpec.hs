@@ -1,5 +1,6 @@
 module LangGraph.Checkpoint.BaseSpec (spec) where
 
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (sort)
 import qualified Data.Map as Map
 import qualified Data.Set as Set
@@ -31,6 +32,7 @@ import Test.Hspec
   ( Expectation
   , Spec
   , describe
+  , expectationFailure
   , it
   , shouldBe
   , shouldReturn
@@ -276,6 +278,83 @@ spec = describe "LangGraph.Checkpoint.Base" $ do
       writesSortKey "" "task1" 0 `shouldSatisfy` (< writesSortKey "" "task2" 0)
       writesSortKey "" "task1" 0 `shouldSatisfy` (< writesSortKey "" "task1" 1)
 
+  describe "defaultDeltaChannelHistory" $ do
+    it "walks the parent chain once for all requested channels" $ do
+      visited <- newIORef []
+      let thread = ThreadId "t1"
+          targetId = CheckpointId "cp-target"
+          firstParentId = CheckpointId "cp-parent-1"
+          secondParentId = CheckpointId "cp-parent-2"
+          targetConfig = withCheckpointId targetId (rootConfig thread)
+          firstParentConfig = withCheckpointId firstParentId (rootConfig thread)
+          secondParentConfig = withCheckpointId secondParentId (rootConfig thread)
+          chain =
+            Map.fromList
+              [ ( Just targetId
+                , chainTuple
+                    targetConfig
+                    targetId
+                    (Just firstParentConfig)
+                    Map.empty
+                    [ PendingWrite "target" "a" "target-a"
+                    , PendingWrite "target" "b" "target-b"
+                    ]
+                )
+              , ( Just firstParentId
+                , chainTuple
+                    firstParentConfig
+                    firstParentId
+                    (Just secondParentConfig)
+                    (Map.singleton "a" "first-seed")
+                    [ PendingWrite "first" "a" "first-a"
+                    , PendingWrite "first" "b" "first-b"
+                    ]
+                )
+              , ( Just secondParentId
+                , chainTuple
+                    secondParentConfig
+                    secondParentId
+                    Nothing
+                    (Map.fromList [("a", "second-seed-a"), ("b", "second-seed")])
+                    [ PendingWrite "second" "a" "second-a"
+                    , PendingWrite "second" "b" "second-b"
+                    ]
+                )
+              ]
+          saver =
+            sampleSaver
+              { saverGetTuple = \cursor -> do
+                  modifyIORef' visited (configCheckpoint cursor :)
+                  pure (Right (Map.lookup (configCheckpoint cursor) chain))
+              }
+      result <- defaultDeltaChannelHistory saver targetConfig ["a", "b"]
+      reverse <$> readIORef visited
+        `shouldReturn` [Just targetId, Just firstParentId, Just secondParentId]
+      case result of
+        Left failure -> expectationFailure ("expected histories, got " <> show failure)
+        Right histories -> do
+          fmap deltaHistoryWrites (Map.lookup "a" histories)
+            `shouldBe` Just [PendingWrite "first" "a" "first-a"]
+          fmap deltaHistorySeed (Map.lookup "a" histories)
+            `shouldBe` Just (Just "first-seed")
+          fmap deltaHistoryWrites (Map.lookup "b" histories)
+            `shouldBe` Just
+              [ PendingWrite "second" "b" "second-b"
+              , PendingWrite "first" "b" "first-b"
+              ]
+          fmap deltaHistorySeed (Map.lookup "b" histories)
+            `shouldBe` Just (Just "second-seed")
+
+    it "returns an empty map without reading a tuple when no channel is requested" $ do
+      calls <- newIORef (0 :: Int)
+      let saver =
+            sampleSaver
+              { saverGetTuple = \_ -> modifyIORef' calls (+ 1) >> pure (Right Nothing)
+              }
+      defaultDeltaChannelHistory saver sampleConfig []
+        `shouldReturn` Right Map.empty
+      readIORef calls `shouldReturn` 0
+
   describe "DeltaChannelHistory" $ do
     it "constructs the writes and the optional seed and updates the seed" $ do
       let write :: PendingWrite Text
@@ -436,6 +515,34 @@ sampleConfig =
     , configCheckpoint = Just (CheckpointId sampleCheckpointId)
     , configMetadata = Map.fromList [("run_id", MetaText "my_run_id")]
     , configExtra = Map.empty
+    }
+
+-- | A tuple for the default delta-history walk: the configuration, identifier,
+-- parent, channel values and pending writes around an otherwise empty
+-- checkpoint.
+chainTuple ::
+  CheckpointConfig ->
+  CheckpointId ->
+  Maybe CheckpointConfig ->
+  Map.Map Text Text ->
+  [PendingWrite Text] ->
+  CheckpointTuple Text
+chainTuple config identifier parent values writes =
+  CheckpointTuple
+    { tupleConfig = config
+    , tupleCheckpoint =
+        Checkpoint
+          { checkpointVersion = 1
+          , checkpointId = identifier
+          , checkpointTimestamp = sampleTime
+          , checkpointValues = values
+          , checkpointChannelVersions = Map.empty
+          , checkpointVersionsSeen = Map.empty
+          , checkpointUpdatedChannels = Nothing
+          }
+    , tupleMetadata = sampleMetadata
+    , tupleParentConfig = parent
+    , tuplePendingWrites = Just writes
     }
 
 -- | A small saver built from the record, proving that a caller can implement
