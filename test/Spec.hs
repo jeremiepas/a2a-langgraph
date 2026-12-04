@@ -1,6 +1,7 @@
 module Main (main) where
 
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
+import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
 import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
 import LangGraph.Checkpoint.DeltaFixtures qualified as DeltaFixtures
 import LangGraph.Checkpoint.DeltaHistorySpec qualified as DeltaHistorySpec
@@ -34,6 +35,7 @@ import Test.Hspec (hspec)
 main :: IO ()
 main = hspec $ do
   MemoryCacheSpec.spec
+  SqliteCacheSpec.spec
   BaseSpec.spec
   DeltaFixtures.spec
   DeltaHistorySpec.spec
