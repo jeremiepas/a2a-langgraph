@@ -1,12 +1,13 @@
 -- | The tests of the client of the Agent2Agent (A2A) protocol.
 module Network.A2A.ClientSpec (spec) where
 
-import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (async, cancel)
+import Control.Concurrent (newEmptyMVar, takeMVar, threadDelay, tryPutMVar)
+import Control.Concurrent.Async (async, cancel, wait)
 import Control.Exception (finally)
 import Data.Aeson (ToJSON, Value (..), eitherDecode, encode, object, toJSON, (.=))
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.ByteString qualified as BS
+import Data.ByteString.Builder (byteString)
 import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe)
@@ -24,6 +25,7 @@ import Network.A2A.Client
   , newClient
   , sendMessage
   , sendStreamingMessage
+  , subscribeToTask
   , withClientHeaders
   )
 import Network.A2A.JsonRpc (A2AError (..), RpcError (..), RpcResponse (..), errorOf, rpcErrorCode)
@@ -48,11 +50,12 @@ import Network.A2A.Types
   , SendMessageConfiguration (configurationReturnImmediately)
   , SendMessageRequest (sendConfiguration)
   , SendMessageResponse (ResponseMessage, ResponseTask)
-  , StreamResponse (StreamArtifactUpdate)
+  , StreamResponse (..)
   , Task (..)
   , TaskArtifactUpdateEvent (..)
   , TaskState (..)
   , TaskStatus (..)
+  , TaskStatusUpdateEvent (..)
   , artifactOf
   , defaultConfiguration
   , defaultListTasksRequest
@@ -72,6 +75,7 @@ import Network.Wai
   , RequestBodyLength (KnownLength)
   , Response
   , responseLBS
+  , responseStream
   , setRequestBodyChunks
   , strictRequestBody
   )
@@ -393,6 +397,73 @@ awaitState client identifier wanted = go (200 :: Int)
             Right task | statusState (taskStatus task) == wanted -> pure task
             _ -> threadDelay 10000 >> go (attempts - 1)
 
+-- | The kind of a stream event, to compare the order of a stream.
+eventKind :: StreamResponse -> Text
+eventKind = \case
+  StreamTask _ -> "task"
+  StreamMessage _ -> "message"
+  StreamStatusUpdate _ -> "status"
+  StreamArtifactUpdate _ -> "artifact"
+
+-- | Record an event the client hands to a callback.
+collectEvents :: IORef [StreamResponse] -> StreamResponse -> IO ()
+collectEvents events event =
+  atomicModifyIORef' events (\seen -> (seen <> [event], ()))
+
+-- | A handler that publishes a working status, an artifact and a completed status, then completes.
+streamingHandler :: AgentHandler
+streamingHandler = AgentHandler $ \job -> do
+  let task = jobTask job
+      context = fromMaybe "" (taskContextId task)
+      status state =
+        StreamStatusUpdate
+          TaskStatusUpdateEvent
+            { statusUpdateTaskId = taskId task
+            , statusUpdateContextId = context
+            , statusUpdateStatus = TaskStatus state Nothing Nothing
+            , statusUpdateMetadata = Nothing
+            }
+      artifact =
+        StreamArtifactUpdate
+          TaskArtifactUpdateEvent
+            { artifactUpdateTaskId = taskId task
+            , artifactUpdateContextId = context
+            , artifactUpdateArtifact = artifactOf "a1" [textPart "the result"]
+            , artifactUpdateAppend = False
+            , artifactUpdateLastChunk = True
+            , artifactUpdateMetadata = Nothing
+            }
+  jobEmit job (status TaskWorking)
+  jobEmit job artifact
+  jobEmit job (status TaskCompleted)
+  pure (OutcomeCompleted Nothing)
+
+-- | A status update event of the task.
+statusEvent :: Text -> TaskState -> StreamResponse
+statusEvent identifier state =
+  StreamStatusUpdate
+    TaskStatusUpdateEvent
+      { statusUpdateTaskId = identifier
+      , statusUpdateContextId = "c1"
+      , statusUpdateStatus = TaskStatus state Nothing Nothing
+      , statusUpdateMetadata = Nothing
+      }
+
+-- | An event stream delivered in two chunks, the first ending in the middle of the data line of the
+-- second event.
+splitEventStream :: LBS.ByteString -> LBS.ByteString -> Response
+splitEventStream first second =
+  responseStream
+    status200
+    [(hContentType, "text/event-stream")]
+    ( \send flush -> do
+        send (byteString (LBS.toStrict first))
+        flush
+        threadDelay 50000
+        send (byteString (LBS.toStrict second))
+        flush
+    )
+
 -- | The tests of discovery, interface selection and capability refusal.
 spec :: Spec
 spec = describe "Network.A2A.Client" $ do
@@ -603,3 +674,78 @@ spec = describe "Network.A2A.Client" $ do
       case result of
         Left (ClientStreamError _) -> pure ()
         other -> expectationFailure ("the stream failure was not reported: " <> show other)
+
+  it "delivers the four streaming events in order" $
+    withServerHandler (testCard [rpcInterface Nothing]) streamingHandler $ \manager base -> do
+      client <- expectClient =<< newClient manager base
+      message <- callerMessage
+      events <- newIORef []
+      expectSent =<< sendStreamingMessage client (sendRequest message) (collectEvents events)
+      delivered <- readIORef events
+      map eventKind delivered `shouldBe` ["task", "status", "artifact", "status"]
+      case delivered of
+        [StreamTask task, StreamStatusUpdate working, StreamArtifactUpdate artifact, StreamStatusUpdate completed] -> do
+          taskId task `shouldSatisfy` (not . T.null)
+          statusState (statusUpdateStatus working) `shouldBe` TaskWorking
+          artifactId (artifactUpdateArtifact artifact) `shouldBe` "a1"
+          statusState (statusUpdateStatus completed) `shouldBe` TaskCompleted
+        _ -> expectationFailure "the stream does not hold the task and the three events"
+
+  it "reassembles an event split across two chunks" $ do
+    let task = storedTask "t1"
+        working = statusEvent "t1" TaskWorking
+        firstDocument = encode (RpcResult (Number 1) (toJSON (StreamTask task)))
+        secondDocument = encode (RpcResult (Number 1) (toJSON working))
+        firstSse = "data: " <> firstDocument <> "\n\n"
+        secondSse = "data: " <> secondDocument <> "\n\n"
+        splitPoint = LBS.length secondSse `div` 2
+        firstChunk = firstSse <> LBS.take splitPoint secondSse
+        secondChunk = LBS.drop splitPoint secondSse
+    withFixedApplication (splitEventStream firstChunk secondChunk) $ \manager base -> do
+      client <- fakeClient manager base
+      events <- newIORef []
+      message <- callerMessage
+      expectSent =<< sendStreamingMessage client (sendRequest message) (collectEvents events)
+      delivered <- readIORef events
+      delivered `shouldBe` [StreamTask task, working]
+
+  it "begins a subscription with the current task" $
+    withServerStore (testCard [rpcInterface Nothing]) $ \store manager base -> do
+      taskStorePut store (storedTask "t1")
+      client <- expectClient =<< newClient manager base
+      events <- newIORef []
+      started <- newEmptyMVar
+      subscription <-
+        async $
+          subscribeToTask client "t1" $ \event -> do
+            collectEvents events event
+            case event of
+              StreamTask _ -> do
+                _ <- tryPutMVar started ()
+                pure ()
+              _ -> pure ()
+      takeMVar started
+      message <- callerMessage
+      let continued = message {messageTaskId = Just "t1"}
+      expectSent =<< sendMessage client (sendRequest continued)
+      expectSent =<< wait subscription
+      delivered <- readIORef events
+      case delivered of
+        [StreamTask current, StreamStatusUpdate completed] -> do
+          taskId current `shouldBe` "t1"
+          statusState (statusUpdateStatus completed) `shouldBe` TaskCompleted
+        _ -> expectationFailure "the subscription did not begin with the task and end with its update"
+
+  it "fails a subscription to a completed task with -32004" $
+    withServerStore (testCard [rpcInterface Nothing]) $ \store manager base -> do
+      taskStorePut store (storedTask "t1") {taskStatus = TaskStatus TaskCompleted Nothing Nothing}
+      client <- expectClient =<< newClient manager base
+      events <- newIORef []
+      result <- subscribeToTask client "t1" (collectEvents events)
+      case result of
+        Left (ClientRpcError failure) -> do
+          rpcErrorCode failure `shouldBe` -32004
+          errorOf failure `shouldBe` Just UnsupportedOperationError
+        other -> expectationFailure ("the completed subscription was not refused: " <> show other)
+      delivered <- readIORef events
+      delivered `shouldBe` []

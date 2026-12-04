@@ -71,6 +71,7 @@ import Network.HTTP.Client
   , httpLbs
   , parseRequest
   , responseBody
+  , responseHeaders
   , responseStatus
   , withResponse
   )
@@ -331,13 +332,19 @@ streamResult client method params callback = do
     Left exception -> Left (ClientTransportError exception)
     Right result -> result
 
--- | Read the event stream of one answer and hand each event to the callback until the body ends.
+-- | Read the event stream of one answer and hand each event to the callback until the body ends. An
+-- answer that is a single JSON document instead of an event stream, as a subscription to a finished
+-- task gets, is read as the JSON-RPC error it carries.
 readStream :: (StreamResponse -> IO ()) -> Response BodyReader -> IO (Either ClientError ())
 readStream callback response
   | not (statusIsSuccessful (responseStatus response)) =
       pure (Left (ClientStatusError (responseStatus response) Nothing))
-  | otherwise = readChunks callback (responseBody response) BS.empty
+  | isEventStream = readChunks callback (responseBody response) BS.empty
+  | otherwise = readJsonAnswer (responseBody response)
   where
+    isEventStream =
+      maybe False (BS.isPrefixOf "text/event-stream") (lookup hContentType (responseHeaders response))
+
     readChunks readEvent body pending = do
       chunk <- brRead body
       if BS.null chunk
@@ -351,6 +358,22 @@ readStream callback response
           case outcome of
             Left failure -> pure (Left failure)
             Right () -> readChunks readEvent body rest
+
+    readJsonAnswer body = do
+      chunks <- readAll body
+      pure $ case eitherDecode (LBS.fromChunks chunks) of
+        Left problem -> Left (ClientDecodeError (T.pack problem))
+        Right (RpcFailure _ failure) -> Left (ClientRpcError failure)
+        Right (RpcResult _ _) ->
+          Left (ClientDecodeError "the server answered with JSON instead of an event stream")
+
+    readAll body = go []
+      where
+        go chunks = do
+          chunk <- brRead body
+          if BS.null chunk
+            then pure (reverse chunks)
+            else go (chunk : chunks)
 
 -- | Hand a list of event payloads to the callback, in order, stopping at the first failure.
 deliver :: (StreamResponse -> IO ()) -> [ByteString] -> IO (Either ClientError ())
