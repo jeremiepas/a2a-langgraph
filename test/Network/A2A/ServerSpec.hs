@@ -1,17 +1,20 @@
 -- | The tests of the WAI server of the Agent2Agent (A2A) protocol.
 module Network.A2A.ServerSpec (spec) where
 
-import Data.Aeson (Value (..), decode, object, toJSON, (.=))
+import Control.Concurrent (newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.Async (async, wait)
+import Data.Aeson (Result (..), Value (..), decode, fromJSON, object, toJSON, (.=))
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as LBS
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (getCurrentTime)
 import Network.A2A.JsonRpc (RpcError (..), RpcResponse (..))
 import Network.A2A.Server
   ( AgentHandler (..)
+  , AgentJob (..)
   , AgentOutcome (..)
   , ServerConfig (..)
   , newServer
@@ -28,8 +31,21 @@ import Network.A2A.Types
   , AgentCard (..)
   , AgentExtension (..)
   , AgentInterface (..)
+  , Artifact (..)
+  , Message (..)
+  , Role (..)
+  , SendMessageResponse (..)
+  , StreamResponse (..)
+  , Task (..)
+  , TaskArtifactUpdateEvent (..)
+  , TaskState (..)
+  , TaskStatus (..)
+  , TaskStatusUpdateEvent (..)
+  , artifactOf
+  , messageText
   , newId
   , noCapabilities
+  , textPart
   )
 import Network.HTTP.Client
   ( Manager
@@ -51,6 +67,7 @@ import Network.HTTP.Types.Header
 import Network.HTTP.Types.Method (methodGet, methodPost)
 import Network.HTTP.Types.Status (statusCode)
 import Network.Wai.Handler.Warp (withApplication)
+import System.Timeout (timeout)
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy)
 
 -- | The card the test server publishes.
@@ -93,12 +110,18 @@ withTestServerStore action = withTestServerCard testCard action
 -- | Run an action against a server that publishes a given card and owns a store, on a port the
 -- operating system chose.
 withTestServerCard :: AgentCard -> (TaskStore -> Manager -> String -> IO a) -> IO a
-withTestServerCard card action = do
+withTestServerCard card =
+  withTestServerCardHandler card (AgentHandler (\_ -> pure (OutcomeCompleted Nothing)))
+
+-- | Run an action against a server that publishes a given card, runs a given handler and owns a
+-- store, on a port the operating system chose.
+withTestServerCardHandler :: AgentCard -> AgentHandler -> (TaskStore -> Manager -> String -> IO a) -> IO a
+withTestServerCardHandler card handler action = do
   store <- newMemoryTaskStore
   let config =
         ServerConfig
           { serverCard = card
-          , serverHandler = AgentHandler (\_ -> pure (OutcomeCompleted Nothing))
+          , serverHandler = handler
           , serverStore = store
           , serverRpcPath = "/rpc"
           , serverMaxRequestBytes = 1048576
@@ -110,6 +133,10 @@ withTestServerCard card action = do
   withApplication (pure (serverApplication server)) $ \port -> do
     manager <- newManager defaultManagerSettings
     action store manager ("http://127.0.0.1:" <> show port)
+
+-- | Run an action against the test card and a custom handler.
+withTestServerHandler :: AgentHandler -> (TaskStore -> Manager -> String -> IO a) -> IO a
+withTestServerHandler = withTestServerCardHandler testCard
 
 -- | Get a URL with the manager.
 get :: Manager -> String -> IO (Response LBS.ByteString)
@@ -178,6 +205,75 @@ sendStreamingBody :: LBS.ByteString
 sendStreamingBody =
   bytes
     "{\"jsonrpc\": \"2.0\", \"id\": \"s1\", \"method\": \"SendStreamingMessage\", \"params\": {\"message\": {\"messageId\": \"m1\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hi\"}]}}}"
+
+-- | A @SendMessage@ call that opens a new task in the context @c1@.
+sendMessageBody :: LBS.ByteString
+sendMessageBody =
+  bytes
+    "{\"jsonrpc\": \"2.0\", \"id\": \"s1\", \"method\": \"SendMessage\", \"params\": {\"message\": {\"messageId\": \"m1\", \"contextId\": \"c1\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hi\"}]}}}"
+
+-- | A @SendMessage@ call that continues a task with a new message.
+sendMessageToTaskBody :: Text -> Text -> LBS.ByteString
+sendMessageToTaskBody taskIdValue messageIdValue =
+  bytes
+    ( "{\"jsonrpc\": \"2.0\", \"id\": \"s2\", \"method\": \"SendMessage\", \"params\": {\"message\": {\"messageId\": \""
+        <> T.unpack messageIdValue
+        <> "\", \"taskId\": \""
+        <> T.unpack taskIdValue
+        <> "\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"more\"}]}}}"
+    )
+
+-- | The task a successful send answer holds.
+expectSendTask :: Response LBS.ByteString -> IO Task
+expectSendTask response =
+  case decode (responseBody response) :: Maybe RpcResponse of
+    Just (RpcResult _ result) ->
+      case fromJSON result :: Result SendMessageResponse of
+        Success (ResponseTask task) -> pure task
+        Success (ResponseMessage _) -> fail "the answer is a message, not a task"
+        Error problem -> fail problem
+    _ -> fail "the answer is not a JSON-RPC result"
+
+-- | A handler that publishes one artifact and the status message @done@, then completes.
+newTaskHandler :: AgentHandler
+newTaskHandler = AgentHandler $ \job -> do
+  let task = jobTask job
+      context = fromMaybe "" (taskContextId task)
+      artifact = artifactOf "a1" [textPart "the result"]
+      artifactEvent =
+        TaskArtifactUpdateEvent
+          { artifactUpdateTaskId = taskId task
+          , artifactUpdateContextId = context
+          , artifactUpdateArtifact = artifact
+          , artifactUpdateAppend = False
+          , artifactUpdateLastChunk = True
+          , artifactUpdateMetadata = Nothing
+          }
+      done =
+        Message
+          { messageId = "done"
+          , messageContextId = Just context
+          , messageTaskId = Just (taskId task)
+          , messageRole = RoleAgent
+          , messageParts = [textPart "done"]
+          , messageMetadata = Nothing
+          , messageExtensions = []
+          , messageReferenceTaskIds = []
+          }
+      statusEvent =
+        TaskStatusUpdateEvent
+          { statusUpdateTaskId = taskId task
+          , statusUpdateContextId = context
+          , statusUpdateStatus = TaskStatus TaskWorking (Just done) Nothing
+          , statusUpdateMetadata = Nothing
+          }
+  jobEmit job (StreamArtifactUpdate artifactEvent)
+  jobEmit job (StreamStatusUpdate statusEvent)
+  pure (OutcomeCompleted Nothing)
+
+-- | A handler that raises the exception @boom@.
+failingHandler :: AgentHandler
+failingHandler = AgentHandler $ \_ -> ioError (userError "boom")
 
 -- | A card that declares no optional capability.
 cardWithoutCapabilities :: AgentCard
@@ -434,6 +530,65 @@ spec = describe "Network.A2A.Server" $ do
         response <- post manager (base <> "/rpc") getTaskBody
         _ <- expectRpcFailure (-32001) response
         pure ()
+
+  describe "the task lifecycle" $ do
+    it "opens a task, publishes an artifact and completes with the incoming then done messages" $
+      withTestServerHandler newTaskHandler $ \store manager base -> do
+        response <- post manager (base <> "/rpc") sendMessageBody
+        task <- expectSendTask response
+        statusState (taskStatus task) `shouldBe` TaskCompleted
+        fmap artifactId (fromMaybe [] (taskArtifacts task)) `shouldBe` ["a1"]
+        case taskHistory task of
+          Nothing -> expectationFailure "the task holds no history"
+          Just history -> map messageId history `shouldBe` ["m1", "done"]
+        stored <- taskStoreGet store (taskId task)
+        fmap (statusState . taskStatus) stored `shouldBe` Just TaskCompleted
+
+    it "fails a task with boom when the handler throws" $
+      withTestServerHandler failingHandler $ \store manager base -> do
+        response <- post manager (base <> "/rpc") sendMessageBody
+        task <- expectSendTask response
+        statusState (taskStatus task) `shouldBe` TaskFailed
+        fmap messageText (statusMessage (taskStatus task)) `shouldSatisfy` maybe False (T.isInfixOf "boom")
+        stored <- taskStoreGet store (taskId task)
+        fmap (statusState . taskStatus) stored `shouldBe` Just TaskFailed
+
+    it "waits for a second run of one task before it starts" $ do
+      firstStarted <- newEmptyMVar
+      releaseFirst <- newEmptyMVar
+      secondStarted <- newEmptyMVar
+      let handler = AgentHandler $ \job ->
+            if messageId (jobMessage job) == "m1"
+              then do
+                putMVar firstStarted ()
+                takeMVar releaseFirst
+                pure (OutcomeCompleted Nothing)
+              else do
+                putMVar secondStarted ()
+                pure (OutcomeCompleted Nothing)
+      withTestServerHandler handler $ \store manager base -> do
+        taskIdValue <- newId
+        let existing =
+              Task
+                { taskId = taskIdValue
+                , taskContextId = Just "c1"
+                , taskStatus = TaskStatus TaskWorking Nothing Nothing
+                , taskArtifacts = Nothing
+                , taskHistory = Just []
+                , taskMetadata = Nothing
+                }
+        taskStorePut store existing
+        first <- async (post manager (base <> "/rpc") (sendMessageToTaskBody taskIdValue "m1"))
+        takeMVar firstStarted
+        second <- async (post manager (base <> "/rpc") (sendMessageToTaskBody taskIdValue "m2"))
+        tooEarly <- timeout 100000 (takeMVar secondStarted)
+        tooEarly `shouldBe` Nothing
+        putMVar releaseFirst ()
+        _ <- wait first
+        _ <- wait second
+        takeMVar secondStarted
+        stored <- taskStoreGet store taskIdValue
+        fmap (map messageId . fromMaybe [] . taskHistory) stored `shouldBe` Just ["m1", "m2"]
 
 -- | A strict body as a lazy one.
 bytes :: String -> LBS.ByteString

@@ -18,10 +18,27 @@ module Network.A2A.Server
   , serverApplication
   ) where
 
+import Control.Concurrent (MVar, forkIO, newMVar, withMVar)
+import Control.Concurrent.STM
+  ( TMVar
+  , TVar
+  , atomically
+  , newEmptyTMVarIO
+  , newTVarIO
+  , readTVar
+  , readTVarIO
+  , takeTMVar
+  , tryPutTMVar
+  , writeTVar
+  )
+import Control.Exception (SomeException, displayException, finally, try)
+import Control.Monad (void)
 import Data.Aeson (FromJSON, Result (..), Value (..), eitherDecodeStrict', encode, fromJSON, toJSON)
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BC
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -38,20 +55,30 @@ import Network.A2A.JsonRpc
   , rpcErrorWith
   , standardMessage
   )
-import Network.A2A.TaskStore (TaskStore, taskStoreGet)
+import Network.A2A.TaskStore (TaskStore, taskStoreDelete, taskStoreGet, taskStorePut)
 import Network.A2A.Types
   ( AgentCard (..)
   , AgentCapabilities (..)
   , AgentExtension (..)
+  , Artifact (..)
   , CancelTaskRequest
   , GetTaskRequest (..)
   , ListTasksRequest
-  , Message
-  , SendMessageConfiguration
-  , SendMessageRequest
-  , StreamResponse
+  , Message (..)
+  , Role (..)
+  , SendMessageConfiguration (..)
+  , SendMessageRequest (..)
+  , SendMessageResponse (..)
+  , StreamResponse (..)
   , SubscribeToTaskRequest
-  , Task
+  , Task (..)
+  , TaskArtifactUpdateEvent (..)
+  , TaskState (..)
+  , TaskStatus (..)
+  , TaskStatusUpdateEvent (..)
+  , isInterrupted
+  , isTerminal
+  , textPart
   , trimTask
   )
 import Network.HTTP.Types
@@ -160,15 +187,276 @@ data AgentOutcome
   | -- | Reject the task, with the message that explains why.
     OutcomeRejected Message
 
+-- | The bookkeeping of the runs of one task: the lock that lets one run of a task be in flight and
+-- the flag a cancellation sets.
+data Run = Run
+  { runLock :: MVar ()
+  -- ^ Held while a run of the task is in flight, so a later run waits for it to finish.
+  , runCancel :: TVar Bool
+  -- ^ Whether the task has been canceled; 'jobCancelled' reads it.
+  }
+
 -- | A server ready to answer requests.
 data Server = Server
   { serverConfig :: ServerConfig
   -- ^ The configuration the server was built from.
+  , serverRuns :: TVar (Map Text Run)
+  -- ^ The bookkeeping of one task identifier, kept for the life of the task.
   }
 
 -- | Build a server from its configuration.
 newServer :: ServerConfig -> IO Server
-newServer config = pure (Server {serverConfig = config})
+newServer config = do
+  runs <- newTVarIO Map.empty
+  pure Server {serverConfig = config, serverRuns = runs}
+
+-- | The bookkeeping of a task, made when its first message arrives and kept for the life of the task.
+runFor :: Server -> Text -> IO Run
+runFor server identifier = do
+  fresh <- Run <$> newMVar () <*> newTVarIO False
+  atomically $ do
+    runs <- readTVar (serverRuns server)
+    case Map.lookup identifier runs of
+      Just existing -> pure existing
+      Nothing -> do
+        writeTVar (serverRuns server) (Map.insert identifier fresh runs)
+        pure fresh
+
+-- | Start one run of a task in a thread of its own and return the signal that fills when the run
+-- settles. The run waits for an earlier run of the same task to finish before it starts the handler.
+startRun :: Server -> Task -> Message -> Maybe SendMessageConfiguration -> IO (TMVar (Maybe Message))
+startRun server task incoming configuration = do
+  run <- runFor server (taskId task)
+  settled <- newEmptyTMVarIO
+  let config = serverConfig server
+  _ <- forkIO $
+    withMVar (runLock run) $ \_ ->
+      ( do
+          atomically (writeTVar (runCancel run) False)
+          current <- moveToWorking server task
+          let job =
+                AgentJob
+                  { jobTask = current
+                  , jobMessage = incoming
+                  , jobConfiguration = configuration
+                  , jobEmit = emitEvent server settled current
+                  , jobCancelled = readTVarIO (runCancel run)
+                  }
+          outcome <- try (agentHandle (serverHandler config) job)
+          case outcome of
+            Left exception -> applyFailure server settled task exception
+            Right result -> applyOutcome server settled task result
+      )
+        `finally` atomically (tryPutTMVar settled Nothing)
+  pure settled
+
+-- | Move a task to 'TaskWorking' just before its run starts the handler.
+moveToWorking :: Server -> Task -> IO Task
+moveToWorking server task = do
+  stored <- taskStoreGet store (taskId task)
+  case stored of
+    Just current
+      | not (isTerminal (statusState (taskStatus current))) -> do
+          timestamp <- serverClock config
+          let working = current {taskStatus = TaskStatus TaskWorking Nothing (Just timestamp)}
+          taskStorePut store working
+          pure working
+    Just current -> pure current
+    Nothing -> pure task
+  where
+    config = serverConfig server
+    store = serverStore config
+
+-- | Apply an event the handler publishes: a status update becomes the task status and appends its
+-- message to the history, an artifact update joins the task artifacts, and an event that arrives
+-- after the task reached a terminal state is dropped.
+emitEvent :: Server -> TMVar (Maybe Message) -> Task -> StreamResponse -> IO ()
+emitEvent server settled task = \case
+  StreamStatusUpdate event -> do
+    stored <- taskStoreGet store (taskId task)
+    case stored of
+      Just current
+        | not (isTerminal (statusState (taskStatus current))) -> do
+            timestamp <- serverClock config
+            let eventStatus = statusUpdateStatus event
+                published = fmap (attachToTask (taskId current) (taskContextId current)) (statusMessage eventStatus)
+                history = fromMaybe [] (taskHistory current)
+                updated =
+                  current
+                    { taskStatus = eventStatus {statusTimestamp = Just timestamp}
+                    , taskHistory = maybe (taskHistory current) (\message -> Just (history <> [message])) published
+                    }
+            taskStorePut store updated
+            signalSettled settled updated
+      _ -> pure ()
+  StreamArtifactUpdate event -> do
+    stored <- taskStoreGet store (taskId task)
+    case stored of
+      Just current
+        | not (isTerminal (statusState (taskStatus current))) -> do
+            let artifacts = fromMaybe [] (taskArtifacts current)
+                updated =
+                  current
+                    { taskArtifacts =
+                        Just (mergeArtifact (artifactUpdateAppend event) (artifactUpdateArtifact event) artifacts)
+                    }
+            taskStorePut store updated
+      _ -> pure ()
+  _ -> pure ()
+  where
+    config = serverConfig server
+    store = serverStore config
+
+-- | Fill the settlement signal of a run when its task has reached a terminal or an interrupted state.
+signalSettled :: TMVar (Maybe Message) -> Task -> IO ()
+signalSettled settled task
+  | isTerminal state || isInterrupted state = void (atomically (tryPutTMVar settled Nothing))
+  | otherwise = pure ()
+  where
+    state = statusState (taskStatus task)
+
+-- | Add an artifact to the artifacts of a task, appending its parts to the artifact of the same
+-- identifier when the event asks for it.
+mergeArtifact :: Bool -> Artifact -> [Artifact] -> [Artifact]
+mergeArtifact append artifact artifacts =
+  case break ((== artifactId artifact) . artifactId) artifacts of
+    (_, []) -> artifacts <> [artifact]
+    (before, existing : after)
+      | append ->
+          before <> [existing {artifactParts = artifactParts existing <> artifactParts artifact}] <> after
+      | otherwise -> before <> [artifact] <> after
+
+-- | Apply the outcome the handler returned, unless a terminal state was published first.
+applyOutcome :: Server -> TMVar (Maybe Message) -> Task -> AgentOutcome -> IO ()
+applyOutcome server settled task = \case
+  OutcomeMessage message -> do
+    void (taskStoreDelete store (taskId task))
+    void (atomically (tryPutTMVar settled (Just message)))
+  OutcomeCompleted message -> settle TaskCompleted message
+  OutcomeInputRequired message -> settle TaskInputRequired (Just message)
+  OutcomeAuthRequired message -> settle TaskAuthRequired (Just message)
+  OutcomeFailed message -> settle TaskFailed (Just message)
+  OutcomeRejected message -> settle TaskRejected (Just message)
+  where
+    config = serverConfig server
+    store = serverStore config
+    settle state message = do
+      timestamp <- serverClock config
+      putStatus server task state message timestamp
+      void (atomically (tryPutTMVar settled Nothing))
+
+-- | End a task in 'TaskFailed' with a status message that carries the text of the exception.
+applyFailure :: Server -> TMVar (Maybe Message) -> Task -> SomeException -> IO ()
+applyFailure server settled task exception = do
+  timestamp <- serverClock (serverConfig server)
+  let message = failureMessage task (T.pack (displayException exception))
+  putStatus server task TaskFailed (Just message) timestamp
+  void (atomically (tryPutTMVar settled Nothing))
+
+-- | Write a state and an optional message to a task, appending the message to its history, unless the
+-- task already reached a terminal state.
+putStatus :: Server -> Task -> TaskState -> Maybe Message -> UTCTime -> IO ()
+putStatus server task state message timestamp = do
+  stored <- taskStoreGet store (taskId task)
+  case stored of
+    Just current
+      | not (isTerminal (statusState (taskStatus current))) -> do
+          let attached = fmap (attachToTask (taskId current) (taskContextId current)) message
+              history = fromMaybe [] (taskHistory current)
+              updated =
+                current
+                  { taskStatus = TaskStatus state attached (Just timestamp)
+                  , taskHistory = maybe (taskHistory current) (\published -> Just (history <> [published])) attached
+                  }
+          taskStorePut store updated
+    _ -> pure ()
+  where
+    store = serverStore (serverConfig server)
+
+-- | The status message of a task that failed because its handler raised an exception.
+failureMessage :: Task -> Text -> Message
+failureMessage task text =
+  Message
+    { messageId = "failure-" <> taskId task
+    , messageContextId = taskContextId task
+    , messageTaskId = Just (taskId task)
+    , messageRole = RoleAgent
+    , messageParts = [textPart text]
+    , messageMetadata = Nothing
+    , messageExtensions = []
+    , messageReferenceTaskIds = []
+    }
+
+-- | A message with the task and the context identifiers of the task it belongs to.
+attachToTask :: Text -> Maybe Text -> Message -> Message
+attachToTask identifier context message =
+  message
+    { messageTaskId = Just identifier
+    , messageContextId = maybe (messageContextId message) Just context
+    }
+
+-- | Find or make the task an incoming message belongs to: a message that names a task continues it,
+-- and one that names no task opens a new task, in its context when it names one.
+resolveIncoming :: Server -> Message -> IO (Either RpcError (Task, Message))
+resolveIncoming server message =
+  case messageTaskId message of
+    Just identifier -> do
+      found <- taskStoreGet store identifier
+      case found of
+        Nothing -> pure (Left (taskNotFound identifier))
+        Just task
+          | isTerminal (statusState (taskStatus task)) ->
+              pure
+                ( Left
+                    ( rpcErrorWith
+                        UnsupportedOperationError
+                        (standardMessage UnsupportedOperationError)
+                        [("taskId", String identifier)]
+                    )
+                )
+          | contextMismatch task ->
+              pure (Left (invalidParams "message.contextId" "the context identifier does not match the task"))
+          | otherwise -> do
+              let (continued, incoming) = continue task
+              taskStorePut store continued
+              pure (Right (continued, incoming))
+    Nothing -> do
+      identifier <- serverNewId config
+      context <- case messageContextId message of
+        Just contextId -> pure contextId
+        Nothing -> serverNewId config
+      timestamp <- serverClock config
+      let incoming = attachToTask identifier (Just context) message
+          task = newTask identifier context timestamp incoming
+      taskStorePut store task
+      pure (Right (task, incoming))
+  where
+    config = serverConfig server
+    store = serverStore config
+    contextMismatch task = case (messageContextId message, taskContextId task) of
+      (Just incomingContext, Just taskContext) -> incomingContext /= taskContext
+      _ -> False
+    continue task =
+      let incoming = attachToTask (taskId task) (taskContextId task) message
+          history = fromMaybe [] (taskHistory task)
+       in (task {taskHistory = Just (history <> [incoming])}, incoming)
+
+-- | The error of a message that names a task the server does not hold.
+taskNotFound :: Text -> RpcError
+taskNotFound identifier =
+  rpcErrorWith TaskNotFoundError (standardMessage TaskNotFoundError) [("taskId", String identifier)]
+
+-- | A task that has just been submitted, with the incoming message as its first history entry.
+newTask :: Text -> Text -> UTCTime -> Message -> Task
+newTask identifier context timestamp message =
+  Task
+    { taskId = identifier
+    , taskContextId = Just context
+    , taskStatus = TaskStatus TaskSubmitted Nothing (Just timestamp)
+    , taskArtifacts = Nothing
+    , taskHistory = Just [message]
+    , taskMetadata = Nothing
+    }
 
 -- | The WAI application of a server: the card route, the JSON-RPC path and the refusals of everything
 -- else.
@@ -314,7 +602,7 @@ dispatch server identifier method params = case method of
   "DeleteTaskPushNotificationConfig" -> pushNotification
   "GetExtendedAgentCard" -> extendedAgentCard
   "GetTask" -> handleGetTask server identifier params
-  "SendMessage" -> notImplemented (validateParams @SendMessageRequest "message" params)
+  "SendMessage" -> handleSendMessage server identifier params
   "SendStreamingMessage" -> streaming (notImplemented (validateParams @SendMessageRequest "message" params))
   "ListTasks" -> notImplemented (validateParams @ListTasksRequest "params" params)
   "CancelTask" -> notImplemented (validateParams @CancelTaskRequest "id" params)
@@ -337,6 +625,30 @@ dispatch server identifier method params = case method of
     notImplemented checked = case checked of
       Left failure -> pure (RpcFailure identifier failure)
       Right _ -> pure (failureResponse identifier InternalError)
+
+-- | Answer @SendMessage@: open or continue the task, start its run in its own thread, and wait for
+-- the run to settle before answering with the task. A handler that answers with a direct message
+-- leaves no task in the store and its message is the answer.
+handleSendMessage :: Server -> Value -> Maybe Value -> IO RpcResponse
+handleSendMessage server identifier params =
+  case validateParams @SendMessageRequest "message" params of
+    Left failure -> pure (RpcFailure identifier failure)
+    Right request -> do
+      resolved <- resolveIncoming server (sendMessage request)
+      case resolved of
+        Left failure -> pure (RpcFailure identifier failure)
+        Right (task, incoming) -> do
+          settled <- startRun server task incoming (sendConfiguration request)
+          direct <- atomically (takeTMVar settled)
+          case direct of
+            Just message -> pure (RpcResult identifier (toJSON (ResponseMessage message)))
+            Nothing -> do
+              finished <- taskStoreGet (serverStore (serverConfig server)) (taskId task)
+              case finished of
+                Nothing -> pure (failureResponse identifier InternalError)
+                Just stored -> do
+                  let historyLength = configurationHistoryLength =<< sendConfiguration request
+                  pure (RpcResult identifier (toJSON (ResponseTask (trimTask historyLength True stored))))
 
 -- | Answer @GetTask@: read the task from the store, or say that the store holds no such task.
 handleGetTask :: Server -> Value -> Maybe Value -> IO RpcResponse
