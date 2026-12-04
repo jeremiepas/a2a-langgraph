@@ -7,6 +7,7 @@ import LangGraph.Checkpoint.IdSpec qualified as IdSpec
 import LangGraph.Checkpoint.MemorySpec qualified as MemorySpec
 import LangGraph.Checkpoint.PutWritesSpec qualified as PutWritesSpec
 import LangGraph.Checkpoint.Serde.AllowlistSpec qualified as AllowlistSpec
+import LangGraph.Checkpoint.Serde.EncryptedSpec qualified as EncryptedSpec
 import LangGraph.Checkpoint.Serde.EventHooksSpec qualified as EventHooksSpec
 import LangGraph.Checkpoint.Serde.SerdeSpec qualified as SerdeSpec
 import LangGraph.Checkpoint.Conformance.CapabilitiesSpec qualified as CapabilitiesSpec
@@ -38,6 +39,7 @@ main = hspec $ do
   MemorySpec.spec
   PutWritesSpec.spec
   AllowlistSpec.spec
+  EncryptedSpec.spec
   EventHooksSpec.spec
   SerdeSpec.spec
   CapabilitiesSpec.spec
