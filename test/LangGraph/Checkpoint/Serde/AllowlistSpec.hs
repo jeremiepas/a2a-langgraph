@@ -5,9 +5,13 @@ import Data.Proxy (Proxy (..))
 import Data.Sequence (Seq)
 import qualified Data.Set as Set
 import Data.Text (Text)
-import LangGraph.Checkpoint.Serde.Allowlist (collectSerdeTags)
+import LangGraph.Checkpoint.Serde.Allowlist
+  ( buildSerdeAllowlist
+  , collectSerdeTags
+  )
 import LangGraph.Checkpoint.Serde.Base
-  ( SerdeType (..)
+  ( SerdeConfig (..)
+  , SerdeType (..)
   , TypeTag (..)
   )
 import LangGraph.Checkpoint.Serde.JsonPlus (recordSerdeTags)
@@ -71,3 +75,30 @@ spec = describe "LangGraph.Checkpoint.Serde.Allowlist" $ do
     it "unions the tags of a tuple with its element types" $
       collectSerdeTags (Proxy @(Int, Text))
         `shouldBe` Set.fromList [TypeTag "tuple", TypeTag "int", TypeTag "str"]
+
+  describe "buildSerdeAllowlist" $ do
+    it "adds the built-in safe tags to the collected sets" $ do
+      let collected =
+            [ collectSerdeTags (Proxy @NestedState)
+            , collectSerdeTags (Proxy @Int)
+            ]
+          tags = serdeAllowedTags (buildSerdeAllowlist collected)
+      tags `shouldSatisfy` Set.member nestedStateTag
+      tags `shouldSatisfy` Set.member (TypeTag "seq")
+      tags `shouldSatisfy` Set.member (TypeTag "map")
+      mapM_
+        (\tag -> tags `shouldSatisfy` Set.member tag)
+        [ TypeTag "null"
+        , TypeTag "bytes"
+        , TypeTag "bool"
+        , TypeTag "int"
+        , TypeTag "float"
+        , TypeTag "str"
+        ]
+      tags `shouldSatisfy` Set.notMember (TypeTag "tests.Other")
+
+    it "accepts a single collected set" $ do
+      let tags = serdeAllowedTags (buildSerdeAllowlist (collectSerdeTags (Proxy @Int)))
+      tags `shouldSatisfy` Set.member (TypeTag "int")
+      tags `shouldSatisfy` Set.member (TypeTag "null")
+      tags `shouldSatisfy` Set.notMember (TypeTag "tests.Other")
