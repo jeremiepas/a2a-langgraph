@@ -1,6 +1,7 @@
 module LangGraph.Checkpoint.MemorySpec (spec) where
 
 import Control.Concurrent.STM (readTVarIO)
+import Data.Map (Map)
 import qualified Data.Map as Map
 import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
@@ -18,8 +19,10 @@ import LangGraph.Checkpoint.Base
   , CheckpointSaver (..)
   , CheckpointSource (..)
   , CheckpointTuple (..)
+  , DeltaChannelHistory (..)
   , MetadataValue (..)
   , PendingWrite (..)
+  , PruneStrategy (..)
   , SaverError
   , ThreadId (..)
   , rootConfig
@@ -37,6 +40,7 @@ import LangGraph.Checkpoint.Serde.Base
   , serdeTags
   , withAllowedTags
   )
+import LangGraph.Checkpoint.Serde.Types (DeltaSnapshot (..))
 import Test.Hspec
   ( Spec
   , describe
@@ -562,6 +566,161 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
           | tuple <- sourceTuples
           ]
 
+  describe "prune" $ do
+    it "keeps the latest checkpoint and its pending write" $ do
+      memory <- newMemorySaver testSerdeConfig
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = memoryCheckpointSaver memory
+          config = rootConfig (ThreadId "t1")
+          latestConfig = withCheckpointId (CheckpointId "cp3") config
+      putFourCheckpoints checkpointSaver config
+      expectRight
+        =<< saverPutWrites
+          checkpointSaver
+          latestConfig
+          [("msg", "latest-write")]
+          "task-latest"
+          ""
+      expectRight =<< saverPrune checkpointSaver [ThreadId "t1"] KeepLatest
+      tuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just config) Map.empty Nothing Nothing
+      map (checkpointId . tupleCheckpoint) tuples
+        `shouldBe` [CheckpointId "cp3"]
+      latest <- expectTuple =<< saverGetTuple checkpointSaver latestConfig
+      maybe [] (map pendingValue) (tuplePendingWrites latest)
+        `shouldBe` ["latest-write"]
+      state <- readTVarIO (memoryState memory)
+      Map.keys (stateWrites state)
+        `shouldBe` [(ThreadId "t1", CheckpointNamespace "", CheckpointId "cp3")]
+
+    it "keeps the snapshot ancestor of a delta chain's surviving head" $ do
+      checkpointSaver <- newDeltaTestCheckpointSaver
+      let config = rootConfig (ThreadId "delta")
+      cp0 <-
+        storeDeltaCheckpoint
+          checkpointSaver
+          config
+          (CheckpointId "cp0")
+          Nothing
+          0
+          (Map.singleton "messages" (DeltaSnapshot "snapshot-0"))
+          (Map.singleton "messages" (VersionInt 1))
+      _cp1 <-
+        storeDeltaCheckpoint
+          checkpointSaver
+          config
+          (CheckpointId "cp1")
+          (Just (CheckpointId "cp0"))
+          1
+          Map.empty
+          Map.empty
+      cp2 <-
+        storeDeltaCheckpoint
+          checkpointSaver
+          config
+          (CheckpointId "cp2")
+          (Just (CheckpointId "cp1"))
+          2
+          (Map.singleton "messages" (DeltaSnapshot "snapshot-2"))
+          (Map.singleton "messages" (VersionInt 3))
+      cp3 <-
+        storeDeltaCheckpoint
+          checkpointSaver
+          config
+          (CheckpointId "cp3")
+          (Just (CheckpointId "cp2"))
+          3
+          Map.empty
+          Map.empty
+      expectRight
+        =<< saverPutWrites
+          checkpointSaver
+          cp2
+          [("messages", DeltaSnapshot "write-at-snapshot")]
+          "task-2"
+          ""
+      expectRight
+        =<< saverPutWrites
+          checkpointSaver
+          cp3
+          [("messages", DeltaSnapshot "write-at-head")]
+          "task-3"
+          ""
+      expectRight =<< saverPrune checkpointSaver [ThreadId "delta"] KeepLatest
+      tuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just config) Map.empty Nothing Nothing
+      map (checkpointId . tupleCheckpoint) tuples
+        `shouldBe` [CheckpointId "cp3", CheckpointId "cp2"]
+      saverGetTuple checkpointSaver cp0 `shouldReturn` Right Nothing
+      headTuple <- expectTuple =<< saverGetTuple checkpointSaver cp3
+      maybe [] (map pendingValue) (tuplePendingWrites headTuple)
+        `shouldBe` [DeltaSnapshot "write-at-head"]
+      history <-
+        expectRight
+          =<< saverDeltaHistory checkpointSaver cp3 ["messages"]
+      case Map.lookup "messages" history of
+        Nothing -> expectationFailure "expected a messages history"
+        Just entry -> do
+          deltaHistorySeed entry
+            `shouldBe` Just (DeltaSnapshot "snapshot-2")
+          map pendingValue (deltaHistoryWrites entry)
+            `shouldBe` [DeltaSnapshot "write-at-snapshot"]
+
+    it "deletes every checkpoint with the delete strategy" $ do
+      memory <- newMemorySaver testSerdeConfig
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = memoryCheckpointSaver memory
+          config = rootConfig (ThreadId "t1")
+      putThreeCheckpoints checkpointSaver config
+      expectRight
+        =<< saverPutWrites
+          checkpointSaver
+          (withCheckpointId (CheckpointId "cp2") config)
+          [("msg", "pending-write")]
+          "task-prune"
+          ""
+      expectRight =<< saverPrune checkpointSaver [ThreadId "t1"] DeleteAll
+      tuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just config) Map.empty Nothing Nothing
+      tuples `shouldBe` []
+      saverGetTuple checkpointSaver config `shouldReturn` Right Nothing
+      state <- readTVarIO (memoryState memory)
+      Map.null (stateWrites state) `shouldBe` True
+
+    it "leaves unlisted threads untouched when pruning" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let first = rootConfig (ThreadId "t1")
+          second = rootConfig (ThreadId "t2")
+      putThreeCheckpoints checkpointSaver first
+      putTestCheckpoint checkpointSaver second (CheckpointId "cp0") 0
+      putTestCheckpoint checkpointSaver second (CheckpointId "cp1") 1
+      before <-
+        expectRight
+          =<< saverList checkpointSaver (Just second) Map.empty Nothing Nothing
+      expectRight =<< saverPrune checkpointSaver [ThreadId "t1"] KeepLatest
+      after <-
+        expectRight
+          =<< saverList checkpointSaver (Just second) Map.empty Nothing Nothing
+      map (checkpointId . tupleCheckpoint) after
+        `shouldBe` [CheckpointId "cp1", CheckpointId "cp0"]
+      map (checkpointId . tupleCheckpoint) after
+        `shouldBe` map (checkpointId . tupleCheckpoint) before
+
+    it "treats an empty thread list and an unknown thread as no-ops" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let config = rootConfig (ThreadId "t1")
+      putThreeCheckpoints checkpointSaver config
+      expectRight =<< saverPrune checkpointSaver [] KeepLatest
+      expectRight =<< saverPrune checkpointSaver [ThreadId "missing"] KeepLatest
+      tuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just config) Map.empty Nothing Nothing
+      map (checkpointId . tupleCheckpoint) tuples
+        `shouldBe` [CheckpointId "cp2", CheckpointId "cp1", CheckpointId "cp0"]
+
 -- | Store four checkpoints at steps 0 to 3 on one thread.
 putFourCheckpoints :: CheckpointSaver Text -> CheckpointConfig -> IO ()
 putFourCheckpoints checkpointSaver config =
@@ -571,6 +730,16 @@ putFourCheckpoints checkpointSaver config =
     , (CheckpointId "cp1", 1)
     , (CheckpointId "cp2", 2)
     , (CheckpointId "cp3", 3)
+    ]
+
+-- | Store three checkpoints at steps 0 to 2 on one thread.
+putThreeCheckpoints :: CheckpointSaver Text -> CheckpointConfig -> IO ()
+putThreeCheckpoints checkpointSaver config =
+  mapM_
+    (\(identifier, step) -> putTestCheckpoint checkpointSaver config identifier step)
+    [ (CheckpointId "cp0", 0)
+    , (CheckpointId "cp1", 1)
+    , (CheckpointId "cp2", 2)
     ]
 
 -- | A saver whose serializer accepts the checkpoint types used by the tests.
@@ -591,6 +760,58 @@ testSerdeConfig =
         ]
     )
     defaultSerdeConfig
+
+-- | A saver whose serializer accepts delta snapshots as channel values.
+newDeltaTestCheckpointSaver :: IO (CheckpointSaver (DeltaSnapshot Text))
+newDeltaTestCheckpointSaver = do
+  saver <- newMemorySaver deltaTestSerdeConfig
+  pure (memoryCheckpointSaver saver)
+
+-- | The serializer configuration that accepts the checkpoint record, its
+-- metadata and delta snapshot values.
+deltaTestSerdeConfig :: SerdeConfig
+deltaTestSerdeConfig =
+  withAllowedTags
+    ( Set.unions
+        [ serdeTags (Proxy @(Checkpoint (DeltaSnapshot Text)))
+        , serdeTags (Proxy @CheckpointMetadata)
+        , serdeTags (Proxy @(PendingWrite (DeltaSnapshot Text)))
+        ]
+    )
+    defaultSerdeConfig
+
+-- | Store one delta-chain checkpoint with the given values and versions,
+-- linking it to the parent identifier when there is one.
+storeDeltaCheckpoint ::
+  CheckpointSaver (DeltaSnapshot Text) ->
+  CheckpointConfig ->
+  CheckpointId ->
+  Maybe CheckpointId ->
+  Int ->
+  Map Text (DeltaSnapshot Text) ->
+  Map Text ChannelVersion ->
+  IO CheckpointConfig
+storeDeltaCheckpoint checkpointSaver config identifier parent step values versions =
+  expectRight
+    =<< saverPut
+      checkpointSaver
+      parentConfig
+      Checkpoint
+        { checkpointVersion = 1
+        , checkpointId = identifier
+        , checkpointTimestamp = testTime
+        , checkpointValues = values
+        , checkpointChannelVersions = versions
+        , checkpointVersionsSeen = Map.empty
+        , checkpointUpdatedChannels = Nothing
+        }
+      (testMetadata step)
+      versions
+  where
+    parentConfig =
+      case parent of
+        Nothing -> config
+        Just parentId -> withCheckpointId parentId config
 
 -- | Store one checkpoint at a step, with a distinct channel version per step.
 putTestCheckpoint ::

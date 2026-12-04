@@ -20,6 +20,7 @@ import Data.List (sortOn)
 import Data.Map (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes)
+import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -665,7 +666,7 @@ pruneP serde threads KeepLatest state = do
     keepLatest (thread, namespace) = do
       case Map.lookupMax (Map.findWithDefault Map.empty namespace (Map.findWithDefault Map.empty thread (stateCheckpoints state))) of
         Nothing -> Right []
-        Just (latest, stored) -> keepLatestChain serde state thread namespace latest stored
+        Just (latest, _) -> keepLatestChain serde state thread namespace latest
 
 -- | The thread and namespace pairs that a pruning pass has to inspect.
 threadTargets :: MemoryState -> [ThreadId] -> [(ThreadId, CheckpointNamespace)]
@@ -676,37 +677,57 @@ threadTargets state threads =
   ]
 
 -- | The checkpoints a @keep_latest@ pass must keep for one namespace: the
--- latest checkpoint and, for a delta channel, the ancestors needed to reach
--- the nearest snapshot.
+-- latest checkpoint and, for every delta channel, the ancestors needed to
+-- reach the nearest delta snapshot, or the whole chain when no snapshot
+-- exists.
 keepLatestChain ::
   SerdeConfig ->
   MemoryState ->
   ThreadId ->
   CheckpointNamespace ->
   CheckpointId ->
-  StoredCheckpoint ->
   Either SaverError [(ThreadId, CheckpointNamespace, CheckpointId)]
-keepLatestChain serde state thread namespace latest stored = do
-  checkpoint <-
-    liftSerde (loadsTyped serde (storedCheckpoint stored)) ::
-      Either SaverError (Checkpoint Text)
-  let deltaChannels =
-        [ channel
-        | (channel, version) <- Map.toList (checkpointChannelVersions checkpoint)
-        , isDeltaSnapshotBlob state thread namespace channel version
-        ]
-      chain = parentChain state thread namespace latest
-  if null deltaChannels
+keepLatestChain serde state thread namespace latest = do
+  let chain = parentChain state thread namespace latest
+  channels <- deltaChannelsIn serde state thread namespace chain
+  if Set.null channels
     then Right [key latest]
     else do
       required <-
         fmap concat
           . traverse
             (\channel -> deltaAncestors serde state thread namespace channel chain)
-          $ deltaChannels
+          $ Set.toList channels
       pure (key latest : required)
   where
     key checkpoint = (thread, namespace, checkpoint)
+
+-- | The delta channels of a checkpoint chain: every channel named by a
+-- checkpoint's delta counters and every channel whose stored value at a
+-- checkpoint is a delta snapshot.
+deltaChannelsIn ::
+  SerdeConfig ->
+  MemoryState ->
+  ThreadId ->
+  CheckpointNamespace ->
+  [(CheckpointId, StoredCheckpoint)] ->
+  Either SaverError (Set Text)
+deltaChannelsIn serde state thread namespace =
+  fmap Set.unions . traverse channelsAt
+  where
+    channelsAt (_, stored) = do
+      checkpoint <-
+        liftSerde (loadsTyped serde (storedCheckpoint stored)) ::
+          Either SaverError (Checkpoint Text)
+      metadata <- liftSerde (loadsTyped serde (storedMetadata stored))
+      let snapshots =
+            Set.fromList
+              [ channel
+              | (channel, version) <- Map.toList (checkpointChannelVersions checkpoint)
+              , isDeltaSnapshotBlob state thread namespace channel version
+              ]
+          counters = Map.keysSet (metadataCountersSinceDeltaSnapshot metadata)
+      pure (Set.union snapshots counters)
 
 -- | The stored checkpoints from the given checkpoint back to the root, newest
 -- first.
@@ -750,7 +771,11 @@ deltaAncestors serde state thread namespace channel chain = go [] chain
         liftSerde (loadsTyped serde (storedCheckpoint stored)) ::
           Either SaverError (Checkpoint Text)
       let here = (thread, namespace, checkpoint)
-      if isDeltaSnapshotBlob state thread namespace channel (Map.findWithDefault (VersionInt 0) channel (checkpointChannelVersions value))
+          snapshot =
+            case Map.lookup channel (checkpointChannelVersions value) of
+              Nothing -> False
+              Just version -> isDeltaSnapshotBlob state thread namespace channel version
+      if snapshot
         then Right (reverse (here : seen))
         else go (here : seen) rest
 
