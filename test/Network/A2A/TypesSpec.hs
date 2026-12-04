@@ -5,12 +5,17 @@ import Data.Aeson (Value (..), decode, encode, object, toJSON, (.=))
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.ByteString qualified as ByteString
 import Data.Text (Text)
+import Data.Time (UTCTime (..), fromGregorian, secondsToDiffTime)
 import Network.A2A.Types
-  ( Message (..)
+  ( Artifact (..)
+  , Message (..)
   , Part (..)
   , PartContent (..)
   , Role (..)
+  , Task (..)
   , TaskState (..)
+  , TaskStatus (..)
+  , artifactOf
   , dataPart
   , isInterrupted
   , isTerminal
@@ -22,6 +27,7 @@ import Network.A2A.Types
   , roleName
   , taskStateFromName
   , taskStateName
+  , taskText
   , textPart
   , urlPart
   )
@@ -141,6 +147,72 @@ spec = describe "Network.A2A.Types" $ do
     messageExtensions first `shouldBe` []
     messageReferenceTaskIds first `shouldBe` []
     messageText first `shouldBe` "Hello"
+
+  it "round-trips the task of the specification and writes a millisecond timestamp" $ do
+    let time = UTCTime (fromGregorian 2024 3 15) (secondsToDiffTime (10 * 3600 + 15 * 60))
+        task =
+          Task
+            { taskId = "3f36680c-7f37-4a5f-945e-d78981fafd36"
+            , taskContextId = Just "c295ea44-7534-4f78-b524-7a38915ad6e4"
+            , taskStatus = TaskStatus TaskCompleted Nothing (Just time)
+            , taskArtifacts = Nothing
+            , taskHistory = Nothing
+            , taskMetadata = Nothing
+            }
+    decode "{\"id\": \"3f36680c-7f37-4a5f-945e-d78981fafd36\", \"contextId\": \"c295ea44-7534-4f78-b524-7a38915ad6e4\", \"status\": {\"state\": \"TASK_STATE_COMPLETED\", \"timestamp\": \"2024-03-15T10:15:00Z\"}}"
+      `shouldBe` Just task
+    decode (encode task)
+      `shouldBe` Just
+        ( object
+            [ "id" .= ("3f36680c-7f37-4a5f-945e-d78981fafd36" :: Text)
+            , "contextId" .= ("c295ea44-7534-4f78-b524-7a38915ad6e4" :: Text)
+            , "status"
+                .= object
+                  [ "state" .= ("TASK_STATE_COMPLETED" :: Text)
+                  , "timestamp" .= ("2024-03-15T10:15:00.000Z" :: Text)
+                  ]
+            ]
+        )
+
+  it "writes Just [] as an empty array and Nothing as no key" $ do
+    let status = TaskStatus TaskWorking Nothing Nothing
+        withoutLists = Task "t1" Nothing status Nothing Nothing Nothing
+        withEmptyLists = withoutLists {taskArtifacts = Just [], taskHistory = Just []}
+    KeyMap.lookup "artifacts" (taskFields withoutLists) `shouldBe` Nothing
+    KeyMap.lookup "history" (taskFields withoutLists) `shouldBe` Nothing
+    KeyMap.lookup "artifacts" (taskFields withEmptyLists) `shouldBe` Just (Array mempty)
+    KeyMap.lookup "history" (taskFields withEmptyLists) `shouldBe` Just (Array mempty)
+    decode "{\"id\": \"t2\", \"status\": {\"state\": \"TASK_STATE_WORKING\"}, \"artifacts\": [], \"history\": []}"
+      `shouldBe` Just (Task "t2" Nothing status (Just []) (Just []) Nothing)
+
+  it "rejects a task without id and a status without state" $ do
+    (decode "{\"status\": {\"state\": \"TASK_STATE_WORKING\"}}" :: Maybe Task)
+      `shouldBe` Nothing
+    (decode "{\"id\": \"t1\", \"contextId\": \"c1\"}" :: Maybe Task)
+      `shouldBe` Nothing
+    (decode "{}" :: Maybe TaskStatus) `shouldBe` Nothing
+    (decode "{\"state\": \"TASK_STATE_WORKING\"}" :: Maybe TaskStatus)
+      `shouldBe` Just (TaskStatus TaskWorking Nothing Nothing)
+
+  it "builds an artifact and reads the text of the artifacts of a task" $ do
+    let artifact = artifactOf "a1" [textPart "one", textPart "two"]
+        task =
+          Task
+            "t1"
+            Nothing
+            (TaskStatus TaskCompleted Nothing Nothing)
+            (Just [artifact])
+            (Just [])
+            Nothing
+    artifactId artifact `shouldBe` "a1"
+    artifactName artifact `shouldBe` Nothing
+    taskText task `shouldBe` "one\ntwo"
+
+-- | The JSON object a task encodes to.
+taskFields :: Task -> KeyMap.KeyMap Value
+taskFields task = case decode (encode task) of
+  Just (Object fields) -> fields
+  _ -> KeyMap.empty
 
 -- | The value of the @raw@ member of the JSON encoding of a part.
 rawField :: Part -> Maybe Value

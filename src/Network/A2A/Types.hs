@@ -29,6 +29,15 @@ module Network.A2A.Types
   , messageText
   , newMessage
   , newId
+
+    -- * Tasks
+  , Task (..)
+  , TaskStatus (..)
+  , taskText
+
+    -- * Artifacts
+  , Artifact (..)
+  , artifactOf
   ) where
 
 import Data.Aeson (FromJSON (..), Object, ToJSON (..), Value (..), withObject, withText, (.:), (.:?))
@@ -38,6 +47,7 @@ import Data.ByteString.Base64 qualified as Base64
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
+import Data.Time (UTCTime, defaultTimeLocale, formatTime, parseTimeM)
 import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUID
 import Network.A2A.Internal.Json
@@ -109,6 +119,15 @@ isInterrupted = \case
   TaskInputRequired -> True
   TaskAuthRequired -> True
   _ -> False
+
+instance ToJSON TaskState where
+  toJSON = String . taskStateName
+
+instance FromJSON TaskState where
+  parseJSON = withText "TaskState" $ \name ->
+    case taskStateFromName name of
+      Just state -> pure state
+      Nothing -> fail ("unknown task state: " <> T.unpack name)
 
 -- | The role of the sender of a message, as named by the protocol.
 data Role
@@ -283,3 +302,140 @@ instance FromJSON Message where
       <*> o .:? "metadata"
       <*> listField o "extensions"
       <*> listField o "referenceTaskIds"
+
+-- | The state of a task, with what the agent says about it and when it was reached.
+data TaskStatus = TaskStatus
+  { statusState :: TaskState
+  -- ^ The state the task is in; required.
+  , statusMessage :: Maybe Message
+  -- ^ An optional message that explains the status.
+  , statusTimestamp :: Maybe UTCTime
+  -- ^ When the state was reached.
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON TaskStatus where
+  toJSON status =
+    objectOf
+      [ "state" .=! statusState status
+      , "message" .=? statusMessage status
+      , "timestamp" .=? (formatTimestamp <$> statusTimestamp status)
+      ]
+
+instance FromJSON TaskStatus where
+  parseJSON = withObject "TaskStatus" $ \o -> do
+    state <- o .: "state"
+    message <- o .:? "message"
+    rawTimestamp <- o .:? "timestamp"
+    timestamp <- traverse parseStatusTimestamp rawTimestamp
+    pure (TaskStatus state message timestamp)
+    where
+      parseStatusTimestamp text =
+        case parseTimestamp text of
+          Just time -> pure time
+          Nothing -> fail ("timestamp is not a protocol timestamp: " <> T.unpack text)
+
+-- | A timestamp of the protocol: UTC, milliseconds, the suffix @Z@.
+formatTimestamp :: UTCTime -> Text
+formatTimestamp time =
+  T.pack
+    ( formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%S" time
+        <> "."
+        <> fraction time
+        <> "Z"
+    )
+  where
+    fraction moment =
+      let digits = case formatTime defaultTimeLocale "%Q" moment of
+            '.':rest -> rest
+            other -> other
+       in take 3 (digits <> "000")
+
+-- | A timestamp written as the protocol writes it, or 'Nothing' when the text is not one.
+parseTimestamp :: Text -> Maybe UTCTime
+parseTimestamp text =
+  parseTimeM True defaultTimeLocale "%Y-%m-%dT%H:%M:%S%QZ" (T.unpack text)
+
+-- | Something an agent produced for a task.
+data Artifact = Artifact
+  { artifactId :: Text
+  -- ^ Unique within its task; required.
+  , artifactName :: Maybe Text
+  -- ^ An optional name.
+  , artifactDescription :: Maybe Text
+  -- ^ An optional description.
+  , artifactParts :: [Part]
+  -- ^ The content of the artifact; required.
+  , artifactMetadata :: Maybe Object
+  -- ^ Metadata of the artifact, kept as the JSON it was received as.
+  , artifactExtensions :: [Text]
+  -- ^ The extension URIs the artifact uses.
+  }
+  deriving stock (Eq, Show)
+
+-- | An artifact with an identifier and parts, and nothing else.
+artifactOf :: Text -> [Part] -> Artifact
+artifactOf identifier parts = Artifact identifier Nothing Nothing parts Nothing []
+
+instance ToJSON Artifact where
+  toJSON artifact =
+    objectOf
+      [ "artifactId" .=! artifactId artifact
+      , "name" .=? artifactName artifact
+      , "description" .=? artifactDescription artifact
+      , "parts" .=! artifactParts artifact
+      , "metadata" .=? artifactMetadata artifact
+      , "extensions" .=* artifactExtensions artifact
+      ]
+
+instance FromJSON Artifact where
+  parseJSON = withObject "Artifact" $ \o ->
+    Artifact
+      <$> o .: "artifactId"
+      <*> optTextField o "name"
+      <*> optTextField o "description"
+      <*> o .: "parts"
+      <*> o .:? "metadata"
+      <*> listField o "extensions"
+
+-- | A unit of work an agent does for a client.
+data Task = Task
+  { taskId :: Text
+  -- ^ Chosen by the agent; required.
+  , taskContextId :: Maybe Text
+  -- ^ The conversation the task belongs to.
+  , taskStatus :: TaskStatus
+  -- ^ The state of the task; required.
+  , taskArtifacts :: Maybe [Artifact]
+  -- ^ The artifacts of the task, or 'Nothing' when the member was absent.
+  , taskHistory :: Maybe [Message]
+  -- ^ The messages of the task, oldest first, or 'Nothing' when the member was absent.
+  , taskMetadata :: Maybe Object
+  -- ^ Metadata of the task, kept as the JSON it was received as.
+  }
+  deriving stock (Eq, Show)
+
+-- | The texts of the parts of the artifacts of a task, one per line.
+taskText :: Task -> Text
+taskText = partsText . concatMap artifactParts . maybe [] id . taskArtifacts
+
+instance ToJSON Task where
+  toJSON task =
+    objectOf
+      [ "id" .=! taskId task
+      , "contextId" .=? taskContextId task
+      , "status" .=! taskStatus task
+      , "artifacts" .=? taskArtifacts task
+      , "history" .=? taskHistory task
+      , "metadata" .=? taskMetadata task
+      ]
+
+instance FromJSON Task where
+  parseJSON = withObject "Task" $ \o ->
+    Task
+      <$> o .: "id"
+      <*> optTextField o "contextId"
+      <*> o .: "status"
+      <*> o .:? "artifacts"
+      <*> o .:? "history"
+      <*> o .:? "metadata"
