@@ -37,6 +37,7 @@ module LangGraph.Store.Base
   , storeListNamespaces
   , validateLabels
   , validatePutTarget
+  , validateOp
   ) where
 
 import Data.Aeson (Value (..))
@@ -253,7 +254,9 @@ data QueryResult
 -- 'ResultItems' with no item and a listing gives 'ResultNamespaces'.
 data Store = Store
   { -- | Execute a list of operations in one batch and return one result for
-    -- each, in the order the operations were given.
+    -- each, in the order the operations were given. Every operation is checked
+    -- with 'validateOp' before any of them executes, so one invalid operation
+    -- rejects the whole batch.
     storeBatch :: [Op] -> IO (Either StoreError [QueryResult])
   , -- | Whether the store accepts an explicit time to live.
     storeSupportsTTL :: !Bool
@@ -539,6 +542,21 @@ validatePutTarget namespace@(Namespace labels) =
       | first == "langgraph" ->
           Left (StoreNamespaceError "a put target cannot start with the reserved label langgraph")
     _ -> validateLabels namespace
+
+-- | Check the namespace of one operation against the namespace rules.
+--
+-- A get and a search validate the labels of their namespace and accept the
+-- empty namespace as a read prefix; a put applies 'validatePutTarget'; a listing
+-- validates the path of every condition and accepts a @*@ wildcard. A batch
+-- calls this for every operation before it executes any of them.
+validateOp :: Op -> Either StoreError ()
+validateOp = \case
+  OpGet op -> validateLabels (getNamespace op)
+  OpSearch op -> validateLabels (searchNamespace op)
+  OpPut op -> validatePutTarget (putNamespace op)
+  OpListNamespaces op -> mapM_ validateCondition (listConditions op)
+  where
+    validateCondition = validateLabels . Namespace . matchPath
 
 -- | Check one namespace label against the namespace rules.
 validateLabel :: Text -> Either StoreError ()

@@ -1,7 +1,8 @@
 module LangGraph.Store.BaseStoreSpec (spec) where
 
-import Data.Aeson (object, (.=))
+import Data.Aeson (Value, object, (.=))
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import Data.Time.Clock (UTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
@@ -36,6 +37,7 @@ import LangGraph.Store.Base
   , storePut
   , storeSearch
   , validateLabels
+  , validateOp
   , validatePutTarget
   )
 import Test.Hspec
@@ -422,6 +424,52 @@ spec = do
       validatePutTarget (Namespace ["foo", "langgraph", "foo"]) `shouldBe` Right ()
       validatePutTarget (Namespace ["users", "123"]) `shouldBe` Right ()
 
+  describe "LangGraph.Store.Base.validateOp" $ do
+    it "validates the namespace of a get, a search, a put and a listing" $ do
+      let value = object ["changed" .= True]
+      validateOp (OpGet (defaultGetOp (Namespace []) "key")) `shouldBe` Right ()
+      validateOp (OpSearch (defaultSearchOp (Namespace []))) `shouldBe` Right ()
+      validateOp (OpPut (defaultPutOp (Namespace ["foo", "langgraph", "foo"]) "key" value))
+        `shouldBe` Right ()
+      validateOp
+        ( OpListNamespaces
+            defaultListNamespacesOp
+              { listConditions = [MatchCondition MatchPrefix ["users", "*"]]
+              }
+        )
+        `shouldBe` Right ()
+      shouldBeNamespaceError (validateOp (OpGet (defaultGetOp (Namespace ["foo.bar"]) "key")))
+      shouldBeNamespaceError (validateOp (OpSearch (defaultSearchOp (Namespace ["foo\0bar"]))))
+      shouldBeNamespaceError (validateOp (OpPut (defaultPutOp (Namespace []) "key" value)))
+      shouldBeNamespaceError
+        (validateOp (OpPut (defaultPutOp (Namespace ["langgraph", "foo"]) "key" value)))
+      shouldBeNamespaceError
+        ( validateOp
+            ( OpListNamespaces
+                defaultListNamespacesOp
+                  { listConditions = [MatchCondition MatchSuffix [""]]
+                  }
+            )
+        )
+
+    it "rejects a batch that holds a valid put followed by a put at foo.bar" $ do
+      let original = object ["original" .= True]
+          changed = object ["changed" .= True]
+      items <-
+        newIORef
+          (Map.fromList [((Namespace ["foo", "bar"], "key"), original)])
+      let store = validatingStore items
+      result <-
+        storeBatch
+          store
+          [ OpPut (defaultPutOp (Namespace ["valid"]) "key" changed)
+          , OpPut (defaultPutOp (Namespace ["foo.bar"]) "key" changed)
+          ]
+      shouldBeNamespaceError result
+      after <- readIORef items
+      Map.lookup (Namespace ["valid"], "key") after `shouldBe` Nothing
+      Map.lookup (Namespace ["foo", "bar"], "key") after `shouldBe` Just original
+
 -- | Assert that a validation result is a namespace error.
 shouldBeNamespaceError :: Either StoreError a -> IO ()
 shouldBeNamespaceError result =
@@ -431,6 +479,29 @@ shouldBeNamespaceError result =
       expectationFailure ("expected a namespace error, got " <> show other)
     Right _ ->
       expectationFailure "expected a namespace error, got a successful validation"
+
+-- | A store whose batch validates every operation before it applies the puts to
+-- a map of items, so a batch with one invalid operation changes nothing.
+validatingStore :: IORef (Map.Map (Namespace, Text) Value) -> Store
+validatingStore items =
+  Store
+    { storeBatch = \ops ->
+        case mapM_ validateOp ops of
+          Left failure -> pure (Left failure)
+          Right () -> do
+            modifyIORef' items (applyOps ops)
+            pure (Right (map stubResult ops))
+    , storeSupportsTTL = False
+    , storeTTLConfig = Nothing
+    }
+  where
+    applyOps ops state = foldl' applyOp state ops
+    applyOp state op = case op of
+      OpPut put ->
+        case putValue put of
+          Nothing -> Map.delete (putNamespace put, putKey put) state
+          Just value -> Map.insert (putNamespace put, putKey put) value state
+      _ -> state
 
 -- | An empty stub store whose batch records every operation it receives and
 -- answers each kind with a fixed result.
