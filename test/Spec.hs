@@ -31,6 +31,14 @@ import LangGraph.Store.MemoryStoreSpec qualified as MemoryStoreSpec
 import LangGraph.Store.SqliteSchemaSpec qualified as SqliteSchemaSpec
 import LangGraph.Store.SqliteStoreSpec qualified as SqliteStoreSpec
 import LangGraph.Store.StoreInterfaceSpec qualified as StoreInterfaceSpec
+import Network.A2A.ClientSpec qualified as ClientSpec
+import Network.A2A.IntegrationSpec qualified as IntegrationSpec
+import Network.A2A.Internal.JsonSpec qualified as JsonSpec
+import Network.A2A.Internal.SseSpec qualified as SseSpec
+import Network.A2A.JsonRpcSpec qualified as JsonRpcSpec
+import Network.A2A.ServerSpec qualified as ServerSpec
+import Network.A2A.TaskStoreSpec qualified as TaskStoreSpec
+import Network.A2A.TypesSpec qualified as TypesSpec
 import Test.Hspec (hspec)
 
 main :: IO ()
@@ -66,3 +74,11 @@ main = hspec $ do
   SqliteStoreSpec.spec
   StoreInterfaceSpec.spec
   LicenseSpec.spec
+  ClientSpec.spec
+  IntegrationSpec.spec
+  JsonSpec.spec
+  SseSpec.spec
+  JsonRpcSpec.spec
+  ServerSpec.spec
+  TaskStoreSpec.spec
+  TypesSpec.spec

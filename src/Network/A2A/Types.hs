@@ -1,25 +1,17 @@
--- | The data model of the Agent2Agent (A2A) protocol, version 1.0, with its JSON encoding.
+-- Source: the Agent2Agent (A2A) specification 1.0.1 of a2a-spec/, from
+-- a2a-spec/a2a.proto and a2a-spec/specification.md.
+-- Licensed under the MIT License; see LICENSE.
 --
--- The encoding follows the protocol: field names in camelCase, enumerations by their protocol
--- name (@TASK_STATE_WORKING@, @ROLE_USER@), timestamps in UTC with milliseconds, bytes in base64.
--- An absent field decodes to the default value of its type, and a field this library does not
--- know is ignored, so a newer peer is still understood.
---
--- Security schemes, security requirements, agent card signatures and push notification
--- configurations are kept as the JSON they were received as: this version does not interpret them.
+-- | The data model of the Agent2Agent (A2A) protocol.
 module Network.A2A.Types
-  ( -- * Tasks
-    Task (..)
-  , TaskStatus (..)
-  , TaskState (..)
+  ( -- * Task state
+    TaskState (..)
+  , taskStateName
+  , taskStateFromName
   , isTerminal
   , isInterrupted
-  , taskStateName
-  , taskText
 
-    -- * Messages
-  , Message (..)
-  , Role (..)
+    -- * Parts
   , Part (..)
   , PartContent (..)
   , textPart
@@ -27,9 +19,26 @@ module Network.A2A.Types
   , urlPart
   , rawPart
   , partsText
+
+    -- * Role
+  , Role (..)
+  , roleName
+
+    -- * Messages
+  , Message (..)
   , messageText
   , newMessage
   , newId
+
+    -- * Tasks
+  , Task (..)
+  , TaskStatus (..)
+  , taskText
+  , trimTask
+
+    -- * Timestamps
+  , formatTimestamp
+  , parseTimestamp
 
     -- * Artifacts
   , Artifact (..)
@@ -40,12 +49,14 @@ module Network.A2A.Types
   , TaskArtifactUpdateEvent (..)
   , StreamResponse (..)
 
-    -- * Requests and responses
-  , SendMessageRequest (..)
-  , sendRequest
+    -- * Sending messages
   , SendMessageConfiguration (..)
   , defaultConfiguration
+  , SendMessageRequest (..)
+  , sendRequest
   , SendMessageResponse (..)
+
+    -- * Getting, canceling and listing tasks
   , GetTaskRequest (..)
   , CancelTaskRequest (..)
   , SubscribeToTaskRequest (..)
@@ -70,28 +81,34 @@ import Data.ByteString.Base64 qualified as Base64
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
-import Data.Time (UTCTime, defaultTimeLocale, formatTime)
+import Data.Time (UTCTime, defaultTimeLocale, formatTime, parseTimeM)
 import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUID
 import Network.A2A.Internal.Json
 
--- | Where a task stands. The names of the protocol are given by 'taskStateName'.
+-- | The state of a task, as named by the protocol.
 data TaskState
-  = -- | The state of a peer that sent none, or one this library does not know.
+  = -- | The state the protocol reserves for an unset value.
     TaskStateUnspecified
-  | TaskSubmitted
-  | TaskWorking
-  | TaskCompleted
-  | TaskFailed
-  | TaskCanceled
-  | -- | The agent waits for another message on the same task.
+  | -- | The task has been submitted but has not started.
+    TaskSubmitted
+  | -- | The task is being worked on.
+    TaskWorking
+  | -- | The task has finished successfully.
+    TaskCompleted
+  | -- | The task has failed.
+    TaskFailed
+  | -- | The task has been canceled.
+    TaskCanceled
+  | -- | The task waits for the caller to provide input.
     TaskInputRequired
-  | TaskRejected
-  | -- | The agent waits for the client to authenticate somewhere.
+  | -- | The task has been rejected.
+    TaskRejected
+  | -- | The task waits for the caller to authenticate.
     TaskAuthRequired
-  deriving stock (Eq, Ord, Show, Enum, Bounded)
+  deriving stock (Eq, Show)
 
--- | The name of a state in the protocol, for example @TASK_STATE_INPUT_REQUIRED@.
+-- | The protocol name of a task state, such as @TASK_STATE_WORKING@.
 taskStateName :: TaskState -> Text
 taskStateName = \case
   TaskStateUnspecified -> "TASK_STATE_UNSPECIFIED"
@@ -104,27 +121,59 @@ taskStateName = \case
   TaskRejected -> "TASK_STATE_REJECTED"
   TaskAuthRequired -> "TASK_STATE_AUTH_REQUIRED"
 
--- | A state that never changes again: completed, failed, canceled or rejected.
-isTerminal :: TaskState -> Bool
-isTerminal state = state `elem` [TaskCompleted, TaskFailed, TaskCanceled, TaskRejected]
+-- | The task state a protocol name stands for, or 'Nothing' when the name is not one the protocol
+-- defines. An unknown name is refused rather than read as 'TaskStateUnspecified'.
+taskStateFromName :: Text -> Maybe TaskState
+taskStateFromName = \case
+  "TASK_STATE_UNSPECIFIED" -> Just TaskStateUnspecified
+  "TASK_STATE_SUBMITTED" -> Just TaskSubmitted
+  "TASK_STATE_WORKING" -> Just TaskWorking
+  "TASK_STATE_COMPLETED" -> Just TaskCompleted
+  "TASK_STATE_FAILED" -> Just TaskFailed
+  "TASK_STATE_CANCELED" -> Just TaskCanceled
+  "TASK_STATE_INPUT_REQUIRED" -> Just TaskInputRequired
+  "TASK_STATE_REJECTED" -> Just TaskRejected
+  "TASK_STATE_AUTH_REQUIRED" -> Just TaskAuthRequired
+  _ -> Nothing
 
--- | A state in which the agent waits for the client: input required or authentication required.
+-- | Whether a task in this state has finished: completed, failed, canceled and rejected are
+-- terminal, and every other state is not.
+isTerminal :: TaskState -> Bool
+isTerminal = \case
+  TaskCompleted -> True
+  TaskFailed -> True
+  TaskCanceled -> True
+  TaskRejected -> True
+  _ -> False
+
+-- | Whether a task in this state waits for the caller: input-required and auth-required are
+-- interrupted, and every other state is not.
 isInterrupted :: TaskState -> Bool
-isInterrupted state = state `elem` [TaskInputRequired, TaskAuthRequired]
+isInterrupted = \case
+  TaskInputRequired -> True
+  TaskAuthRequired -> True
+  _ -> False
 
 instance ToJSON TaskState where
   toJSON = String . taskStateName
 
 instance FromJSON TaskState where
   parseJSON = withText "TaskState" $ \name ->
-    pure (case [s | s <- [minBound .. maxBound], taskStateName s == name] of
-      state : _ -> state
-      [] -> TaskStateUnspecified)
+    case taskStateFromName name of
+      Just state -> pure state
+      Nothing -> fail ("unknown task state: " <> T.unpack name)
 
--- | Who wrote a message.
-data Role = RoleUnspecified | RoleUser | RoleAgent
-  deriving stock (Eq, Ord, Show, Enum, Bounded)
+-- | The role of the sender of a message, as named by the protocol.
+data Role
+  = -- | The role the protocol reserves for an unset value.
+    RoleUnspecified
+  | -- | The caller, the user of the agent.
+    RoleUser
+  | -- | The agent.
+    RoleAgent
+  deriving stock (Eq, Show)
 
+-- | The protocol name of a role, such as @ROLE_USER@.
 roleName :: Role -> Text
 roleName = \case
   RoleUnspecified -> "ROLE_UNSPECIFIED"
@@ -136,13 +185,16 @@ instance ToJSON Role where
 
 instance FromJSON Role where
   parseJSON = withText "Role" $ \name ->
-    pure (case [r | r <- [minBound .. maxBound], roleName r == name] of
-      role : _ -> role
-      [] -> RoleUnspecified)
+    case name of
+      "ROLE_UNSPECIFIED" -> pure RoleUnspecified
+      "ROLE_USER" -> pure RoleUser
+      "ROLE_AGENT" -> pure RoleAgent
+      _ -> fail ("unknown role: " <> T.unpack name)
 
 -- | What a part holds: exactly one of a text, bytes, an address, or a JSON value.
 data PartContent
-  = PartText Text
+  = -- | A text.
+    PartText Text
   | -- | The bytes of a file, sent in base64.
     PartRaw ByteString
   | -- | The address of a file.
@@ -154,8 +206,11 @@ data PartContent
 -- | One piece of a message or of an artifact.
 data Part = Part
   { partContent :: PartContent
+  -- ^ The content the part holds.
   , partMetadata :: Maybe Object
+  -- ^ Metadata of the part, kept as the JSON it was received as.
   , partFilename :: Maybe Text
+  -- ^ The name of the file the part holds.
   , partMediaType :: Maybe Text
   -- ^ The media type of the content, for example @text/plain@ or @image/png@.
   }
@@ -219,20 +274,25 @@ data Message = Message
   , messageContextId :: Maybe Text
   -- ^ The conversation the message belongs to.
   , messageTaskId :: Maybe Text
-  -- ^ The task the message continues. A client names only a task that exists.
+  -- ^ The task the message continues.
   , messageRole :: Role
+  -- ^ Who wrote the message.
   , messageParts :: [Part]
+  -- ^ The content of the message.
   , messageMetadata :: Maybe Object
+  -- ^ Metadata of the message, kept as the JSON it was received as.
   , messageExtensions :: [Text]
+  -- ^ The extension URIs the message uses.
   , messageReferenceTaskIds :: [Text]
+  -- ^ The tasks the message refers to.
   }
   deriving stock (Eq, Show)
 
--- | The texts of the parts of a message, one per line.
+-- | The texts of the parts of a message, one per line. Parts that hold something else are left out.
 messageText :: Message -> Text
 messageText = partsText . messageParts
 
--- | A new identifier: a random UUID.
+-- | A new identifier for a task, a message or a context: a random UUID.
 newId :: IO Text
 newId = UUID.toText <$> UUID.nextRandom
 
@@ -268,10 +328,10 @@ instance ToJSON Message where
 instance FromJSON Message where
   parseJSON = withObject "Message" $ \o ->
     Message
-      <$> textField o "messageId"
+      <$> o .: "messageId"
       <*> optTextField o "contextId"
       <*> optTextField o "taskId"
-      <*> o .:? "role" .!= RoleUnspecified
+      <*> o .: "role"
       <*> listField o "parts"
       <*> o .:? "metadata"
       <*> listField o "extensions"
@@ -280,8 +340,11 @@ instance FromJSON Message where
 -- | The state of a task, with what the agent says about it and when it was reached.
 data TaskStatus = TaskStatus
   { statusState :: TaskState
+  -- ^ The state the task is in; required.
   , statusMessage :: Maybe Message
+  -- ^ An optional message that explains the status.
   , statusTimestamp :: Maybe UTCTime
+  -- ^ When the state was reached.
   }
   deriving stock (Eq, Show)
 
@@ -290,27 +353,57 @@ instance ToJSON TaskStatus where
     objectOf
       [ "state" .=! statusState status
       , "message" .=? statusMessage status
-      , "timestamp" .=? (timestampText <$> statusTimestamp status)
+      , "timestamp" .=? (formatTimestamp <$> statusTimestamp status)
       ]
 
 instance FromJSON TaskStatus where
-  parseJSON = withObject "TaskStatus" $ \o ->
-    TaskStatus <$> o .:? "state" .!= TaskStateUnspecified <*> o .:? "message" <*> o .:? "timestamp"
+  parseJSON = withObject "TaskStatus" $ \o -> do
+    state <- o .: "state"
+    message <- o .:? "message"
+    rawTimestamp <- o .:? "timestamp"
+    timestamp <- traverse parseStatusTimestamp rawTimestamp
+    pure (TaskStatus state message timestamp)
+    where
+      parseStatusTimestamp text =
+        case parseTimestamp text of
+          Just time -> pure time
+          Nothing -> fail ("timestamp is not a protocol timestamp: " <> T.unpack text)
 
--- A timestamp of the protocol: UTC, milliseconds, the suffix Z.
-timestampText :: UTCTime -> Text
-timestampText time =
-  T.pack (formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%S" time <> "." <> take 3 (formatTime defaultTimeLocale "%q" time) <> "Z")
+-- | A timestamp of the protocol: UTC, milliseconds, the suffix @Z@.
+formatTimestamp :: UTCTime -> Text
+formatTimestamp time =
+  T.pack
+    ( formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%S" time
+        <> "."
+        <> fraction time
+        <> "Z"
+    )
+  where
+    fraction moment =
+      let digits = case formatTime defaultTimeLocale "%Q" moment of
+            '.':rest -> rest
+            other -> other
+       in take 3 (digits <> "000")
+
+-- | A timestamp written as the protocol writes it, or 'Nothing' when the text is not one.
+parseTimestamp :: Text -> Maybe UTCTime
+parseTimestamp text =
+  parseTimeM True defaultTimeLocale "%Y-%m-%dT%H:%M:%S%QZ" (T.unpack text)
 
 -- | Something an agent produced for a task.
 data Artifact = Artifact
   { artifactId :: Text
-  -- ^ Unique within its task.
+  -- ^ Unique within its task; required.
   , artifactName :: Maybe Text
+  -- ^ An optional name.
   , artifactDescription :: Maybe Text
+  -- ^ An optional description.
   , artifactParts :: [Part]
+  -- ^ The content of the artifact; required.
   , artifactMetadata :: Maybe Object
+  -- ^ Metadata of the artifact, kept as the JSON it was received as.
   , artifactExtensions :: [Text]
+  -- ^ The extension URIs the artifact uses.
   }
   deriving stock (Eq, Show)
 
@@ -332,29 +425,50 @@ instance ToJSON Artifact where
 instance FromJSON Artifact where
   parseJSON = withObject "Artifact" $ \o ->
     Artifact
-      <$> textField o "artifactId"
+      <$> o .: "artifactId"
       <*> optTextField o "name"
       <*> optTextField o "description"
-      <*> listField o "parts"
+      <*> o .: "parts"
       <*> o .:? "metadata"
       <*> listField o "extensions"
 
 -- | A unit of work an agent does for a client.
 data Task = Task
   { taskId :: Text
-  -- ^ Chosen by the agent.
+  -- ^ Chosen by the agent; required.
   , taskContextId :: Maybe Text
+  -- ^ The conversation the task belongs to.
   , taskStatus :: TaskStatus
-  , taskArtifacts :: [Artifact]
-  , taskHistory :: [Message]
-  -- ^ The messages of the task, oldest first.
+  -- ^ The state of the task; required.
+  , taskArtifacts :: Maybe [Artifact]
+  -- ^ The artifacts of the task, or 'Nothing' when the member was absent.
+  , taskHistory :: Maybe [Message]
+  -- ^ The messages of the task, oldest first, or 'Nothing' when the member was absent.
   , taskMetadata :: Maybe Object
+  -- ^ Metadata of the task, kept as the JSON it was received as.
   }
   deriving stock (Eq, Show)
 
--- | The texts of the artifacts of a task, one per line.
+-- | The texts of the parts of the artifacts of a task, one per line.
 taskText :: Task -> Text
-taskText = partsText . concatMap artifactParts . taskArtifacts
+taskText = partsText . concatMap artifactParts . maybe [] id . taskArtifacts
+
+-- | A copy of a task trimmed for one caller. Without @includeArtifacts@ the task holds no
+-- artifacts. A history length of @0@ leaves the history out entirely, @n@ keeps its last @n@
+-- messages, and an absent length keeps every message.
+trimTask :: Maybe Int -> Bool -> Task -> Task
+trimTask historyLength includeArtifacts task =
+  task
+    { taskArtifacts = if includeArtifacts then taskArtifacts task else Nothing
+    , taskHistory = case historyLength of
+        Nothing -> taskHistory task
+        Just 0 -> Nothing
+        Just n -> fmap (takeLast n) (taskHistory task)
+    }
+  where
+    takeLast n messages
+      | n <= 0 = []
+      | otherwise = drop (length messages - n) messages
 
 instance ToJSON Task where
   toJSON task =
@@ -362,27 +476,31 @@ instance ToJSON Task where
       [ "id" .=! taskId task
       , "contextId" .=? taskContextId task
       , "status" .=! taskStatus task
-      , "artifacts" .=* taskArtifacts task
-      , "history" .=* taskHistory task
+      , "artifacts" .=? taskArtifacts task
+      , "history" .=? taskHistory task
       , "metadata" .=? taskMetadata task
       ]
 
 instance FromJSON Task where
   parseJSON = withObject "Task" $ \o ->
     Task
-      <$> textField o "id"
+      <$> o .: "id"
       <*> optTextField o "contextId"
       <*> o .: "status"
-      <*> listField o "artifacts"
-      <*> listField o "history"
+      <*> o .:? "artifacts"
+      <*> o .:? "history"
       <*> o .:? "metadata"
 
--- | The status of a task changed.
+-- | A status update of a task, as sent in a stream.
 data TaskStatusUpdateEvent = TaskStatusUpdateEvent
   { statusUpdateTaskId :: Text
+  -- ^ The task the update belongs to; required.
   , statusUpdateContextId :: Text
+  -- ^ The conversation the task belongs to; required.
   , statusUpdateStatus :: TaskStatus
+  -- ^ The state the task has reached; required.
   , statusUpdateMetadata :: Maybe Object
+  -- ^ Metadata of the update, kept as the JSON it was received as.
   }
   deriving stock (Eq, Show)
 
@@ -397,18 +515,26 @@ instance ToJSON TaskStatusUpdateEvent where
 
 instance FromJSON TaskStatusUpdateEvent where
   parseJSON = withObject "TaskStatusUpdateEvent" $ \o ->
-    TaskStatusUpdateEvent <$> textField o "taskId" <*> textField o "contextId" <*> o .: "status" <*> o .:? "metadata"
+    TaskStatusUpdateEvent
+      <$> o .: "taskId"
+      <*> o .: "contextId"
+      <*> o .: "status"
+      <*> o .:? "metadata"
 
--- | A task got an artifact, or more of one.
+-- | An artifact update of a task, as sent in a stream.
 data TaskArtifactUpdateEvent = TaskArtifactUpdateEvent
   { artifactUpdateTaskId :: Text
+  -- ^ The task the update belongs to; required.
   , artifactUpdateContextId :: Text
+  -- ^ The conversation the task belongs to; required.
   , artifactUpdateArtifact :: Artifact
+  -- ^ The artifact, or the part of it added to the artifact already sent; required.
   , artifactUpdateAppend :: Bool
   -- ^ The parts are added to the artifact of the same identifier instead of replacing it.
   , artifactUpdateLastChunk :: Bool
   -- ^ Nothing more will be added to this artifact.
   , artifactUpdateMetadata :: Maybe Object
+  -- ^ Metadata of the update, kept as the JSON it was received as.
   }
   deriving stock (Eq, Show)
 
@@ -426,19 +552,24 @@ instance ToJSON TaskArtifactUpdateEvent where
 instance FromJSON TaskArtifactUpdateEvent where
   parseJSON = withObject "TaskArtifactUpdateEvent" $ \o ->
     TaskArtifactUpdateEvent
-      <$> textField o "taskId"
-      <*> textField o "contextId"
+      <$> o .: "taskId"
+      <*> o .: "contextId"
       <*> o .: "artifact"
       <*> boolField o "append"
       <*> boolField o "lastChunk"
       <*> o .:? "metadata"
 
--- | One element of a stream: the task, a direct message, or an update of the task.
+-- | One element of a stream: exactly one of a task, a direct message, a status update and an
+-- artifact update. A document that holds several of them is read as the first that is present.
 data StreamResponse
-  = StreamTask Task
-  | StreamMessage Message
-  | StreamStatusUpdate TaskStatusUpdateEvent
-  | StreamArtifactUpdate TaskArtifactUpdateEvent
+  = -- | The task itself, at the start of a stream.
+    StreamTask Task
+  | -- | The direct message an agent answered with.
+    StreamMessage Message
+  | -- | A status update of a task.
+    StreamStatusUpdate TaskStatusUpdateEvent
+  | -- | An artifact update of a task.
+    StreamArtifactUpdate TaskArtifactUpdateEvent
   deriving stock (Eq, Show)
 
 instance ToJSON StreamResponse where
@@ -494,9 +625,13 @@ instance FromJSON SendMessageConfiguration where
 -- | The parameters of @SendMessage@ and of @SendStreamingMessage@.
 data SendMessageRequest = SendMessageRequest
   { sendTenant :: Maybe Text
+  -- ^ The tenant of the agent interface, when the interface names one.
   , sendMessage :: Message
+  -- ^ The message to send; required.
   , sendConfiguration :: Maybe SendMessageConfiguration
+  -- ^ How to handle the message; the defaults of 'defaultConfiguration' when absent.
   , sendMetadata :: Maybe Object
+  -- ^ Metadata of the request, kept as the JSON it was received as.
   }
   deriving stock (Eq, Show)
 
@@ -515,12 +650,18 @@ instance ToJSON SendMessageRequest where
 
 instance FromJSON SendMessageRequest where
   parseJSON = withObject "SendMessageRequest" $ \o ->
-    SendMessageRequest <$> optTextField o "tenant" <*> o .: "message" <*> o .:? "configuration" <*> o .:? "metadata"
+    SendMessageRequest
+      <$> optTextField o "tenant"
+      <*> o .: "message"
+      <*> o .:? "configuration"
+      <*> o .:? "metadata"
 
 -- | The answer to @SendMessage@: a task, or a direct message when the agent tracks no task.
 data SendMessageResponse
-  = ResponseTask Task
-  | ResponseMessage Message
+  = -- | The task the agent created.
+    ResponseTask Task
+  | -- | The direct message the agent answered with.
+    ResponseMessage Message
   deriving stock (Eq, Show)
 
 instance ToJSON SendMessageResponse where
@@ -538,8 +679,11 @@ instance FromJSON SendMessageResponse where
 -- | The parameters of @GetTask@.
 data GetTaskRequest = GetTaskRequest
   { getTaskTenant :: Maybe Text
+  -- ^ The tenant of the agent interface, when the interface names one.
   , getTaskId :: Text
+  -- ^ The task to get; required.
   , getTaskHistoryLength :: Maybe Int
+  -- ^ At most that many of the last messages; all of them when absent.
   }
   deriving stock (Eq, Show)
 
@@ -553,13 +697,19 @@ instance ToJSON GetTaskRequest where
 
 instance FromJSON GetTaskRequest where
   parseJSON = withObject "GetTaskRequest" $ \o ->
-    GetTaskRequest <$> optTextField o "tenant" <*> textField o "id" <*> o .:? "historyLength"
+    GetTaskRequest
+      <$> optTextField o "tenant"
+      <*> o .: "id"
+      <*> o .:? "historyLength"
 
 -- | The parameters of @CancelTask@.
 data CancelTaskRequest = CancelTaskRequest
   { cancelTaskTenant :: Maybe Text
+  -- ^ The tenant of the agent interface, when the interface names one.
   , cancelTaskId :: Text
+  -- ^ The task to cancel; required.
   , cancelTaskMetadata :: Maybe Object
+  -- ^ Metadata of the request, kept as the JSON it was received as.
   }
   deriving stock (Eq, Show)
 
@@ -573,33 +723,47 @@ instance ToJSON CancelTaskRequest where
 
 instance FromJSON CancelTaskRequest where
   parseJSON = withObject "CancelTaskRequest" $ \o ->
-    CancelTaskRequest <$> optTextField o "tenant" <*> textField o "id" <*> o .:? "metadata"
+    CancelTaskRequest
+      <$> optTextField o "tenant"
+      <*> o .: "id"
+      <*> o .:? "metadata"
 
 -- | The parameters of @SubscribeToTask@.
 data SubscribeToTaskRequest = SubscribeToTaskRequest
   { subscribeTenant :: Maybe Text
+  -- ^ The tenant of the agent interface, when the interface names one.
   , subscribeTaskId :: Text
+  -- ^ The task to subscribe to; required.
   }
   deriving stock (Eq, Show)
 
 instance ToJSON SubscribeToTaskRequest where
-  toJSON request = objectOf ["tenant" .=? subscribeTenant request, "id" .=! subscribeTaskId request]
+  toJSON request =
+    objectOf
+      [ "tenant" .=? subscribeTenant request
+      , "id" .=! subscribeTaskId request
+      ]
 
 instance FromJSON SubscribeToTaskRequest where
   parseJSON = withObject "SubscribeToTaskRequest" $ \o ->
-    SubscribeToTaskRequest <$> optTextField o "tenant" <*> textField o "id"
+    SubscribeToTaskRequest <$> optTextField o "tenant" <*> o .: "id"
 
 -- | The parameters of @ListTasks@: every field narrows the listing or sizes its pages.
 data ListTasksRequest = ListTasksRequest
   { listTenant :: Maybe Text
+  -- ^ The tenant of the agent interface, when the interface names one.
   , listContextId :: Maybe Text
+  -- ^ Only the tasks of that conversation.
   , listStatus :: Maybe TaskState
+  -- ^ Only the tasks in that state.
   , listPageSize :: Maybe Int
   -- ^ Between 1 and 100; 50 when absent.
   , listPageToken :: Maybe Text
   -- ^ The 'listNextPageToken' of the previous page.
   , listHistoryLength :: Maybe Int
+  -- ^ At most that many of the last messages of each task; all of them when absent.
   , listStatusTimestampAfter :: Maybe UTCTime
+  -- ^ Only the tasks whose status is at least that recent.
   , listIncludeArtifacts :: Bool
   -- ^ Without it the tasks come back without their artifacts.
   }
@@ -607,7 +771,8 @@ data ListTasksRequest = ListTasksRequest
 
 -- | Every task, 50 per page, without the artifacts.
 defaultListTasksRequest :: ListTasksRequest
-defaultListTasksRequest = ListTasksRequest Nothing Nothing Nothing Nothing Nothing Nothing Nothing False
+defaultListTasksRequest =
+  ListTasksRequest Nothing Nothing Nothing Nothing Nothing Nothing Nothing False
 
 instance ToJSON ListTasksRequest where
   toJSON request =
@@ -618,13 +783,15 @@ instance ToJSON ListTasksRequest where
       , "pageSize" .=? listPageSize request
       , "pageToken" .=? listPageToken request
       , "historyLength" .=? listHistoryLength request
-      , "statusTimestampAfter" .=? (timestampText <$> listStatusTimestampAfter request)
+      , "statusTimestampAfter" .=? (formatTimestamp <$> listStatusTimestampAfter request)
       , flagField "includeArtifacts" (listIncludeArtifacts request)
       ]
 
 instance FromJSON ListTasksRequest where
   parseJSON = withObject "ListTasksRequest" $ \o -> do
     status <- o .:? "status"
+    rawStatusTimestamp <- o .:? "statusTimestampAfter"
+    statusTimestamp <- traverse parseProtocolTimestamp rawStatusTimestamp
     ListTasksRequest
       <$> optTextField o "tenant"
       <*> optTextField o "contextId"
@@ -632,17 +799,24 @@ instance FromJSON ListTasksRequest where
       <*> o .:? "pageSize"
       <*> optTextField o "pageToken"
       <*> o .:? "historyLength"
-      <*> o .:? "statusTimestampAfter"
+      <*> pure statusTimestamp
       <*> boolField o "includeArtifacts"
+    where
+      parseProtocolTimestamp text =
+        case parseTimestamp text of
+          Just time -> pure time
+          Nothing -> fail ("timestamp is not a protocol timestamp: " <> T.unpack text)
 
 -- | One page of tasks, most recently updated first.
 data ListTasksResponse = ListTasksResponse
   { listTasks :: [Task]
+  -- ^ The tasks of the page; required, empty on a page with no task.
   , listNextPageToken :: Text
-  -- ^ Empty on the last page.
+  -- ^ The token of the next page, empty on the last page; required.
   , listResponsePageSize :: Int
+  -- ^ The page size the server used; required.
   , listTotalSize :: Int
-  -- ^ How many tasks match, over all pages.
+  -- ^ How many tasks match, over all pages; required.
   }
   deriving stock (Eq, Show)
 
@@ -658,17 +832,19 @@ instance ToJSON ListTasksResponse where
 instance FromJSON ListTasksResponse where
   parseJSON = withObject "ListTasksResponse" $ \o ->
     ListTasksResponse
-      <$> listField o "tasks"
-      <*> textField o "nextPageToken"
-      <*> o .:? "pageSize" .!= 0
-      <*> o .:? "totalSize" .!= 0
+      <$> o .: "tasks"
+      <*> o .: "nextPageToken"
+      <*> o .: "pageSize"
+      <*> o .: "totalSize"
 
 -- | One way to reach an agent: an address, the binding spoken there and the protocol version.
 data AgentInterface = AgentInterface
   { interfaceUrl :: Text
+  -- ^ The absolute address of the interface.
   , interfaceProtocolBinding :: Text
   -- ^ @JSONRPC@, @GRPC@ or @HTTP+JSON@. This library speaks @JSONRPC@.
   , interfaceTenant :: Maybe Text
+  -- ^ The tenant the interface serves, when it serves one.
   , interfaceProtocolVersion :: Text
   -- ^ Major and minor, for example @1.0@.
   }
@@ -694,7 +870,9 @@ instance FromJSON AgentInterface where
 -- | Who runs an agent.
 data AgentProvider = AgentProvider
   { providerUrl :: Text
+  -- ^ The address of the organization.
   , providerOrganization :: Text
+  -- ^ The name of the organization.
   }
   deriving stock (Eq, Show)
 
@@ -707,10 +885,13 @@ instance FromJSON AgentProvider where
 -- | An extension of the protocol an agent supports.
 data AgentExtension = AgentExtension
   { extensionUri :: Text
+  -- ^ The URI that names the extension.
   , extensionDescription :: Maybe Text
+  -- ^ An optional explanation of the extension.
   , extensionRequired :: Bool
   -- ^ The client must say it supports the extension, or its requests are refused.
   , extensionParams :: Maybe Object
+  -- ^ The parameters of the extension, kept as the JSON they were received as.
   }
   deriving stock (Eq, Show)
 
@@ -730,9 +911,13 @@ instance FromJSON AgentExtension where
 -- | The optional features an agent supports. A feature that is not named is not supported.
 data AgentCapabilities = AgentCapabilities
   { capabilityStreaming :: Maybe Bool
+  -- ^ Whether the agent supports streaming messages; absent means not supported.
   , capabilityPushNotifications :: Maybe Bool
+  -- ^ Whether the agent supports push notifications; absent means not supported.
   , capabilityExtensions :: [AgentExtension]
+  -- ^ The extensions the agent supports.
   , capabilityExtendedAgentCard :: Maybe Bool
+  -- ^ Whether the agent supports the extended agent card; absent means not supported.
   }
   deriving stock (Eq, Show)
 
@@ -760,12 +945,19 @@ instance FromJSON AgentCapabilities where
 -- | Something an agent can do, as it tells its clients.
 data AgentSkill = AgentSkill
   { skillId :: Text
+  -- ^ Unique within the card.
   , skillName :: Text
+  -- ^ The name of the skill.
   , skillDescription :: Text
+  -- ^ What the skill does.
   , skillTags :: [Text]
+  -- ^ The keywords the skill is found by.
   , skillExamples :: [Text]
+  -- ^ Example prompts the skill answers.
   , skillInputModes :: [Text]
+  -- ^ The media types the skill accepts.
   , skillOutputModes :: [Text]
+  -- ^ The media types the skill produces.
   , skillSecurityRequirements :: [Value]
   -- ^ Not interpreted by this library.
   }
@@ -800,24 +992,33 @@ instance FromJSON AgentSkill where
 -- gives it at @\/.well-known\/agent-card.json@.
 data AgentCard = AgentCard
   { cardName :: Text
+  -- ^ The name of the agent.
   , cardDescription :: Text
+  -- ^ What the agent does.
   , cardSupportedInterfaces :: [AgentInterface]
   -- ^ In the order the agent prefers them.
   , cardProvider :: Maybe AgentProvider
+  -- ^ Who runs the agent.
   , cardVersion :: Text
   -- ^ The version of the agent, not of the protocol.
   , cardDocumentationUrl :: Maybe Text
+  -- ^ Where the documentation of the agent is.
   , cardCapabilities :: AgentCapabilities
+  -- ^ The optional features the agent supports.
   , cardSecuritySchemes :: Maybe Object
   -- ^ Not interpreted by this library.
   , cardSecurityRequirements :: [Value]
   -- ^ Not interpreted by this library.
   , cardDefaultInputModes :: [Text]
+  -- ^ The media types the agent accepts when a skill names none.
   , cardDefaultOutputModes :: [Text]
+  -- ^ The media types the agent produces when a skill names none.
   , cardSkills :: [AgentSkill]
+  -- ^ What the agent can do.
   , cardSignatures :: [Value]
   -- ^ Not verified by this library.
   , cardIconUrl :: Maybe Text
+  -- ^ The address of the icon of the agent.
   }
   deriving stock (Eq, Show)
 
