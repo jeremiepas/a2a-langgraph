@@ -176,6 +176,9 @@ defaultTags =
   , TypeTag "int"
   , TypeTag "float"
   , TypeTag "str"
+  , TypeTag "list"
+  , TypeTag "map"
+  , TypeTag "tuple"
   , TypeTag "LangGraph.Checkpoint.Serde.Types.DeltaSnapshot"
   , TypeTag "LangGraph.Checkpoint.Serde.Types.Send"
   ]

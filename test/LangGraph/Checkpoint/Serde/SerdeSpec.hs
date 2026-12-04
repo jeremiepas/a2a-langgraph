@@ -2,6 +2,7 @@ module LangGraph.Checkpoint.Serde.SerdeSpec (spec) where
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as ByteString8
+import qualified Data.Map as Map
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import LangGraph.Checkpoint.Serde.Base
@@ -18,6 +19,7 @@ import LangGraph.Checkpoint.Serde.Base
   , loadsTypedWithEvents
   , withAllowedTags
   )
+import LangGraph.Checkpoint.Serde.JsonPlus ()
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 
 -- | A caller-declared type that defines only the raw payload pair.
@@ -78,6 +80,22 @@ spec = describe "LangGraph.Checkpoint.Serde.Base" $ do
     it "round-trips text through the CBOR encoding" $ do
       (loadsTyped defaultSerdeConfig (dumpsTyped (Text.pack "hello")) :: Either SerdeError Text.Text)
         `shouldBe` Right (Text.pack "hello")
+
+    it "round-trips a list through the CBOR encoding" $ do
+      (loadsTyped defaultSerdeConfig (dumpsTyped ([1, 2, 3] :: [Int])) :: Either SerdeError [Int])
+        `shouldBe` Right [1, 2, 3]
+
+    it "round-trips a map through the CBOR encoding" $ do
+      let value = Map.fromList [(Text.pack "one", 1 :: Int), (Text.pack "two", 2)]
+      (loadsTyped defaultSerdeConfig (dumpsTyped value) :: Either SerdeError (Map.Map Text.Text Int))
+        `shouldBe` Right value
+
+    it "round-trips a map whose keys are tuples through the CBOR encoding" $ do
+      let value = Map.fromList [((1, 2, 3) :: (Int, Int, Int), 45 :: Int)]
+      ( loadsTyped defaultSerdeConfig (dumpsTyped value)
+          :: Either SerdeError (Map.Map (Int, Int, Int) Int)
+        )
+        `shouldBe` Right value
 
     it "round-trips a byte string under the reserved bytes tag" $ do
       let bytes = ByteString8.pack "my bytes"
