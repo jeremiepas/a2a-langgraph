@@ -37,6 +37,20 @@ instance SerdeType NestedState where
       [ serdeTags (Proxy @(Maybe (Map Text (Seq Int))))
       ]
 
+-- | A channel as the allowlist collector sees it: the tag sets reachable from
+-- its value type and from its update type.
+data Channel = Channel
+  { -- | The tags reachable from the channel's value type.
+    channelValueTags :: Set.Set TypeTag
+  , -- | The tags reachable from the channel's update type.
+    channelUpdateTags :: Set.Set TypeTag
+  }
+
+-- | Union the tag sets a channel contributes from its value and update types.
+collectChannelTags :: Channel -> Set.Set TypeTag
+collectChannelTags channel =
+  Set.union (channelValueTags channel) (channelUpdateTags channel)
+
 -- | The tests of the allowlist collector.
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Serde.Allowlist" $ do
@@ -51,6 +65,16 @@ spec = describe "LangGraph.Checkpoint.Serde.Allowlist" $ do
       collected `shouldSatisfy` Set.member (TypeTag "seq")
       collected `shouldSatisfy` Set.member (TypeTag "map")
       collected `shouldSatisfy` Set.notMember (TypeTag "Any")
+
+    it "includes a channel's update type once when value and update agree" $ do
+      let channel =
+            Channel
+              { channelValueTags = collectSerdeTags (Proxy @Int)
+              , channelUpdateTags = collectSerdeTags (Proxy @Int)
+              }
+          collected = collectChannelTags channel
+      collected `shouldBe` Set.singleton (TypeTag "int")
+      Set.size (Set.filter (== TypeTag "int") collected) `shouldBe` 1
 
     it "unions the tags of a Maybe with its element type" $
       collectSerdeTags (Proxy @(Maybe Int))
