@@ -4,17 +4,37 @@ import Control.Exception (bracket)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as ByteString8
 import qualified Data.Text as Text
-import LangGraph.Checkpoint.Serde.Base (SerdeError (..))
+import LangGraph.Checkpoint.Serde.Base
+  ( SerdeError (..)
+  , SerdeType (serdeEncode)
+  , TypeTag (..)
+  , defaultSerdeConfig
+  , typedPayload
+  , typedTag
+  )
 import LangGraph.Checkpoint.Serde.Encrypted
-  ( aesCipherFromEnv
+  ( EncryptedSerializer (..)
+  , aesCipherFromEnv
   , aesCipherKey
   , aesCipherName
   , aesKeyBytes
+  , encryptedDumpsTyped
+  , encryptedLoadsTyped
   , mkAESKey
   , newAesCipher
   )
+import LangGraph.Checkpoint.Serde.EventHooks (Serde (..))
 import System.Environment (lookupEnv, setEnv, unsetEnv)
-import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy)
+import Test.Hspec
+  ( Spec
+  , describe
+  , expectationFailure
+  , it
+  , shouldBe
+  , shouldNotBe
+  , shouldReturn
+  , shouldSatisfy
+  )
 
 -- | The environment variable that holds the AES key.
 aesKeyEnvVar :: String
@@ -39,6 +59,16 @@ validKeys =
   , ByteString8.pack "123456789012345678901234"
   , ByteString8.pack "12345678901234567890123456789012"
   ]
+
+-- | An inner serializer with the default allowlist that reports no events.
+defaultSerde :: Serde
+defaultSerde = Serde defaultSerdeConfig (const (pure ()))
+
+-- | Build an encrypted serializer from an explicit key.
+encryptedSerializerFor :: ByteString -> Either SerdeError EncryptedSerializer
+encryptedSerializerFor key = do
+  aesKey <- mkAESKey key
+  pure (EncryptedSerializer (newAesCipher aesKey) defaultSerde)
 
 -- | The tests of the AES key and cipher constructors.
 spec :: Spec
@@ -111,3 +141,33 @@ spec = describe "LangGraph.Checkpoint.Serde.Encrypted" $ do
           Left (SerdeConfigError reason) ->
             "LANGGRAPH_AES_KEY" `Text.isInfixOf` reason
           _ -> False
+
+    it "builds an encrypted serializer from the environment key" $
+      withAesKeyEnv (Just "1234567890123456") $ do
+        result <- aesCipherFromEnv
+        case result of
+          Left reason -> expectationFailure ("valid key rejected: " <> show reason)
+          Right cipher -> do
+            let serde = EncryptedSerializer cipher defaultSerde
+                plaintext = "secret" :: Text.Text
+            encryptedLoadsTyped serde (encryptedDumpsTyped serde plaintext)
+              `shouldReturn` Right plaintext
+
+  describe "encryptedDumpsTyped" $ do
+    it "writes a value under the +aes tag with an encrypted payload" $
+      case encryptedSerializerFor (ByteString8.pack "1234567890123456") of
+        Left reason -> expectationFailure ("valid key rejected: " <> show reason)
+        Right serde -> do
+          let plaintext = "secret" :: Text.Text
+              written = encryptedDumpsTyped serde plaintext
+          Text.isSuffixOf "+aes" (unTypeTag (typedTag written)) `shouldBe` True
+          typedPayload written `shouldNotBe` serdeEncode plaintext
+
+  describe "encryptedLoadsTyped" $ do
+    it "decrypts a value written by encryptedDumpsTyped" $
+      case encryptedSerializerFor (ByteString8.pack "1234567890123456") of
+        Left reason -> expectationFailure ("valid key rejected: " <> show reason)
+        Right serde -> do
+          let plaintext = "secret" :: Text.Text
+          encryptedLoadsTyped serde (encryptedDumpsTyped serde plaintext)
+            `shouldReturn` Right plaintext
