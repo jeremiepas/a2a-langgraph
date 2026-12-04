@@ -10,9 +10,21 @@ module Network.A2A.JsonRpc
     -- * Answers
   , RpcResponse (..)
   , RpcError (..)
+
+    -- * Errors
+  , A2AError (..)
+  , errorCode
+  , errorFromCode
+  , errorReason
+  , standardMessage
+  , rpcError
+  , rpcErrorWith
+  , invalidParams
+  , errorOf
   ) where
 
 import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), withObject, (.:), (.:?))
+import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KM
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
@@ -109,3 +121,138 @@ instance FromJSON RpcResponse where
           (Just result, Nothing) -> pure (RpcResult identifier result)
           (Nothing, Just failure) -> RpcFailure identifier <$> parseJSON failure
           _ -> fail "a JSON-RPC response holds exactly one of result and error"
+
+-- | The errors of JSON-RPC and of the protocol. The first five are the standard errors of
+-- JSON-RPC, and the other nine are the protocol errors, from @-32001@ to @-32009@.
+data A2AError
+  = -- | @-32700@: the request is not JSON.
+    JsonParseError
+  | -- | @-32600@: the JSON is not a request.
+    InvalidRequestError
+  | -- | @-32601@: the method is not one the server knows.
+    MethodNotFoundError
+  | -- | @-32602@: the parameters cannot be decoded.
+    InvalidParamsError
+  | -- | @-32603@: the server failed while answering.
+    InternalError
+  | -- | @-32001@: no task has this identifier.
+    TaskNotFoundError
+  | -- | @-32002@: the task already ended.
+    TaskNotCancelableError
+  | -- | @-32003@: the agent does not send push notifications.
+    PushNotificationNotSupportedError
+  | -- | @-32004@: the agent does not do this, or not on a task in this state.
+    UnsupportedOperationError
+  | -- | @-32005@: the agent cannot produce the content type the client asked for.
+    ContentTypeNotSupportedError
+  | -- | @-32006@: the agent answered with something the protocol does not allow.
+    InvalidAgentResponseError
+  | -- | @-32007@: the extended agent card is declared but not configured.
+    ExtendedAgentCardNotConfiguredError
+  | -- | @-32008@: the agent requires an extension the client did not name.
+    ExtensionSupportRequiredError
+  | -- | @-32009@: the agent does not speak the version the client asked for.
+    VersionNotSupportedError
+  deriving stock (Eq, Ord, Show, Enum, Bounded)
+
+-- | The JSON-RPC code of an error.
+errorCode :: A2AError -> Int
+errorCode = \case
+  JsonParseError -> -32700
+  InvalidRequestError -> -32600
+  MethodNotFoundError -> -32601
+  InvalidParamsError -> -32602
+  InternalError -> -32603
+  TaskNotFoundError -> -32001
+  TaskNotCancelableError -> -32002
+  PushNotificationNotSupportedError -> -32003
+  UnsupportedOperationError -> -32004
+  ContentTypeNotSupportedError -> -32005
+  InvalidAgentResponseError -> -32006
+  ExtendedAgentCardNotConfiguredError -> -32007
+  ExtensionSupportRequiredError -> -32008
+  VersionNotSupportedError -> -32009
+
+-- | The error a code stands for, when it is one this library knows.
+errorFromCode :: Int -> Maybe A2AError
+errorFromCode code = case [failure | failure <- [minBound .. maxBound], errorCode failure == code] of
+  found : _ -> Just found
+  [] -> Nothing
+
+-- | The reason a protocol error gives in its details, for example @TASK_NOT_FOUND@. 'Nothing' for
+-- the errors of JSON-RPC itself.
+errorReason :: A2AError -> Maybe Text
+errorReason = \case
+  TaskNotFoundError -> Just "TASK_NOT_FOUND"
+  TaskNotCancelableError -> Just "TASK_NOT_CANCELABLE"
+  PushNotificationNotSupportedError -> Just "PUSH_NOTIFICATION_NOT_SUPPORTED"
+  UnsupportedOperationError -> Just "UNSUPPORTED_OPERATION"
+  ContentTypeNotSupportedError -> Just "CONTENT_TYPE_NOT_SUPPORTED"
+  InvalidAgentResponseError -> Just "INVALID_AGENT_RESPONSE"
+  ExtendedAgentCardNotConfiguredError -> Just "EXTENDED_AGENT_CARD_NOT_CONFIGURED"
+  ExtensionSupportRequiredError -> Just "EXTENSION_SUPPORT_REQUIRED"
+  VersionNotSupportedError -> Just "VERSION_NOT_SUPPORTED"
+  _ -> Nothing
+
+-- | The message of an error when nothing more precise is known.
+standardMessage :: A2AError -> Text
+standardMessage = \case
+  JsonParseError -> "Invalid JSON payload"
+  InvalidRequestError -> "Request payload validation error"
+  MethodNotFoundError -> "Method not found"
+  InvalidParamsError -> "Invalid parameters"
+  InternalError -> "Internal error"
+  TaskNotFoundError -> "Task not found"
+  TaskNotCancelableError -> "Task cannot be canceled"
+  PushNotificationNotSupportedError -> "Push notifications are not supported"
+  UnsupportedOperationError -> "This operation is not supported"
+  ContentTypeNotSupportedError -> "Incompatible content types"
+  InvalidAgentResponseError -> "Invalid agent response"
+  ExtendedAgentCardNotConfiguredError -> "Extended agent card is not configured"
+  ExtensionSupportRequiredError -> "A required extension is not supported by the client"
+  VersionNotSupportedError -> "Protocol version is not supported"
+
+-- | The error object of an error, with a message. An error of the protocol gets the detail the
+-- protocol asks for: its reason, in the domain @a2a-protocol.org@.
+rpcError :: A2AError -> Text -> RpcError
+rpcError failure message = rpcErrorWith failure message []
+
+-- | The error object of an error, with a message and the metadata the server knows, such as the
+-- identifier of the task. An error of the protocol gets the detail the protocol asks for: its
+-- reason and its domain, with the metadata when there is any.
+rpcErrorWith :: A2AError -> Text -> [(Text, Value)] -> RpcError
+rpcErrorWith failure message metadata =
+  RpcError (errorCode failure) message (details <$> errorReason failure)
+  where
+    details reason =
+      toJSON
+        [ objectOf
+            [ "@type" .=! ("type.googleapis.com/google.rpc.ErrorInfo" :: Text)
+            , "reason" .=! reason
+            , "domain" .=! ("a2a-protocol.org" :: Text)
+            , "metadata" .=? if null metadata then Nothing else Just metadataObject
+            ]
+        ]
+    metadataObject = KM.fromList [(Key.fromText key, value) | (key, value) <- metadata]
+
+-- | The error object of an invalid-parameters error: the standard message, and a @BadRequest@
+-- detail whose field violations name the field that failed and why.
+invalidParams :: Text -> Text -> RpcError
+invalidParams field description =
+  RpcError
+    (errorCode InvalidParamsError)
+    (standardMessage InvalidParamsError)
+    ( Just
+        ( toJSON
+            [ objectOf
+                [ "@type" .=! ("type.googleapis.com/google.rpc.BadRequest" :: Text)
+                , "fieldViolations"
+                    .=! [objectOf ["field" .=! field, "description" .=! description]]
+                ]
+            ]
+        )
+    )
+
+-- | The error an error object stands for, when its code is one this library knows.
+errorOf :: RpcError -> Maybe A2AError
+errorOf = errorFromCode . rpcErrorCode

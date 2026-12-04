@@ -4,7 +4,20 @@ module Network.A2A.JsonRpcSpec (spec) where
 import Data.Aeson (Value (..), decode, encode, object, toJSON, (.=))
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Text (Text)
-import Network.A2A.JsonRpc (RpcError (..), RpcRequest (..), RpcResponse (..))
+import Network.A2A.JsonRpc (
+      A2AError (..)
+    , errorFromCode
+    , errorOf
+    , errorCode
+    , errorReason
+    , invalidParams
+    , rpcError
+    , rpcErrorWith
+    , RpcError (..)
+    , standardMessage
+    , RpcRequest (..)
+    , RpcResponse (..)
+    )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | The tests of the JSON-RPC envelope.
@@ -82,6 +95,55 @@ spec = describe "Network.A2A.JsonRpc" $ do
     (decode "{\"jsonrpc\": \"2.0\", \"id\": 2}" :: Maybe RpcResponse) `shouldBe` Nothing
     (decode "{\"jsonrpc\": \"2.0\", \"id\": 2, \"result\": null, \"error\": {\"code\": -32601, \"message\": \"Method not found\"}}" :: Maybe RpcResponse)
       `shouldBe` Nothing
+
+  it "maps the five standard and nine protocol errors to their codes, and reads every code back" $ do
+    let errors = enumFromTo (minBound :: A2AError) (maxBound :: A2AError)
+    map errorCode [JsonParseError, InvalidRequestError, MethodNotFoundError, InvalidParamsError, InternalError]
+      `shouldBe` [-32700, -32600, -32601, -32602, -32603]
+    map errorCode
+      [ TaskNotFoundError, TaskNotCancelableError, PushNotificationNotSupportedError
+      , UnsupportedOperationError, ContentTypeNotSupportedError, InvalidAgentResponseError
+      , ExtendedAgentCardNotConfiguredError, ExtensionSupportRequiredError, VersionNotSupportedError ]
+      `shouldBe` [-32001, -32002, -32003, -32004, -32005, -32006, -32007, -32008, -32009]
+    map (errorFromCode . errorCode) errors `shouldBe` map Just errors
+
+  it "reads back -32001 as TaskNotFoundError and -32000 as nothing" $ do
+    errorFromCode (-32001) `shouldBe` Just TaskNotFoundError
+    errorFromCode (-32000) `shouldBe` Nothing
+    errorFromCode (-32010) `shouldBe` Nothing
+
+  it "carries the ErrorInfo reason and domain with the task metadata" $ do
+    let failure = rpcErrorWith TaskNotFoundError "Task not found" [("taskId", String "nonexistent-task-id")]
+    rpcErrorCode failure `shouldBe` -32001
+    rpcErrorMessage failure `shouldBe` "Task not found"
+    rpcErrorData failure `shouldBe` Just (toJSON [ object [
+        "@type" .= ("type.googleapis.com/google.rpc.ErrorInfo" :: Text)
+      , "reason" .= ("TASK_NOT_FOUND" :: Text)
+      , "domain" .= ("a2a-protocol.org" :: Text)
+      , "metadata" .= object ["taskId" .= ("nonexistent-task-id" :: Text)]
+      ]])
+    errorOf failure `shouldBe` Just TaskNotFoundError
+    errorReason TaskNotFoundError `shouldBe` Just "TASK_NOT_FOUND"
+    errorReason MethodNotFoundError `shouldBe` Nothing
+
+  it "carries the standard message and no data for a standard error" $ do
+    map standardMessage [JsonParseError, InvalidRequestError, MethodNotFoundError, InvalidParamsError, InternalError]
+      `shouldBe` [ "Invalid JSON payload", "Request payload validation error", "Method not found", "Invalid parameters", "Internal error" ]
+    let failure = rpcError MethodNotFoundError (standardMessage MethodNotFoundError)
+    rpcErrorCode failure `shouldBe` -32601
+    rpcErrorMessage failure `shouldBe` "Method not found"
+    rpcErrorData failure `shouldBe` Nothing
+
+  it "names message.parts in a BadRequest field violation" $ do
+    let failure = invalidParams "message.parts" "At least one part is required"
+    rpcErrorCode failure `shouldBe` -32602
+    rpcErrorMessage failure `shouldBe` "Invalid parameters"
+    rpcErrorData failure `shouldBe` Just (toJSON [ object [
+        "@type" .= ("type.googleapis.com/google.rpc.BadRequest" :: Text)
+      , "fieldViolations"
+          .= [object ["field" .= ("message.parts" :: Text), "description" .= ("At least one part is required" :: Text)]]
+      ]])
+    errorOf failure `shouldBe` Just InvalidParamsError
 
 -- | The JSON object a value encodes to, when it encodes to an object.
 valueFields :: Value -> KeyMap.KeyMap Value
