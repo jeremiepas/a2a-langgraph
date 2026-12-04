@@ -4,15 +4,25 @@ import Data.Aeson (object, (.=))
 import Data.Text (Text)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import LangGraph.Store.Base
-  ( IndexConfig (..)
+  ( GetOp (..)
+  , IndexConfig (..)
   , IndexSpec (..)
   , Item (..)
+  , ListNamespacesOp (..)
   , MatchCondition (..)
   , MatchType (..)
   , Namespace (..)
+  , Op (..)
+  , PutOp (..)
+  , QueryResult (..)
   , SearchItem (..)
+  , SearchOp (..)
   , StoreError (..)
   , TTLConfig (..)
+  , defaultGetOp
+  , defaultListNamespacesOp
+  , defaultPutOp
+  , defaultSearchOp
   , validateLabels
   , validatePutTarget
   )
@@ -109,6 +119,115 @@ spec = do
       matchType condition `shouldBe` MatchPrefix
       matchPath condition `shouldBe` ["users", "*"]
       MatchSuffix `shouldBe` MatchSuffix
+
+  describe "LangGraph.Store.Base.GetOp" $ do
+    it "constructs a get with the defaults and reads back its fields" $ do
+      let op = defaultGetOp (Namespace ["users", "123"]) "prefs"
+      getNamespace op `shouldBe` Namespace ["users", "123"]
+      getKey op `shouldBe` "prefs"
+      getRefreshTTL op `shouldBe` True
+      getRefreshTTL (op {getRefreshTTL = False}) `shouldBe` False
+      OpGet op `shouldBe` OpGet op
+
+  describe "LangGraph.Store.Base.SearchOp" $ do
+    it "constructs a search with a limit of 10, an offset of 0 and refresh on" $ do
+      let op = defaultSearchOp (Namespace ["users"])
+      searchNamespace op `shouldBe` Namespace ["users"]
+      searchFilter op `shouldBe` Nothing
+      searchLimit op `shouldBe` 10
+      searchOffset op `shouldBe` 0
+      searchQuery op `shouldBe` Nothing
+      searchRefreshTTL op `shouldBe` True
+
+    it "reads back an explicit filter, query, pagination and refresh" $ do
+      let op =
+            (defaultSearchOp (Namespace ["users"]))
+              { searchFilter = Just (object ["theme" .= ("dark" :: Text)])
+              , searchLimit = 5
+              , searchOffset = 2
+              , searchQuery = Just "dark"
+              , searchRefreshTTL = False
+              }
+      searchNamespace op `shouldBe` Namespace ["users"]
+      searchFilter op `shouldBe` Just (object ["theme" .= ("dark" :: Text)])
+      searchLimit op `shouldBe` 5
+      searchOffset op `shouldBe` 2
+      searchQuery op `shouldBe` Just "dark"
+      searchRefreshTTL op `shouldBe` False
+      OpSearch op `shouldBe` OpSearch op
+
+  describe "LangGraph.Store.Base.PutOp" $ do
+    it "constructs a put with the default index and no explicit TTL" $ do
+      let value = object ["theme" .= ("dark" :: Text)]
+          op = defaultPutOp (Namespace ["users", "123"]) "prefs" value
+      putNamespace op `shouldBe` Namespace ["users", "123"]
+      putKey op `shouldBe` "prefs"
+      putValue op `shouldBe` Just value
+      putIndex op `shouldBe` IndexDefault
+      putTTL op `shouldBe` Nothing
+      OpPut op `shouldBe` OpPut op
+
+    it "carries a deletion and the three TTL states" $ do
+      let value = object ["theme" .= ("dark" :: Text)]
+          op = defaultPutOp (Namespace ["users"]) "prefs" value
+      putValue (op {putValue = Nothing}) `shouldBe` Nothing
+      putIndex (op {putIndex = IndexDisabled}) `shouldBe` IndexDisabled
+      putIndex (op {putIndex = IndexFields ["memory"]}) `shouldBe` IndexFields ["memory"]
+      putTTL (op {putTTL = Just Nothing}) `shouldBe` Just Nothing
+      putTTL (op {putTTL = Just (Just 1)}) `shouldBe` Just (Just 1)
+
+  describe "LangGraph.Store.Base.ListNamespacesOp" $ do
+    it "constructs a listing with a limit of 100 and an offset of 0" $ do
+      let op = defaultListNamespacesOp
+      listConditions op `shouldBe` []
+      listMaxDepth op `shouldBe` Nothing
+      listLimit op `shouldBe` 100
+      listOffset op `shouldBe` 0
+
+    it "reads back explicit conditions, depth, limit and offset" $ do
+      let condition = MatchCondition {matchType = MatchPrefix, matchPath = ["a", "b"]}
+          op =
+            defaultListNamespacesOp
+              { listConditions = [condition]
+              , listMaxDepth = Just 2
+              , listLimit = 5
+              , listOffset = 3
+              }
+      listConditions op `shouldBe` [condition]
+      listMaxDepth op `shouldBe` Just 2
+      listLimit op `shouldBe` 5
+      listOffset op `shouldBe` 3
+      OpListNamespaces op `shouldBe` OpListNamespaces op
+
+  describe "LangGraph.Store.Base.QueryResult" $ do
+    it "carries an item, a search list or a namespace list" $ do
+      let createdAt = posixSecondsToUTCTime 0
+          item =
+            Item
+              { itemNamespace = Namespace ["users"]
+              , itemKey = "prefs"
+              , itemValue = object ["theme" .= ("dark" :: Text)]
+              , itemCreatedAt = createdAt
+              , itemUpdatedAt = createdAt
+              }
+          searchItem =
+            SearchItem
+              { searchItemNamespace = Namespace ["users"]
+              , searchItemKey = "prefs"
+              , searchItemValue = object ["theme" .= ("dark" :: Text)]
+              , searchItemCreatedAt = createdAt
+              , searchItemUpdatedAt = createdAt
+              , searchItemScore = Nothing
+              }
+      case ResultItem (Just item) of
+        ResultItem found -> found `shouldBe` Just item
+        _ -> expectationFailure "expected a single-item result"
+      case ResultItems [searchItem] of
+        ResultItems found -> found `shouldBe` [searchItem]
+        _ -> expectationFailure "expected a list-of-items result"
+      case ResultNamespaces [Namespace ["users", "123"]] of
+        ResultNamespaces found -> found `shouldBe` [Namespace ["users", "123"]]
+        _ -> expectationFailure "expected a namespace-list result"
 
   describe "LangGraph.Store.Base.validateLabels" $ do
     it "rejects a label containing a period" $ do

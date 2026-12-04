@@ -15,6 +15,16 @@ module LangGraph.Store.Base
   , IndexConfig (..)
   , MatchType (..)
   , MatchCondition (..)
+  , Op (..)
+  , GetOp (..)
+  , SearchOp (..)
+  , PutOp (..)
+  , ListNamespacesOp (..)
+  , QueryResult (..)
+  , defaultGetOp
+  , defaultSearchOp
+  , defaultPutOp
+  , defaultListNamespacesOp
   , validateLabels
   , validatePutTarget
   ) where
@@ -134,6 +144,141 @@ data MatchCondition = MatchCondition
     matchPath :: ![Text]
   }
   deriving stock (Eq, Show)
+
+-- | One operation of a batch: a get, a search, a put or a namespace listing.
+data Op
+  = -- | Retrieve one item.
+    OpGet GetOp
+  | -- | Search a namespace prefix.
+    OpSearch SearchOp
+  | -- | Store, replace or delete one item.
+    OpPut PutOp
+  | -- | List the namespaces that hold at least one item.
+    OpListNamespaces ListNamespacesOp
+  deriving stock (Eq, Show)
+
+-- | Retrieve the item at a namespace and key. The refresh flag asks the store
+-- to move the item's expiry, and is on by default like the Python operation.
+data GetOp = GetOp
+  { -- | The namespace that holds the item.
+    getNamespace :: !Namespace
+  , -- | The key that identifies the item inside its namespace.
+    getKey :: !Text
+  , -- | Whether a read of an item with a time-to-live refreshes its expiry.
+    getRefreshTTL :: !Bool
+  }
+  deriving stock (Eq, Show)
+
+-- | Search a namespace prefix with an optional filter, query, pagination and
+-- TTL refresh. The Python defaults are a limit of 10, an offset of 0 and a
+-- refresh that is on.
+data SearchOp = SearchOp
+  { -- | The namespace prefix to search; the empty prefix matches everything.
+    searchNamespace :: !Namespace
+  , -- | The JSON filter to apply, or 'Nothing' to keep every item.
+    searchFilter :: !(Maybe Value)
+  , -- | The maximum number of results to return; the default is 10.
+    searchLimit :: !Int
+  , -- | The number of matching items to skip; the default is 0.
+    searchOffset :: !Int
+  , -- | The natural-language query, or 'Nothing' for a plain search.
+    searchQuery :: !(Maybe Text)
+  , -- | Whether a search result with a time-to-live refreshes its expiry.
+    searchRefreshTTL :: !Bool
+  }
+  deriving stock (Eq, Show)
+
+-- | Store, replace or delete an item. A 'putValue' of 'Nothing' deletes the
+-- item. The time to live has three states, like the Python @ttl@ argument:
+-- 'Nothing' uses the store default, @Just Nothing@ stores no expiry and
+-- @Just (Just minutes)@ stores that many minutes.
+data PutOp = PutOp
+  { -- | The namespace that will hold the item.
+    putNamespace :: !Namespace
+  , -- | The key that identifies the item inside its namespace.
+    putKey :: !Text
+  , -- | The value to store, or 'Nothing' to delete the item.
+    putValue :: !(Maybe Value)
+  , -- | How the item's value is indexed for semantic search.
+    putIndex :: !IndexSpec
+  , -- | The time to live in minutes, in its three-state form.
+    putTTL :: !(Maybe (Maybe Double))
+  }
+  deriving stock (Eq, Show)
+
+-- | List the namespaces that hold at least one item. A condition matches a
+-- prefix or a suffix on whole labels, where @*@ matches exactly one label; the
+-- Python defaults are a limit of 100 and an offset of 0.
+data ListNamespacesOp = ListNamespacesOp
+  { -- | The prefix and suffix conditions the namespaces must satisfy.
+    listConditions :: ![MatchCondition]
+  , -- | The maximum number of labels to keep in each result, or 'Nothing' for
+    -- the full namespace.
+    listMaxDepth :: !(Maybe Int)
+  , -- | The maximum number of namespaces to return; the default is 100.
+    listLimit :: !Int
+  , -- | The number of sorted namespaces to skip; the default is 0.
+    listOffset :: !Int
+  }
+  deriving stock (Eq, Show)
+
+-- | The result of one operation: a get gives an optional item, a search gives
+-- search items and a put gives an empty search-item list; a namespace listing
+-- gives namespaces.
+data QueryResult
+  = -- | The item a get found, or 'Nothing' when no item is stored there.
+    ResultItem !(Maybe Item)
+  | -- | The results of a search; a put returns the empty list.
+    ResultItems ![SearchItem]
+  | -- | The namespaces a listing found.
+    ResultNamespaces ![Namespace]
+  deriving stock (Eq, Show)
+
+-- | A get operation with the Python defaults: it refreshes the expiry of the
+-- returned item.
+defaultGetOp :: Namespace -> Text -> GetOp
+defaultGetOp namespace key =
+  GetOp
+    { getNamespace = namespace
+    , getKey = key
+    , getRefreshTTL = True
+    }
+
+-- | A search operation with the Python defaults: no filter, no query, a limit
+-- of 10, an offset of 0 and a refresh that is on.
+defaultSearchOp :: Namespace -> SearchOp
+defaultSearchOp namespace =
+  SearchOp
+    { searchNamespace = namespace
+    , searchFilter = Nothing
+    , searchLimit = 10
+    , searchOffset = 0
+    , searchQuery = Nothing
+    , searchRefreshTTL = True
+    }
+
+-- | A put operation with the Python defaults: the store's index fields, no
+-- explicit time to live and a value that is stored rather than a deletion.
+defaultPutOp :: Namespace -> Text -> Value -> PutOp
+defaultPutOp namespace key value =
+  PutOp
+    { putNamespace = namespace
+    , putKey = key
+    , putValue = Just value
+    , putIndex = IndexDefault
+    , putTTL = Nothing
+    }
+
+-- | A namespace listing with the Python defaults: no conditions, no maximum
+-- depth, a limit of 100 and an offset of 0.
+defaultListNamespacesOp :: ListNamespacesOp
+defaultListNamespacesOp =
+  ListNamespacesOp
+    { listConditions = []
+    , listMaxDepth = Nothing
+    , listLimit = 100
+    , listOffset = 0
+    }
 
 -- | Check the labels of a namespace against the namespace rules.
 --
