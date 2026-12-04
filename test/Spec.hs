@@ -1,19 +1,36 @@
 module Main (main) where
 
-import qualified LangGraph.Checkpoint.BaseSpec as BaseSpec
-import qualified LangGraph.Checkpoint.DeltaFixtures as DeltaFixtures
-import qualified LangGraph.Checkpoint.DeltaHistorySpec as DeltaHistorySpec
-import qualified LangGraph.Checkpoint.IdSpec as IdSpec
-import qualified LangGraph.Checkpoint.MemorySpec as MemorySpec
-import qualified LangGraph.Checkpoint.PutWritesSpec as PutWritesSpec
-import qualified Network.A2A.ClientSpec as ClientSpec
-import qualified Network.A2A.IntegrationSpec as IntegrationSpec
-import qualified Network.A2A.Internal.JsonSpec as JsonSpec
-import qualified Network.A2A.Internal.SseSpec as SseSpec
-import qualified Network.A2A.JsonRpcSpec as JsonRpcSpec
-import qualified Network.A2A.ServerSpec as ServerSpec
-import qualified Network.A2A.TaskStoreSpec as TaskStoreSpec
-import qualified Network.A2A.TypesSpec as TypesSpec
+import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
+import LangGraph.Checkpoint.Conformance.CapabilitiesSpec qualified as CapabilitiesSpec
+import LangGraph.Checkpoint.Conformance.InitializerSpec qualified as InitializerSpec
+import LangGraph.Checkpoint.Conformance.ReportSpec qualified as ReportSpec
+import LangGraph.Checkpoint.Conformance.SelfCheckSpec qualified as SelfCheckSpec
+import LangGraph.Checkpoint.Conformance.Spec.CopyThreadSpec qualified as CopyThreadSpec
+import LangGraph.Checkpoint.Conformance.Spec.DeleteForRunsSpec qualified as DeleteForRunsSpec
+import LangGraph.Checkpoint.Conformance.Spec.DeleteThreadSpec qualified as DeleteThreadSpec
+import LangGraph.Checkpoint.Conformance.Spec.DeltaChannelHistorySpec qualified as DeltaChannelHistorySpec
+import LangGraph.Checkpoint.Conformance.Spec.GetTupleSpec qualified as GetTupleSpec
+import LangGraph.Checkpoint.Conformance.Spec.ListSpec qualified as ListSpec
+import LangGraph.Checkpoint.Conformance.Spec.PruneSpec qualified as PruneSpec
+import LangGraph.Checkpoint.Conformance.Spec.PutSpec qualified as PutSpec
+import LangGraph.Checkpoint.Conformance.Spec.PutWritesSpec qualified as ConformancePutWritesSpec
+import LangGraph.Checkpoint.Conformance.TestUtilsSpec qualified as TestUtilsSpec
+import LangGraph.Checkpoint.Conformance.ValidateSpec qualified as ValidateSpec
+import LangGraph.Checkpoint.Conformance.ValueSpec qualified as ValueSpec
+import LangGraph.Checkpoint.ConformanceSpec qualified as ConformanceSpec
+import LangGraph.Checkpoint.DeltaFixtures qualified as DeltaFixtures
+import LangGraph.Checkpoint.DeltaHistorySpec qualified as DeltaHistorySpec
+import LangGraph.Checkpoint.IdSpec qualified as IdSpec
+import LangGraph.Checkpoint.MemorySpec qualified as MemorySpec
+import LangGraph.Checkpoint.PutWritesSpec qualified as PutWritesSpec
+import Network.A2A.ClientSpec qualified as ClientSpec
+import Network.A2A.IntegrationSpec qualified as IntegrationSpec
+import Network.A2A.Internal.JsonSpec qualified as JsonSpec
+import Network.A2A.Internal.SseSpec qualified as SseSpec
+import Network.A2A.JsonRpcSpec qualified as JsonRpcSpec
+import Network.A2A.ServerSpec qualified as ServerSpec
+import Network.A2A.TaskStoreSpec qualified as TaskStoreSpec
+import Network.A2A.TypesSpec qualified as TypesSpec
 import Test.Hspec (hspec)
 
 main :: IO ()
@@ -24,6 +41,23 @@ main = hspec $ do
   IdSpec.spec
   MemorySpec.spec
   PutWritesSpec.spec
+  CapabilitiesSpec.spec
+  ConformanceSpec.spec
+  InitializerSpec.spec
+  CopyThreadSpec.spec
+  DeleteForRunsSpec.spec
+  DeleteThreadSpec.spec
+  DeltaChannelHistorySpec.spec
+  GetTupleSpec.spec
+  ListSpec.spec
+  PutSpec.spec
+  ConformancePutWritesSpec.spec
+  ReportSpec.spec
+  PruneSpec.spec
+  SelfCheckSpec.spec
+  TestUtilsSpec.spec
+  ValidateSpec.spec
+  ValueSpec.spec
   ClientSpec.spec
   IntegrationSpec.spec
   JsonSpec.spec

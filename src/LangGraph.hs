@@ -12,6 +12,10 @@
 --   errors, the allowlist and the encode/decode functions.
 -- * @LangGraph.Checkpoint.Serde.Types@ holds delta snapshot values, @Send@ and the reserved
 --   channel names.
+--
+-- The checkpoint saver conformance suite is provided by the
+-- @LangGraph.Checkpoint.Conformance@ modules. A saver is described by a registration, which builds
+-- an hspec suite and a validation report from the same checks.
 module LangGraph
   (
   ) where
