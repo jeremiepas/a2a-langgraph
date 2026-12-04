@@ -7,6 +7,7 @@ import qualified LangGraph.Checkpoint.IdSpec as IdSpec
 import qualified LangGraph.Checkpoint.MemorySpec as MemorySpec
 import qualified LangGraph.Checkpoint.PutWritesSpec as PutWritesSpec
 import qualified LangGraph.Store.BaseStoreSpec as BaseStoreSpec
+import qualified LangGraph.Store.EmbedSpec as EmbedSpec
 import qualified LangGraph.Store.LicenseSpec as LicenseSpec
 import Test.Hspec (hspec)
 
@@ -19,4 +20,5 @@ main = hspec $ do
   MemorySpec.spec
   PutWritesSpec.spec
   BaseStoreSpec.spec
+  EmbedSpec.spec
   LicenseSpec.spec
