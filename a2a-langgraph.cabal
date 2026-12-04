@@ -68,14 +68,20 @@ library
                   , random >=1.2 && <1.4
                   , stm >=2.5 && <2.6
                   , text >=2.0 && <2.2
-                  , time >=1.9 && <2
+                  , time >=1.12 && <1.15
 
 test-suite spec
   import:           shared
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Spec.hs
-  other-modules:    LangGraph.Checkpoint.ConformanceSpec
+  other-modules:    LangGraph.Checkpoint.BaseSpec
+                  , LangGraph.Checkpoint.DeltaFixtures
+                  , LangGraph.Checkpoint.DeltaHistorySpec
+                  , LangGraph.Checkpoint.IdSpec
+                  , LangGraph.Checkpoint.MemorySpec
+                  , LangGraph.Checkpoint.PutWritesSpec
+                  , LangGraph.Checkpoint.ConformanceSpec
                   , LangGraph.Checkpoint.Conformance.CapabilitiesSpec
                   , LangGraph.Checkpoint.Conformance.InitializerSpec
                   , LangGraph.Checkpoint.Conformance.Spec.CopyThreadSpec
@@ -96,7 +102,9 @@ test-suite spec
   build-depends:    base
                   , a2a-langgraph
                   , aeson >=2.2 && <2.4
+                  , bytestring >=0.11 && <0.13
                   , containers >=0.6 && <0.8
                   , hspec >=2.10 && <3
+                  , stm >=2.5 && <2.6
                   , text >=2.0 && <2.2
-                  , time >=1.9 && <2
+                  , time >=1.12 && <1.15

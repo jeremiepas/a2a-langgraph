@@ -1,5 +1,11 @@
 module Main (main) where
 
+import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
+import LangGraph.Checkpoint.DeltaFixtures qualified as DeltaFixtures
+import LangGraph.Checkpoint.DeltaHistorySpec qualified as DeltaHistorySpec
+import LangGraph.Checkpoint.IdSpec qualified as IdSpec
+import LangGraph.Checkpoint.MemorySpec qualified as MemorySpec
+import LangGraph.Checkpoint.PutWritesSpec qualified as PutWritesSpec
 import LangGraph.Checkpoint.Conformance.CapabilitiesSpec qualified as CapabilitiesSpec
 import LangGraph.Checkpoint.Conformance.InitializerSpec qualified as InitializerSpec
 import LangGraph.Checkpoint.Conformance.Spec.CopyThreadSpec qualified as CopyThreadSpec
@@ -10,7 +16,7 @@ import LangGraph.Checkpoint.Conformance.Spec.GetTupleSpec qualified as GetTupleS
 import LangGraph.Checkpoint.Conformance.Spec.ListSpec qualified as ListSpec
 import LangGraph.Checkpoint.Conformance.Spec.PutSpec qualified as PutSpec
 import LangGraph.Checkpoint.Conformance.Spec.PruneSpec qualified as PruneSpec
-import LangGraph.Checkpoint.Conformance.Spec.PutWritesSpec qualified as PutWritesSpec
+import LangGraph.Checkpoint.Conformance.Spec.PutWritesSpec qualified as ConformancePutWritesSpec
 import LangGraph.Checkpoint.Conformance.ReportSpec qualified as ReportSpec
 import LangGraph.Checkpoint.Conformance.SelfCheckSpec qualified as SelfCheckSpec
 import LangGraph.Checkpoint.Conformance.TestUtilsSpec qualified as TestUtilsSpec
@@ -21,6 +27,12 @@ import Test.Hspec (hspec)
 
 main :: IO ()
 main = hspec $ do
+  BaseSpec.spec
+  DeltaFixtures.spec
+  DeltaHistorySpec.spec
+  IdSpec.spec
+  MemorySpec.spec
+  PutWritesSpec.spec
   CapabilitiesSpec.spec
   ConformanceSpec.spec
   InitializerSpec.spec
@@ -31,7 +43,7 @@ main = hspec $ do
   GetTupleSpec.spec
   ListSpec.spec
   PutSpec.spec
-  PutWritesSpec.spec
+  ConformancePutWritesSpec.spec
   ReportSpec.spec
   PruneSpec.spec
   SelfCheckSpec.spec
