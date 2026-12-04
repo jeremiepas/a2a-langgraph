@@ -3,12 +3,14 @@ module LangGraph.Checkpoint.Serde.EncryptedSpec (spec) where
 import Control.Exception (bracket)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as ByteString8
+import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeError (..)
   , SerdeType (serdeEncode)
   , TypeTag (..)
   , defaultSerdeConfig
+  , dumpsTyped
   , typedPayload
   , typedTag
   )
@@ -24,6 +26,7 @@ import LangGraph.Checkpoint.Serde.Encrypted
   , newAesCipher
   )
 import LangGraph.Checkpoint.Serde.EventHooks (Serde (..))
+import LangGraph.Checkpoint.Serde.JsonPlus ()
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import Test.Hspec
   ( Spec
@@ -171,3 +174,16 @@ spec = describe "LangGraph.Checkpoint.Serde.Encrypted" $ do
           let plaintext = "secret" :: Text.Text
           encryptedLoadsTyped serde (encryptedDumpsTyped serde plaintext)
             `shouldReturn` Right plaintext
+
+    it "reads a plain value written by the inner serializer" $
+      case encryptedSerializerFor (ByteString8.pack "1234567890123456") of
+        Left reason -> expectationFailure ("valid key rejected: " <> show reason)
+        Right serde -> do
+          let plainValue =
+                Map.fromList
+                  [ (Text.pack "key", Text.pack "value")
+                  , (Text.pack "number", Text.pack "42")
+                  ]
+                  :: Map.Map Text.Text Text.Text
+          encryptedLoadsTyped serde (dumpsTyped plainValue)
+            `shouldReturn` Right plainValue
