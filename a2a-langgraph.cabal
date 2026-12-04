@@ -56,12 +56,14 @@ test-suite spec
   hs-source-dirs:   test
   main-is:          Spec.hs
   other-modules:    LangGraph.Checkpoint.BaseSpec
+                  , LangGraph.Checkpoint.DeltaFixtures
                   , LangGraph.Checkpoint.IdSpec
                   , LangGraph.Checkpoint.MemorySpec
                   , LangGraph.Checkpoint.PutWritesSpec
   ghc-options:      -threaded
   build-depends:    base
                   , a2a-langgraph
+                  , bytestring >=0.11 && <0.13
                   , containers >=0.6 && <0.8
                   , hspec >=2.10 && <3
                   , stm >=2.5 && <2.6
