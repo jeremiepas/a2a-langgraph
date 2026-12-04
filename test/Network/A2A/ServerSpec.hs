@@ -11,7 +11,7 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (getCurrentTime)
-import Network.A2A.JsonRpc (RpcError (..), RpcResponse (..))
+import Network.A2A.JsonRpc (A2AError (..), RpcError (..), RpcResponse (..), errorOf)
 import Network.A2A.Server
   ( AgentHandler (..)
   , AgentJob (..)
@@ -223,6 +223,19 @@ sendMessageToTaskBody taskIdValue messageIdValue =
         <> "\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"more\"}]}}}"
     )
 
+-- | A @SendMessage@ call that names a task and a context, to check that they agree.
+sendMessageToTaskContextBody :: Text -> Text -> Text -> LBS.ByteString
+sendMessageToTaskContextBody taskIdValue contextIdValue messageIdValue =
+  bytes
+    ( "{\"jsonrpc\": \"2.0\", \"id\": \"s3\", \"method\": \"SendMessage\", \"params\": {\"message\": {\"messageId\": \""
+        <> T.unpack messageIdValue
+        <> "\", \"taskId\": \""
+        <> T.unpack taskIdValue
+        <> "\", \"contextId\": \""
+        <> T.unpack contextIdValue
+        <> "\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"more\"}]}}}"
+    )
+
 -- | The task a successful send answer holds.
 expectSendTask :: Response LBS.ByteString -> IO Task
 expectSendTask response =
@@ -270,6 +283,27 @@ newTaskHandler = AgentHandler $ \job -> do
   jobEmit job (StreamArtifactUpdate artifactEvent)
   jobEmit job (StreamStatusUpdate statusEvent)
   pure (OutcomeCompleted Nothing)
+
+-- | A handler that asks for input on the first message and completes the task on the next.
+inputRequiredHandler :: AgentHandler
+inputRequiredHandler = AgentHandler $ \job ->
+  if messageId (jobMessage job) == "m1"
+    then do
+      let task = jobTask job
+          context = fromMaybe "" (taskContextId task)
+          question =
+            Message
+              { messageId = "q1"
+              , messageContextId = Just context
+              , messageTaskId = Just (taskId task)
+              , messageRole = RoleAgent
+              , messageParts = [textPart "Which file?"]
+              , messageMetadata = Nothing
+              , messageExtensions = []
+              , messageReferenceTaskIds = []
+              }
+      pure (OutcomeInputRequired question)
+    else pure (OutcomeCompleted Nothing)
 
 -- | A handler that raises the exception @boom@.
 failingHandler :: AgentHandler
@@ -536,6 +570,7 @@ spec = describe "Network.A2A.Server" $ do
       withTestServerHandler newTaskHandler $ \store manager base -> do
         response <- post manager (base <> "/rpc") sendMessageBody
         task <- expectSendTask response
+        taskContextId task `shouldBe` Just "c1"
         statusState (taskStatus task) `shouldBe` TaskCompleted
         fmap artifactId (fromMaybe [] (taskArtifacts task)) `shouldBe` ["a1"]
         case taskHistory task of
@@ -543,6 +578,55 @@ spec = describe "Network.A2A.Server" $ do
           Just history -> map messageId history `shouldBe` ["m1", "done"]
         stored <- taskStoreGet store (taskId task)
         fmap (statusState . taskStatus) stored `shouldBe` Just TaskCompleted
+
+    it "resumes an input-required task with a second message" $
+      withTestServerHandler inputRequiredHandler $ \store manager base -> do
+        first <- post manager (base <> "/rpc") sendMessageBody
+        waiting <- expectSendTask first
+        statusState (taskStatus waiting) `shouldBe` TaskInputRequired
+        storedWaiting <- taskStoreGet store (taskId waiting)
+        fmap (map messageId . fromMaybe [] . taskHistory) storedWaiting `shouldBe` Just ["m1", "q1"]
+        second <- post manager (base <> "/rpc") (sendMessageToTaskBody (taskId waiting) "m2")
+        completed <- expectSendTask second
+        statusState (taskStatus completed) `shouldBe` TaskCompleted
+        case taskHistory completed of
+          Nothing -> expectationFailure "the task holds no history"
+          Just history -> map messageId history `shouldBe` ["m1", "q1", "m2"]
+        stored <- taskStoreGet store (taskId waiting)
+        fmap (map messageId . fromMaybe [] . taskHistory) stored `shouldBe` Just ["m1", "q1", "m2"]
+
+    it "refuses a message to a terminal task with -32004" $
+      withTestServerHandler newTaskHandler $ \store manager base -> do
+        response <- post manager (base <> "/rpc") sendMessageBody
+        task <- expectSendTask response
+        statusState (taskStatus task) `shouldBe` TaskCompleted
+        refused <- post manager (base <> "/rpc") (sendMessageToTaskBody (taskId task) "m2")
+        failure <- expectRpcFailure (-32004) refused
+        errorOf failure `shouldBe` Just UnsupportedOperationError
+        stored <- taskStoreGet store (taskId task)
+        fmap (map messageId . fromMaybe [] . taskHistory) stored `shouldBe` Just ["m1", "done"]
+
+    it "answers -32001 and -32602 for an unknown task and a mismatched context" $
+      withTestServerHandler newTaskHandler $ \store manager base -> do
+        unknown <- post manager (base <> "/rpc") (sendMessageToTaskBody "nonexistent-task-id" "m1")
+        notFound <- expectRpcFailure (-32001) unknown
+        errorOf notFound `shouldBe` Just TaskNotFoundError
+        taskIdValue <- newId
+        let existing =
+              Task
+                { taskId = taskIdValue
+                , taskContextId = Just "c1"
+                , taskStatus = TaskStatus TaskWorking Nothing Nothing
+                , taskArtifacts = Nothing
+                , taskHistory = Just []
+                , taskMetadata = Nothing
+                }
+        taskStorePut store existing
+        mismatched <- post manager (base <> "/rpc") (sendMessageToTaskContextBody taskIdValue "c2" "m2")
+        invalid <- expectRpcFailure (-32602) mismatched
+        errorOf invalid `shouldBe` Just InvalidParamsError
+        stored <- taskStoreGet store taskIdValue
+        fmap (map messageId . fromMaybe [] . taskHistory) stored `shouldBe` Just []
 
     it "fails a task with boom when the handler throws" $
       withTestServerHandler failingHandler $ \store manager base -> do

@@ -405,6 +405,8 @@ resolveIncoming server message =
       case found of
         Nothing -> pure (Left (taskNotFound identifier))
         Just task
+          | contextMismatch task ->
+              pure (Left (invalidParams "message.contextId" "the context identifier does not match the task"))
           | isTerminal (statusState (taskStatus task)) ->
               pure
                 ( Left
@@ -414,8 +416,6 @@ resolveIncoming server message =
                         [("taskId", String identifier)]
                     )
                 )
-          | contextMismatch task ->
-              pure (Left (invalidParams "message.contextId" "the context identifier does not match the task"))
           | otherwise -> do
               let (continued, incoming) = continue task
               taskStorePut store continued
