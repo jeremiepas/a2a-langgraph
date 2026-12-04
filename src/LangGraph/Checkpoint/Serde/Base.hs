@@ -208,7 +208,8 @@ dumpsTyped value =
 
 -- | Decode a value at the requested type.
 --
--- A tag for another type is 'UnknownTypeTag'; a tag outside the configuration
+-- A tag the serializer does not recognize is 'UnknownEncoding'; a tag for
+-- another declared type is 'UnknownTypeTag'; a tag outside the configuration
 -- is 'BlockedType'; a payload that does not decode is 'DecodeFailed'.
 loadsTyped :: forall a. SerdeType a => SerdeConfig -> TypedValue -> Either SerdeError a
 loadsTyped config typed = fst (loadsTypedWithEvents config typed)
@@ -217,22 +218,38 @@ loadsTyped config typed = fst (loadsTypedWithEvents config typed)
 --
 -- The result is the same as 'loadsTyped'. A tag outside the allowlist adds one
 -- 'TypeBlocked' event; a tag in the built-in safe set or in the allowlist adds
--- no event. A tag for another type and a payload that does not decode add no
--- event.
+-- no event. An unknown encoding, a tag for another type and a payload that
+-- does not decode add no event.
 loadsTypedWithEvents
   :: forall a. SerdeType a
   => SerdeConfig
   -> TypedValue
   -> (Either SerdeError a, [SerdeEvent])
 loadsTypedWithEvents config typed
-  | typedTag typed /= serdeTag (Proxy @a) =
-      (Left (UnknownTypeTag (typedTag typed)), [])
+  | not (isDeclaredTypeTag (Proxy @a) config (typedTag typed)) =
+      (Left (UnknownEncoding (unTypeTag (typedTag typed))), [])
   | not (Set.member (typedTag typed) (serdeAllowedTags config)) =
       (Left (BlockedType (typedTag typed)), [blockedTypeEvent (typedTag typed)])
+  | typedTag typed /= serdeTag (Proxy @a) =
+      (Left (UnknownTypeTag (typedTag typed)), [])
   | otherwise =
       case serdeDecode (typedPayload typed) of
         Left reason -> (Left (DecodeFailed (typedTag typed) reason), [])
         Right value -> (Right value, [])
+
+-- | Whether a tag names a type the serializer knows, as opposed to an unknown
+-- wire encoding.
+--
+-- The requested type's tag, the built-in tags, the configured allowlist and a
+-- dotted tag that names a module and a type are all type tags. A bare tag that
+-- is none of these is the name of an unrecognized wire encoding.
+isDeclaredTypeTag :: SerdeType a => Proxy a -> SerdeConfig -> TypeTag -> Bool
+isDeclaredTypeTag proxy config tag =
+  tag == serdeTag proxy
+    || Set.member tag (Set.fromList defaultTags)
+    || Set.member tag (serdeAllowedTags config)
+    || Set.member tag (serdeTags proxy)
+    || Text.any (== '.') (unTypeTag tag)
 
 -- | Build the event of a blocked type from its tag.
 blockedTypeEvent :: TypeTag -> SerdeEvent

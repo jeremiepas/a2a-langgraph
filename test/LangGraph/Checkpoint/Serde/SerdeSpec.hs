@@ -1,6 +1,7 @@
 module LangGraph.Checkpoint.Serde.SerdeSpec (spec) where
 
 import Data.ByteString (ByteString)
+import qualified Data.ByteString as ByteString
 import qualified Data.ByteString.Char8 as ByteString8
 import Data.Decimal (Decimal, DecimalRaw (..))
 import qualified Data.Map as Map
@@ -132,7 +133,9 @@ instance SerdeType Sample where
           <*> serdeDecode amountField
           <*> serdeDecode numbersField
           <*> serdeDecode innerField
-      _ -> Left "Sample payload must contain exactly seven fields"
+      remaining
+        | length remaining < 7 -> Left "truncated Sample payload"
+        | otherwise -> Left "Sample payload must contain exactly seven fields"
 
 -- | An enumeration with three nullary constructors.
 data Color = Red | Green | Blue
@@ -309,7 +312,12 @@ spec = describe "LangGraph.Checkpoint.Serde.Base" $ do
       (loadsTyped config (dumpsTyped (Point 3 4)) :: Either SerdeError Point)
         `shouldBe` Right (Point 3 4)
 
-    it "rejects a tag for another type" $ do
+    it "rejects an unknown wire encoding with UnknownEncoding" $ do
+      let typed = TypedValue (TypeTag "pickle") (ByteString8.pack "")
+      (loadsTyped defaultSerdeConfig typed :: Either SerdeError Int)
+        `shouldBe` Left (UnknownEncoding "pickle")
+
+    it "rejects a tag for another type with UnknownTypeTag" $ do
       loadsTyped defaultSerdeConfig (dumpsTyped True)
         `shouldBe` (Left (UnknownTypeTag (TypeTag "bool")) :: Either SerdeError Int)
 
@@ -318,6 +326,34 @@ spec = describe "LangGraph.Checkpoint.Serde.Base" $ do
       (loadsTyped defaultSerdeConfig typed :: Either SerdeError Int)
         `shouldSatisfy` \case
           Left (DecodeFailed (TypeTag "int") _) -> True
+          _ -> False
+
+    it "rejects a truncated payload with DecodeFailed and a truncation reason" $ do
+      let config = withAllowedTags (serdeTags (Proxy @Sample)) defaultSerdeConfig
+          firstField = encodeField (serdeEncode (sampleText sampleRecord))
+          truncated = TypedValue (TypeTag "tests.Sample") firstField
+      (loadsTyped config truncated :: Either SerdeError Sample)
+        `shouldSatisfy` \case
+          Left (DecodeFailed (TypeTag "tests.Sample") reason) ->
+            Text.isInfixOf "truncat" (Text.toLower reason)
+          _ -> False
+
+    it "rejects a wrong field type with DecodeFailed" $ do
+      let config = withAllowedTags (serdeTags (Proxy @Sample)) defaultSerdeConfig
+          payload =
+            ByteString.concat
+              [ encodeField (serdeEncode (sampleText sampleRecord))
+              , encodeField (serdeEncode (Text.pack "not-a-number"))
+              , encodeField (serdeEncode (sampleDay sampleRecord))
+              , encodeField (serdeEncode (sampleId sampleRecord))
+              , encodeField (serdeEncode (sampleAmount sampleRecord))
+              , encodeField (serdeEncode (sampleNumbers sampleRecord))
+              , encodeField (serdeEncode (sampleInner sampleRecord))
+              ]
+          typed = TypedValue (TypeTag "tests.Sample") payload
+      (loadsTyped config typed :: Either SerdeError Sample)
+        `shouldSatisfy` \case
+          Left (DecodeFailed (TypeTag "tests.Sample") _) -> True
           _ -> False
 
   describe "loadsTypedWithEvents" $ do
