@@ -1,11 +1,14 @@
 -- | The tests of the WAI server of the Agent2Agent (A2A) protocol.
 module Network.A2A.ServerSpec (spec) where
 
-import Data.Aeson (decode)
+import Data.Aeson (Value (..), decode, object, toJSON, (.=))
 import Data.ByteString (ByteString)
+import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as LBS
 import Data.Maybe (isJust)
+import Data.Text (Text)
 import Data.Time (getCurrentTime)
+import Network.A2A.JsonRpc (RpcError (..), RpcResponse (..))
 import Network.A2A.Server
   ( AgentHandler (..)
   , AgentOutcome (..)
@@ -13,7 +16,12 @@ import Network.A2A.Server
   , newServer
   , serverApplication
   )
-import Network.A2A.TaskStore (newMemoryTaskStore)
+import Network.A2A.TaskStore
+  ( TaskFilter (..)
+  , TaskPage (..)
+  , TaskStore (..)
+  , newMemoryTaskStore
+  )
 import Network.A2A.Types
   ( AgentCapabilities (..)
   , AgentCard (..)
@@ -24,6 +32,7 @@ import Network.A2A.Types
 import Network.HTTP.Client
   ( Manager
   , Request (..)
+  , RequestBody (RequestBodyLBS)
   , Response (responseBody, responseHeaders, responseStatus)
   , defaultManagerSettings
   , httpLbs
@@ -65,7 +74,11 @@ testCard =
 
 -- | Run an action against a server on a port the operating system chose, and a client manager.
 withTestServer :: (Manager -> String -> IO a) -> IO a
-withTestServer action = do
+withTestServer action = withTestServerStore (\_ -> action)
+
+-- | Run an action against a server and its store, on a port the operating system chose.
+withTestServerStore :: (TaskStore -> Manager -> String -> IO a) -> IO a
+withTestServerStore action = do
   store <- newMemoryTaskStore
   let config =
         ServerConfig
@@ -81,11 +94,18 @@ withTestServer action = do
   server <- newServer config
   withApplication (pure (serverApplication server)) $ \port -> do
     manager <- newManager defaultManagerSettings
-    action manager ("http://127.0.0.1:" <> show port)
+    action store manager ("http://127.0.0.1:" <> show port)
 
 -- | Get a URL with the manager.
 get :: Manager -> String -> IO (Response LBS.ByteString)
 get manager url = parseRequest url >>= \request -> httpLbs request manager
+
+-- | Post a body to a URL with the manager.
+post :: Manager -> String -> LBS.ByteString -> IO (Response LBS.ByteString)
+post manager url body = do
+  request <- parseRequest url
+  let posted = request {method = methodPost, requestBody = RequestBodyLBS body}
+  httpLbs posted manager
 
 -- | The value of the first header of that name, when the response carries one.
 headerValue :: HeaderName -> Response LBS.ByteString -> Maybe ByteString
@@ -142,3 +162,87 @@ spec = describe "Network.A2A.Server" $ do
     withTestServer $ \manager base -> do
       response <- get manager (base <> "/unknown")
       statusCode (responseStatus response) `shouldBe` 404
+
+  it "answers -32601 to Frobnicate" $
+    withTestServer $ \manager base -> do
+      response <- post manager (base <> "/rpc") (bytes "{\"jsonrpc\": \"2.0\", \"id\": 4, \"method\": \"Frobnicate\"}")
+      statusCode (responseStatus response) `shouldBe` 200
+      headerValue hContentType response `shouldBe` Just "application/json"
+      case decode (responseBody response) :: Maybe RpcResponse of
+        Just (RpcFailure identifier failure) -> do
+          identifier `shouldBe` Number 4
+          rpcErrorCode failure `shouldBe` -32601
+          rpcErrorMessage failure `shouldBe` "Method not found"
+          rpcErrorData failure `shouldBe` Nothing
+        _ -> expectationFailure "the answer is not a JSON-RPC failure"
+
+  it "answers -32700 with a null identifier to not json" $
+    withTestServer $ \manager base -> do
+      response <- post manager (base <> "/rpc") (bytes "not json")
+      statusCode (responseStatus response) `shouldBe` 200
+      case decode (responseBody response) :: Maybe RpcResponse of
+        Just (RpcFailure identifier failure) -> do
+          identifier `shouldBe` Null
+          rpcErrorCode failure `shouldBe` -32700
+          rpcErrorMessage failure `shouldBe` "Invalid JSON payload"
+        _ -> expectationFailure "the answer is not a JSON-RPC failure"
+
+  it "answers -32600 and echoes id 5 for jsonrpc 1.0" $
+    withTestServer $ \manager base -> do
+      response <-
+        post
+          manager
+          (base <> "/rpc")
+          (bytes "{\"jsonrpc\": \"1.0\", \"id\": 5, \"method\": \"GetTask\", \"params\": {\"id\": \"t1\"}}")
+      statusCode (responseStatus response) `shouldBe` 200
+      case decode (responseBody response) :: Maybe RpcResponse of
+        Just (RpcFailure identifier failure) -> do
+          identifier `shouldBe` Number 5
+          rpcErrorCode failure `shouldBe` -32600
+          rpcErrorMessage failure `shouldBe` "Request payload validation error"
+        _ -> expectationFailure "the answer is not a JSON-RPC failure"
+
+  it "answers -32602 and names id for a GetTask without id" $
+    withTestServer $ \manager base -> do
+      response <-
+        post
+          manager
+          (base <> "/rpc")
+          (bytes "{\"jsonrpc\": \"2.0\", \"id\": \"g1\", \"method\": \"GetTask\", \"params\": {\"historyLength\": 3}}")
+      statusCode (responseStatus response) `shouldBe` 200
+      case decode (responseBody response) :: Maybe RpcResponse of
+        Just (RpcFailure identifier failure) -> do
+          identifier `shouldBe` String "g1"
+          rpcErrorCode failure `shouldBe` -32602
+          rpcErrorData failure
+            `shouldBe` Just
+              ( toJSON
+                  [ object
+                      [ "@type" .= ("type.googleapis.com/google.rpc.BadRequest" :: Text)
+                      , "fieldViolations"
+                          .= [ object
+                                [ "field" .= ("id" :: Text)
+                                , "description" .= ("the parameter is missing or invalid" :: Text)
+                                ]
+                             ]
+                      ]
+                  ]
+              )
+        _ -> expectationFailure "the answer is not a JSON-RPC failure"
+
+  it "answers 413 above 1048577 bytes without creating a task" $
+    withTestServerStore $ \store manager base -> do
+      let document =
+            "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"SendMessage\", \"params\": {\"message\": {\"messageId\": \"m1\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hi\"}]}}}"
+          body = BC.pack document <> BC.replicate (1048577 - length document) ' '
+      response <- post manager (base <> "/rpc") (LBS.fromStrict body)
+      statusCode (responseStatus response) `shouldBe` 413
+      responseBody response `shouldBe` ""
+      listing <- taskStoreList store (TaskFilter Nothing Nothing Nothing) 1 Nothing
+      case listing of
+        Left problem -> expectationFailure ("the store cannot be listed: " <> show problem)
+        Right page -> pageTotalSize page `shouldBe` 0
+
+-- | A strict body as a lazy one.
+bytes :: String -> LBS.ByteString
+bytes = LBS.fromStrict . BC.pack
