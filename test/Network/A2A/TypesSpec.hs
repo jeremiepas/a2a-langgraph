@@ -93,7 +93,7 @@ spec = describe "Network.A2A.Types" $ do
     map roleName [RoleUnspecified, RoleUser, RoleAgent]
       `shouldBe` ["ROLE_UNSPECIFIED", "ROLE_USER", "ROLE_AGENT"]
 
-  it "classifies completed, failed, canceled and rejected as terminal and input-required and auth-required as interrupted" $ do
+  it "States are terminal or interrupted: classifies completed, failed, canceled and rejected as terminal and input-required and auth-required as interrupted" $ do
     map isTerminal [TaskCompleted, TaskFailed, TaskCanceled, TaskRejected]
       `shouldBe` [True, True, True, True]
     map isInterrupted [TaskInputRequired, TaskAuthRequired]
@@ -105,7 +105,7 @@ spec = describe "Network.A2A.Types" $ do
     map isTerminal [TaskInputRequired, TaskAuthRequired]
       `shouldBe` [False, False]
 
-  it "decodes and encodes the four kinds of part" $ do
+  it "The four kinds of part: decodes and encodes the four kinds of part" $ do
     decode "{\"text\": \"Analyze this image\", \"mediaType\": \"text/plain\"}"
       `shouldBe` Just (Part (PartText "Analyze this image") Nothing Nothing (Just "text/plain"))
     let raw =
@@ -126,13 +126,13 @@ spec = describe "Network.A2A.Types" $ do
     partMediaType (dataPart coordinates) `shouldBe` Just "application/json"
     partsText [textPart "first", urlPart "second", textPart "third"] `shouldBe` "first\nthird"
 
-  it "round-trips bytes as base64, including URL-safe unpadded input" $ do
+  it "Bytes are base64: round-trips bytes as base64, including URL-safe unpadded input" $ do
     decode "{\"raw\": \"-_8\"}"
       `shouldBe` Just (Part (PartRaw (ByteString.pack [0xFB, 0xFF])) Nothing Nothing Nothing)
     rawField (rawPart "application/octet-stream" (ByteString.pack [0x00, 0x01, 0x02]))
       `shouldBe` Just (String "AAEC")
 
-  it "writes camelCase names and protocol enumeration names" $ do
+  it "camelCase names and protocol enumeration names: writes camelCase names and protocol enumeration names" $ do
     let message =
           Message
             { messageId = "m1"
@@ -152,7 +152,7 @@ spec = describe "Network.A2A.Types" $ do
     KeyMap.lookup "referenceTaskIds" fields `shouldBe` Just (toJSON (["t2"] :: [Text]))
     KeyMap.member "message_id" fields `shouldBe` False
 
-  it "defaults absent optional fields and ignores unknown fields" $
+  it "An absent optional field is the default and an unknown field is ignored: defaults absent optional fields and ignores unknown fields" $
     decode "{\"messageId\": \"m1\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hi\"}], \"unknownField\": 7}"
       `shouldBe` Just (Message "m1" Nothing Nothing RoleUser [textPart "hi"] Nothing [] [])
 
@@ -171,7 +171,7 @@ spec = describe "Network.A2A.Types" $ do
     messageReferenceTaskIds first `shouldBe` []
     messageText first `shouldBe` "Hello"
 
-  it "round-trips the task of the specification and writes a millisecond timestamp" $ do
+  it "A task of the specification round-trips through JSON: round-trips the task of the specification and writes a millisecond timestamp" $ do
     let time = UTCTime (fromGregorian 2024 3 15) (secondsToDiffTime (10 * 3600 + 15 * 60))
         task =
           Task
@@ -197,7 +197,7 @@ spec = describe "Network.A2A.Types" $ do
             ]
         )
 
-  it "writes timestamps as UTC with three fractional digits and refuses an offset" $ do
+  it "Timestamps are UTC with three fractional digits: writes timestamps as UTC with three fractional digits and refuses an offset" $ do
     let whole = "2024-03-15T10:15:00Z"
         half = "2024-03-15T10:15:00.5Z"
         offset = "2024-03-15T11:15:00+01:00"
@@ -255,7 +255,7 @@ spec = describe "Network.A2A.Types" $ do
     taskArtifacts keepsArtifacts `shouldBe` Just [artifact]
     taskHistory keepsArtifacts `shouldBe` Just (drop 2 messages)
 
-  it "rejects a task without id and a status without state" $ do
+  it "A required field that is absent fails: rejects a task without id and a status without state" $ do
     (decode "{\"status\": {\"state\": \"TASK_STATE_WORKING\"}}" :: Maybe Task)
       `shouldBe` Nothing
     (decode "{\"id\": \"t1\", \"contextId\": \"c1\"}" :: Maybe Task)
@@ -278,7 +278,7 @@ spec = describe "Network.A2A.Types" $ do
     artifactName artifact `shouldBe` Nothing
     taskText task `shouldBe` "one\ntwo"
 
-  it "decodes an artifact chunk with append and lastChunk and defaults the absent flags to false" $ do
+  it "An artifact chunk with append and lastChunk: decodes an artifact chunk with append and lastChunk and defaults the absent flags to false" $ do
     let artifact = artifactOf "a1" [textPart "part one "]
         chunk = TaskArtifactUpdateEvent "t1" "c1" artifact True False Nothing
         withoutFlags = chunk {artifactUpdateAppend = False}
@@ -301,7 +301,7 @@ spec = describe "Network.A2A.Types" $ do
     KeyMap.lookup "append" fields `shouldBe` Just (Bool True)
     KeyMap.lookup "lastChunk" fields `shouldBe` Nothing
 
-  it "reads a stream response as exactly one payload and prefers task over message" $ do
+  it "A stream response holds one payload: reads a stream response as exactly one payload and prefers task over message" $ do
     let status = TaskStatus TaskWorking Nothing Nothing
         update = TaskStatusUpdateEvent "t1" "c1" status Nothing
         task = Task "t1" Nothing status Nothing Nothing Nothing
@@ -331,7 +331,7 @@ spec = describe "Network.A2A.Types" $ do
     (decode "{}" :: Maybe StreamResponse) `shouldBe` Nothing
     (decode "{\"unknownField\": 7}" :: Maybe StreamResponse) `shouldBe` Nothing
 
-  it "decodes a send request with and without a configuration" $ do
+  it "A send without a configuration: decodes a send request with and without a configuration" $ do
     let message = Message "m1" Nothing Nothing RoleUser [textPart "Hello"] Nothing [] []
         withoutConfiguration = SendMessageRequest Nothing message Nothing Nothing
         withConfiguration =
@@ -360,7 +360,7 @@ spec = describe "Network.A2A.Types" $ do
     configurationReturnImmediately configuration `shouldBe` True
     (decode "{}" :: Maybe SendMessageConfiguration) `shouldBe` Just defaultConfiguration
 
-  it "rejects a send answer that is empty" $ do
+  it "A send answer holds exactly one payload: rejects a send answer that is empty" $ do
     let status = TaskStatus TaskWorking Nothing Nothing
         task = Task "t1" Nothing status Nothing Nothing Nothing
         message = Message "m1" Nothing Nothing RoleUser [textPart "hi"] Nothing [] []
@@ -375,7 +375,7 @@ spec = describe "Network.A2A.Types" $ do
     decode (encode (ResponseTask task)) `shouldBe` Just (ResponseTask task)
     decode (encode (ResponseMessage message)) `shouldBe` Just (ResponseMessage message)
 
-  it "requires the four fields of a list answer" $ do
+  it "A list answer always carries its four fields: requires the four fields of a list answer" $ do
     let answer = ListTasksResponse [] "" 10 0
         document = "{\"tasks\": [], \"nextPageToken\": \"\", \"pageSize\": 10, \"totalSize\": 0}"
     decode document `shouldBe` Just answer
@@ -400,7 +400,7 @@ spec = describe "Network.A2A.Types" $ do
       , "{\"tasks\": [], \"nextPageToken\": \"\", \"pageSize\": 10}"
       ]
 
-  it "defaults a list request to no filter, no page and includeArtifacts false" $ do
+  it "A list request takes its defaults: defaults a list request to no filter, no page and includeArtifacts false" $ do
     let request = defaultListTasksRequest
     decode "{}" `shouldBe` Just request
     decode (encode request) `shouldBe` Just request
@@ -440,7 +440,7 @@ spec = describe "Network.A2A.Types" $ do
     (decode "{\"historyLength\": 3}" :: Maybe GetTaskRequest) `shouldBe` Nothing
     sendMessage (sendRequest message) `shouldBe` message
 
-  it "decodes the sample agent card of section 8.5" $ do
+  it "The sample card of the specification decodes: decodes the sample agent card of section 8.5" $ do
     let document =
           "{\"name\": \"GeoSpatial Route Planner Agent\", \"description\": \"Provides advanced route planning, traffic analysis, and custom map generation services.\", \"supportedInterfaces\": [{\"url\": \"https://georoute-agent.example.com/a2a/v1\", \"protocolBinding\": \"JSONRPC\", \"protocolVersion\": \"1.0\"}, {\"url\": \"https://georoute-agent.example.com/a2a/grpc\", \"protocolBinding\": \"GRPC\", \"protocolVersion\": \"1.0\"}, {\"url\": \"https://georoute-agent.example.com/a2a/json\", \"protocolBinding\": \"HTTP+JSON\", \"protocolVersion\": \"1.0\"}], \"provider\": {\"organization\": \"Example Geo Services Inc.\", \"url\": \"https://www.examplegeoservices.com\"}, \"version\": \"1.2.0\", \"documentationUrl\": \"https://docs.examplegeoservices.com/georoute-agent/how-it-works\", \"capabilities\": {\"streaming\": true, \"pushNotifications\": true, \"extendedAgentCard\": true}, \"securitySchemes\": {\"google\": {\"openIdConnectSecurityScheme\": {\"openIdConnectUrl\": \"https://accounts.google.com/.well-known/openid-configuration\"}}}, \"securityRequirements\": [{\"google\": [\"openid\", \"profile\", \"email\"]}], \"defaultInputModes\": [\"application/json\", \"text/plain\"], \"defaultOutputModes\": [\"application/json\", \"image/png\"], \"skills\": [{\"id\": \"route-optimizer-traffic\", \"name\": \"Traffic-Aware Route Optimizer\", \"description\": \"Calculates the optimal driving route.\", \"tags\": [\"maps\", \"routing\"], \"examples\": [\"Plan a route from here to there.\"], \"inputModes\": [\"application/json\", \"text/plain\"], \"outputModes\": [\"application/json\"]}, {\"id\": \"custom-map-generator\", \"name\": \"Custom Map Generator\", \"description\": \"Generates custom maps.\", \"tags\": [\"maps\", \"visualization\"], \"examples\": [\"Create a custom map.\"], \"inputModes\": [\"application/json\"], \"outputModes\": [\"image/png\"]}], \"signatures\": [{\"protected\": \"eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImtleS0xIn0\", \"signature\": \"c2lnbmF0dXJl\"}], \"iconUrl\": \"https://georoute-agent.example.com/icon.png\"}"
     case decode document of
@@ -468,7 +468,7 @@ spec = describe "Network.A2A.Types" $ do
         maybe False (KeyMap.member "google") (cardSecuritySchemes card) `shouldBe` True
         length (cardSignatures card) `shouldBe` 1
 
-  it "reads a card without capabilities as declaring nothing" $ do
+  it "A card without capabilities declares nothing: reads a card without capabilities as declaring nothing" $ do
     let document =
           "{\"name\": \"Minimal Agent\", \"description\": \"Does nothing\", \"supportedInterfaces\": [], \"version\": \"1.0\", \"defaultInputModes\": [], \"defaultOutputModes\": [], \"skills\": []}"
     case decode document of
@@ -481,7 +481,7 @@ spec = describe "Network.A2A.Types" $ do
         capabilityExtendedAgentCard capabilities `shouldBe` Nothing
         capabilityExtensions capabilities `shouldBe` []
 
-  it "keeps an interface tenant and version and omits an absent tenant" $ do
+  it "An interface keeps its tenant and its version: keeps an interface tenant and version and omits an absent tenant" $ do
     let document =
           "{\"url\": \"https://acme.example.com/a2a\", \"protocolBinding\": \"JSONRPC\", \"tenant\": \"acme\", \"protocolVersion\": \"1.0\"}"
         interface =
@@ -501,7 +501,7 @@ spec = describe "Network.A2A.Types" $ do
     KeyMap.member "tenant" (valueFields (toJSON withoutTenant)) `shouldBe` False
     decode (encode withoutTenant) `shouldBe` Just withoutTenant
 
-  it "writes the required arrays of a card" $ do
+  it "Encoding a card writes the required arrays: writes the required arrays of a card" $ do
     let card =
           AgentCard
             { cardName = "Recipe Agent"

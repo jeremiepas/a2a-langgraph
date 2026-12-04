@@ -612,7 +612,7 @@ cardWithExtension required =
 -- | The tests of the card route and of the paths the server does not serve.
 spec :: Spec
 spec = describe "Network.A2A.Server" $ do
-  it "serves the card with an ETag and a max age of 3600" $
+  it "The card is served at the well-known path: serves the card with an ETag and a max age of 3600" $
     withTestServer $ \manager base -> do
       response <- get manager (base <> "/.well-known/agent-card.json")
       statusCode (responseStatus response) `shouldBe` 200
@@ -625,7 +625,7 @@ spec = describe "Network.A2A.Server" $ do
           cardName card `shouldBe` "Recipe Agent"
           capabilityStreaming (cardCapabilities card) `shouldBe` Just True
 
-  it "answers 304 to a conditional card request" $
+  it "A conditional request is not repeated: answers 304 to a conditional card request" $
     withTestServer $ \manager base -> do
       let url = base <> "/.well-known/agent-card.json"
       first <- get manager url
@@ -641,7 +641,7 @@ spec = describe "Network.A2A.Server" $ do
       statusCode (responseStatus second) `shouldBe` 304
       responseBody second `shouldBe` ""
 
-  it "answers 405 to a POST of the card path" $
+  it "Another method is refused: answers 405 to a POST of the card path" $
     withTestServer $ \manager base -> do
       request <- parseRequest (base <> "/.well-known/agent-card.json")
       let posted = request {method = methodPost}
@@ -656,12 +656,12 @@ spec = describe "Network.A2A.Server" $ do
       response <- httpLbs gotten manager
       statusCode (responseStatus response) `shouldBe` 405
 
-  it "answers 404 to a GET of an unknown path" $
+  it "A path or a method the server does not serve: answers 404 to a GET of an unknown path" $
     withTestServer $ \manager base -> do
       response <- get manager (base <> "/unknown")
       statusCode (responseStatus response) `shouldBe` 404
 
-  it "answers -32601 to Frobnicate" $
+  it "An unknown method: answers -32601 to Frobnicate" $
     withTestServer $ \manager base -> do
       response <- post manager (base <> "/rpc") (bytes "{\"jsonrpc\": \"2.0\", \"id\": 4, \"method\": \"Frobnicate\"}")
       statusCode (responseStatus response) `shouldBe` 200
@@ -674,7 +674,7 @@ spec = describe "Network.A2A.Server" $ do
           rpcErrorData failure `shouldBe` Nothing
         _ -> expectationFailure "the answer is not a JSON-RPC failure"
 
-  it "answers -32700 with a null identifier to not json" $
+  it "A body that is not JSON: answers -32700 with a null identifier to not json" $
     withTestServer $ \manager base -> do
       response <- post manager (base <> "/rpc") (bytes "not json")
       statusCode (responseStatus response) `shouldBe` 200
@@ -685,7 +685,7 @@ spec = describe "Network.A2A.Server" $ do
           rpcErrorMessage failure `shouldBe` "Invalid JSON payload"
         _ -> expectationFailure "the answer is not a JSON-RPC failure"
 
-  it "answers -32600 and echoes id 5 for jsonrpc 1.0" $
+  it "A document that is not a JSON-RPC 2.0 request: answers -32600 and echoes id 5 for jsonrpc 1.0" $
     withTestServer $ \manager base -> do
       response <-
         post
@@ -700,7 +700,7 @@ spec = describe "Network.A2A.Server" $ do
           rpcErrorMessage failure `shouldBe` "Request payload validation error"
         _ -> expectationFailure "the answer is not a JSON-RPC failure"
 
-  it "answers -32602 and names id for a GetTask without id" $
+  it "Parameters that cannot be decoded: answers -32602 and names id for a GetTask without id" $
     withTestServer $ \manager base -> do
       response <-
         post
@@ -728,7 +728,7 @@ spec = describe "Network.A2A.Server" $ do
               )
         _ -> expectationFailure "the answer is not a JSON-RPC failure"
 
-  it "answers 413 above 1048577 bytes without creating a task" $
+  it "A body above the bound: answers 413 above 1048577 bytes without creating a task" $
     withTestServerStore $ \store manager base -> do
       let document =
             "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"SendMessage\", \"params\": {\"message\": {\"messageId\": \"m1\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hi\"}]}}}"
@@ -742,7 +742,7 @@ spec = describe "Network.A2A.Server" $ do
         Right page -> pageTotalSize page `shouldBe` 0
 
   describe "the version gate" $ do
-    it "accepts 1.0 and 1.0.1 and refuses 0.3, 1.1, abc and absent" $
+    it "A supported version is accepted and any other is refused: accepts 1.0 and 1.0.1 and refuses 0.3, 1.1, abc and absent" $
       withTestServer $ \manager base -> do
         mapM_
           ( \version -> do
@@ -762,7 +762,7 @@ spec = describe "Network.A2A.Server" $ do
         failure <- expectRpcFailure (-32009) response
         rpcErrorData failure `shouldBe` Just (errorInfo "VERSION_NOT_SUPPORTED")
 
-    it "lets the A2A-Version header win over the query parameter" $
+    it "The header wins over the parameter: lets the A2A-Version header win over the query parameter" $
       withTestServer $ \manager base -> do
         fromParameter <- postWithHeaders manager (base <> "/rpc?A2A-Version=1.0") [] getTaskBody
         _ <- expectRpcFailure (-32001) fromParameter
@@ -774,7 +774,7 @@ spec = describe "Network.A2A.Server" $ do
         pure ()
 
   describe "the capability gates" $ do
-    it "refuses streaming with -32004 and leaves the store empty" $
+    it "Streaming is refused when the card does not declare it: refuses streaming with -32004 and leaves the store empty" $
       withTestServerCard cardWithoutCapabilities $ \store manager base -> do
         mapM_
           ( \method -> do
@@ -788,7 +788,7 @@ spec = describe "Network.A2A.Server" $ do
           Left problem -> expectationFailure ("the store cannot be listed: " <> show problem)
           Right page -> pageTotalSize page `shouldBe` 0
 
-    it "refuses the four push methods with -32003" $
+    it "Push notifications are refused: refuses the four push methods with -32003" $
       withTestServerCard cardWithoutCapabilities $ \_ manager base ->
         mapM_
           ( \method -> do
@@ -802,7 +802,7 @@ spec = describe "Network.A2A.Server" $ do
           , "DeleteTaskPushNotificationConfig"
           ]
 
-    it "refuses the extended card with -32004 and -32007" $ do
+    it "The extended agent card answers both errors: refuses the extended card with -32004 and -32007" $ do
       withTestServerCard cardWithoutCapabilities $ \_ manager base -> do
         response <- post manager (base <> "/rpc") (callBody "GetExtendedAgentCard")
         _ <- expectRpcFailure (-32004) response
@@ -812,7 +812,7 @@ spec = describe "Network.A2A.Server" $ do
         failure <- expectRpcFailure (-32007) response
         rpcErrorData failure `shouldBe` Just (errorInfo "EXTENDED_AGENT_CARD_NOT_CONFIGURED")
 
-    it "requires the geolocation extension header with -32008" $ do
+    it "A required extension must be named: requires the geolocation extension header with -32008" $ do
       let uri = "https://example.com/extensions/geolocation/v1"
       withTestServerCard (cardWithExtension True) $ \store manager base -> do
         missing <- post manager (base <> "/rpc") getTaskBody
@@ -840,7 +840,7 @@ spec = describe "Network.A2A.Server" $ do
         pure ()
 
   describe "the task lifecycle" $ do
-    it "opens a task, publishes an artifact and completes with the incoming then done messages" $
+    it "A new message opens a task and completes it: opens a task, publishes an artifact and completes with the incoming then done messages" $
       withTestServerHandler newTaskHandler $ \store manager base -> do
         response <- post manager (base <> "/rpc") sendMessageBody
         task <- expectSendTask response
@@ -853,7 +853,7 @@ spec = describe "Network.A2A.Server" $ do
         stored <- taskStoreGet store (taskId task)
         fmap (statusState . taskStatus) stored `shouldBe` Just TaskCompleted
 
-    it "resumes an input-required task with a second message" $
+    it "A task that waits for input is resumed by a second message: resumes an input-required task with a second message" $
       withTestServerHandler inputRequiredHandler $ \store manager base -> do
         first <- post manager (base <> "/rpc") sendMessageBody
         waiting <- expectSendTask first
@@ -869,7 +869,7 @@ spec = describe "Network.A2A.Server" $ do
         stored <- taskStoreGet store (taskId waiting)
         fmap (map messageId . fromMaybe [] . taskHistory) stored `shouldBe` Just ["m1", "q1", "m2"]
 
-    it "refuses a message to a terminal task with -32004" $
+    it "A terminal task refuses a message: refuses a message to a terminal task with -32004" $
       withTestServerHandler newTaskHandler $ \store manager base -> do
         response <- post manager (base <> "/rpc") sendMessageBody
         task <- expectSendTask response
@@ -880,7 +880,7 @@ spec = describe "Network.A2A.Server" $ do
         stored <- taskStoreGet store (taskId task)
         fmap (map messageId . fromMaybe [] . taskHistory) stored `shouldBe` Just ["m1", "done"]
 
-    it "answers -32001 and -32602 for an unknown task and a mismatched context" $
+    it "An unknown task and a mismatched context: answers -32001 and -32602 for an unknown task and a mismatched context" $
       withTestServerHandler newTaskHandler $ \store manager base -> do
         unknown <- post manager (base <> "/rpc") (sendMessageToTaskBody "nonexistent-task-id" "m1")
         notFound <- expectRpcFailure (-32001) unknown
@@ -902,7 +902,7 @@ spec = describe "Network.A2A.Server" $ do
         stored <- taskStoreGet store taskIdValue
         fmap (map messageId . fromMaybe [] . taskHistory) stored `shouldBe` Just []
 
-    it "fails a task with boom when the handler throws" $
+    it "A failing handler fails the task: fails a task with boom when the handler throws" $
       withTestServerHandler failingHandler $ \store manager base -> do
         response <- post manager (base <> "/rpc") sendMessageBody
         task <- expectSendTask response
@@ -949,13 +949,13 @@ spec = describe "Network.A2A.Server" $ do
         fmap (map messageId . fromMaybe [] . taskHistory) stored `shouldBe` Just ["m1", "m2"]
 
   describe "the send modes" $ do
-    it "waits 50 milliseconds and returns the completed task" $
+    it "A blocking send waits: waits 50 milliseconds and returns the completed task" $
       withTestServerHandler slowHandler $ \_ manager base -> do
         response <- post manager (base <> "/rpc") sendMessageBody
         task <- expectSendTask response
         statusState (taskStatus task) `shouldBe` TaskCompleted
 
-    it "returns submitted or working and a later get is completed" $
+    it "A send that returns immediately: returns submitted or working and a later get is completed" $
       withTestServerHandler slowHandler $ \_ manager base -> do
         response <- post manager (base <> "/rpc") sendMessageImmediatelyBody
         task <- expectSendTask response
@@ -986,7 +986,7 @@ spec = describe "Network.A2A.Server" $ do
           Right page -> pageTotalSize page `shouldBe` 0
 
   describe "the task listing" $ do
-    it "pages five tasks with totalSize five, a full token and an empty last token" $
+    it "Three pages cover five tasks: pages five tasks with totalSize five, a full token and an empty last token" $
       withTestServerStore $ \store manager base -> do
         mapM_
           (taskStorePut store)
@@ -1020,7 +1020,7 @@ spec = describe "Network.A2A.Server" $ do
         listTotalSize third `shouldBe` 5
         listNextPageToken third `shouldBe` ""
 
-    it "filters on context c1 and the working state" $
+    it "The filter selects a context and a state: filters on context c1 and the working state" $
       withTestServerStore $ \store manager base -> do
         mapM_
           (taskStorePut store)
@@ -1040,7 +1040,7 @@ spec = describe "Network.A2A.Server" $ do
         listTotalSize answer `shouldBe` 2
         listNextPageToken answer `shouldBe` ""
 
-    it "trims artifacts and history" $
+    it "Artifacts and history are trimmed: trims artifacts and history" $
       withTestServerStore $ \store manager base -> do
         let messages = map historyMessage ["m1", "m2", "m3", "m4"]
             task =
@@ -1069,7 +1069,7 @@ spec = describe "Network.A2A.Server" $ do
             fmap (map artifactId) (taskArtifacts listed) `shouldBe` Just ["a1"]
           _ -> expectationFailure "the listing does not hold the one task"
 
-    it "trims a get to its last two messages" $
+    it "A get with a history length: trims a get to its last two messages" $
       withTestServerStore $ \store manager base -> do
         let task =
               (taskAt "t1" "c1" TaskWorking (at 10))
@@ -1080,7 +1080,7 @@ spec = describe "Network.A2A.Server" $ do
         got <- expectGetTask response
         fmap (map messageId) (taskHistory got) `shouldBe` Just ["m3", "m4"]
 
-    it "refuses page sizes 150 and 0 and the token not-a-token" $
+    it "A page size outside the range is invalid: refuses page sizes 150 and 0 and the token not-a-token" $
       withTestServerStore $ \store manager base -> do
         taskStorePut store (taskAt "t1" "c1" TaskWorking (at 10))
         mapM_
@@ -1092,7 +1092,7 @@ spec = describe "Network.A2A.Server" $ do
           ["\"pageSize\": 150", "\"pageSize\": 0", "\"pageToken\": \"not-a-token\""]
 
   describe "the cancellation" $ do
-    it "cancels a working task and refuses a second cancel, a completed task and an unknown task" $
+    it "Cancelling a task: cancels a working task and refuses a second cancel, a completed task and an unknown task" $
       withTestServerStore $ \store manager base -> do
         taskStorePut store (taskAt "t1" "c1" TaskWorking (at 10))
         taskStorePut store (taskAt "t2" "c1" TaskCompleted (at 11))
@@ -1132,7 +1132,7 @@ spec = describe "Network.A2A.Server" $ do
         within "the handler to observe the cancellation" (takeMVar observed)
 
   describe "the event streams" $ do
-    it "delivers the same three events to two subscribers in the same order" $ do
+    it "Two subscribers see the same events: delivers the same three events to two subscribers in the same order" $ do
       started <- newEmptyMVar
       proceed <- newEmptyMVar
       withTestServerHandler (controlledStreamingHandler started proceed) $ \store manager base -> do
@@ -1159,7 +1159,7 @@ spec = describe "Network.A2A.Server" $ do
             eventState completed `shouldBe` Just TaskCompleted
           _ -> expectationFailure "the stream does not hold the task and the three events"
 
-    it "ends a streaming send at the terminal state with no fourth event" $
+    it "A stream ends at the terminal state: ends a streaming send at the terminal state with no fourth event" $
       withTestServerHandler streamingHandler $ \_ manager base -> do
         response <- post manager (base <> "/rpc") sendStreamingBody
         events <- expectStream response
@@ -1187,7 +1187,7 @@ spec = describe "Network.A2A.Server" $ do
         headerValue hContentType response `shouldBe` Just "application/json"
         errorOf failure `shouldBe` Just TaskNotFoundError
 
-    it "answers a subscription to a completed task as a JSON -32004" $
+    it "A subscription to a finished task is not a stream: answers a subscription to a completed task as a JSON -32004" $
       withTestServerStore $ \store manager base -> do
         task <- insertStoredTask store TaskCompleted
         response <- post manager (base <> "/rpc") (subscribeBody (taskId task))

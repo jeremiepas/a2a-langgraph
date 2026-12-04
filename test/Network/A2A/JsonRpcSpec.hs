@@ -28,7 +28,7 @@ import Test.Hspec (Spec, describe, it, shouldBe)
 -- | The tests of the JSON-RPC envelope.
 spec :: Spec
 spec = describe "Network.A2A.JsonRpc" $ do
-  it "round-trips a SendMessage call" $ do
+  it "A call round-trips: round-trips a SendMessage call" $ do
     let document =
           "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"SendMessage\", \"params\": {\"message\": {\"messageId\": \"m1\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"Hello\"}]}}}"
         params =
@@ -51,7 +51,7 @@ spec = describe "Network.A2A.JsonRpc" $ do
     requestId call `shouldBe` Number 1
     requestParams call `shouldBe` params
 
-  it "refuses a document whose jsonrpc is not 2.0" $ do
+  it "A document that is not JSON-RPC 2.0 is refused: refuses a document whose jsonrpc is not 2.0" $ do
     (decode "{\"jsonrpc\": \"1.0\", \"id\": 1, \"method\": \"GetTask\", \"params\": {\"id\": \"t1\"}}" :: Maybe RpcRequest)
       `shouldBe` Nothing
     (decode "{\"jsonrpc\": \"1.0\", \"id\": 1, \"result\": null}" :: Maybe RpcResponse)
@@ -59,7 +59,7 @@ spec = describe "Network.A2A.JsonRpc" $ do
     (decode "{\"id\": 1, \"method\": \"GetTask\"}" :: Maybe RpcRequest)
       `shouldBe` Nothing
 
-  it "echoes a text identifier and a null identifier" $ do
+  it "The identifier is echoed as it was sent: echoes a text identifier and a null identifier" $ do
     let textCall = RpcRequest (String "req-7") "GetTask" (Just (object ["id" .= ("t1" :: Text)]))
         nullCall = RpcRequest Null "GetTask" (Just (object ["id" .= ("t1" :: Text)]))
         result = object ["id" .= ("t1" :: Text)]
@@ -78,7 +78,7 @@ spec = describe "Network.A2A.JsonRpc" $ do
     decode (encode textAnswer) `shouldBe` Just textAnswer
     decode (encode nullAnswer) `shouldBe` Just nullAnswer
 
-  it "reads an answer as a result and as an error" $ do
+  it "An answer holds a result or an error: reads an answer as a result and as an error" $ do
     let resultDocument =
           "{\"jsonrpc\": \"2.0\", \"id\": 2, \"result\": {\"task\": {\"id\": \"t1\", \"status\": {\"state\": \"TASK_STATE_WORKING\"}}}}"
         errorDocument =
@@ -101,7 +101,7 @@ spec = describe "Network.A2A.JsonRpc" $ do
     (decode "{\"jsonrpc\": \"2.0\", \"id\": 2, \"result\": null, \"error\": {\"code\": -32601, \"message\": \"Method not found\"}}" :: Maybe RpcResponse)
       `shouldBe` Nothing
 
-  it "maps the five standard and nine protocol errors to their codes, and reads every code back" $ do
+  it "The table maps every error to its code: maps the five standard and nine protocol errors to their codes, and reads every code back" $ do
     let errors = enumFromTo (minBound :: A2AError) (maxBound :: A2AError)
     map errorCode [JsonParseError, InvalidRequestError, MethodNotFoundError, InvalidParamsError, InternalError]
       `shouldBe` [-32700, -32600, -32601, -32602, -32603]
@@ -117,7 +117,7 @@ spec = describe "Network.A2A.JsonRpc" $ do
     errorFromCode (-32000) `shouldBe` Nothing
     errorFromCode (-32010) `shouldBe` Nothing
 
-  it "carries the ErrorInfo reason and domain with the task metadata" $ do
+  it "A protocol error carries its reason and its domain: carries the ErrorInfo reason and domain with the task metadata" $ do
     let failure = rpcErrorWith TaskNotFoundError "Task not found" [("taskId", String "nonexistent-task-id")]
     rpcErrorCode failure `shouldBe` -32001
     rpcErrorMessage failure `shouldBe` "Task not found"
@@ -131,7 +131,7 @@ spec = describe "Network.A2A.JsonRpc" $ do
     errorReason TaskNotFoundError `shouldBe` Just "TASK_NOT_FOUND"
     errorReason MethodNotFoundError `shouldBe` Nothing
 
-  it "carries the standard message and no data for a standard error" $ do
+  it "A standard error carries the standard message: carries the standard message and no data for a standard error" $ do
     map standardMessage [JsonParseError, InvalidRequestError, MethodNotFoundError, InvalidParamsError, InternalError]
       `shouldBe` [ "Invalid JSON payload", "Request payload validation error", "Method not found", "Invalid parameters", "Internal error" ]
     let failure = rpcError MethodNotFoundError (standardMessage MethodNotFoundError)
@@ -139,7 +139,7 @@ spec = describe "Network.A2A.JsonRpc" $ do
     rpcErrorMessage failure `shouldBe` "Method not found"
     rpcErrorData failure `shouldBe` Nothing
 
-  it "names message.parts in a BadRequest field violation" $ do
+  it "An invalid-parameters error names its field: names message.parts in a BadRequest field violation" $ do
     let failure = invalidParams "message.parts" "At least one part is required"
     rpcErrorCode failure `shouldBe` -32602
     rpcErrorMessage failure `shouldBe` "Invalid parameters"
@@ -150,11 +150,11 @@ spec = describe "Network.A2A.JsonRpc" $ do
       ]])
     errorOf failure `shouldBe` Just InvalidParamsError
 
-  it "names the version the library speaks and the binding it answers over" $ do
+  it "The client names the version it speaks: names the version the library speaks and the binding it answers over" $ do
     protocolVersion `shouldBe` "1.0"
     protocolBinding `shouldBe` "JSONRPC"
 
-  it "accepts 1.0 and 1.0.1 and refuses 0.3, 1.1, abc and absent" $ do
+  it "A supported version is accepted and any other is refused: accepts 1.0 and 1.0.1 and refuses 0.3, 1.1, abc and absent" $ do
     parseVersion "1.0" `shouldBe` Right (ProtocolVersion 1 0)
     parseVersion "1.0.1" `shouldBe` Right (ProtocolVersion 1 0)
     parseVersion "0.3" `shouldBe` Left VersionNotSupportedError
@@ -164,11 +164,11 @@ spec = describe "Network.A2A.JsonRpc" $ do
     negotiate Nothing Nothing `shouldBe` Left VersionNotSupportedError
     negotiate (Just "") Nothing `shouldBe` Left VersionNotSupportedError
 
-  it "reads an absent version as 0.3" $ do
+  it "An absent version is 0.3: reads an absent version as 0.3" $ do
     negotiate Nothing Nothing `shouldBe` negotiate (Just "0.3") Nothing
     negotiate (Just "") Nothing `shouldBe` negotiate (Just "0.3") Nothing
 
-  it "lets the A2A-Version header win over the query parameter" $ do
+  it "The header wins over the parameter: lets the A2A-Version header win over the query parameter" $ do
     negotiate Nothing (Just "1.0") `shouldBe` Right (ProtocolVersion 1 0)
     negotiate (Just "1.0") (Just "0.3") `shouldBe` Right (ProtocolVersion 1 0)
     negotiate (Just "0.3") (Just "1.0") `shouldBe` Left VersionNotSupportedError

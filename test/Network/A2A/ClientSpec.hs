@@ -467,7 +467,7 @@ splitEventStream first second =
 -- | The tests of discovery, interface selection and capability refusal.
 spec :: Spec
 spec = describe "Network.A2A.Client" $ do
-  it "fetches the card from the well-known path and uses the interface URL" $ do
+  it "The card is fetched from the well-known path: fetches the card from the well-known path and uses the interface URL" $ do
     withServer (testCard [rpcInterface Nothing]) $ \manager base -> do
       fetched <- fetchAgentCard manager base
       case fetched of
@@ -480,7 +480,7 @@ spec = describe "Network.A2A.Client" $ do
         Left (ClientRpcError failure) -> rpcErrorCode failure `shouldBe` -32001
         other -> expectationFailure ("the interface was not reached: " <> show other)
 
-  it "selects the first JSONRPC 1.0 interface and refuses only GRPC or 1.1" $ do
+  it "The first usable interface wins: selects the first JSONRPC 1.0 interface and refuses only GRPC or 1.1" $ do
     manager <- newManager defaultManagerSettings
     let grpcThenRpc = testCard [grpcInterface, jsonRpcInterface "1.0"]
         onlyGrpc = testCard [grpcInterface]
@@ -499,7 +499,7 @@ spec = describe "Network.A2A.Client" $ do
     _ <- expectClient (clientFromCard manager lowerCaseBinding)
     pure ()
 
-  it "copies an interface tenant into every request and omits an absent tenant" $ do
+  it "The tenant of the interface reaches every request: copies an interface tenant into every request and omits an absent tenant" $ do
     capture <- newIORef Nothing
     withCapturingServer capture (testCard [rpcInterface (Just "acme")]) $ \manager base -> do
       client <- expectClient =<< newClient manager base
@@ -521,7 +521,7 @@ spec = describe "Network.A2A.Client" $ do
       paramsAfterGet <- expectParams =<< expectCaptured capture
       KeyMap.lookup "tenant" paramsAfterGet `shouldBe` Nothing
 
-  it "refuses a streaming call on a card without streaming without a request" $ do
+  it "A streaming call on a card without streaming is refused locally: refuses a streaming call on a card without streaming without a request" $ do
     capture <- newIORef Nothing
     withCapturingServer capture (cardWithoutStreaming [rpcInterface Nothing]) $ \manager base -> do
       client <- expectClient =<< newClient manager base
@@ -561,7 +561,7 @@ spec = describe "Network.A2A.Client" $ do
       requests <- reverse <$> readIORef seen
       map (lookup "Authorization") requests `shouldBe` replicate 4 (Just "Bearer secret")
 
-  it "returns the completed task of a blocking send" $
+  it "A blocking send returns the finished task: returns the completed task of a blocking send" $
     withServerHandler (testCard [rpcInterface Nothing]) artifactHandler $ \manager base -> do
       client <- expectClient =<< newClient manager base
       message <- callerMessage
@@ -569,7 +569,7 @@ spec = describe "Network.A2A.Client" $ do
       statusState (taskStatus task) `shouldBe` TaskCompleted
       fmap (map artifactId) (taskArtifacts task) `shouldBe` Just ["a1"]
 
-  it "returns at once for returnImmediately and a later get is completed" $
+  it "A non-blocking send returns at once: returns at once for returnImmediately and a later get is completed" $
     withServerHandler (testCard [rpcInterface Nothing]) artifactHandler $ \manager base -> do
       client <- expectClient =<< newClient manager base
       message <- callerMessage
@@ -579,7 +579,7 @@ spec = describe "Network.A2A.Client" $ do
       completed <- awaitState client (taskId task) TaskCompleted
       statusState (taskStatus completed) `shouldBe` TaskCompleted
 
-  it "returns the direct message and no task" $
+  it "A direct answer carries no task: returns the direct message and no task" $
     withServerHandler (testCard [rpcInterface Nothing]) directHandler $ \manager base -> do
       client <- expectClient =<< newClient manager base
       message <- callerMessage
@@ -588,7 +588,7 @@ spec = describe "Network.A2A.Client" $ do
         Right (ResponseMessage answer) -> messageText answer `shouldBe` "direct answer"
         other -> expectationFailure ("the answer is not a direct message: " <> show other)
 
-  it "reports the server's -32001 TASK_NOT_FOUND" $
+  it "A server error comes back as it was sent: reports the server's -32001 TASK_NOT_FOUND" $
     withServer (testCard [rpcInterface Nothing]) $ \manager base -> do
       client <- expectClient =<< newClient manager base
       message <- callerMessage
@@ -601,7 +601,7 @@ spec = describe "Network.A2A.Client" $ do
           rpcErrorData failure `shouldBe` Just (taskNotFoundDetail "nonexistent-task-id")
         other -> expectationFailure ("the error was not reported: " <> show other)
 
-  it "trims a get to its last two messages" $
+  it "A get with a history length: trims a get to its last two messages" $
     withServerStore (testCard [rpcInterface Nothing]) $ \store manager base -> do
       let task = (storedTask "t1") {taskHistory = Just (map historyMessage ["m1", "m2", "m3", "m4"])}
       taskStorePut store task
@@ -609,7 +609,7 @@ spec = describe "Network.A2A.Client" $ do
       got <- expectTask =<< getTask client "t1" (Just 2)
       fmap (map messageId) (taskHistory got) `shouldBe` Just ["m3", "m4"]
 
-  it "pages five tasks two at a time with totalSize five" $
+  it "Two pages cover five tasks: pages five tasks two at a time with totalSize five" $
     withServerStore (testCard [rpcInterface Nothing]) $ \store manager base -> do
       mapM_ (taskStorePut store) (map storedTask ["t1", "t2", "t3", "t4", "t5"])
       client <- expectClient =<< newClient manager base
@@ -627,14 +627,14 @@ spec = describe "Network.A2A.Client" $ do
       length secondTasks `shouldBe` 2
       secondTotal `shouldBe` 5
 
-  it "returns the canceled task" $
+  it "A cancel returns the canceled task: returns the canceled task" $
     withServerStore (testCard [rpcInterface Nothing]) $ \store manager base -> do
       taskStorePut store (storedTask "t1")
       client <- expectClient =<< newClient manager base
       canceled <- expectTask =<< cancelTask client "t1"
       statusState (taskStatus canceled) `shouldBe` TaskCanceled
 
-  it "reports status, transport, RPC, decode and stream failures distinctly" $ do
+  it "The five client failures: reports status, transport, RPC, decode and stream failures distinctly" $ do
     withFixedApplication (responseLBS status401 [] "") $ \manager base -> do
       client <- fakeClient manager base
       result <- getTask client "t1" Nothing
@@ -675,7 +675,7 @@ spec = describe "Network.A2A.Client" $ do
         Left (ClientStreamError _) -> pure ()
         other -> expectationFailure ("the stream failure was not reported: " <> show other)
 
-  it "delivers the four streaming events in order" $
+  it "The events of a streaming send arrive in order: delivers the four streaming events in order" $
     withServerHandler (testCard [rpcInterface Nothing]) streamingHandler $ \manager base -> do
       client <- expectClient =<< newClient manager base
       message <- callerMessage
@@ -691,7 +691,7 @@ spec = describe "Network.A2A.Client" $ do
           statusState (statusUpdateStatus completed) `shouldBe` TaskCompleted
         _ -> expectationFailure "the stream does not hold the task and the three events"
 
-  it "reassembles an event split across two chunks" $ do
+  it "An event split across two chunks is reassembled: reassembles an event split across two chunks" $ do
     let task = storedTask "t1"
         working = statusEvent "t1" TaskWorking
         firstDocument = encode (RpcResult (Number 1) (toJSON (StreamTask task)))
@@ -709,7 +709,7 @@ spec = describe "Network.A2A.Client" $ do
       delivered <- readIORef events
       delivered `shouldBe` [StreamTask task, working]
 
-  it "begins a subscription with the current task" $
+  it "A subscription begins with the task: begins a subscription with the current task" $
     withServerStore (testCard [rpcInterface Nothing]) $ \store manager base -> do
       taskStorePut store (storedTask "t1")
       client <- expectClient =<< newClient manager base
@@ -736,7 +736,7 @@ spec = describe "Network.A2A.Client" $ do
           statusState (statusUpdateStatus completed) `shouldBe` TaskCompleted
         _ -> expectationFailure "the subscription did not begin with the task and end with its update"
 
-  it "fails a subscription to a completed task with -32004" $
+  it "A subscription to a finished task fails: fails a subscription to a completed task with -32004" $
     withServerStore (testCard [rpcInterface Nothing]) $ \store manager base -> do
       taskStorePut store (storedTask "t1") {taskStatus = TaskStatus TaskCompleted Nothing Nothing}
       client <- expectClient =<< newClient manager base

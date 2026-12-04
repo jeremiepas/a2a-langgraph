@@ -18,7 +18,7 @@ spec = describe "Network.A2A.Internal.Sse" $ do
     events `shouldBe` ["{\"a\": 1}", "first\nsecond"]
     pending `shouldBe` ""
 
-  it "reassembles an event split across two chunks" $ do
+  it "An event split across two chunks is reassembled: reassembles an event split across two chunks" $ do
     let (first, pending) = feed "" "data: {\"a\":"
         (second, rest) = feed pending " 1}\n\n"
     first `shouldBe` []

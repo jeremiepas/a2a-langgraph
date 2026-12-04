@@ -104,7 +104,7 @@ spec = describe "Network.A2A.TaskStore" $ do
     missing `shouldBe` Nothing
     removedAgain `shouldBe` False
 
-  it "replaces a task of the same identifier" $ do
+  it "A write replaces the task of the same identifier: replaces a task of the same identifier" $ do
     store <- newMemoryTaskStore
     let working = sampleTask "t1" TaskWorking
         completed = sampleTask "t1" TaskCompleted
@@ -132,7 +132,7 @@ spec = describe "Network.A2A.TaskStore" $ do
     pageTotalSize page `shouldBe` 2
     pageNextToken page `shouldBe` ""
 
-  it "counts matches before paging" $ do
+  it "The total counts the matches before paging: counts matches before paging" $ do
     store <- newMemoryTaskStore
     mapM_
       (taskStorePut store)
@@ -148,7 +148,7 @@ spec = describe "Network.A2A.TaskStore" $ do
     pageTotalSize page `shouldBe` 2
     T.null (pageNextToken page) `shouldBe` False
 
-  it "keeps the cursor stable when a newer task is written between pages" $ do
+  it "A cursor survives a write between two pages: keeps the cursor stable when a newer task is written between pages" $ do
     store <- newMemoryTaskStore
     mapM_
       (taskStorePut store)
@@ -171,7 +171,7 @@ spec = describe "Network.A2A.TaskStore" $ do
     fresh <- expectPage =<< taskStoreList store (TaskFilter Nothing Nothing Nothing) 10 Nothing
     map taskId (pageTasks fresh) `shouldBe` ["t6", "t5", "t4", "t3", "t2", "t1"]
 
-  it "refuses a page size of 0 or 101" $ do
+  it "A page size outside the range is refused: refuses a page size of 0 or 101" $ do
     store <- newMemoryTaskStore
     taskStorePut store (sampleTask "t1" TaskWorking)
     below <- taskStoreList store (TaskFilter Nothing Nothing Nothing) 0 Nothing
