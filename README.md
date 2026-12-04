@@ -16,8 +16,23 @@ build-depends: a2a-langgraph ^>=0.1
 
 ## Example
 
+Run the checkpoint conformance suite against the in-memory saver:
+
 ```haskell
--- TODO: a short example that compiles
+{-# LANGUAGE OverloadedStrings #-}
+
+import Data.Text (Text)
+import LangGraph.Checkpoint.Base (CheckpointSaver, checkpointSerdeConfig)
+import LangGraph.Checkpoint.Conformance (conformanceSpec)
+import LangGraph.Checkpoint.Conformance.Initializer (checkpointerTest)
+import LangGraph.Checkpoint.Memory (memoryCheckpointSaver, newMemorySaver)
+import Test.Hspec (hspec)
+
+main :: IO ()
+main = hspec $ conformanceSpec $ checkpointerTest "InMemorySaver" newSaver
+  where
+    newSaver :: IO (CheckpointSaver Text)
+    newSaver = memoryCheckpointSaver <$> newMemorySaver checkpointSerdeConfig
 ```
 
 ## Checkpoint saver conformance
