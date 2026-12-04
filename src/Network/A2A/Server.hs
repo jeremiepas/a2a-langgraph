@@ -22,15 +22,18 @@ import Data.Aeson (FromJSON, Result (..), Value (..), eitherDecodeStrict', encod
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BC
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Text (Text)
-import Data.Text.Encoding (encodeUtf8)
+import Data.Text qualified as T
+import Data.Text.Encoding (decodeUtf8', decodeUtf8With, encodeUtf8)
+import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time (UTCTime)
 import Network.A2A.JsonRpc
   ( A2AError (..)
   , RpcError
   , RpcResponse (..)
   , invalidParams
+  , negotiate
   , rpcError
   , rpcErrorWith
   , standardMessage
@@ -38,6 +41,8 @@ import Network.A2A.JsonRpc
 import Network.A2A.TaskStore (TaskStore, taskStoreGet)
 import Network.A2A.Types
   ( AgentCard (..)
+  , AgentCapabilities (..)
+  , AgentExtension (..)
   , CancelTaskRequest
   , GetTaskRequest (..)
   , ListTasksRequest
@@ -50,7 +55,8 @@ import Network.A2A.Types
   , trimTask
   )
 import Network.HTTP.Types
-  ( hCacheControl
+  ( HeaderName
+  , hCacheControl
   , hContentType
   , hETag
   , hIfNoneMatch
@@ -68,12 +74,32 @@ import Network.Wai
   , RequestBodyLength (..)
   , Response
   , getRequestBodyChunk
+  , queryString
   , rawPathInfo
   , requestBodyLength
   , requestHeaders
   , requestMethod
   , responseLBS
   )
+
+-- | The request header that names the protocol version the client speaks.
+versionHeader :: HeaderName
+versionHeader = "A2A-Version"
+
+-- | The request header that names the extensions the client supports.
+extensionsHeader :: HeaderName
+extensionsHeader = "A2A-Extensions"
+
+-- | The version and the extensions a request names, read from its headers and its query before any
+-- method is dispatched.
+data RequestGates = RequestGates
+  { gatesVersionHeader :: Maybe Text
+  -- ^ The @A2A-Version@ header, when the request carries one.
+  , gatesVersionParameter :: Maybe Text
+  -- ^ The @A2A-Version@ query parameter, when the request carries one.
+  , gatesExtensions :: [Text]
+  -- ^ The URIs of the @A2A-Extensions@ header, with the spaces around each URI removed.
+  }
 
 -- | What a server needs to answer: the card it publishes, the handler it runs, the store it owns and
 -- the paths and bounds it answers within.
@@ -188,8 +214,33 @@ rpcRoute server request = do
   case body of
     Nothing -> pure (responseLBS status413 [] "")
     Just bytes -> do
-      answer <- answerBody server bytes
+      answer <- answerBody server (requestGates request) bytes
       pure (responseLBS status200 [(hContentType, "application/json")] (encode answer))
+
+-- | Read the version and the extensions a request names, from its headers and its query.
+requestGates :: Request -> RequestGates
+requestGates request =
+  RequestGates
+    { gatesVersionHeader = headerText versionHeader request
+    , gatesVersionParameter =
+        listToMaybe
+          [ text
+          | (name, Just value) <- queryString request
+          , name == "A2A-Version"
+          , Just text <- [decodeText value]
+          ]
+    , gatesExtensions =
+        concatMap
+          splitExtensions
+          [value | (name, value) <- requestHeaders request, name == extensionsHeader]
+    }
+  where
+    headerText name = (>>= decodeText) . lookup name . requestHeaders
+
+    decodeText = either (const Nothing) Just . decodeUtf8'
+
+    splitExtensions =
+      filter (not . T.null) . map T.strip . T.splitOn "," . decodeUtf8With lenientDecode
 
 -- | Read at most that many bytes of the request body; 'Nothing' when the body is larger. A known
 -- content length above the bound is refused before a byte is read.
@@ -213,46 +264,76 @@ readRequestBytes limit request
                 else go (chunk : chunks) total'
 
 -- | Read a body as a JSON-RPC request and answer it, or answer what is wrong with it.
-answerBody :: Server -> ByteString -> IO RpcResponse
-answerBody server bytes =
+answerBody :: Server -> RequestGates -> ByteString -> IO RpcResponse
+answerBody server gates bytes =
   case eitherDecodeStrict' bytes :: Either String Value of
     Left _ -> pure (failureResponse Null JsonParseError)
-    Right value -> answerValue server value
+    Right value -> answerValue server gates value
 
--- | Answer one decoded JSON value: a JSON-RPC 2.0 request, or an invalid-request error.
-answerValue :: Server -> Value -> IO RpcResponse
-answerValue server = \case
+-- | Answer one decoded JSON value: the version and the extensions are checked before the JSON-RPC
+-- envelope and the method, and an object that is not a JSON-RPC 2.0 request is refused.
+answerValue :: Server -> RequestGates -> Value -> IO RpcResponse
+answerValue server gates = \case
   Object object -> do
     let identifier = fromMaybe Null (KM.lookup "id" object)
-    case KM.lookup "jsonrpc" object of
-      Just (String "2.0") -> answerCall server identifier object
-      _ -> pure (failureResponse identifier InvalidRequestError)
+    case negotiate (gatesVersionHeader gates) (gatesVersionParameter gates) of
+      Left failure -> pure (failureResponse identifier failure)
+      Right _ -> answerCall server gates identifier object
   _ -> pure (failureResponse Null InvalidRequestError)
 
--- | Answer a JSON-RPC 2.0 object: the method must be a text, and dispatch decides the rest.
-answerCall :: Server -> Value -> KM.KeyMap Value -> IO RpcResponse
-answerCall server identifier object =
-  case KM.lookup "method" object of
-    Just (String method) -> dispatch server identifier method (KM.lookup "params" object)
+-- | Answer a JSON-RPC 2.0 object: the required extensions are checked, then the method must be a
+-- text, and dispatch decides the rest.
+answerCall :: Server -> RequestGates -> Value -> KM.KeyMap Value -> IO RpcResponse
+answerCall server gates identifier object =
+  case KM.lookup "jsonrpc" object of
+    Just (String "2.0") ->
+      case missingRequiredExtension (serverCard (serverConfig server)) (gatesExtensions gates) of
+        Just _ -> pure (failureResponse identifier ExtensionSupportRequiredError)
+        Nothing -> case KM.lookup "method" object of
+          Just (String method) -> dispatch server identifier method (KM.lookup "params" object)
+          _ -> pure (failureResponse identifier InvalidRequestError)
     _ -> pure (failureResponse identifier InvalidRequestError)
 
--- | Dispatch a method: push notifications and unknown methods answer before any parameter is read,
--- and the core methods validate their parameters before the server acts on them.
+-- | The first required extension of the card that the request does not name, when there is one.
+missingRequiredExtension :: AgentCard -> [Text] -> Maybe Text
+missingRequiredExtension card announced =
+  listToMaybe
+    [ extensionUri extension
+    | extension <- capabilityExtensions (cardCapabilities card)
+    , extensionRequired extension
+    , extensionUri extension `notElem` announced
+    ]
+
+-- | Dispatch a method: the capability of the card is checked before the parameters are read, and an
+-- unknown method answers before any parameter is read at all.
 dispatch :: Server -> Value -> Text -> Maybe Value -> IO RpcResponse
 dispatch server identifier method params = case method of
   "CreateTaskPushNotificationConfig" -> pushNotification
   "GetTaskPushNotificationConfig" -> pushNotification
   "ListTaskPushNotificationConfigs" -> pushNotification
   "DeleteTaskPushNotificationConfig" -> pushNotification
+  "GetExtendedAgentCard" -> extendedAgentCard
   "GetTask" -> handleGetTask server identifier params
   "SendMessage" -> notImplemented (validateParams @SendMessageRequest "message" params)
-  "SendStreamingMessage" -> notImplemented (validateParams @SendMessageRequest "message" params)
+  "SendStreamingMessage" -> streaming (notImplemented (validateParams @SendMessageRequest "message" params))
   "ListTasks" -> notImplemented (validateParams @ListTasksRequest "params" params)
   "CancelTask" -> notImplemented (validateParams @CancelTaskRequest "id" params)
-  "SubscribeToTask" -> notImplemented (validateParams @SubscribeToTaskRequest "id" params)
+  "SubscribeToTask" -> streaming (notImplemented (validateParams @SubscribeToTaskRequest "id" params))
   _ -> pure (failureResponse identifier MethodNotFoundError)
   where
+    capabilities = cardCapabilities (serverCard (serverConfig server))
+
     pushNotification = pure (failureResponse identifier PushNotificationNotSupportedError)
+
+    streaming action
+      | capabilityStreaming capabilities == Just True = action
+      | otherwise = pure (failureResponse identifier UnsupportedOperationError)
+
+    extendedAgentCard
+      | capabilityExtendedAgentCard capabilities == Just True =
+          pure (failureResponse identifier ExtendedAgentCardNotConfiguredError)
+      | otherwise = pure (failureResponse identifier UnsupportedOperationError)
+
     notImplemented checked = case checked of
       Left failure -> pure (RpcFailure identifier failure)
       Right _ -> pure (failureResponse identifier InternalError)

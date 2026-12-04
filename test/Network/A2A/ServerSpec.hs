@@ -7,6 +7,7 @@ import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as LBS
 import Data.Maybe (isJust)
 import Data.Text (Text)
+import Data.Text qualified as T
 import Data.Time (getCurrentTime)
 import Network.A2A.JsonRpc (RpcError (..), RpcResponse (..))
 import Network.A2A.Server
@@ -25,6 +26,7 @@ import Network.A2A.TaskStore
 import Network.A2A.Types
   ( AgentCapabilities (..)
   , AgentCard (..)
+  , AgentExtension (..)
   , AgentInterface (..)
   , newId
   , noCapabilities
@@ -72,17 +74,30 @@ testCard =
     , cardIconUrl = Nothing
     }
 
+-- | The header the server reads the protocol version from.
+versionHeader :: HeaderName
+versionHeader = "A2A-Version"
+
+-- | The header that names the extensions a client supports.
+extensionsHeader :: HeaderName
+extensionsHeader = "A2A-Extensions"
+
 -- | Run an action against a server on a port the operating system chose, and a client manager.
 withTestServer :: (Manager -> String -> IO a) -> IO a
 withTestServer action = withTestServerStore (\_ -> action)
 
 -- | Run an action against a server and its store, on a port the operating system chose.
 withTestServerStore :: (TaskStore -> Manager -> String -> IO a) -> IO a
-withTestServerStore action = do
+withTestServerStore action = withTestServerCard testCard action
+
+-- | Run an action against a server that publishes a given card and owns a store, on a port the
+-- operating system chose.
+withTestServerCard :: AgentCard -> (TaskStore -> Manager -> String -> IO a) -> IO a
+withTestServerCard card action = do
   store <- newMemoryTaskStore
   let config =
         ServerConfig
-          { serverCard = testCard
+          { serverCard = card
           , serverHandler = AgentHandler (\_ -> pure (OutcomeCompleted Nothing))
           , serverStore = store
           , serverRpcPath = "/rpc"
@@ -100,16 +115,95 @@ withTestServerStore action = do
 get :: Manager -> String -> IO (Response LBS.ByteString)
 get manager url = parseRequest url >>= \request -> httpLbs request manager
 
--- | Post a body to a URL with the manager.
+-- | Post a body to a URL with the manager, naming the protocol version the client speaks.
 post :: Manager -> String -> LBS.ByteString -> IO (Response LBS.ByteString)
-post manager url body = do
+post manager url body = postWithHeaders manager url [(versionHeader, "1.0")] body
+
+-- | Post a body to a URL with the manager and the given headers in place of the default version
+-- header.
+postWithHeaders :: Manager -> String -> [(HeaderName, ByteString)] -> LBS.ByteString -> IO (Response LBS.ByteString)
+postWithHeaders manager url headers body = do
   request <- parseRequest url
-  let posted = request {method = methodPost, requestBody = RequestBodyLBS body}
+  let posted =
+        request
+          { method = methodPost
+          , requestBody = RequestBodyLBS body
+          , requestHeaders = headers <> requestHeaders request
+          }
   httpLbs posted manager
 
 -- | The value of the first header of that name, when the response carries one.
 headerValue :: HeaderName -> Response LBS.ByteString -> Maybe ByteString
 headerValue name response = lookup name (responseHeaders response)
+
+-- | The error of an answer that must be a JSON-RPC failure of that code.
+expectRpcFailure :: Int -> Response LBS.ByteString -> IO RpcError
+expectRpcFailure code response = do
+  statusCode (responseStatus response) `shouldBe` 200
+  case decode (responseBody response) :: Maybe RpcResponse of
+    Just (RpcFailure _ failure) -> do
+      rpcErrorCode failure `shouldBe` code
+      pure failure
+    _ -> do
+      expectationFailure "the answer is not a JSON-RPC failure"
+      pure (RpcError code "" Nothing)
+
+-- | The @ErrorInfo@ detail of a protocol error.
+errorInfo :: Text -> Value
+errorInfo reason =
+  toJSON
+    [ object
+        [ "@type" .= ("type.googleapis.com/google.rpc.ErrorInfo" :: Text)
+        , "reason" .= reason
+        , "domain" .= ("a2a-protocol.org" :: Text)
+        ]
+    ]
+
+-- | A JSON-RPC call without parameters.
+callBody :: Text -> LBS.ByteString
+callBody method =
+  bytes
+    ( "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \""
+        <> T.unpack method
+        <> "\"}"
+    )
+
+-- | A @GetTask@ call for the task @t1@.
+getTaskBody :: LBS.ByteString
+getTaskBody =
+  bytes "{\"jsonrpc\": \"2.0\", \"id\": \"v1\", \"method\": \"GetTask\", \"params\": {\"id\": \"t1\"}}"
+
+-- | A @SendStreamingMessage@ call with one text part.
+sendStreamingBody :: LBS.ByteString
+sendStreamingBody =
+  bytes
+    "{\"jsonrpc\": \"2.0\", \"id\": \"s1\", \"method\": \"SendStreamingMessage\", \"params\": {\"message\": {\"messageId\": \"m1\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hi\"}]}}}"
+
+-- | A card that declares no optional capability.
+cardWithoutCapabilities :: AgentCard
+cardWithoutCapabilities = testCard {cardCapabilities = noCapabilities}
+
+-- | A card that declares the extended agent card.
+cardWithExtendedCard :: AgentCard
+cardWithExtendedCard =
+  testCard {cardCapabilities = noCapabilities {capabilityExtendedAgentCard = Just True}}
+
+-- | A card that declares the geolocation extension, required or not.
+cardWithExtension :: Bool -> AgentCard
+cardWithExtension required =
+  testCard
+    { cardCapabilities =
+        noCapabilities
+          { capabilityExtensions =
+              [ AgentExtension
+                  { extensionUri = "https://example.com/extensions/geolocation/v1"
+                  , extensionDescription = Nothing
+                  , extensionRequired = required
+                  , extensionParams = Nothing
+                  }
+              ]
+          }
+    }
 
 -- | The tests of the card route and of the paths the server does not serve.
 spec :: Spec
@@ -242,6 +336,104 @@ spec = describe "Network.A2A.Server" $ do
       case listing of
         Left problem -> expectationFailure ("the store cannot be listed: " <> show problem)
         Right page -> pageTotalSize page `shouldBe` 0
+
+  describe "the version gate" $ do
+    it "accepts 1.0 and 1.0.1 and refuses 0.3, 1.1, abc and absent" $
+      withTestServer $ \manager base -> do
+        mapM_
+          ( \version -> do
+              response <- postWithHeaders manager (base <> "/rpc") [(versionHeader, BC.pack version)] getTaskBody
+              _ <- expectRpcFailure (-32001) response
+              pure ()
+          )
+          ["1.0", "1.0.1"]
+        mapM_
+          ( \version -> do
+              response <- postWithHeaders manager (base <> "/rpc") [(versionHeader, BC.pack version)] getTaskBody
+              failure <- expectRpcFailure (-32009) response
+              rpcErrorData failure `shouldBe` Just (errorInfo "VERSION_NOT_SUPPORTED")
+          )
+          ["0.3", "1.1", "abc"]
+        response <- postWithHeaders manager (base <> "/rpc") [] getTaskBody
+        failure <- expectRpcFailure (-32009) response
+        rpcErrorData failure `shouldBe` Just (errorInfo "VERSION_NOT_SUPPORTED")
+
+    it "lets the A2A-Version header win over the query parameter" $
+      withTestServer $ \manager base -> do
+        fromParameter <- postWithHeaders manager (base <> "/rpc?A2A-Version=1.0") [] getTaskBody
+        _ <- expectRpcFailure (-32001) fromParameter
+        headerWins <- postWithHeaders manager (base <> "/rpc?A2A-Version=1.0") [(versionHeader, "0.3")] getTaskBody
+        failure <- expectRpcFailure (-32009) headerWins
+        rpcErrorData failure `shouldBe` Just (errorInfo "VERSION_NOT_SUPPORTED")
+        headerAccepted <- postWithHeaders manager (base <> "/rpc?A2A-Version=0.3") [(versionHeader, "1.0")] getTaskBody
+        _ <- expectRpcFailure (-32001) headerAccepted
+        pure ()
+
+  describe "the capability gates" $ do
+    it "refuses streaming with -32004 and leaves the store empty" $
+      withTestServerCard cardWithoutCapabilities $ \store manager base -> do
+        mapM_
+          ( \method -> do
+              response <- post manager (base <> "/rpc") (callBody method)
+              _ <- expectRpcFailure (-32004) response
+              pure ()
+          )
+          ["SendStreamingMessage", "SubscribeToTask"]
+        listing <- taskStoreList store (TaskFilter Nothing Nothing Nothing) 1 Nothing
+        case listing of
+          Left problem -> expectationFailure ("the store cannot be listed: " <> show problem)
+          Right page -> pageTotalSize page `shouldBe` 0
+
+    it "refuses the four push methods with -32003" $
+      withTestServerCard cardWithoutCapabilities $ \_ manager base ->
+        mapM_
+          ( \method -> do
+              response <- post manager (base <> "/rpc") (callBody method)
+              _ <- expectRpcFailure (-32003) response
+              pure ()
+          )
+          [ "CreateTaskPushNotificationConfig"
+          , "GetTaskPushNotificationConfig"
+          , "ListTaskPushNotificationConfigs"
+          , "DeleteTaskPushNotificationConfig"
+          ]
+
+    it "refuses the extended card with -32004 and -32007" $ do
+      withTestServerCard cardWithoutCapabilities $ \_ manager base -> do
+        response <- post manager (base <> "/rpc") (callBody "GetExtendedAgentCard")
+        _ <- expectRpcFailure (-32004) response
+        pure ()
+      withTestServerCard cardWithExtendedCard $ \_ manager base -> do
+        response <- post manager (base <> "/rpc") (callBody "GetExtendedAgentCard")
+        failure <- expectRpcFailure (-32007) response
+        rpcErrorData failure `shouldBe` Just (errorInfo "EXTENDED_AGENT_CARD_NOT_CONFIGURED")
+
+    it "requires the geolocation extension header with -32008" $ do
+      let uri = "https://example.com/extensions/geolocation/v1"
+      withTestServerCard (cardWithExtension True) $ \store manager base -> do
+        missing <- post manager (base <> "/rpc") getTaskBody
+        _ <- expectRpcFailure (-32008) missing
+        announced <- postWithHeaders manager (base <> "/rpc") [(versionHeader, "1.0"), (extensionsHeader, BC.pack uri)] getTaskBody
+        _ <- expectRpcFailure (-32001) announced
+        spaced <- postWithHeaders manager (base <> "/rpc") [(versionHeader, "1.0"), (extensionsHeader, BC.pack ("  " <> uri <> " "))] getTaskBody
+        _ <- expectRpcFailure (-32001) spaced
+        listed <-
+          postWithHeaders
+            manager
+            (base <> "/rpc")
+            [(versionHeader, "1.0"), (extensionsHeader, BC.pack ("https://other.example/v1, " <> uri))]
+            getTaskBody
+        _ <- expectRpcFailure (-32001) listed
+        refused <- post manager (base <> "/rpc") sendStreamingBody
+        _ <- expectRpcFailure (-32008) refused
+        listing <- taskStoreList store (TaskFilter Nothing Nothing Nothing) 1 Nothing
+        case listing of
+          Left problem -> expectationFailure ("the store cannot be listed: " <> show problem)
+          Right page -> pageTotalSize page `shouldBe` 0
+      withTestServerCard (cardWithExtension False) $ \_ manager base -> do
+        response <- post manager (base <> "/rpc") getTaskBody
+        _ <- expectRpcFailure (-32001) response
+        pure ()
 
 -- | A strict body as a lazy one.
 bytes :: String -> LBS.ByteString
