@@ -16,7 +16,7 @@ module LangGraph.Checkpoint.Memory
   ) where
 
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
-import Data.List (sortOn)
+import qualified Data.List as List
 import Data.Map (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes)
@@ -322,7 +322,7 @@ orderedWrites serde thread namespace checkpoint state =
         (thread, namespace, checkpoint)
         (stateWrites state)
     ordered =
-      sortOn
+      List.sortOn
         (\((taskId, index), write) -> writesSortKey (storedTaskPath write) taskId index)
         (Map.toList stored)
     decodeWrite (_, write) = do
@@ -452,7 +452,7 @@ putP _ config checkpoint metadata newVersions state =
           stored
           (stateCheckpoints state)
     , stateBlobs =
-        foldl'
+        List.foldl'
           (\blobs (key, blob) -> Map.insert key blob blobs)
           (stateBlobs state)
           newBlobs
@@ -511,7 +511,7 @@ putWritesP _ config writes taskId taskPath state =
     Just checkpoint ->
       let key = (configThreadId config, checkpointNamespace config, checkpoint)
           existing = Map.findWithDefault Map.empty key (stateWrites state)
-          updated = fst (foldl' addWrite (existing, 0) writes)
+          updated = fst (List.foldl' addWrite (existing, 0) writes)
           writes' =
             if Map.null updated
               then Map.delete key (stateWrites state)
@@ -560,9 +560,9 @@ deleteForRunsP serde runs state = do
   pure
     state
       { stateCheckpoints =
-          foldl' (flip deleteCheckpoint) (stateCheckpoints state) removed
+          List.foldl' (flip deleteCheckpoint) (stateCheckpoints state) removed
       , stateWrites =
-          foldl' (flip Map.delete) (stateWrites state) removed
+          List.foldl' (flip Map.delete) (stateWrites state) removed
       }
   where
     checkpointRun key@(thread, namespace, checkpoint) = do
@@ -640,7 +640,7 @@ pruneP _ threads DeleteAll state =
   Right
     state
       { stateCheckpoints =
-          foldl' (flip Map.delete) (stateCheckpoints state) threads
+          List.foldl' (flip Map.delete) (stateCheckpoints state) threads
       , stateWrites =
           Map.filterWithKey (\(owner, _, _) _ -> owner `notElem` threads) (stateWrites state)
       }
@@ -894,7 +894,7 @@ deltaHistoryP serde config channels state = do
           let hereWrites =
                 filter (\write -> Set.member (pendingChannel write) remaining) writesAtCheckpoint
               hereMap =
-                foldl'
+                List.foldl'
                   (\acc write ->
                     Map.insertWith
                       (\new old -> old <> new)
@@ -909,11 +909,11 @@ deltaHistoryP serde config channels state = do
               collected = Map.unionWith (\older newer -> older <> newer) hereMap writes
               terminated = map fst seedPairs
               seeds' =
-                foldl'
+                List.foldl'
                   (\acc (channel, value) -> Map.insert channel value acc)
                   seeds
                   seedPairs
-              remaining' = foldl' (flip Set.delete) remaining terminated
+              remaining' = List.foldl' (flip Set.delete) remaining terminated
           walk rest collected seeds' remaining'
     seedAt checkpointValue channel =
       case Map.lookup channel (checkpointChannelVersions checkpointValue) of
