@@ -5,6 +5,7 @@ module Network.A2A.IntegrationSpec (spec) where
 import Control.Concurrent (newEmptyMVar, takeMVar, threadDelay, tryPutMVar)
 import Control.Concurrent.Async (async, cancel, wait)
 import Control.Exception (finally)
+import Data.Aeson (Value, object, toJSON, (.=))
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
@@ -21,6 +22,13 @@ import Network.A2A.Client
   , sendMessage
   , sendStreamingMessage
   , subscribeToTask
+  )
+import Network.A2A.JsonRpc
+  ( A2AError (..)
+  , errorOf
+  , rpcErrorCode
+  , rpcErrorData
+  , rpcErrorMessage
   )
 import Network.A2A.Server
   ( AgentHandler (..)
@@ -293,6 +301,18 @@ historyMessage identifier =
     , messageReferenceTaskIds = []
     }
 
+-- | The @ErrorInfo@ detail of a task that the server does not hold.
+taskNotFoundDetail :: Text -> Value
+taskNotFoundDetail identifier =
+  toJSON
+    [ object
+        [ "@type" .= ("type.googleapis.com/google.rpc.ErrorInfo" :: Text)
+        , "reason" .= ("TASK_NOT_FOUND" :: Text)
+        , "domain" .= ("a2a-protocol.org" :: Text)
+        , "metadata" .= object ["taskId" .= identifier]
+        ]
+    ]
+
 -- | The whole exchange of the protocol between its client and its server.
 spec :: Spec
 spec = describe "Network.A2A.Integration" $ do
@@ -416,3 +436,17 @@ spec = describe "Network.A2A.Integration" $ do
       canceled <- expectTask =<< cancelTask client "t1"
       taskId canceled `shouldBe` "t1"
       statusState (taskStatus canceled) `shouldBe` TaskCanceled
+
+  it "reads the server's code, message, reason and task from a ClientRpcError" $
+    withServer completingHandler $ \_ manager base -> do
+      client <- expectClient =<< newClient manager base
+      message <- newMessage RoleUser [textPart "hello"]
+      let named = message {messageTaskId = Just "nonexistent-task-id"}
+      result <- sendMessage client (sendRequest named)
+      case result of
+        Left (ClientRpcError failure) -> do
+          rpcErrorCode failure `shouldBe` -32001
+          rpcErrorMessage failure `shouldBe` "Task not found"
+          rpcErrorData failure `shouldBe` Just (taskNotFoundDetail "nonexistent-task-id")
+          errorOf failure `shouldBe` Just TaskNotFoundError
+        other -> expectationFailure ("the error was not reported: " <> show other)
