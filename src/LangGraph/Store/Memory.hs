@@ -40,7 +40,7 @@ import LangGraph.Store.Base
 import LangGraph.Store.Base.Embed (cosineSimilarity, ensureEmbeddings, extractTexts)
 import LangGraph.Store.Filter (filterFromValue, matchesFilter)
 
--- | The in-memory store: the 'Store' record it exposes, the items and the
+-- | The in-memory store: the t'Store' record it exposes, the items and the
 -- vectors it holds and the index configuration it was created with. The items
 -- and vectors live in transaction variables and are lost when the process
 -- exits.
