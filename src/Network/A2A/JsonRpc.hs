@@ -3,6 +3,15 @@
 -- A request names one of the methods of the protocol (@SendMessage@, @GetTask@ and so on) and
 -- carries its parameters; an answer carries a result or an error. The errors of the protocol have
 -- codes of their own, from @-32001@ to @-32009@, next to the standard codes of JSON-RPC.
+--
+-- 'protocolVersion' and 'protocolBinding' are what this library speaks, @1.0@ and @JSONRPC@.
+-- 'RpcRequest' carries an identifier as a JSON value, so a text, a number and null all come back
+-- as they were sent. 'RpcResponse' holds exactly one of a result and an error. 'A2AError' names
+-- every error of the protocol; 'errorCode' gives its number, 'errorFromCode' reads it back,
+-- 'errorReason' gives the reason of a protocol error and 'standardMessage' the message it uses
+-- when nothing more precise is known. 'rpcError' builds the error object, with the
+-- @google.rpc.ErrorInfo@ detail a protocol error carries, and 'errorOf' reads the error of an
+-- error object back.
 module Network.A2A.JsonRpc
   ( -- * Protocol version
     protocolVersion
@@ -42,7 +51,9 @@ data RpcRequest = RpcRequest
   { requestId :: Value
   -- ^ A text, a number or null; the answer carries it back.
   , requestMethod :: Text
+  -- ^ The method to call, for example @SendMessage@.
   , requestParams :: Maybe Value
+  -- ^ The parameters of the method, when it takes any.
   }
   deriving stock (Eq, Show)
 
@@ -65,7 +76,9 @@ instance FromJSON RpcRequest where
 -- | Why a call failed.
 data RpcError = RpcError
   { rpcErrorCode :: Int
+  -- ^ The number of the error, for example @-32001@.
   , rpcErrorMessage :: Text
+  -- ^ What went wrong, for a person to read.
   , rpcErrorData :: Maybe Value
   -- ^ Details: a list of objects that each say their type under @\@type@.
   }
@@ -85,8 +98,10 @@ instance FromJSON RpcError where
 
 -- | The answer to a call, with the identifier of the call.
 data RpcResponse
-  = RpcResult Value Value
-  | RpcFailure Value RpcError
+  = -- | A successful answer: the identifier of the call and its result.
+    RpcResult Value Value
+  | -- | A failed answer: the identifier of the call and the error.
+    RpcFailure Value RpcError
   deriving stock (Eq, Show)
 
 instance ToJSON RpcResponse where
@@ -108,25 +123,25 @@ data A2AError
     JsonParseError
   | -- | @-32600@: the JSON is not a request.
     InvalidRequestError
-  | -- | @-32601@
+  | -- | @-32601@: the server does not know the method.
     MethodNotFoundError
-  | -- | @-32602@
+  | -- | @-32602@: the parameters are not the ones the method takes.
     InvalidParamsError
-  | -- | @-32603@
+  | -- | @-32603@: the server failed while handling the call.
     InternalError
   | -- | @-32001@: no task has this identifier.
     TaskNotFoundError
   | -- | @-32002@: the task already ended.
     TaskNotCancelableError
-  | -- | @-32003@
+  | -- | @-32003@: the agent does not accept push notification configurations.
     PushNotificationNotSupportedError
   | -- | @-32004@: the agent does not do this, or not on a task in this state.
     UnsupportedOperationError
-  | -- | @-32005@
+  | -- | @-32005@: the client accepts no media type the agent produces.
     ContentTypeNotSupportedError
-  | -- | @-32006@
+  | -- | @-32006@: the agent answered with something the protocol does not allow.
     InvalidAgentResponseError
-  | -- | @-32007@
+  | -- | @-32007@: the card declares an extended agent card the server does not hold.
     ExtendedAgentCardNotConfiguredError
   | -- | @-32008@: the agent requires an extension the client did not name.
     ExtensionSupportRequiredError

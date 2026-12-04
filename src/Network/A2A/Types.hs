@@ -79,14 +79,20 @@ import Network.A2A.Internal.Json
 data TaskState
   = -- | The state of a peer that sent none, or one this library does not know.
     TaskStateUnspecified
-  | TaskSubmitted
-  | TaskWorking
-  | TaskCompleted
-  | TaskFailed
-  | TaskCanceled
+  | -- | The task exists and the agent has not started it.
+    TaskSubmitted
+  | -- | The agent is working on the task.
+    TaskWorking
+  | -- | The task ended successfully. Terminal.
+    TaskCompleted
+  | -- | The task ended because the agent failed. Terminal.
+    TaskFailed
+  | -- | The task ended because someone canceled it. Terminal.
+    TaskCanceled
   | -- | The agent waits for another message on the same task.
     TaskInputRequired
-  | TaskRejected
+  | -- | The agent refused the task. Terminal.
+    TaskRejected
   | -- | The agent waits for the client to authenticate somewhere.
     TaskAuthRequired
   deriving stock (Eq, Ord, Show, Enum, Bounded)
@@ -122,9 +128,16 @@ instance FromJSON TaskState where
       [] -> TaskStateUnspecified)
 
 -- | Who wrote a message.
-data Role = RoleUnspecified | RoleUser | RoleAgent
+data Role
+  = -- | No role, or one this library does not know.
+    RoleUnspecified
+  | -- | The client.
+    RoleUser
+  | -- | The agent.
+    RoleAgent
   deriving stock (Eq, Ord, Show, Enum, Bounded)
 
+-- | The name of a role in the protocol, for example @ROLE_USER@.
 roleName :: Role -> Text
 roleName = \case
   RoleUnspecified -> "ROLE_UNSPECIFIED"
@@ -154,8 +167,11 @@ data PartContent
 -- | One piece of a message or of an artifact.
 data Part = Part
   { partContent :: PartContent
+  -- ^ The text, bytes, address or JSON value the part holds.
   , partMetadata :: Maybe Object
+  -- ^ Extra values, kept as the JSON they were received as.
   , partFilename :: Maybe Text
+  -- ^ The name of the file the content comes from, when it has one.
   , partMediaType :: Maybe Text
   -- ^ The media type of the content, for example @text/plain@ or @image/png@.
   }
@@ -221,10 +237,15 @@ data Message = Message
   , messageTaskId :: Maybe Text
   -- ^ The task the message continues. A client names only a task that exists.
   , messageRole :: Role
+  -- ^ Who wrote the message.
   , messageParts :: [Part]
+  -- ^ The content of the message, in the order it was written.
   , messageMetadata :: Maybe Object
+  -- ^ Extra values, kept as the JSON they were received as.
   , messageExtensions :: [Text]
+  -- ^ The extensions the message uses.
   , messageReferenceTaskIds :: [Text]
+  -- ^ The tasks the message refers to.
   }
   deriving stock (Eq, Show)
 
@@ -280,8 +301,11 @@ instance FromJSON Message where
 -- | The state of a task, with what the agent says about it and when it was reached.
 data TaskStatus = TaskStatus
   { statusState :: TaskState
+  -- ^ Where the task stands.
   , statusMessage :: Maybe Message
+  -- ^ What the agent says about the state, when it says anything.
   , statusTimestamp :: Maybe UTCTime
+  -- ^ When the task reached the state, in UTC.
   }
   deriving stock (Eq, Show)
 
@@ -307,10 +331,15 @@ data Artifact = Artifact
   { artifactId :: Text
   -- ^ Unique within its task.
   , artifactName :: Maybe Text
+  -- ^ A short name a person can read.
   , artifactDescription :: Maybe Text
+  -- ^ What the artifact holds.
   , artifactParts :: [Part]
+  -- ^ The content of the artifact, in the order it was written.
   , artifactMetadata :: Maybe Object
+  -- ^ Extra values, kept as the JSON they were received as.
   , artifactExtensions :: [Text]
+  -- ^ The extensions the artifact uses.
   }
   deriving stock (Eq, Show)
 
@@ -344,11 +373,15 @@ data Task = Task
   { taskId :: Text
   -- ^ Chosen by the agent.
   , taskContextId :: Maybe Text
+  -- ^ The conversation the task belongs to.
   , taskStatus :: TaskStatus
+  -- ^ Where the task stands, with an optional message and timestamp.
   , taskArtifacts :: [Artifact]
+  -- ^ What the agent produced, in the order it produced it.
   , taskHistory :: [Message]
   -- ^ The messages of the task, oldest first.
   , taskMetadata :: Maybe Object
+  -- ^ Extra values, kept as the JSON they were received as.
   }
   deriving stock (Eq, Show)
 
@@ -380,9 +413,13 @@ instance FromJSON Task where
 -- | The status of a task changed.
 data TaskStatusUpdateEvent = TaskStatusUpdateEvent
   { statusUpdateTaskId :: Text
+  -- ^ The task whose status changed.
   , statusUpdateContextId :: Text
+  -- ^ The conversation the task belongs to.
   , statusUpdateStatus :: TaskStatus
+  -- ^ The new state, with an optional message and timestamp.
   , statusUpdateMetadata :: Maybe Object
+  -- ^ Extra values, kept as the JSON they were received as.
   }
   deriving stock (Eq, Show)
 
@@ -402,13 +439,17 @@ instance FromJSON TaskStatusUpdateEvent where
 -- | A task got an artifact, or more of one.
 data TaskArtifactUpdateEvent = TaskArtifactUpdateEvent
   { artifactUpdateTaskId :: Text
+  -- ^ The task that got the artifact.
   , artifactUpdateContextId :: Text
+  -- ^ The conversation the task belongs to.
   , artifactUpdateArtifact :: Artifact
+  -- ^ The artifact, or the next chunk of one.
   , artifactUpdateAppend :: Bool
   -- ^ The parts are added to the artifact of the same identifier instead of replacing it.
   , artifactUpdateLastChunk :: Bool
   -- ^ Nothing more will be added to this artifact.
   , artifactUpdateMetadata :: Maybe Object
+  -- ^ Extra values, kept as the JSON they were received as.
   }
   deriving stock (Eq, Show)
 
@@ -494,9 +535,13 @@ instance FromJSON SendMessageConfiguration where
 -- | The parameters of @SendMessage@ and of @SendStreamingMessage@.
 data SendMessageRequest = SendMessageRequest
   { sendTenant :: Maybe Text
+  -- ^ The tenant of the agent interface, when it has one.
   , sendMessage :: Message
+  -- ^ The message to send.
   , sendConfiguration :: Maybe SendMessageConfiguration
+  -- ^ How the client wants the message handled; the default when absent.
   , sendMetadata :: Maybe Object
+  -- ^ Extra values, kept as the JSON they were received as.
   }
   deriving stock (Eq, Show)
 
@@ -538,8 +583,11 @@ instance FromJSON SendMessageResponse where
 -- | The parameters of @GetTask@.
 data GetTaskRequest = GetTaskRequest
   { getTaskTenant :: Maybe Text
+  -- ^ The tenant of the agent interface, when it has one.
   , getTaskId :: Text
+  -- ^ The task to read.
   , getTaskHistoryLength :: Maybe Int
+  -- ^ At most that many of the last messages; all of them when absent.
   }
   deriving stock (Eq, Show)
 
@@ -558,8 +606,11 @@ instance FromJSON GetTaskRequest where
 -- | The parameters of @CancelTask@.
 data CancelTaskRequest = CancelTaskRequest
   { cancelTaskTenant :: Maybe Text
+  -- ^ The tenant of the agent interface, when it has one.
   , cancelTaskId :: Text
+  -- ^ The task to cancel.
   , cancelTaskMetadata :: Maybe Object
+  -- ^ Extra values, kept as the JSON they were received as.
   }
   deriving stock (Eq, Show)
 
@@ -578,7 +629,9 @@ instance FromJSON CancelTaskRequest where
 -- | The parameters of @SubscribeToTask@.
 data SubscribeToTaskRequest = SubscribeToTaskRequest
   { subscribeTenant :: Maybe Text
+  -- ^ The tenant of the agent interface, when it has one.
   , subscribeTaskId :: Text
+  -- ^ The task whose events the client wants.
   }
   deriving stock (Eq, Show)
 
@@ -592,14 +645,19 @@ instance FromJSON SubscribeToTaskRequest where
 -- | The parameters of @ListTasks@: every field narrows the listing or sizes its pages.
 data ListTasksRequest = ListTasksRequest
   { listTenant :: Maybe Text
+  -- ^ The tenant of the agent interface, when it has one.
   , listContextId :: Maybe Text
+  -- ^ Keep only the tasks of that conversation.
   , listStatus :: Maybe TaskState
+  -- ^ Keep only the tasks in that state.
   , listPageSize :: Maybe Int
   -- ^ Between 1 and 100; 50 when absent.
   , listPageToken :: Maybe Text
   -- ^ The 'listNextPageToken' of the previous page.
   , listHistoryLength :: Maybe Int
+  -- ^ At most that many of the last messages in each task; all of them when absent.
   , listStatusTimestampAfter :: Maybe UTCTime
+  -- ^ Keep only the tasks whose status timestamp is at or after that time.
   , listIncludeArtifacts :: Bool
   -- ^ Without it the tasks come back without their artifacts.
   }
@@ -638,6 +696,7 @@ instance FromJSON ListTasksRequest where
 -- | One page of tasks, most recently updated first.
 data ListTasksResponse = ListTasksResponse
   { listTasks :: [Task]
+  -- ^ The tasks of the page, most recently updated first.
   , listNextPageToken :: Text
   -- ^ Empty on the last page.
   , listResponsePageSize :: Int
@@ -666,9 +725,11 @@ instance FromJSON ListTasksResponse where
 -- | One way to reach an agent: an address, the binding spoken there and the protocol version.
 data AgentInterface = AgentInterface
   { interfaceUrl :: Text
+  -- ^ Where the interface answers.
   , interfaceProtocolBinding :: Text
   -- ^ @JSONRPC@, @GRPC@ or @HTTP+JSON@. This library speaks @JSONRPC@.
   , interfaceTenant :: Maybe Text
+  -- ^ The tenant a request must name, when the interface has one.
   , interfaceProtocolVersion :: Text
   -- ^ Major and minor, for example @1.0@.
   }
@@ -694,7 +755,9 @@ instance FromJSON AgentInterface where
 -- | Who runs an agent.
 data AgentProvider = AgentProvider
   { providerUrl :: Text
+  -- ^ Where the provider is reached.
   , providerOrganization :: Text
+  -- ^ The name of the provider.
   }
   deriving stock (Eq, Show)
 
@@ -707,10 +770,13 @@ instance FromJSON AgentProvider where
 -- | An extension of the protocol an agent supports.
 data AgentExtension = AgentExtension
   { extensionUri :: Text
+  -- ^ The URI that names the extension.
   , extensionDescription :: Maybe Text
+  -- ^ What the extension adds.
   , extensionRequired :: Bool
   -- ^ The client must say it supports the extension, or its requests are refused.
   , extensionParams :: Maybe Object
+  -- ^ Parameters of the extension, kept as JSON.
   }
   deriving stock (Eq, Show)
 
@@ -730,9 +796,13 @@ instance FromJSON AgentExtension where
 -- | The optional features an agent supports. A feature that is not named is not supported.
 data AgentCapabilities = AgentCapabilities
   { capabilityStreaming :: Maybe Bool
+  -- ^ Whether the agent streams the events of a task.
   , capabilityPushNotifications :: Maybe Bool
+  -- ^ Whether the agent accepts push notification configurations.
   , capabilityExtensions :: [AgentExtension]
+  -- ^ The extensions the agent supports.
   , capabilityExtendedAgentCard :: Maybe Bool
+  -- ^ Whether the agent serves an extended agent card.
   }
   deriving stock (Eq, Show)
 
@@ -760,12 +830,19 @@ instance FromJSON AgentCapabilities where
 -- | Something an agent can do, as it tells its clients.
 data AgentSkill = AgentSkill
   { skillId :: Text
+  -- ^ Unique within the agent card.
   , skillName :: Text
+  -- ^ A short name a person can read.
   , skillDescription :: Text
+  -- ^ What the skill does.
   , skillTags :: [Text]
+  -- ^ Words that describe the skill.
   , skillExamples :: [Text]
+  -- ^ Things a client can ask the skill.
   , skillInputModes :: [Text]
+  -- ^ The media types the skill reads.
   , skillOutputModes :: [Text]
+  -- ^ The media types the skill writes.
   , skillSecurityRequirements :: [Value]
   -- ^ Not interpreted by this library.
   }
@@ -800,24 +877,33 @@ instance FromJSON AgentSkill where
 -- gives it at @\/.well-known\/agent-card.json@.
 data AgentCard = AgentCard
   { cardName :: Text
+  -- ^ The name of the agent.
   , cardDescription :: Text
+  -- ^ What the agent does.
   , cardSupportedInterfaces :: [AgentInterface]
   -- ^ In the order the agent prefers them.
   , cardProvider :: Maybe AgentProvider
+  -- ^ Who runs the agent.
   , cardVersion :: Text
   -- ^ The version of the agent, not of the protocol.
   , cardDocumentationUrl :: Maybe Text
+  -- ^ Where a person can read about the agent.
   , cardCapabilities :: AgentCapabilities
+  -- ^ The optional features the agent supports.
   , cardSecuritySchemes :: Maybe Object
   -- ^ Not interpreted by this library.
   , cardSecurityRequirements :: [Value]
   -- ^ Not interpreted by this library.
   , cardDefaultInputModes :: [Text]
+  -- ^ The media types the agent reads unless an interface says otherwise.
   , cardDefaultOutputModes :: [Text]
+  -- ^ The media types the agent writes unless an interface says otherwise.
   , cardSkills :: [AgentSkill]
+  -- ^ What the agent can do.
   , cardSignatures :: [Value]
   -- ^ Not verified by this library.
   , cardIconUrl :: Maybe Text
+  -- ^ Where the icon of the agent is.
   }
   deriving stock (Eq, Show)
 
