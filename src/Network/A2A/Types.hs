@@ -62,9 +62,18 @@ module Network.A2A.Types
   , ListTasksRequest (..)
   , defaultListTasksRequest
   , ListTasksResponse (..)
+
+    -- * Agent card
+  , AgentCard (..)
+  , AgentInterface (..)
+  , AgentProvider (..)
+  , AgentCapabilities (..)
+  , noCapabilities
+  , AgentExtension (..)
+  , AgentSkill (..)
   ) where
 
-import Data.Aeson (FromJSON (..), Object, ToJSON (..), Value (..), withObject, withText, (.:), (.:?))
+import Data.Aeson (FromJSON (..), Object, ToJSON (..), Value (..), withObject, withText, (.!=), (.:), (.:?))
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString (ByteString)
 import Data.ByteString.Base64 qualified as Base64
@@ -809,3 +818,225 @@ instance FromJSON ListTasksResponse where
       <*> o .: "nextPageToken"
       <*> o .: "pageSize"
       <*> o .: "totalSize"
+
+-- | One way to reach an agent: an address, the binding spoken there and the protocol version.
+data AgentInterface = AgentInterface
+  { interfaceUrl :: Text
+  -- ^ The absolute address of the interface.
+  , interfaceProtocolBinding :: Text
+  -- ^ @JSONRPC@, @GRPC@ or @HTTP+JSON@. This library speaks @JSONRPC@.
+  , interfaceTenant :: Maybe Text
+  -- ^ The tenant the interface serves, when it serves one.
+  , interfaceProtocolVersion :: Text
+  -- ^ Major and minor, for example @1.0@.
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON AgentInterface where
+  toJSON interface =
+    objectOf
+      [ "url" .=! interfaceUrl interface
+      , "protocolBinding" .=! interfaceProtocolBinding interface
+      , "tenant" .=? interfaceTenant interface
+      , "protocolVersion" .=! interfaceProtocolVersion interface
+      ]
+
+instance FromJSON AgentInterface where
+  parseJSON = withObject "AgentInterface" $ \o ->
+    AgentInterface
+      <$> textField o "url"
+      <*> textField o "protocolBinding"
+      <*> optTextField o "tenant"
+      <*> textField o "protocolVersion"
+
+-- | Who runs an agent.
+data AgentProvider = AgentProvider
+  { providerUrl :: Text
+  -- ^ The address of the organization.
+  , providerOrganization :: Text
+  -- ^ The name of the organization.
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON AgentProvider where
+  toJSON provider = objectOf ["url" .=! providerUrl provider, "organization" .=! providerOrganization provider]
+
+instance FromJSON AgentProvider where
+  parseJSON = withObject "AgentProvider" $ \o -> AgentProvider <$> textField o "url" <*> textField o "organization"
+
+-- | An extension of the protocol an agent supports.
+data AgentExtension = AgentExtension
+  { extensionUri :: Text
+  -- ^ The URI that names the extension.
+  , extensionDescription :: Maybe Text
+  -- ^ An optional explanation of the extension.
+  , extensionRequired :: Bool
+  -- ^ The client must say it supports the extension, or its requests are refused.
+  , extensionParams :: Maybe Object
+  -- ^ The parameters of the extension, kept as the JSON they were received as.
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON AgentExtension where
+  toJSON extension =
+    objectOf
+      [ "uri" .=! extensionUri extension
+      , "description" .=? extensionDescription extension
+      , flagField "required" (extensionRequired extension)
+      , "params" .=? extensionParams extension
+      ]
+
+instance FromJSON AgentExtension where
+  parseJSON = withObject "AgentExtension" $ \o ->
+    AgentExtension <$> textField o "uri" <*> optTextField o "description" <*> boolField o "required" <*> o .:? "params"
+
+-- | The optional features an agent supports. A feature that is not named is not supported.
+data AgentCapabilities = AgentCapabilities
+  { capabilityStreaming :: Maybe Bool
+  -- ^ Whether the agent supports streaming messages; absent means not supported.
+  , capabilityPushNotifications :: Maybe Bool
+  -- ^ Whether the agent supports push notifications; absent means not supported.
+  , capabilityExtensions :: [AgentExtension]
+  -- ^ The extensions the agent supports.
+  , capabilityExtendedAgentCard :: Maybe Bool
+  -- ^ Whether the agent supports the extended agent card; absent means not supported.
+  }
+  deriving stock (Eq, Show)
+
+-- | No optional feature.
+noCapabilities :: AgentCapabilities
+noCapabilities = AgentCapabilities Nothing Nothing [] Nothing
+
+instance ToJSON AgentCapabilities where
+  toJSON capabilities =
+    objectOf
+      [ "streaming" .=? capabilityStreaming capabilities
+      , "pushNotifications" .=? capabilityPushNotifications capabilities
+      , "extensions" .=* capabilityExtensions capabilities
+      , "extendedAgentCard" .=? capabilityExtendedAgentCard capabilities
+      ]
+
+instance FromJSON AgentCapabilities where
+  parseJSON = withObject "AgentCapabilities" $ \o ->
+    AgentCapabilities
+      <$> o .:? "streaming"
+      <*> o .:? "pushNotifications"
+      <*> listField o "extensions"
+      <*> o .:? "extendedAgentCard"
+
+-- | Something an agent can do, as it tells its clients.
+data AgentSkill = AgentSkill
+  { skillId :: Text
+  -- ^ Unique within the card.
+  , skillName :: Text
+  -- ^ The name of the skill.
+  , skillDescription :: Text
+  -- ^ What the skill does.
+  , skillTags :: [Text]
+  -- ^ The keywords the skill is found by.
+  , skillExamples :: [Text]
+  -- ^ Example prompts the skill answers.
+  , skillInputModes :: [Text]
+  -- ^ The media types the skill accepts.
+  , skillOutputModes :: [Text]
+  -- ^ The media types the skill produces.
+  , skillSecurityRequirements :: [Value]
+  -- ^ Not interpreted by this library.
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON AgentSkill where
+  toJSON skill =
+    objectOf
+      [ "id" .=! skillId skill
+      , "name" .=! skillName skill
+      , "description" .=! skillDescription skill
+      , "tags" .=! skillTags skill
+      , "examples" .=* skillExamples skill
+      , "inputModes" .=* skillInputModes skill
+      , "outputModes" .=* skillOutputModes skill
+      , "securityRequirements" .=* skillSecurityRequirements skill
+      ]
+
+instance FromJSON AgentSkill where
+  parseJSON = withObject "AgentSkill" $ \o ->
+    AgentSkill
+      <$> textField o "id"
+      <*> textField o "name"
+      <*> textField o "description"
+      <*> listField o "tags"
+      <*> listField o "examples"
+      <*> listField o "inputModes"
+      <*> listField o "outputModes"
+      <*> listField o "securityRequirements"
+
+-- | What an agent says about itself: who it is, where it is reached and what it can do. A server
+-- gives it at @\/.well-known\/agent-card.json@.
+data AgentCard = AgentCard
+  { cardName :: Text
+  -- ^ The name of the agent.
+  , cardDescription :: Text
+  -- ^ What the agent does.
+  , cardSupportedInterfaces :: [AgentInterface]
+  -- ^ In the order the agent prefers them.
+  , cardProvider :: Maybe AgentProvider
+  -- ^ Who runs the agent.
+  , cardVersion :: Text
+  -- ^ The version of the agent, not of the protocol.
+  , cardDocumentationUrl :: Maybe Text
+  -- ^ Where the documentation of the agent is.
+  , cardCapabilities :: AgentCapabilities
+  -- ^ The optional features the agent supports.
+  , cardSecuritySchemes :: Maybe Object
+  -- ^ Not interpreted by this library.
+  , cardSecurityRequirements :: [Value]
+  -- ^ Not interpreted by this library.
+  , cardDefaultInputModes :: [Text]
+  -- ^ The media types the agent accepts when a skill names none.
+  , cardDefaultOutputModes :: [Text]
+  -- ^ The media types the agent produces when a skill names none.
+  , cardSkills :: [AgentSkill]
+  -- ^ What the agent can do.
+  , cardSignatures :: [Value]
+  -- ^ Not verified by this library.
+  , cardIconUrl :: Maybe Text
+  -- ^ The address of the icon of the agent.
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON AgentCard where
+  toJSON card =
+    objectOf
+      [ "name" .=! cardName card
+      , "description" .=! cardDescription card
+      , "supportedInterfaces" .=! cardSupportedInterfaces card
+      , "provider" .=? cardProvider card
+      , "version" .=! cardVersion card
+      , "documentationUrl" .=? cardDocumentationUrl card
+      , "capabilities" .=! cardCapabilities card
+      , "securitySchemes" .=? cardSecuritySchemes card
+      , "securityRequirements" .=* cardSecurityRequirements card
+      , "defaultInputModes" .=! cardDefaultInputModes card
+      , "defaultOutputModes" .=! cardDefaultOutputModes card
+      , "skills" .=! cardSkills card
+      , "signatures" .=* cardSignatures card
+      , "iconUrl" .=? cardIconUrl card
+      ]
+
+instance FromJSON AgentCard where
+  parseJSON = withObject "AgentCard" $ \o ->
+    AgentCard
+      <$> textField o "name"
+      <*> textField o "description"
+      <*> listField o "supportedInterfaces"
+      <*> o .:? "provider"
+      <*> textField o "version"
+      <*> optTextField o "documentationUrl"
+      <*> o .:? "capabilities" .!= noCapabilities
+      <*> o .:? "securitySchemes"
+      <*> listField o "securityRequirements"
+      <*> listField o "defaultInputModes"
+      <*> listField o "defaultOutputModes"
+      <*> listField o "skills"
+      <*> listField o "signatures"
+      <*> optTextField o "iconUrl"

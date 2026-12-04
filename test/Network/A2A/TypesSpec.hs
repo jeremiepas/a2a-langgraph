@@ -7,7 +7,12 @@ import Data.ByteString qualified as ByteString
 import Data.Text (Text)
 import Data.Time (UTCTime (..), fromGregorian, secondsToDiffTime)
 import Network.A2A.Types
-  ( Artifact (..)
+  ( AgentCapabilities (..)
+  , AgentCard (..)
+  , AgentInterface (..)
+  , AgentProvider (..)
+  , AgentSkill (..)
+  , Artifact (..)
   , CancelTaskRequest (..)
   , GetTaskRequest (..)
   , ListTasksRequest (..)
@@ -36,6 +41,7 @@ import Network.A2A.Types
   , messageText
   , newId
   , newMessage
+  , noCapabilities
   , parseTimestamp
   , partsText
   , rawPart
@@ -47,7 +53,7 @@ import Network.A2A.Types
   , textPart
   , urlPart
   )
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
 
 -- | The tests of the task state and role enumerations.
 spec :: Spec
@@ -395,6 +401,93 @@ spec = describe "Network.A2A.Types" $ do
       `shouldBe` Just (SubscribeToTaskRequest (Just "acme") "t1")
     (decode "{\"historyLength\": 3}" :: Maybe GetTaskRequest) `shouldBe` Nothing
     sendMessage (sendRequest message) `shouldBe` message
+
+  it "decodes the sample agent card of section 8.5" $ do
+    let document =
+          "{\"name\": \"GeoSpatial Route Planner Agent\", \"description\": \"Provides advanced route planning, traffic analysis, and custom map generation services.\", \"supportedInterfaces\": [{\"url\": \"https://georoute-agent.example.com/a2a/v1\", \"protocolBinding\": \"JSONRPC\", \"protocolVersion\": \"1.0\"}, {\"url\": \"https://georoute-agent.example.com/a2a/grpc\", \"protocolBinding\": \"GRPC\", \"protocolVersion\": \"1.0\"}, {\"url\": \"https://georoute-agent.example.com/a2a/json\", \"protocolBinding\": \"HTTP+JSON\", \"protocolVersion\": \"1.0\"}], \"provider\": {\"organization\": \"Example Geo Services Inc.\", \"url\": \"https://www.examplegeoservices.com\"}, \"version\": \"1.2.0\", \"documentationUrl\": \"https://docs.examplegeoservices.com/georoute-agent/how-it-works\", \"capabilities\": {\"streaming\": true, \"pushNotifications\": true, \"extendedAgentCard\": true}, \"securitySchemes\": {\"google\": {\"openIdConnectSecurityScheme\": {\"openIdConnectUrl\": \"https://accounts.google.com/.well-known/openid-configuration\"}}}, \"securityRequirements\": [{\"google\": [\"openid\", \"profile\", \"email\"]}], \"defaultInputModes\": [\"application/json\", \"text/plain\"], \"defaultOutputModes\": [\"application/json\", \"image/png\"], \"skills\": [{\"id\": \"route-optimizer-traffic\", \"name\": \"Traffic-Aware Route Optimizer\", \"description\": \"Calculates the optimal driving route.\", \"tags\": [\"maps\", \"routing\"], \"examples\": [\"Plan a route from here to there.\"], \"inputModes\": [\"application/json\", \"text/plain\"], \"outputModes\": [\"application/json\"]}, {\"id\": \"custom-map-generator\", \"name\": \"Custom Map Generator\", \"description\": \"Generates custom maps.\", \"tags\": [\"maps\", \"visualization\"], \"examples\": [\"Create a custom map.\"], \"inputModes\": [\"application/json\"], \"outputModes\": [\"image/png\"]}], \"signatures\": [{\"protected\": \"eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImtleS0xIn0\", \"signature\": \"c2lnbmF0dXJl\"}], \"iconUrl\": \"https://georoute-agent.example.com/icon.png\"}"
+    case decode document of
+      Nothing -> expectationFailure "the sample agent card did not decode"
+      Just card -> do
+        cardName card `shouldBe` "GeoSpatial Route Planner Agent"
+        let interfaces = cardSupportedInterfaces card
+        length interfaces `shouldBe` 3
+        map interfaceProtocolBinding interfaces `shouldBe` ["JSONRPC", "GRPC", "HTTP+JSON"]
+        case interfaces of
+          first : _ -> do
+            interfaceUrl first `shouldBe` "https://georoute-agent.example.com/a2a/v1"
+            interfaceProtocolBinding first `shouldBe` "JSONRPC"
+            interfaceProtocolVersion first `shouldBe` "1.0"
+          [] -> expectationFailure "the card names no interface"
+        let capabilities = cardCapabilities card
+        capabilityStreaming capabilities `shouldBe` Just True
+        capabilityPushNotifications capabilities `shouldBe` Just True
+        capabilityExtendedAgentCard capabilities `shouldBe` Just True
+        length (cardSkills card) `shouldBe` 2
+        map skillId (cardSkills card)
+          `shouldBe` ["route-optimizer-traffic", "custom-map-generator"]
+        fmap providerOrganization (cardProvider card)
+          `shouldBe` Just "Example Geo Services Inc."
+        maybe False (KeyMap.member "google") (cardSecuritySchemes card) `shouldBe` True
+        length (cardSignatures card) `shouldBe` 1
+
+  it "reads a card without capabilities as declaring nothing" $ do
+    let document =
+          "{\"name\": \"Minimal Agent\", \"description\": \"Does nothing\", \"supportedInterfaces\": [], \"version\": \"1.0\", \"defaultInputModes\": [], \"defaultOutputModes\": [], \"skills\": []}"
+    case decode document of
+      Nothing -> expectationFailure "the minimal agent card did not decode"
+      Just card -> do
+        let capabilities = cardCapabilities card
+        capabilities `shouldBe` noCapabilities
+        capabilityStreaming capabilities `shouldBe` Nothing
+        capabilityPushNotifications capabilities `shouldBe` Nothing
+        capabilityExtendedAgentCard capabilities `shouldBe` Nothing
+        capabilityExtensions capabilities `shouldBe` []
+
+  it "keeps an interface tenant and version and omits an absent tenant" $ do
+    let document =
+          "{\"url\": \"https://acme.example.com/a2a\", \"protocolBinding\": \"JSONRPC\", \"tenant\": \"acme\", \"protocolVersion\": \"1.0\"}"
+        interface =
+          AgentInterface
+            { interfaceUrl = "https://acme.example.com/a2a"
+            , interfaceProtocolBinding = "JSONRPC"
+            , interfaceTenant = Just "acme"
+            , interfaceProtocolVersion = "1.0"
+            }
+        fields = valueFields (toJSON interface)
+    decode document `shouldBe` Just interface
+    interfaceTenant interface `shouldBe` Just "acme"
+    interfaceProtocolVersion interface `shouldBe` "1.0"
+    KeyMap.lookup "tenant" fields `shouldBe` Just (String "acme")
+    KeyMap.lookup "protocolVersion" fields `shouldBe` Just (String "1.0")
+    let withoutTenant = interface {interfaceTenant = Nothing}
+    KeyMap.member "tenant" (valueFields (toJSON withoutTenant)) `shouldBe` False
+    decode (encode withoutTenant) `shouldBe` Just withoutTenant
+
+  it "writes the required arrays of a card" $ do
+    let card =
+          AgentCard
+            { cardName = "Recipe Agent"
+            , cardDescription = "Cooks recipes"
+            , cardSupportedInterfaces = []
+            , cardProvider = Nothing
+            , cardVersion = "1.0"
+            , cardDocumentationUrl = Nothing
+            , cardCapabilities = noCapabilities
+            , cardSecuritySchemes = Nothing
+            , cardSecurityRequirements = []
+            , cardDefaultInputModes = []
+            , cardDefaultOutputModes = []
+            , cardSkills = []
+            , cardSignatures = []
+            , cardIconUrl = Nothing
+            }
+        fields = valueFields (toJSON card)
+    KeyMap.lookup "provider" fields `shouldBe` Nothing
+    KeyMap.lookup "defaultInputModes" fields `shouldBe` Just (Array mempty)
+    KeyMap.lookup "defaultOutputModes" fields `shouldBe` Just (Array mempty)
+    KeyMap.lookup "supportedInterfaces" fields `shouldBe` Just (Array mempty)
+    KeyMap.lookup "capabilities" fields `shouldBe` Just (Object mempty)
+    decode (encode card) `shouldBe` Just card
 
 -- | The JSON object a task encodes to.
 taskFields :: Task -> KeyMap.KeyMap Value
