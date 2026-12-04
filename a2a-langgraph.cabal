@@ -37,13 +37,19 @@ library
   import:           shared
   hs-source-dirs:   src
   exposed-modules:  LangGraph
+                  , LangGraph.Checkpoint.Base
                   , LangGraph.Checkpoint.Conformance
                   , LangGraph.Checkpoint.Conformance.Capabilities
                   , LangGraph.Checkpoint.Conformance.Initializer
                   , LangGraph.Checkpoint.Conformance.Report
                   , LangGraph.Checkpoint.Conformance.Spec
+                  , LangGraph.Checkpoint.Conformance.TestUtils
                   , LangGraph.Checkpoint.Conformance.Validate
                   , LangGraph.Checkpoint.Conformance.Value
+                  , LangGraph.Checkpoint.Id
+                  , LangGraph.Checkpoint.Memory
+                  , LangGraph.Checkpoint.Serde.Base
+                  , LangGraph.Checkpoint.Serde.Types
   other-modules:    LangGraph.Checkpoint.Conformance.Spec.CopyThread
                   , LangGraph.Checkpoint.Conformance.Spec.DeleteForRuns
                   , LangGraph.Checkpoint.Conformance.Spec.DeleteThread
@@ -53,11 +59,13 @@ library
                   , LangGraph.Checkpoint.Conformance.Spec.Prune
                   , LangGraph.Checkpoint.Conformance.Spec.Put
                   , LangGraph.Checkpoint.Conformance.Spec.PutWrites
-                  , LangGraph.Checkpoint.Conformance.TestUtils
   build-depends:    base >=4.19 && <5
                   , aeson >=2.2 && <2.4
+                  , bytestring >=0.11 && <0.13
                   , containers >=0.6 && <0.8
                   , hspec >=2.10 && <3
+                  , random >=1.2 && <1.4
+                  , stm >=2.5 && <2.6
                   , text >=2.0 && <2.2
                   , time >=1.9 && <2
 
@@ -67,8 +75,11 @@ test-suite spec
   hs-source-dirs:   test
   main-is:          Spec.hs
   other-modules:    LangGraph.Checkpoint.ConformanceSpec
+                  , LangGraph.Checkpoint.Conformance.TestUtilsSpec
   ghc-options:      -threaded
   build-depends:    base
                   , a2a-langgraph
                   , containers >=0.6 && <0.8
                   , hspec >=2.10 && <3
+                  , text >=2.0 && <2.2
+                  , time >=1.9 && <2
