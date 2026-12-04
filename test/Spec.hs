@@ -6,6 +6,7 @@ import LangGraph.Checkpoint.Conformance.Spec.DeleteThreadSpec qualified as Delet
 import LangGraph.Checkpoint.Conformance.Spec.GetTupleSpec qualified as GetTupleSpec
 import LangGraph.Checkpoint.Conformance.Spec.ListSpec qualified as ListSpec
 import LangGraph.Checkpoint.Conformance.Spec.PutSpec qualified as PutSpec
+import LangGraph.Checkpoint.Conformance.Spec.PruneSpec qualified as PruneSpec
 import LangGraph.Checkpoint.Conformance.Spec.PutWritesSpec qualified as PutWritesSpec
 import LangGraph.Checkpoint.Conformance.TestUtilsSpec qualified as TestUtilsSpec
 import LangGraph.Checkpoint.ConformanceSpec qualified as ConformanceSpec
@@ -21,4 +22,5 @@ main = hspec $ do
   ListSpec.spec
   PutSpec.spec
   PutWritesSpec.spec
+  PruneSpec.spec
   TestUtilsSpec.spec

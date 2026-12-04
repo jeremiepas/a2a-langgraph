@@ -50,6 +50,7 @@ library
                   , LangGraph.Checkpoint.Conformance.Spec.List
                   , LangGraph.Checkpoint.Conformance.Spec.Put
                   , LangGraph.Checkpoint.Conformance.Spec.PutWrites
+                  , LangGraph.Checkpoint.Conformance.Spec.Prune
                   , LangGraph.Checkpoint.Conformance.TestUtils
                   , LangGraph.Checkpoint.Conformance.Validate
                   , LangGraph.Checkpoint.Conformance.Value
@@ -58,7 +59,6 @@ library
                   , LangGraph.Checkpoint.Serde.Base
                   , LangGraph.Checkpoint.Serde.Types
   other-modules:    LangGraph.Checkpoint.Conformance.Spec.DeltaChannelHistory
-                  , LangGraph.Checkpoint.Conformance.Spec.Prune
   build-depends:    base >=4.19 && <5
                   , aeson >=2.2 && <2.4
                   , bytestring >=0.11 && <0.13
@@ -80,6 +80,7 @@ test-suite spec
                   , LangGraph.Checkpoint.Conformance.Spec.DeleteThreadSpec
                   , LangGraph.Checkpoint.Conformance.Spec.GetTupleSpec
                   , LangGraph.Checkpoint.Conformance.Spec.ListSpec
+                  , LangGraph.Checkpoint.Conformance.Spec.PruneSpec
                   , LangGraph.Checkpoint.Conformance.Spec.PutSpec
                   , LangGraph.Checkpoint.Conformance.Spec.PutWritesSpec
                   , LangGraph.Checkpoint.Conformance.TestUtilsSpec
