@@ -90,6 +90,7 @@ test-suite spec
   ghc-options:      -threaded
   build-depends:    base
                   , a2a-langgraph
+                  , aeson >=2.2 && <2.4
                   , containers >=0.6 && <0.8
                   , hspec >=2.10 && <3
                   , text >=2.0 && <2.2

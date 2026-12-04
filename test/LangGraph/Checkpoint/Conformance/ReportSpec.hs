@@ -1,13 +1,16 @@
 module LangGraph.Checkpoint.Conformance.ReportSpec (spec) where
 
+import Data.Aeson.Text (encodeToLazyText)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Map qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
+import Data.Text.Lazy qualified as TextLazy
 import LangGraph.Checkpoint.Conformance.Capabilities
-  ( Capability (CapList, CapPrune, CapPut, CapPutWrites)
+  ( Capability (CapCopyThread, CapList, CapPrune, CapPut, CapPutWrites)
   , allCapabilities
+  , capabilityName
   )
 import LangGraph.Checkpoint.Conformance.Report
   ( CapabilityReport (..)
@@ -18,9 +21,11 @@ import LangGraph.Checkpoint.Conformance.Report
   , passedAll
   , passedAllBase
   , quietProgress
+  , renderReport
+  , reportToJSON
   , verboseProgress
   )
-import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn, shouldSatisfy)
 
 -- | The pass predicates and the four conformance levels.
 spec :: Spec
@@ -71,6 +76,38 @@ spec = describe "report" $ do
     passedAllBase report `shouldBe` False
     passedAll report `shouldBe` False
     conformanceLevel report `shouldBe` "NONE"
+
+  it "renders the sections and (not implemented) for an undetected copy_thread" $ do
+    let report =
+          allPassing
+            { reportResults =
+                Map.insert
+                  CapCopyThread
+                  (undetected CapCopyThread)
+                  (reportResults allPassing)
+            }
+        rendered = renderReport report
+    rendered `shouldSatisfy` Text.isInfixOf "BASE CAPABILITIES"
+    rendered `shouldSatisfy` Text.isInfixOf "EXTENDED CAPABILITIES"
+    rendered `shouldSatisfy` Text.isInfixOf "copy_thread: (not implemented)"
+    last (Text.lines rendered) `shouldBe` "Result: FULL (8/8)"
+
+  it "renders Result: FULL (9/9) for a fully passing report" $ do
+    last (Text.lines (renderReport allPassing))
+      `shouldBe` "Result: FULL (9/9)"
+
+  it "renders the saver name, FULL and all nine capabilities in JSON" $ do
+    let json =
+          TextLazy.toStrict (encodeToLazyText (reportToJSON allPassing))
+    json `shouldSatisfy` Text.isInfixOf "\"InMemorySaver\""
+    json `shouldSatisfy` Text.isInfixOf "\"FULL\""
+    mapM_
+      (\capability ->
+        json
+          `shouldSatisfy` Text.isInfixOf
+            ("\"" <> capabilityName capability <> "\"")
+      )
+      (Set.toList allCapabilities)
 
   it "writes nothing in quiet mode" $ do
     output <- newIORef ([] :: [Text])
@@ -129,6 +166,19 @@ passing capability =
     , resultTestsPassed = 1
     , resultTestsFailed = 0
     , resultTestsSkipped = 0
+    , resultFailures = []
+    }
+
+-- | A capability the saver did not detect.
+undetected :: Capability -> CapabilityResult
+undetected capability =
+  CapabilityResult
+    { resultCapability = capability
+    , resultDetected = False
+    , resultPassed = Nothing
+    , resultTestsPassed = 0
+    , resultTestsFailed = 0
+    , resultTestsSkipped = 1
     , resultFailures = []
     }
 

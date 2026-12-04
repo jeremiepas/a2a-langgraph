@@ -19,6 +19,10 @@ module LangGraph.Checkpoint.Conformance.Report
     -- * Conformance level
   , conformanceLevel
 
+    -- * Rendering
+  , renderReport
+  , reportToJSON
+
     -- * Progress
   , Progress (..)
   , quietProgress
@@ -26,6 +30,8 @@ module LangGraph.Checkpoint.Conformance.Report
   , verboseProgress
   ) where
 
+import Data.Aeson (Value, object, (.=))
+import Data.List (sortOn)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Set qualified as Set
@@ -35,6 +41,7 @@ import LangGraph.Checkpoint.Conformance.Capabilities
   ( Capability
   , baseCapabilities
   , capabilityName
+  , extendedCapabilities
   )
 
 -- | The outcome of one capability group in a conformance run.
@@ -115,6 +122,84 @@ conformanceLevel report
   | passedAllBase report = "BASE+PARTIAL"
   | anyBasePassed report = "BASE"
   | otherwise = "NONE"
+
+-- | Render a report as text.
+--
+-- The text names the saver, then prints a base section and an extended
+-- section with one status per capability: @passed@, @failed@ with the number
+-- of failed checks, @skipped@ or @(not implemented)@. It ends with the line
+-- @Result: <level> (<passed>/<detected>)@, which counts only the detected
+-- capabilities.
+renderReport :: CapabilityReport -> Text
+renderReport report =
+  Text.unlines $
+    ("Checkpointer Validation: " <> reportSaverName report)
+      : section "BASE CAPABILITIES" baseCapabilities
+      <> section "EXTENDED CAPABILITIES" extendedCapabilities
+      <> [resultLine]
+  where
+    results = reportResults report
+    detected = filter resultDetected (Map.elems results)
+    passedCount = length (filter ((== Just True) . resultPassed) detected)
+    resultLine =
+      "Result: "
+        <> conformanceLevel report
+        <> " ("
+        <> Text.pack (show passedCount)
+        <> "/"
+        <> Text.pack (show (length detected))
+        <> ")"
+
+    section title capabilities =
+      title : map (statusLine results) (sortedCapabilities capabilities)
+
+-- | The capabilities of a section, ordered by their rendered name.
+sortedCapabilities :: Set.Set Capability -> [Capability]
+sortedCapabilities = sortOn capabilityName . Set.toList
+
+-- | Render one capability status line.
+statusLine :: Map Capability CapabilityResult -> Capability -> Text
+statusLine results capability =
+  "  " <> capabilityName capability <> ": " <> status
+  where
+    status =
+      case Map.lookup capability results of
+        Nothing -> "skipped"
+        Just result
+          | not (resultDetected result) -> "(not implemented)"
+          | resultPassed result == Just True -> "passed"
+          | resultPassed result == Just False ->
+              "failed (" <> Text.pack (show (resultTestsFailed result)) <> " failed)"
+          | otherwise -> "skipped"
+
+-- | Render a report as JSON.
+--
+-- The object has the keys @checkpointer_name@, @conformance_level@ and
+-- @results@. The @results@ object has one entry per capability name, each
+-- with @detected@, @passed@, @tests_passed@, @tests_failed@,
+-- @tests_skipped@ and @failures@. A skipped capability has a null
+-- @passed@.
+reportToJSON :: CapabilityReport -> Value
+reportToJSON report =
+  object
+    [ "checkpointer_name" .= reportSaverName report
+    , "conformance_level" .= conformanceLevel report
+    , "results"
+        .= Map.fromList
+          [ (capabilityName capability, resultToJSON result)
+          | (capability, result) <- Map.toList (reportResults report)
+          ]
+    ]
+  where
+    resultToJSON result =
+      object
+        [ "detected" .= resultDetected result
+        , "passed" .= resultPassed result
+        , "tests_passed" .= resultTestsPassed result
+        , "tests_failed" .= resultTestsFailed result
+        , "tests_skipped" .= resultTestsSkipped result
+        , "failures" .= resultFailures result
+        ]
 
 -- | The callbacks a validation run uses to report its progress.
 --
