@@ -15,7 +15,7 @@ import LangGraph.Checkpoint.Base
   , CheckpointSource (SourceInput, SourceLoop)
   , CheckpointTuple (..)
   , MetadataValue (MetaInt, MetaText)
-  , PendingWrite (pendingChannel, pendingValue)
+  , PendingWrite (..)
   , SaverError
   , ThreadId (..)
   , checkpointNamespace
@@ -24,6 +24,8 @@ import LangGraph.Checkpoint.Base
   )
 import LangGraph.Checkpoint.Conformance.TestUtils
   ( buildDeltaChain
+  , compareCheckpoint
+  , compareTuple
   , generateCheckpoint
   , generateConfig
   , generateMetadata
@@ -238,6 +240,107 @@ spec = describe "test utils" $ do
               `shouldBe` Just [expectedValue]
             (tupleParentConfig tuple >>= configCheckpoint)
               `shouldBe` configCheckpoint (configs !! (step - 1))
+
+  describe "comparisons" $ do
+    it "names channel_values in a comparison failure" $ do
+      let identifier = CheckpointId "cp1"
+          versions = Map.fromList [("msg", VersionInt 1)]
+      expected <-
+        generateCheckpoint
+          (Just identifier)
+          (Just (Map.singleton "msg" "hello"))
+          (Just versions)
+          Nothing
+          :: IO (Checkpoint Text)
+      actual <-
+        generateCheckpoint
+          (Just identifier)
+          (Just (Map.singleton "msg" "goodbye"))
+          (Just versions)
+          Nothing
+          :: IO (Checkpoint Text)
+      compareCheckpoint True expected actual
+        `shouldBe` Just "channel_values"
+      compareCheckpoint False expected actual `shouldBe` Nothing
+
+    it "names parent_config when two tuples differ only in the parent" $ do
+      checkpoint <-
+        generateCheckpoint
+          (Just (CheckpointId "cp1"))
+          (Just (Map.singleton "msg" "hello"))
+          Nothing
+          Nothing
+          :: IO (Checkpoint Text)
+      let expected =
+            comparisonTuple
+              checkpoint
+              (Just parentConfigA)
+              (Just [PendingWrite "task-1" "ch" "value"])
+          actual =
+            comparisonTuple
+              checkpoint
+              (Just parentConfigB)
+              (Just [PendingWrite "task-1" "ch" "value"])
+      compareTuple True True ["source", "step", "custom"] expected actual
+        `shouldBe` Just "parent_config"
+      compareTuple True True ["source", "step", "custom"] expected expected
+        `shouldBe` Nothing
+
+    it "names pending_writes when the pending-write counts differ" $ do
+      checkpoint <-
+        generateCheckpoint
+          (Just (CheckpointId "cp1"))
+          (Just (Map.singleton "msg" "hello"))
+          Nothing
+          Nothing
+          :: IO (Checkpoint Text)
+      let expected =
+            comparisonTuple
+              checkpoint
+              Nothing
+              (Just [PendingWrite "task-1" "ch" "value"])
+          actual = comparisonTuple checkpoint Nothing (Just [])
+      compareTuple True True ["source", "step", "custom"] expected actual
+        `shouldBe` Just "pending_writes"
+      compareTuple False True ["source", "step", "custom"] expected actual
+        `shouldBe` Nothing
+
+-- | The configuration used by the tuple comparison tests.
+comparisonConfig :: CheckpointConfig
+comparisonConfig =
+  CheckpointConfig
+    { configThreadId = ThreadId "thread-1"
+    , configNamespace = Just (CheckpointNamespace "")
+    , configCheckpoint = Just (CheckpointId "cp1")
+    , configMetadata = Map.empty
+    , configExtra = Map.empty
+    }
+
+-- | The parent configuration named by @parent-1@.
+parentConfigA :: CheckpointConfig
+parentConfigA =
+  comparisonConfig {configCheckpoint = Just (CheckpointId "parent-1")}
+
+-- | The other parent configuration, named by @parent-2@.
+parentConfigB :: CheckpointConfig
+parentConfigB =
+  comparisonConfig {configCheckpoint = Just (CheckpointId "parent-2")}
+
+-- | Build a tuple for the comparison tests, varying only the parent and writes.
+comparisonTuple ::
+  Checkpoint Text ->
+  Maybe CheckpointConfig ->
+  Maybe [PendingWrite Text] ->
+  CheckpointTuple Text
+comparisonTuple checkpoint parent writes =
+  CheckpointTuple
+    { tupleConfig = comparisonConfig
+    , tupleCheckpoint = checkpoint
+    , tupleMetadata =
+        generateMetadata (Map.fromList [("custom", MetaText "value")])
+    , tupleParentConfig = parent
+    , tuplePendingWrites = writes
+    }
 
 -- | The in-memory saver the storing helpers write into.
 newTestSaver :: IO (CheckpointSaver Text)

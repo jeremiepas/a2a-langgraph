@@ -21,6 +21,10 @@ module LangGraph.Checkpoint.Conformance.TestUtils
 
     -- * Delta chains
   , buildDeltaChain
+
+    -- * Comparisons
+  , compareCheckpoint
+  , compareTuple
   ) where
 
 import Data.Map (Map)
@@ -38,9 +42,11 @@ import LangGraph.Checkpoint.Base
   , CheckpointNamespace (..)
   , CheckpointSaver (..)
   , CheckpointSource (..)
+  , CheckpointTuple (..)
   , MetadataValue (..)
   , SaverError
   , ThreadId (..)
+  , checkpointNamespace
   )
 import LangGraph.Checkpoint.Conformance.Value (ConformanceValue (valueInt))
 import LangGraph.Checkpoint.Id (newCheckpointId)
@@ -334,6 +340,123 @@ buildDeltaChain
             case written of
               Left failure -> pure (Left failure)
               Right () -> go (Just config) (step + 1) (config : stored)
+
+-- | Compare two checkpoints and return the name of the first differing field.
+--
+-- The version, identifier, channel versions and versions seen are always
+-- compared. The channel values are compared only when the first argument is
+-- 'True'. 'Nothing' means the checkpoints agree; a 'Just' message names the
+-- differing field, with @channel_values@ for a difference in the value map.
+compareCheckpoint :: Eq v => Bool -> Checkpoint v -> Checkpoint v -> Maybe Text
+compareCheckpoint checkChannelValues expected actual =
+  firstDifference
+    [ ("version", checkpointVersion expected /= checkpointVersion actual)
+    , ("checkpoint_id", checkpointId expected /= checkpointId actual)
+    , ( "channel_versions"
+      , checkpointChannelVersions expected /= checkpointChannelVersions actual
+      )
+    , ( "versions_seen"
+      , checkpointVersionsSeen expected /= checkpointVersionsSeen actual
+      )
+    , ( "channel_values"
+      , checkChannelValues
+          && checkpointValues expected /= checkpointValues actual
+      )
+    ]
+
+-- | Compare two checkpoint tuples and return the name of the first differing
+-- field.
+--
+-- The thread, namespace and checkpoint identifier, the checkpoint and the
+-- requested metadata keys are always compared. The first flag enables the
+-- pending-write count check and the second the channel-value check of the
+-- checkpoint comparison. A parent difference, including a difference in
+-- presence, is named @parent_config@; a pending-write difference is named
+-- @pending_writes@.
+compareTuple ::
+  Eq v =>
+  Bool ->
+  Bool ->
+  [Text] ->
+  CheckpointTuple v ->
+  CheckpointTuple v ->
+  Maybe Text
+compareTuple checkWrites checkChannelValues metadataKeys expected actual =
+  case firstDifference comparisons of
+    Just field -> Just field
+    Nothing ->
+      case compareCheckpoint checkChannelValues
+        (tupleCheckpoint expected)
+        (tupleCheckpoint actual) of
+        Just field -> Just field
+        Nothing
+          | not (metadataKeysMatch expectedMetadata actualMetadata metadataKeys) ->
+              Just "metadata"
+          | parentIdentifier expected /= parentIdentifier actual ->
+              Just "parent_config"
+          | checkWrites && pendingWriteCount expected /= pendingWriteCount actual ->
+              Just "pending_writes"
+          | otherwise -> Nothing
+  where
+    expectedConfig = tupleConfig expected
+    actualConfig = tupleConfig actual
+    expectedMetadata = tupleMetadata expected
+    actualMetadata = tupleMetadata actual
+
+    comparisons =
+      [ ("thread_id", configThreadId expectedConfig /= configThreadId actualConfig)
+      , ( "namespace"
+        , checkpointNamespace expectedConfig
+            /= checkpointNamespace actualConfig
+        )
+      , ( "checkpoint_id"
+        , configCheckpoint expectedConfig /= configCheckpoint actualConfig
+        )
+      ]
+
+-- | The checkpoint identifier of a tuple's parent, if it has a parent.
+parentIdentifier :: CheckpointTuple v -> Maybe CheckpointId
+parentIdentifier = (>>= configCheckpoint) . tupleParentConfig
+
+-- | The number of pending writes of a tuple, treating an absent list as zero.
+pendingWriteCount :: CheckpointTuple v -> Int
+pendingWriteCount = maybe 0 length . tuplePendingWrites
+
+-- | Whether every requested metadata key has the same value in both records.
+metadataKeysMatch ::
+  CheckpointMetadata ->
+  CheckpointMetadata ->
+  [Text] ->
+  Bool
+metadataKeysMatch expected actual =
+  all (metadataKeyMatches expected actual)
+
+-- | Whether one metadata key has the same value in both records.
+--
+-- The reserved keys read their typed field and every other key reads the
+-- extra-value map. A key absent from both records matches, as in Python's
+-- @metadata.get(key)@ comparison.
+metadataKeyMatches :: CheckpointMetadata -> CheckpointMetadata -> Text -> Bool
+metadataKeyMatches expected actual key =
+  case key of
+    "source" -> metadataSource expected == metadataSource actual
+    "step" -> metadataStep expected == metadataStep actual
+    "parents" -> metadataParents expected == metadataParents actual
+    "run_id" -> metadataRunId expected == metadataRunId actual
+    "counters_since_delta_snapshot" ->
+      metadataCountersSinceDeltaSnapshot expected
+        == metadataCountersSinceDeltaSnapshot actual
+    _ ->
+      Map.lookup key (metadataExtra expected)
+        == Map.lookup key (metadataExtra actual)
+
+-- | Return the name of the first differing field, or 'Nothing' when none
+-- differs.
+firstDifference :: [(Text, Bool)] -> Maybe Text
+firstDifference [] = Nothing
+firstDifference ((field, differs) : rest)
+  | differs = Just field
+  | otherwise = firstDifference rest
 
 -- | The task identifier of the write stored at a delta-chain step.
 deltaTaskId :: Int -> Text
