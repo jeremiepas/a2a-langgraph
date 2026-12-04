@@ -1,6 +1,7 @@
 module LangGraph.Checkpoint.MemorySpec (spec) where
 
 import Control.Concurrent.STM (readTVarIO)
+import Data.Char (isDigit)
 import Data.Map (Map)
 import qualified Data.Map as Map
 import Data.Proxy (Proxy (..))
@@ -48,6 +49,7 @@ import Test.Hspec
   , it
   , shouldBe
   , shouldReturn
+  , shouldSatisfy
   )
 
 spec :: Spec
@@ -62,6 +64,20 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
     stateCheckpoints state `shouldBe` Map.empty
     stateWrites state `shouldBe` Map.empty
     stateBlobs state `shouldBe` Map.empty
+
+  describe "next version" $ do
+    it "returns the 49-character fixed-width next version" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      first <- expectRight =<< saverNextVersion checkpointSaver Nothing
+      first `shouldSatisfy` isFixedWidthVersion "1"
+      second <- expectRight =<< saverNextVersion checkpointSaver (Just first)
+      second `shouldSatisfy` isFixedWidthVersion "2"
+      second `shouldSatisfy` (> first)
+
+    it "increments an integer current version in the fixed-width form" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      next <- expectRight =<< saverNextVersion checkpointSaver (Just (VersionInt 41))
+      next `shouldSatisfy` isFixedWidthVersion "42"
 
   describe "get tuple" $ do
     it "returns the latest checkpoint when no identifier is given" $ do
@@ -919,6 +935,17 @@ testMetadata step =
 -- | The timestamp every test checkpoint carries.
 testTime :: UTCTime
 testTime = UTCTime (fromGregorian 2024 1 1) 0
+
+-- | Whether a channel version is a 49-character in-memory version whose
+-- 32-digit integer part is the given text and whose 16-digit fraction is
+-- numeric.
+isFixedWidthVersion :: Text -> ChannelVersion -> Bool
+isFixedWidthVersion integerPart (VersionText text) =
+  Text.length text == 49
+    && Text.take 33 text == Text.justifyRight 32 '0' integerPart <> "."
+    && Text.length (Text.drop 33 text) == 16
+    && Text.all isDigit (Text.drop 33 text)
+isFixedWidthVersion _ _ = False
 
 -- | Unwrap a successful result or fail the test.
 expectRight :: Show e => Either e a -> IO a

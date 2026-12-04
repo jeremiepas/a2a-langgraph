@@ -807,7 +807,7 @@ memoryNextVersion fraction current =
       case current of
         Nothing -> 0
         Just (VersionInt number) -> number
-        Just (VersionFloat number) -> floor number
+        Just (VersionFloat number) -> truncate number
         Just (VersionText text) ->
           case readMaybe (Text.unpack (Text.takeWhile (/= '.') text)) of
             Just number -> number

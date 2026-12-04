@@ -29,6 +29,7 @@ module LangGraph.Checkpoint.Base
   , getCheckpointMetadata
   , writesIdxMap
   , writesSortKey
+  , defaultNextVersion
   , defaultDeltaChannelHistory
   ) where
 
@@ -468,6 +469,18 @@ writesIdxMap =
 -- regardless of the task identifier or index.
 writesSortKey :: Text -> Text -> Int -> (Text, Text, Int)
 writesSortKey taskPath taskId idx = (taskPath, taskId, idx)
+
+-- | Return the next version of a channel from its current version.
+--
+-- With no current version the next version is @1@. An integer or
+-- floating-point version is increased by @1@; a text version is an unsupported
+-- operation and returns 'SaverUnsupported'.
+defaultNextVersion :: Maybe ChannelVersion -> Either SaverError ChannelVersion
+defaultNextVersion Nothing = Right (VersionInt 1)
+defaultNextVersion (Just (VersionInt number)) = Right (VersionInt (number + 1))
+defaultNextVersion (Just (VersionFloat number)) = Right (VersionFloat (number + 1))
+defaultNextVersion (Just (VersionText _)) =
+  Left (SaverUnsupported "next channel version is not supported for a text version")
 
 -- | Return the delta history of each requested channel by walking the parent
 -- chain of the target checkpoint.

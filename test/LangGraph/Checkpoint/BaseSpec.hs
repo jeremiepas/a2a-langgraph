@@ -278,6 +278,21 @@ spec = describe "LangGraph.Checkpoint.Base" $ do
       writesSortKey "" "task1" 0 `shouldSatisfy` (< writesSortKey "" "task2" 0)
       writesSortKey "" "task1" 0 `shouldSatisfy` (< writesSortKey "" "task1" 1)
 
+  describe "defaultNextVersion" $ do
+    it "returns 1 for no current version and increments an integer version" $ do
+      defaultNextVersion Nothing `shouldBe` Right (VersionInt 1)
+      defaultNextVersion (Just (VersionInt 1)) `shouldBe` Right (VersionInt 2)
+
+    it "increments a floating-point version" $
+      defaultNextVersion (Just (VersionFloat 1.5))
+        `shouldBe` Right (VersionFloat 2.5)
+
+    it "returns SaverUnsupported for a text version" $
+      defaultNextVersion (Just (VersionText "x"))
+        `shouldSatisfy` \case
+          Left (SaverUnsupported _) -> True
+          _ -> False
+
   describe "defaultDeltaChannelHistory" $ do
     it "walks the parent chain once for all requested channels" $ do
       visited <- newIORef []
