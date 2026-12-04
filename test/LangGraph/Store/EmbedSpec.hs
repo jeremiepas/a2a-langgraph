@@ -1,15 +1,23 @@
 module LangGraph.Store.EmbedSpec (spec) where
 
 import Data.Aeson (Value (..), object, toJSON, (.=))
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Text (Text)
 import LangGraph.Store.Base (StoreError (..))
-import LangGraph.Store.Base.Embed (PathToken (..), getTextAtPath, tokenizePath)
+import LangGraph.Store.Base.Embed
+  ( PathToken (..)
+  , cosineSimilarity
+  , ensureEmbeddings
+  , getTextAtPath
+  , tokenizePath
+  )
 import Test.Hspec
   ( Spec
   , describe
   , expectationFailure
   , it
   , shouldBe
+  , shouldSatisfy
   )
 
 -- | The tests of index path tokenizing.
@@ -98,6 +106,70 @@ spec = do
       let value = object ["b" .= (1 :: Int), "a" .= (2 :: Int)]
       getTextAtPath value "" `shouldBe` ["{\"a\":2,\"b\":1}"]
       getTextAtPath value "$" `shouldBe` ["{\"a\":2,\"b\":1}"]
+
+  describe "LangGraph.Store.Base.Embed.ensureEmbeddings" $ do
+    it "returns one vector per text when the counts match" $ do
+      let embed :: [Text] -> IO [[Double]]
+          embed texts = pure (map (const [1, 0]) texts)
+      result <- ensureEmbeddings embed ["first", "second"]
+      result `shouldBe` Right [[1, 0], [1, 0]]
+
+    it "calls the embedding function once with every text" $ do
+      seen <- newIORef ([] :: [Text])
+      let embed :: [Text] -> IO [[Double]]
+          embed texts = do
+            writeIORef seen texts
+            pure (map (const [1]) texts)
+      _ <- ensureEmbeddings embed ["first", "second"]
+      texts <- readIORef seen
+      texts `shouldBe` ["first", "second"]
+
+    it "rejects 2 texts with 1 returned vector as an embedding error" $ do
+      let embed :: [Text] -> IO [[Double]]
+          embed _ = pure [[1, 0]]
+      result <- ensureEmbeddings embed ["first", "second"]
+      shouldBeEmbeddingError result
+
+    it "accepts an empty text list with an empty vector list" $ do
+      result <- ensureEmbeddings (\_ -> pure ([] :: [[Double]])) []
+      result `shouldBe` Right []
+
+  describe "LangGraph.Store.Base.Embed.cosineSimilarity" $ do
+    it "scores a vector compared with itself as 1" $ do
+      cosineSimilarity [1, 2, 3] [1, 2, 3] `shouldBe` 1
+      cosineSimilarity [0.5, -0.25, 1.5] [0.5, -0.25, 1.5] `shouldBe` 1
+
+    it "scores an orthogonal vector as 0" $ do
+      cosineSimilarity [1, 0] [0, 1] `shouldBe` 0
+      cosineSimilarity [1, 2, 3] [-2, 1, 0] `shouldBe` 0
+
+    it "scores a zero vector as 0" $ do
+      cosineSimilarity [0, 0] [1, 2] `shouldBe` 0
+      cosineSimilarity [1, 2] [0, 0] `shouldBe` 0
+      cosineSimilarity [0, 0] [0, 0] `shouldBe` 0
+
+    it "scores opposite vectors near -1" $ do
+      let score = cosineSimilarity [1, 2] [-1, -2]
+      score `shouldSatisfy` inUnitInterval
+      score `shouldSatisfy` (< -0.99)
+
+    it "keeps every score within -1 and 1" $ do
+      cosineSimilarity [1, 2, 3] [4, 5, 6] `shouldSatisfy` inUnitInterval
+      cosineSimilarity [1, 2] [3, 4] `shouldSatisfy` inUnitInterval
+
+-- | Whether a cosine similarity lies in the closed interval @[-1, 1]@.
+inUnitInterval :: Double -> Bool
+inUnitInterval score = score >= -1 && score <= 1
+
+-- | Assert that an embedding call failed with an embedding error.
+shouldBeEmbeddingError :: Either StoreError a -> IO ()
+shouldBeEmbeddingError result =
+  case result of
+    Left StoreEmbeddingError {} -> pure ()
+    Left other ->
+      expectationFailure ("expected an embedding error, got " <> show other)
+    Right _ ->
+      expectationFailure "expected an embedding error, got a successful embedding"
 
 -- | The value the text extraction cases read fields, indexes and arrays from.
 extractionValue :: Value

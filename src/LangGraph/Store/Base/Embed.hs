@@ -6,7 +6,10 @@
 -- | The embedding function wrapper, path tokenizing and text extraction at an
 -- index path.
 module LangGraph.Store.Base.Embed
-  ( PathToken (..)
+  ( EmbeddingFunction
+  , ensureEmbeddings
+  , cosineSimilarity
+  , PathToken (..)
   , tokenizePath
   , getTextAtPath
   ) where
@@ -24,6 +27,49 @@ import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text.Encoding
 import LangGraph.Store.Base (StoreError (..))
 import Text.Read (readMaybe)
+
+-- | The embedding function a store uses: it turns a list of texts into one
+-- vector per text, in the same order.
+type EmbeddingFunction = [Text] -> IO [[Double]]
+
+-- | Run an embedding function over the texts of one item and check its arity.
+--
+-- The function is called exactly once with the given texts. It succeeds when
+-- it returns one vector per text, and fails with a 'StoreEmbeddingError' when
+-- the number of vectors differs, as the Python @ensure_embeddings@ does.
+ensureEmbeddings :: EmbeddingFunction -> [Text] -> IO (Either StoreError [[Double]])
+ensureEmbeddings embed texts = do
+  vectors <- embed texts
+  pure $
+    if length vectors == length texts
+      then Right vectors
+      else
+        Left
+          ( StoreEmbeddingError
+              ( "embedding function returned "
+                  <> Text.pack (show (length vectors))
+                  <> " vectors for "
+                  <> Text.pack (show (length texts))
+                  <> " texts"
+              )
+          )
+
+-- | The cosine similarity of two vectors, a number in the closed interval
+-- @[-1, 1]@.
+--
+-- A vector compared with itself scores @1@ and opposite vectors score @-1@. A
+-- zero vector scores @0@ because it has no direction, and two vectors of
+-- different lengths score @0@ because they cannot be compared.
+cosineSimilarity :: [Double] -> [Double] -> Double
+cosineSimilarity left right
+  | length left /= length right = 0
+  | leftNorm == 0 || rightNorm == 0 = 0
+  | left == right = 1
+  | otherwise = max (-1) (min 1 (dotProduct / (leftNorm * rightNorm)))
+  where
+    dotProduct = sum (zipWith (*) left right)
+    leftNorm = sqrt (sum (map (\component -> component * component) left))
+    rightNorm = sqrt (sum (map (\component -> component * component) right))
 
 -- | One token of an index path, the unit 'tokenizePath' splits a path into.
 data PathToken
