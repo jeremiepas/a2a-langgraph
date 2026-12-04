@@ -79,6 +79,7 @@ test-suite spec
                   , Network.A2A.Internal.JsonSpec
                   , Network.A2A.Internal.SseSpec
                   , Network.A2A.JsonRpcSpec
+                  , Network.A2A.TaskStoreSpec
                   , Network.A2A.TypesSpec
   ghc-options:      -threaded
   build-depends:    base
