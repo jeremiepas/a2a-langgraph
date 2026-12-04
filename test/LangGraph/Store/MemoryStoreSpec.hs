@@ -3,7 +3,9 @@ module LangGraph.Store.MemoryStoreSpec (spec) where
 import Control.Concurrent.STM (readTVarIO)
 import Data.Aeson (object, (.=))
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Text (Text)
+import qualified Data.Text as Text
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import LangGraph.Store.Base
   ( IndexSpec (..)
@@ -13,6 +15,7 @@ import LangGraph.Store.Base
   , PutOp (..)
   , QueryResult (..)
   , SearchItem (..)
+  , SearchQuery (..)
   , Store (..)
   , StoreError (..)
   , defaultGetOp
@@ -82,6 +85,116 @@ spec = describe "LangGraph.Store.Memory" $ do
         searchItemValue result `shouldBe` value
         searchItemScore result `shouldBe` Nothing
       _ -> expectationFailure ("expected one search result, got " <> show results)
+
+  it "paginationReproducesFullListing: returns search pages that concatenate to the full listing" $ do
+    store <- newMemoryStore Nothing
+    let interface = memoryStore store
+        searchNamespace = Namespace ["a"]
+        populated =
+          [ Namespace ["a"]
+          , Namespace ["a", "b"]
+          , Namespace ["a", "c", "d"]
+          , Namespace ["ab"]
+          ]
+        matches = take 3 populated
+        put namespace index =
+          expectRight
+            =<< storePut
+              interface
+              namespace
+              ("item" <> Text.pack (show (index :: Int)))
+              (object ["index" .= index])
+              IndexDefault
+              Nothing
+    mapM_ (\namespace -> mapM_ (put namespace) [0 .. 6]) populated
+
+    full <-
+      expectRight
+        =<< storeSearch
+          interface
+          searchNamespace
+          defaultSearchQuery {queryLimit = 100}
+    length full `shouldBe` 21
+    Set.fromList (map searchItemNamespace full) `shouldBe` Set.fromList matches
+    map searchItemNamespace full `shouldBe` concatMap (replicate 7) matches
+    let keys = ["item" <> Text.pack (show (index :: Int)) | index <- [0 .. 6]]
+    map searchItemKey full `shouldBe` concatMap (const keys) matches
+
+    pages <-
+      mapM
+        ( \offset ->
+            expectRight
+              =<< storeSearch
+                interface
+                searchNamespace
+                defaultSearchQuery {queryLimit = 4, queryOffset = offset}
+        )
+        [0, 4 .. 20]
+    concat pages `shouldBe` full
+
+  it "filterAndPaginationCompose: composes a filter with the limit and the offset" $ do
+    store <- newMemoryStore Nothing
+    let interface = memoryStore store
+        namespace = Namespace ["a"]
+        put index =
+          expectRight
+            =<< storePut
+              interface
+              namespace
+              ("item" <> Text.pack (show (index :: Int)))
+              (object ["even" .= even index, "index" .= index])
+              IndexDefault
+              Nothing
+    mapM_ put [0 .. 9]
+
+    let evenFilter = object ["even" .= True]
+    full <-
+      expectRight
+        =<< storeSearch
+          interface
+          namespace
+          defaultSearchQuery {queryLimit = 100, queryFilter = Just evenFilter}
+    length full `shouldBe` 5
+    page <-
+      expectRight
+        =<< storeSearch
+          interface
+          namespace
+          defaultSearchQuery
+            { queryLimit = 3
+            , queryOffset = 2
+            , queryFilter = Just evenFilter
+            }
+    page `shouldBe` take 3 (drop 2 full)
+
+  it "defaultSearchLimitAndEmptyPrefix: uses the default limit and lets an empty prefix match every namespace" $ do
+    store <- newMemoryStore Nothing
+    let interface = memoryStore store
+    mapM_
+      ( \index ->
+          expectRight
+            =<< storePut
+              interface
+              (Namespace ["a"])
+              ("item" <> Text.pack (show (index :: Int)))
+              (object ["index" .= index])
+              IndexDefault
+              Nothing
+      )
+      [0 .. 20]
+    limited <-
+      expectRight =<< storeSearch interface (Namespace ["a"]) defaultSearchQuery
+    length limited `shouldBe` 10
+
+    otherStore <- newMemoryStore Nothing
+    let otherInterface = memoryStore otherStore
+    expectRight
+      =<< storePut otherInterface (Namespace ["a"]) "one" (object ["n" .= (1 :: Int)]) IndexDefault Nothing
+    expectRight
+      =<< storePut otherInterface (Namespace ["b", "c"]) "two" (object ["n" .= (2 :: Int)]) IndexDefault Nothing
+    everywhere <-
+      expectRight =<< storeSearch otherInterface (Namespace []) defaultSearchQuery
+    length everywhere `shouldBe` 2
 
   it "keeps a key invisible in another namespace" $ do
     store <- newMemoryStore Nothing

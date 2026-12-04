@@ -157,7 +157,9 @@ runMemoryOp items = \case
 --
 -- The prefix compares whole labels and an empty prefix keeps every item. The
 -- filter keeps the matching items, the first offset is skipped and at most the
--- limit is returned; a result of a search without a query carries no score.
+-- limit is returned. The items follow the namespace-then-key order of the item
+-- map, so the order is stable and concatenating pages reproduces the full
+-- listing. A result of a search without a query carries no score.
 searchItems ::
   SearchOp ->
   Map (Namespace, Text) Item ->
