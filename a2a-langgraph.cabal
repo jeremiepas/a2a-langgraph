@@ -79,6 +79,7 @@ test-suite spec
                   , Network.A2A.Internal.JsonSpec
                   , Network.A2A.Internal.SseSpec
                   , Network.A2A.JsonRpcSpec
+                  , Network.A2A.ServerSpec
                   , Network.A2A.TaskStoreSpec
                   , Network.A2A.TypesSpec
   ghc-options:      -threaded
@@ -89,6 +90,8 @@ test-suite spec
                   , bytestring >=0.11 && <0.13
                   , containers >=0.6 && <0.8
                   , hspec >=2.10 && <3
+                  , http-client >=0.7 && <0.8
+                  , http-types >=0.12 && <0.13
                   , stm >=2.5 && <2.6
                   , text >=2.0 && <2.2
                   , time >=1.12 && <1.15

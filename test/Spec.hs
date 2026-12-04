@@ -9,6 +9,7 @@ import qualified LangGraph.Checkpoint.PutWritesSpec as PutWritesSpec
 import qualified Network.A2A.Internal.JsonSpec as JsonSpec
 import qualified Network.A2A.Internal.SseSpec as SseSpec
 import qualified Network.A2A.JsonRpcSpec as JsonRpcSpec
+import qualified Network.A2A.ServerSpec as ServerSpec
 import qualified Network.A2A.TaskStoreSpec as TaskStoreSpec
 import qualified Network.A2A.TypesSpec as TypesSpec
 import Test.Hspec (hspec)
@@ -24,5 +25,6 @@ main = hspec $ do
   JsonSpec.spec
   SseSpec.spec
   JsonRpcSpec.spec
+  ServerSpec.spec
   TaskStoreSpec.spec
   TypesSpec.spec
