@@ -108,6 +108,7 @@ import Network.Wai
   , requestMethod
   , responseLBS
   )
+import System.Timeout (timeout)
 
 -- | The request header that names the protocol version the client speaks.
 versionHeader :: HeaderName
@@ -187,13 +188,15 @@ data AgentOutcome
   | -- | Reject the task, with the message that explains why.
     OutcomeRejected Message
 
--- | The bookkeeping of the runs of one task: the lock that lets one run of a task be in flight and
--- the flag a cancellation sets.
+-- | The bookkeeping of the runs of one task: the lock that lets one run of a task be in flight, the
+-- flag a cancellation sets and the signal of the run that is currently in flight.
 data Run = Run
   { runLock :: MVar ()
   -- ^ Held while a run of the task is in flight, so a later run waits for it to finish.
   , runCancel :: TVar Bool
   -- ^ Whether the task has been canceled; 'jobCancelled' reads it.
+  , runSettled :: TVar (Maybe (TMVar (Maybe Message)))
+  -- ^ The settlement signal of the newest run of the task, or 'Nothing' before its first run.
   }
 
 -- | A server ready to answer requests.
@@ -213,7 +216,7 @@ newServer config = do
 -- | The bookkeeping of a task, made when its first message arrives and kept for the life of the task.
 runFor :: Server -> Text -> IO Run
 runFor server identifier = do
-  fresh <- Run <$> newMVar () <*> newTVarIO False
+  fresh <- Run <$> newMVar () <*> newTVarIO False <*> newTVarIO Nothing
   atomically $ do
     runs <- readTVar (serverRuns server)
     case Map.lookup identifier runs of
@@ -227,7 +230,8 @@ runFor server identifier = do
 startRun :: Server -> Task -> Message -> Maybe SendMessageConfiguration -> IO (TMVar (Maybe Message))
 startRun server task incoming configuration = do
   run <- runFor server (taskId task)
-  settled <- newEmptyTMVarIO
+  runSettledSignal <- newEmptyTMVarIO
+  atomically (writeTVar (runSettled run) (Just runSettledSignal))
   let config = serverConfig server
   _ <- forkIO $
     withMVar (runLock run) $ \_ ->
@@ -239,16 +243,16 @@ startRun server task incoming configuration = do
                   { jobTask = current
                   , jobMessage = incoming
                   , jobConfiguration = configuration
-                  , jobEmit = emitEvent server settled current
+                  , jobEmit = emitEvent server runSettledSignal current
                   , jobCancelled = readTVarIO (runCancel run)
                   }
           outcome <- try (agentHandle (serverHandler config) job)
           case outcome of
-            Left exception -> applyFailure server settled task exception
-            Right result -> applyOutcome server settled task result
+            Left exception -> applyFailure server runSettledSignal task exception
+            Right result -> applyOutcome server runSettledSignal task result
       )
-        `finally` atomically (tryPutTMVar settled Nothing)
-  pure settled
+        `finally` atomically (tryPutTMVar runSettledSignal Nothing)
+  pure runSettledSignal
 
 -- | Move a task to 'TaskWorking' just before its run starts the handler.
 moveToWorking :: Server -> Task -> IO Task
@@ -626,9 +630,10 @@ dispatch server identifier method params = case method of
       Left failure -> pure (RpcFailure identifier failure)
       Right _ -> pure (failureResponse identifier InternalError)
 
--- | Answer @SendMessage@: open or continue the task, start its run in its own thread, and wait for
--- the run to settle before answering with the task. A handler that answers with a direct message
--- leaves no task in the store and its message is the answer.
+-- | Answer @SendMessage@: open or continue the task, start its run in its own thread, and answer with
+-- the task once the run settles or, when the request asks to return immediately, as soon as the task
+-- exists. A handler that answers with a direct message leaves no task in the store and its message is
+-- the answer, whether or not the request asked to return immediately.
 handleSendMessage :: Server -> Value -> Maybe Value -> IO RpcResponse
 handleSendMessage server identifier params =
   case validateParams @SendMessageRequest "message" params of
@@ -638,17 +643,58 @@ handleSendMessage server identifier params =
       case resolved of
         Left failure -> pure (RpcFailure identifier failure)
         Right (task, incoming) -> do
-          settled <- startRun server task incoming (sendConfiguration request)
-          direct <- atomically (takeTMVar settled)
+          runSettledSignal <- startRun server task incoming (sendConfiguration request)
+          let historyLength = configurationHistoryLength =<< sendConfiguration request
+          if returnImmediately (sendConfiguration request)
+            then answerImmediately server identifier historyLength task runSettledSignal
+            else answerSettled server identifier historyLength task runSettledSignal
+
+-- | Whether a send asks the server to answer as soon as the task exists.
+returnImmediately :: Maybe SendMessageConfiguration -> Bool
+returnImmediately = maybe False configurationReturnImmediately
+
+-- | Answer a blocking send once its run reaches a terminal or an interrupted state. A direct message
+-- replaces the task and is the answer.
+answerSettled :: Server -> Value -> Maybe Int -> Task -> TMVar (Maybe Message) -> IO RpcResponse
+answerSettled server identifier historyLength task runSettledSignal = do
+  settled <- atomically (takeTMVar runSettledSignal)
+  case settled of
+    Just message -> pure (RpcResult identifier (toJSON (ResponseMessage message)))
+    Nothing -> answerStoredTask server identifier historyLength task
+
+-- | Answer a send that returns immediately with the task as it stands, or with the direct message when
+-- the handler answers without a task. A short window lets a direct answer settle before the task is
+-- read, so the flag has no effect on it.
+answerImmediately :: Server -> Value -> Maybe Int -> Task -> TMVar (Maybe Message) -> IO RpcResponse
+answerImmediately server identifier historyLength task runSettledSignal = do
+  settled <- timeout directAnswerWindow (atomically (takeTMVar runSettledSignal))
+  case settled of
+    Just (Just message) -> pure (RpcResult identifier (toJSON (ResponseMessage message)))
+    Just Nothing -> answerStoredTask server identifier historyLength task
+    Nothing -> do
+      stored <- taskStoreGet (serverStore (serverConfig server)) (taskId task)
+      case stored of
+        Just current ->
+          pure (RpcResult identifier (toJSON (ResponseTask (trimTask historyLength True current))))
+        Nothing -> do
+          direct <- atomically (takeTMVar runSettledSignal)
           case direct of
             Just message -> pure (RpcResult identifier (toJSON (ResponseMessage message)))
-            Nothing -> do
-              finished <- taskStoreGet (serverStore (serverConfig server)) (taskId task)
-              case finished of
-                Nothing -> pure (failureResponse identifier InternalError)
-                Just stored -> do
-                  let historyLength = configurationHistoryLength =<< sendConfiguration request
-                  pure (RpcResult identifier (toJSON (ResponseTask (trimTask historyLength True stored))))
+            Nothing -> pure (failureResponse identifier InternalError)
+
+-- | How long a send that returns immediately waits for a direct answer before it answers with the task,
+-- in microseconds.
+directAnswerWindow :: Int
+directAnswerWindow = 5000
+
+-- | Answer with the task as the store now holds it, trimmed to the history the request asks for.
+answerStoredTask :: Server -> Value -> Maybe Int -> Task -> IO RpcResponse
+answerStoredTask server identifier historyLength task = do
+  finished <- taskStoreGet (serverStore (serverConfig server)) (taskId task)
+  case finished of
+    Nothing -> pure (failureResponse identifier InternalError)
+    Just stored ->
+      pure (RpcResult identifier (toJSON (ResponseTask (trimTask historyLength True stored))))
 
 -- | Answer @GetTask@: read the task from the store, or say that the store holds no such task.
 handleGetTask :: Server -> Value -> Maybe Value -> IO RpcResponse

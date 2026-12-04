@@ -1,7 +1,7 @@
 -- | The tests of the WAI server of the Agent2Agent (A2A) protocol.
 module Network.A2A.ServerSpec (spec) where
 
-import Control.Concurrent (newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent (newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Concurrent.Async (async, wait)
 import Data.Aeson (Result (..), Value (..), decode, fromJSON, object, toJSON, (.=))
 import Data.ByteString (ByteString)
@@ -212,6 +212,21 @@ sendMessageBody =
   bytes
     "{\"jsonrpc\": \"2.0\", \"id\": \"s1\", \"method\": \"SendMessage\", \"params\": {\"message\": {\"messageId\": \"m1\", \"contextId\": \"c1\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hi\"}]}}}"
 
+-- | A @SendMessage@ call that asks the server to answer as soon as the task exists.
+sendMessageImmediatelyBody :: LBS.ByteString
+sendMessageImmediatelyBody =
+  bytes
+    "{\"jsonrpc\": \"2.0\", \"id\": \"s1\", \"method\": \"SendMessage\", \"params\": {\"message\": {\"messageId\": \"m1\", \"contextId\": \"c1\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hi\"}]}, \"configuration\": {\"returnImmediately\": true}}}"
+
+-- | A @GetTask@ call for the task of that identifier.
+getTaskBodyFor :: Text -> LBS.ByteString
+getTaskBodyFor identifier =
+  bytes
+    ( "{\"jsonrpc\": \"2.0\", \"id\": \"g1\", \"method\": \"GetTask\", \"params\": {\"id\": \""
+        <> T.unpack identifier
+        <> "\"}}"
+    )
+
 -- | A @SendMessage@ call that continues a task with a new message.
 sendMessageToTaskBody :: Text -> Text -> LBS.ByteString
 sendMessageToTaskBody taskIdValue messageIdValue =
@@ -244,6 +259,27 @@ expectSendTask response =
       case fromJSON result :: Result SendMessageResponse of
         Success (ResponseTask task) -> pure task
         Success (ResponseMessage _) -> fail "the answer is a message, not a task"
+        Error problem -> fail problem
+    _ -> fail "the answer is not a JSON-RPC result"
+
+-- | The task a successful @GetTask@ answer holds.
+expectGetTask :: Response LBS.ByteString -> IO Task
+expectGetTask response =
+  case decode (responseBody response) :: Maybe RpcResponse of
+    Just (RpcResult _ result) ->
+      case fromJSON result :: Result Task of
+        Success task -> pure task
+        Error problem -> fail problem
+    _ -> fail "the answer is not a JSON-RPC result"
+
+-- | The direct message a successful send answer holds.
+expectSendMessage :: Response LBS.ByteString -> IO Message
+expectSendMessage response =
+  case decode (responseBody response) :: Maybe RpcResponse of
+    Just (RpcResult _ result) ->
+      case fromJSON result :: Result SendMessageResponse of
+        Success (ResponseMessage message) -> pure message
+        Success (ResponseTask _) -> fail "the answer is a task, not a message"
         Error problem -> fail problem
     _ -> fail "the answer is not a JSON-RPC result"
 
@@ -308,6 +344,30 @@ inputRequiredHandler = AgentHandler $ \job ->
 -- | A handler that raises the exception @boom@.
 failingHandler :: AgentHandler
 failingHandler = AgentHandler $ \_ -> ioError (userError "boom")
+
+-- | A handler that works for 50 milliseconds before it completes the task.
+slowHandler :: AgentHandler
+slowHandler = AgentHandler $ \_ -> do
+  threadDelay 50000
+  pure (OutcomeCompleted Nothing)
+
+-- | A handler that answers with a direct message and creates no task.
+directHandler :: AgentHandler
+directHandler = AgentHandler $ \job ->
+  let context = taskContextId (jobTask job)
+   in pure
+        ( OutcomeMessage
+            Message
+              { messageId = "direct"
+              , messageContextId = context
+              , messageTaskId = Nothing
+              , messageRole = RoleAgent
+              , messageParts = [textPart "direct answer"]
+              , messageMetadata = Nothing
+              , messageExtensions = []
+              , messageReferenceTaskIds = []
+              }
+        )
 
 -- | A card that declares no optional capability.
 cardWithoutCapabilities :: AgentCard
@@ -673,6 +733,52 @@ spec = describe "Network.A2A.Server" $ do
         takeMVar secondStarted
         stored <- taskStoreGet store taskIdValue
         fmap (map messageId . fromMaybe [] . taskHistory) stored `shouldBe` Just ["m1", "m2"]
+
+  describe "the send modes" $ do
+    it "waits 50 milliseconds and returns the completed task" $
+      withTestServerHandler slowHandler $ \_ manager base -> do
+        response <- post manager (base <> "/rpc") sendMessageBody
+        task <- expectSendTask response
+        statusState (taskStatus task) `shouldBe` TaskCompleted
+
+    it "returns submitted or working and a later get is completed" $
+      withTestServerHandler slowHandler $ \_ manager base -> do
+        response <- post manager (base <> "/rpc") sendMessageImmediatelyBody
+        task <- expectSendTask response
+        statusState (taskStatus task) `shouldSatisfy` (`elem` [TaskSubmitted, TaskWorking])
+        completed <- timeout 2000000 (awaitCompleted manager base (taskId task))
+        case completed of
+          Nothing -> expectationFailure "the task did not complete"
+          Just final -> statusState (taskStatus final) `shouldBe` TaskCompleted
+
+    it "answers a direct message and creates no task" $
+      withTestServerHandler directHandler $ \store manager base -> do
+        response <- post manager (base <> "/rpc") sendMessageBody
+        message <- expectSendMessage response
+        messageText message `shouldBe` "direct answer"
+        listing <- taskStoreList store (TaskFilter Nothing Nothing Nothing) 1 Nothing
+        case listing of
+          Left problem -> expectationFailure ("the store cannot be listed: " <> show problem)
+          Right page -> pageTotalSize page `shouldBe` 0
+
+    it "answers a direct message even when the send returns immediately" $
+      withTestServerHandler directHandler $ \store manager base -> do
+        response <- post manager (base <> "/rpc") sendMessageImmediatelyBody
+        message <- expectSendMessage response
+        messageText message `shouldBe` "direct answer"
+        listing <- taskStoreList store (TaskFilter Nothing Nothing Nothing) 1 Nothing
+        case listing of
+          Left problem -> expectationFailure ("the store cannot be listed: " <> show problem)
+          Right page -> pageTotalSize page `shouldBe` 0
+
+-- | Poll a task until it reaches 'TaskCompleted'.
+awaitCompleted :: Manager -> String -> Text -> IO Task
+awaitCompleted manager base identifier = do
+  response <- post manager (base <> "/rpc") (getTaskBodyFor identifier)
+  task <- expectGetTask response
+  if statusState (taskStatus task) == TaskCompleted
+    then pure task
+    else threadDelay 20000 >> awaitCompleted manager base identifier
 
 -- | A strict body as a lazy one.
 bytes :: String -> LBS.ByteString
