@@ -185,7 +185,7 @@ lookupEntry serde connection now fullKey@(namespace, name) = do
     (expiry, encoding, payload) : _ ->
       case expiry of
         Just deadline
-          | now > realToFrac deadline -> do
+          | now >= realToFrac deadline -> do
               Sqlite.execute
                 connection
                 "DELETE FROM cache WHERE ns = ? AND key = ?"

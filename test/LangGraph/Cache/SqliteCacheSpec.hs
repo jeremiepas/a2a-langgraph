@@ -1,5 +1,6 @@
 module LangGraph.Cache.SqliteCacheSpec (spec) where
 
+import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, bracket, try)
 import Control.Monad (void)
 import Data.Aeson (decodeStrict)
@@ -127,6 +128,26 @@ spec = describe "LangGraph.Cache.Sqlite" $ do
           deadline `shouldSatisfy` (>= realToFrac before + 59)
           deadline `shouldSatisfy` (<= realToFrac after + 61)
         _ -> expectationFailure "expected a numeric expiry"
+
+  it "deletes an expired row when it reads it" $
+    withTempDatabasePath $ \path -> do
+      let namespace = Namespace ["graph", "node"]
+          key = (namespace, "ttl_key" :: Text)
+      cache <- openSqliteCache path defaultSerdeConfig :: IO (SqliteCache Int)
+      cacheSet (sqliteCache cache) (Map.singleton key (7 :: Int, Just 1))
+        `shouldReturn` Right ()
+      threadDelay 1100000
+      cacheGet (sqliteCache cache) [key] `shouldReturn` Right Map.empty
+      connection <- Sqlite.open path
+      rows <-
+        Sqlite.query_
+          connection
+          "SELECT key FROM cache" ::
+          IO [Sqlite.Only Text]
+      Sqlite.close connection
+      rows `shouldBe` []
+      cacheGet (sqliteCache cache) [key] `shouldReturn` Right Map.empty
+      sqliteClose cache
 
   it "reads back namespace segments that contain a comma" $
     withTempDatabasePath $ \path -> do
