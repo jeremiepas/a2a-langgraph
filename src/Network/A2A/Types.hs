@@ -47,6 +47,21 @@ module Network.A2A.Types
   , TaskStatusUpdateEvent (..)
   , TaskArtifactUpdateEvent (..)
   , StreamResponse (..)
+
+    -- * Sending messages
+  , SendMessageConfiguration (..)
+  , defaultConfiguration
+  , SendMessageRequest (..)
+  , sendRequest
+  , SendMessageResponse (..)
+
+    -- * Getting, canceling and listing tasks
+  , GetTaskRequest (..)
+  , CancelTaskRequest (..)
+  , SubscribeToTaskRequest (..)
+  , ListTasksRequest (..)
+  , defaultListTasksRequest
+  , ListTasksResponse (..)
   ) where
 
 import Data.Aeson (FromJSON (..), Object, ToJSON (..), Value (..), withObject, withText, (.:), (.:?))
@@ -545,3 +560,252 @@ instance FromJSON StreamResponse where
       (_, _, Just event, _) -> StreamStatusUpdate <$> parseJSON event
       (_, _, _, Just event) -> StreamArtifactUpdate <$> parseJSON event
       _ -> fail "a stream response holds none of task, message, statusUpdate and artifactUpdate"
+
+-- | How a client wants a message handled.
+data SendMessageConfiguration = SendMessageConfiguration
+  { configurationAcceptedOutputModes :: [Text]
+  -- ^ The media types the client can read.
+  , configurationPushNotification :: Maybe Value
+  -- ^ A push notification configuration, not interpreted by this library.
+  , configurationHistoryLength :: Maybe Int
+  -- ^ At most that many of the last messages in the answer; all of them when absent.
+  , configurationReturnImmediately :: Bool
+  -- ^ Answer as soon as the task exists instead of waiting for it to end or to need input.
+  }
+  deriving stock (Eq, Show)
+
+-- | Wait for the task, the whole history, any output.
+defaultConfiguration :: SendMessageConfiguration
+defaultConfiguration = SendMessageConfiguration [] Nothing Nothing False
+
+instance ToJSON SendMessageConfiguration where
+  toJSON configuration =
+    objectOf
+      [ "acceptedOutputModes" .=* configurationAcceptedOutputModes configuration
+      , "taskPushNotificationConfig" .=? configurationPushNotification configuration
+      , "historyLength" .=? configurationHistoryLength configuration
+      , flagField "returnImmediately" (configurationReturnImmediately configuration)
+      ]
+
+instance FromJSON SendMessageConfiguration where
+  parseJSON = withObject "SendMessageConfiguration" $ \o ->
+    SendMessageConfiguration
+      <$> listField o "acceptedOutputModes"
+      <*> o .:? "taskPushNotificationConfig"
+      <*> o .:? "historyLength"
+      <*> boolField o "returnImmediately"
+
+-- | The parameters of @SendMessage@ and of @SendStreamingMessage@.
+data SendMessageRequest = SendMessageRequest
+  { sendTenant :: Maybe Text
+  -- ^ The tenant of the agent interface, when the interface names one.
+  , sendMessage :: Message
+  -- ^ The message to send; required.
+  , sendConfiguration :: Maybe SendMessageConfiguration
+  -- ^ How to handle the message; the defaults of 'defaultConfiguration' when absent.
+  , sendMetadata :: Maybe Object
+  -- ^ Metadata of the request, kept as the JSON it was received as.
+  }
+  deriving stock (Eq, Show)
+
+-- | A request that sends the message with the default configuration.
+sendRequest :: Message -> SendMessageRequest
+sendRequest message = SendMessageRequest Nothing message Nothing Nothing
+
+instance ToJSON SendMessageRequest where
+  toJSON request =
+    objectOf
+      [ "tenant" .=? sendTenant request
+      , "message" .=! sendMessage request
+      , "configuration" .=? sendConfiguration request
+      , "metadata" .=? sendMetadata request
+      ]
+
+instance FromJSON SendMessageRequest where
+  parseJSON = withObject "SendMessageRequest" $ \o ->
+    SendMessageRequest
+      <$> optTextField o "tenant"
+      <*> o .: "message"
+      <*> o .:? "configuration"
+      <*> o .:? "metadata"
+
+-- | The answer to @SendMessage@: a task, or a direct message when the agent tracks no task.
+data SendMessageResponse
+  = -- | The task the agent created.
+    ResponseTask Task
+  | -- | The direct message the agent answered with.
+    ResponseMessage Message
+  deriving stock (Eq, Show)
+
+instance ToJSON SendMessageResponse where
+  toJSON = \case
+    ResponseTask task -> objectOf ["task" .=! task]
+    ResponseMessage message -> objectOf ["message" .=! message]
+
+instance FromJSON SendMessageResponse where
+  parseJSON = withObject "SendMessageResponse" $ \o ->
+    case (KM.lookup "task" o, KM.lookup "message" o) of
+      (Just task, _) -> ResponseTask <$> parseJSON task
+      (_, Just message) -> ResponseMessage <$> parseJSON message
+      _ -> fail "a send message response holds neither task nor message"
+
+-- | The parameters of @GetTask@.
+data GetTaskRequest = GetTaskRequest
+  { getTaskTenant :: Maybe Text
+  -- ^ The tenant of the agent interface, when the interface names one.
+  , getTaskId :: Text
+  -- ^ The task to get; required.
+  , getTaskHistoryLength :: Maybe Int
+  -- ^ At most that many of the last messages; all of them when absent.
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON GetTaskRequest where
+  toJSON request =
+    objectOf
+      [ "tenant" .=? getTaskTenant request
+      , "id" .=! getTaskId request
+      , "historyLength" .=? getTaskHistoryLength request
+      ]
+
+instance FromJSON GetTaskRequest where
+  parseJSON = withObject "GetTaskRequest" $ \o ->
+    GetTaskRequest
+      <$> optTextField o "tenant"
+      <*> o .: "id"
+      <*> o .:? "historyLength"
+
+-- | The parameters of @CancelTask@.
+data CancelTaskRequest = CancelTaskRequest
+  { cancelTaskTenant :: Maybe Text
+  -- ^ The tenant of the agent interface, when the interface names one.
+  , cancelTaskId :: Text
+  -- ^ The task to cancel; required.
+  , cancelTaskMetadata :: Maybe Object
+  -- ^ Metadata of the request, kept as the JSON it was received as.
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON CancelTaskRequest where
+  toJSON request =
+    objectOf
+      [ "tenant" .=? cancelTaskTenant request
+      , "id" .=! cancelTaskId request
+      , "metadata" .=? cancelTaskMetadata request
+      ]
+
+instance FromJSON CancelTaskRequest where
+  parseJSON = withObject "CancelTaskRequest" $ \o ->
+    CancelTaskRequest
+      <$> optTextField o "tenant"
+      <*> o .: "id"
+      <*> o .:? "metadata"
+
+-- | The parameters of @SubscribeToTask@.
+data SubscribeToTaskRequest = SubscribeToTaskRequest
+  { subscribeTenant :: Maybe Text
+  -- ^ The tenant of the agent interface, when the interface names one.
+  , subscribeTaskId :: Text
+  -- ^ The task to subscribe to; required.
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON SubscribeToTaskRequest where
+  toJSON request =
+    objectOf
+      [ "tenant" .=? subscribeTenant request
+      , "id" .=! subscribeTaskId request
+      ]
+
+instance FromJSON SubscribeToTaskRequest where
+  parseJSON = withObject "SubscribeToTaskRequest" $ \o ->
+    SubscribeToTaskRequest <$> optTextField o "tenant" <*> o .: "id"
+
+-- | The parameters of @ListTasks@: every field narrows the listing or sizes its pages.
+data ListTasksRequest = ListTasksRequest
+  { listTenant :: Maybe Text
+  -- ^ The tenant of the agent interface, when the interface names one.
+  , listContextId :: Maybe Text
+  -- ^ Only the tasks of that conversation.
+  , listStatus :: Maybe TaskState
+  -- ^ Only the tasks in that state.
+  , listPageSize :: Maybe Int
+  -- ^ Between 1 and 100; 50 when absent.
+  , listPageToken :: Maybe Text
+  -- ^ The 'listNextPageToken' of the previous page.
+  , listHistoryLength :: Maybe Int
+  -- ^ At most that many of the last messages of each task; all of them when absent.
+  , listStatusTimestampAfter :: Maybe UTCTime
+  -- ^ Only the tasks whose status is at least that recent.
+  , listIncludeArtifacts :: Bool
+  -- ^ Without it the tasks come back without their artifacts.
+  }
+  deriving stock (Eq, Show)
+
+-- | Every task, 50 per page, without the artifacts.
+defaultListTasksRequest :: ListTasksRequest
+defaultListTasksRequest =
+  ListTasksRequest Nothing Nothing Nothing Nothing Nothing Nothing Nothing False
+
+instance ToJSON ListTasksRequest where
+  toJSON request =
+    objectOf
+      [ "tenant" .=? listTenant request
+      , "contextId" .=? listContextId request
+      , "status" .=? listStatus request
+      , "pageSize" .=? listPageSize request
+      , "pageToken" .=? listPageToken request
+      , "historyLength" .=? listHistoryLength request
+      , "statusTimestampAfter" .=? (formatTimestamp <$> listStatusTimestampAfter request)
+      , flagField "includeArtifacts" (listIncludeArtifacts request)
+      ]
+
+instance FromJSON ListTasksRequest where
+  parseJSON = withObject "ListTasksRequest" $ \o -> do
+    status <- o .:? "status"
+    rawStatusTimestamp <- o .:? "statusTimestampAfter"
+    statusTimestamp <- traverse parseProtocolTimestamp rawStatusTimestamp
+    ListTasksRequest
+      <$> optTextField o "tenant"
+      <*> optTextField o "contextId"
+      <*> pure (if status == Just TaskStateUnspecified then Nothing else status)
+      <*> o .:? "pageSize"
+      <*> optTextField o "pageToken"
+      <*> o .:? "historyLength"
+      <*> pure statusTimestamp
+      <*> boolField o "includeArtifacts"
+    where
+      parseProtocolTimestamp text =
+        case parseTimestamp text of
+          Just time -> pure time
+          Nothing -> fail ("timestamp is not a protocol timestamp: " <> T.unpack text)
+
+-- | One page of tasks, most recently updated first.
+data ListTasksResponse = ListTasksResponse
+  { listTasks :: [Task]
+  -- ^ The tasks of the page; required, empty on a page with no task.
+  , listNextPageToken :: Text
+  -- ^ The token of the next page, empty on the last page; required.
+  , listResponsePageSize :: Int
+  -- ^ The page size the server used; required.
+  , listTotalSize :: Int
+  -- ^ How many tasks match, over all pages; required.
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON ListTasksResponse where
+  toJSON response =
+    objectOf
+      [ "tasks" .=! listTasks response
+      , "nextPageToken" .=! listNextPageToken response
+      , "pageSize" .=! listResponsePageSize response
+      , "totalSize" .=! listTotalSize response
+      ]
+
+instance FromJSON ListTasksResponse where
+  parseJSON = withObject "ListTasksResponse" $ \o ->
+    ListTasksResponse
+      <$> o .: "tasks"
+      <*> o .: "nextPageToken"
+      <*> o .: "pageSize"
+      <*> o .: "totalSize"

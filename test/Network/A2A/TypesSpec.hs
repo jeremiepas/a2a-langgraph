@@ -8,11 +8,19 @@ import Data.Text (Text)
 import Data.Time (UTCTime (..), fromGregorian, secondsToDiffTime)
 import Network.A2A.Types
   ( Artifact (..)
+  , CancelTaskRequest (..)
+  , GetTaskRequest (..)
+  , ListTasksRequest (..)
+  , ListTasksResponse (..)
   , Message (..)
   , Part (..)
   , PartContent (..)
   , Role (..)
+  , SendMessageConfiguration (..)
+  , SendMessageRequest (..)
+  , SendMessageResponse (..)
   , StreamResponse (..)
+  , SubscribeToTaskRequest (..)
   , Task (..)
   , TaskArtifactUpdateEvent (..)
   , TaskState (..)
@@ -20,6 +28,8 @@ import Network.A2A.Types
   , TaskStatusUpdateEvent (..)
   , artifactOf
   , dataPart
+  , defaultConfiguration
+  , defaultListTasksRequest
   , formatTimestamp
   , isInterrupted
   , isTerminal
@@ -30,6 +40,7 @@ import Network.A2A.Types
   , partsText
   , rawPart
   , roleName
+  , sendRequest
   , taskStateFromName
   , taskStateName
   , taskText
@@ -275,6 +286,115 @@ spec = describe "Network.A2A.Types" $ do
   it "rejects a stream response with no payload" $ do
     (decode "{}" :: Maybe StreamResponse) `shouldBe` Nothing
     (decode "{\"unknownField\": 7}" :: Maybe StreamResponse) `shouldBe` Nothing
+
+  it "decodes a send request with and without a configuration" $ do
+    let message = Message "m1" Nothing Nothing RoleUser [textPart "Hello"] Nothing [] []
+        withoutConfiguration = SendMessageRequest Nothing message Nothing Nothing
+        withConfiguration =
+          SendMessageRequest
+            Nothing
+            message
+            (Just (SendMessageConfiguration ["text/plain"] Nothing (Just 0) True))
+            Nothing
+        withoutConfigurationDocument =
+          "{\"message\": {\"messageId\": \"m1\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"Hello\"}]}}"
+        withConfigurationDocument =
+          "{\"message\": {\"messageId\": \"m1\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"Hello\"}]}, \"configuration\": {\"acceptedOutputModes\": [\"text/plain\"], \"historyLength\": 0, \"returnImmediately\": true}}"
+    decode withoutConfigurationDocument `shouldBe` Just withoutConfiguration
+    decode withConfigurationDocument `shouldBe` Just withConfiguration
+    decode (encode withoutConfiguration) `shouldBe` Just withoutConfiguration
+    sendRequest message `shouldBe` withoutConfiguration
+    sendTenant withoutConfiguration `shouldBe` Nothing
+    sendConfiguration withoutConfiguration `shouldBe` Nothing
+    sendMetadata withoutConfiguration `shouldBe` Nothing
+    let configuration = case sendConfiguration withConfiguration of
+          Just found -> found
+          Nothing -> defaultConfiguration
+    configurationAcceptedOutputModes configuration `shouldBe` ["text/plain"]
+    configurationPushNotification configuration `shouldBe` Nothing
+    configurationHistoryLength configuration `shouldBe` Just 0
+    configurationReturnImmediately configuration `shouldBe` True
+    (decode "{}" :: Maybe SendMessageConfiguration) `shouldBe` Just defaultConfiguration
+
+  it "rejects a send answer that is empty" $ do
+    let status = TaskStatus TaskWorking Nothing Nothing
+        task = Task "t1" Nothing status Nothing Nothing Nothing
+        message = Message "m1" Nothing Nothing RoleUser [textPart "hi"] Nothing [] []
+        taskDocument = "{\"task\": {\"id\": \"t1\", \"status\": {\"state\": \"TASK_STATE_WORKING\"}}}"
+        messageDocument = "{\"message\": {\"messageId\": \"m1\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hi\"}]}}"
+        bothDocument =
+          "{\"task\": {\"id\": \"t1\", \"status\": {\"state\": \"TASK_STATE_WORKING\"}}, \"message\": {\"messageId\": \"m1\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hi\"}]}}"
+    (decode "{}" :: Maybe SendMessageResponse) `shouldBe` Nothing
+    decode taskDocument `shouldBe` Just (ResponseTask task)
+    decode messageDocument `shouldBe` Just (ResponseMessage message)
+    decode bothDocument `shouldBe` Just (ResponseTask task)
+    decode (encode (ResponseTask task)) `shouldBe` Just (ResponseTask task)
+    decode (encode (ResponseMessage message)) `shouldBe` Just (ResponseMessage message)
+
+  it "requires the four fields of a list answer" $ do
+    let answer = ListTasksResponse [] "" 10 0
+        document = "{\"tasks\": [], \"nextPageToken\": \"\", \"pageSize\": 10, \"totalSize\": 0}"
+    decode document `shouldBe` Just answer
+    decode (encode answer)
+      `shouldBe` Just
+        ( object
+            [ "tasks" .= ([] :: [Task])
+            , "nextPageToken" .= ("" :: Text)
+            , "pageSize" .= (10 :: Int)
+            , "totalSize" .= (0 :: Int)
+            ]
+        )
+    listTasks answer `shouldBe` []
+    listNextPageToken answer `shouldBe` ""
+    listResponsePageSize answer `shouldBe` 10
+    listTotalSize answer `shouldBe` 0
+    mapM_
+      (\missing -> (decode missing :: Maybe ListTasksResponse) `shouldBe` Nothing)
+      [ "{\"nextPageToken\": \"\", \"pageSize\": 10, \"totalSize\": 0}"
+      , "{\"tasks\": [], \"pageSize\": 10, \"totalSize\": 0}"
+      , "{\"tasks\": [], \"nextPageToken\": \"\", \"totalSize\": 0}"
+      , "{\"tasks\": [], \"nextPageToken\": \"\", \"pageSize\": 10}"
+      ]
+
+  it "defaults a list request to no filter, no page and includeArtifacts false" $ do
+    let request = defaultListTasksRequest
+    decode "{}" `shouldBe` Just request
+    decode (encode request) `shouldBe` Just request
+    listTenant request `shouldBe` Nothing
+    listContextId request `shouldBe` Nothing
+    listStatus request `shouldBe` Nothing
+    listPageSize request `shouldBe` Nothing
+    listPageToken request `shouldBe` Nothing
+    listHistoryLength request `shouldBe` Nothing
+    listStatusTimestampAfter request `shouldBe` Nothing
+    listIncludeArtifacts request `shouldBe` False
+    let filled =
+          ListTasksRequest
+            (Just "acme")
+            (Just "c1")
+            (Just TaskWorking)
+            (Just 10)
+            (Just "next")
+            (Just 2)
+            (parseTimestamp "2024-03-15T10:15:00Z")
+            True
+    decode (encode filled) `shouldBe` Just filled
+
+  it "round-trips the get, cancel and subscribe requests" $ do
+    let message = Message "m1" Nothing Nothing RoleUser [textPart "hi"] Nothing [] []
+        metadata = case object ["trace" .= ("abc" :: Text)] of
+          Object fields -> fields
+          _ -> KeyMap.empty
+    decode "{\"id\": \"t1\"}"
+      `shouldBe` Just (GetTaskRequest Nothing "t1" Nothing)
+    decode (encode (GetTaskRequest (Just "acme") "t1" (Just 3)))
+      `shouldBe` Just (GetTaskRequest (Just "acme") "t1" (Just 3))
+    decode (encode (CancelTaskRequest Nothing "t1" (Just metadata)))
+      `shouldBe` Just (CancelTaskRequest Nothing "t1" (Just metadata))
+    decode (encode (SubscribeToTaskRequest (Just "acme") "t1"))
+      `shouldBe` Just (SubscribeToTaskRequest (Just "acme") "t1")
+    (decode "{\"historyLength\": 3}" :: Maybe GetTaskRequest) `shouldBe` Nothing
+    sendMessage (sendRequest message) `shouldBe` message
 
 -- | The JSON object a task encodes to.
 taskFields :: Task -> KeyMap.KeyMap Value
