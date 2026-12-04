@@ -19,7 +19,7 @@ import LangGraph.Checkpoint.Base
   , CheckpointSource (..)
   , CheckpointTuple (..)
   , MetadataValue (..)
-  , PendingWrite
+  , PendingWrite (..)
   , SaverError
   , ThreadId (..)
   , rootConfig
@@ -478,6 +478,89 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
       stateCheckpoints state `shouldBe` Map.empty
       stateWrites state `shouldBe` Map.empty
       stateBlobs state `shouldBe` Map.empty
+
+  describe "copy thread" $ do
+    it "copies all checkpoints, values, parents and writes to the target thread" $ do
+      memory <- newMemorySaver testSerdeConfig
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = memoryCheckpointSaver memory
+          source = rootConfig (ThreadId "t1")
+          target = rootConfig (ThreadId "t2")
+          cp0 = CheckpointId "cp0"
+          cp1 = CheckpointId "cp1"
+          cp2 = CheckpointId "cp2"
+      _ <- storeTestCheckpoint checkpointSaver source cp0 0
+      _ <- storeTestCheckpoint checkpointSaver (withCheckpointId cp0 source) cp1 1
+      stored2 <- storeTestCheckpoint checkpointSaver (withCheckpointId cp1 source) cp2 2
+      expectRight
+        =<< saverPutWrites
+          checkpointSaver
+          stored2
+          [("msg", "pending-write")]
+          "task-copy"
+          ""
+      expectRight =<< saverCopyThread checkpointSaver (ThreadId "t1") (ThreadId "t2")
+      sourceTuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just source) Map.empty Nothing Nothing
+      targetTuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just target) Map.empty Nothing Nothing
+      length sourceTuples `shouldBe` 3
+      length targetTuples `shouldBe` 3
+      map (checkpointId . tupleCheckpoint) targetTuples
+        `shouldBe` [cp2, cp1, cp0]
+      map (checkpointValues . tupleCheckpoint) targetTuples
+        `shouldBe` map (checkpointValues . tupleCheckpoint) sourceTuples
+      map (metadataStep . tupleMetadata) targetTuples
+        `shouldBe` [Just 2, Just 1, Just 0]
+      map tupleMetadata targetTuples
+        `shouldBe` map tupleMetadata sourceTuples
+      target1 <- expectTuple =<< saverGetTuple checkpointSaver (withCheckpointId cp1 target)
+      target2 <- expectTuple =<< saverGetTuple checkpointSaver (withCheckpointId cp2 target)
+      case tupleParentConfig target1 of
+        Nothing -> expectationFailure "expected cp1 to keep its parent link"
+        Just parent ->
+          configCheckpoint parent `shouldBe` Just cp0
+      maybe [] (map pendingChannel) (tuplePendingWrites target2)
+        `shouldBe` ["msg"]
+      source2 <- expectTuple =<< saverGetTuple checkpointSaver (withCheckpointId cp2 source)
+      maybe [] (map pendingChannel) (tuplePendingWrites source2)
+        `shouldBe` ["msg"]
+
+    it "copies root and child namespaces" $ do
+      memory <- newMemorySaver testSerdeConfig
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = memoryCheckpointSaver memory
+          root = rootConfig (ThreadId "t1")
+          child = root {configNamespace = Just (CheckpointNamespace "child:1")}
+          target = rootConfig (ThreadId "t2")
+      _ <- storeTestCheckpoint checkpointSaver root (CheckpointId "cp-root") 0
+      _ <- storeTestCheckpoint checkpointSaver child (CheckpointId "cp-child") 1
+      expectRight =<< saverCopyThread checkpointSaver (ThreadId "t1") (ThreadId "t2")
+      sourceTuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just root) Map.empty Nothing Nothing
+      targetTuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just target) Map.empty Nothing Nothing
+      length sourceTuples `shouldBe` 2
+      length targetTuples `shouldBe` 2
+      Set.fromList (map (configNamespace . tupleConfig) targetTuples)
+        `shouldBe` Set.fromList
+          [ Just (CheckpointNamespace "")
+          , Just (CheckpointNamespace "child:1")
+          ]
+      Set.fromList (map (checkpointId . tupleCheckpoint) targetTuples)
+        `shouldBe` Set.fromList [CheckpointId "cp-root", CheckpointId "cp-child"]
+      Map.fromList
+        [ (checkpointId (tupleCheckpoint tuple), checkpointValues (tupleCheckpoint tuple))
+        | tuple <- targetTuples
+        ]
+        `shouldBe` Map.fromList
+          [ (checkpointId (tupleCheckpoint tuple), checkpointValues (tupleCheckpoint tuple))
+          | tuple <- sourceTuples
+          ]
 
 -- | Store four checkpoints at steps 0 to 3 on one thread.
 putFourCheckpoints :: CheckpointSaver Text -> CheckpointConfig -> IO ()
