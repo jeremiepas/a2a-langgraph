@@ -822,7 +822,10 @@ memoryNextVersion fraction current =
 -- whether it is a delta snapshot or a plain pre-delta value. The seed
 -- ancestor's own writes are collected because they produce its child
 -- checkpoint, while writes at older checkpoints are subsumed by the seed and
--- never reached.
+-- never reached. Within one ancestor the writes follow 'writesSortKey' (task
+-- path, then task identifier, then index), so pathless writes come first and
+-- parallel tasks replay in task-path order; the per-ancestor lists are
+-- concatenated oldest first.
 deltaHistoryP ::
   forall v.
   SerdeType v =>

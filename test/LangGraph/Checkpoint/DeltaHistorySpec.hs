@@ -91,9 +91,11 @@ spec = describe "LangGraph.Checkpoint.Memory delta history" $ do
   it "replays the seed ancestor's own writes" $ do
     saver <- newDeltaChainSaver
     let plainSeed = FixturePlain (MetaList [MetaInt 10, MetaInt 20])
+        olderSeed = FixturePlain (MetaList [MetaInt 10])
         options =
-          (fixtureOptions [1] 4)
-            { deltaChainSnapshotValue = const plainSeed
+          (fixtureOptions [0, 1] 4)
+            { deltaChainSnapshotValue =
+                \step -> if step == 0 then olderSeed else plainSeed
             , deltaChainWriteValue =
                 \step ->
                   if step == 2
@@ -101,6 +103,13 @@ spec = describe "LangGraph.Checkpoint.Memory delta history" $ do
                     else FixturePlain (MetaInt step)
             }
     configs <- buildDeltaChain saver options
+    expectRight
+      =<< saverPutWrites
+        saver
+        (configs !! 0)
+        [("messages", FixturePlain (MetaText "older-than-seed"))]
+        "task-older"
+        ""
     expectRight
       =<< saverPutWrites
         saver
