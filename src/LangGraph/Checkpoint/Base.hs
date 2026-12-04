@@ -5,5 +5,11 @@
 -- | The checkpoint record, its metadata, the tuple a saver returns and the
 -- @CheckpointSaver@ interface of blocking 'IO' operations.
 module LangGraph.Checkpoint.Base
-  (
+  ( CheckpointId (..)
   ) where
+
+import Data.Text (Text)
+
+-- | The identifier of a checkpoint: a UUID version 6 string that sorts by time.
+newtype CheckpointId = CheckpointId {unCheckpointId :: Text}
+  deriving stock (Eq, Ord, Show)
