@@ -37,6 +37,23 @@ library
   import:           shared
   hs-source-dirs:   src
   exposed-modules:  LangGraph
+                  , LangGraph.Checkpoint.Conformance
+                  , LangGraph.Checkpoint.Conformance.Capabilities
+                  , LangGraph.Checkpoint.Conformance.Initializer
+                  , LangGraph.Checkpoint.Conformance.Report
+                  , LangGraph.Checkpoint.Conformance.Spec
+                  , LangGraph.Checkpoint.Conformance.Validate
+                  , LangGraph.Checkpoint.Conformance.Value
+  other-modules:    LangGraph.Checkpoint.Conformance.Spec.CopyThread
+                  , LangGraph.Checkpoint.Conformance.Spec.DeleteForRuns
+                  , LangGraph.Checkpoint.Conformance.Spec.DeleteThread
+                  , LangGraph.Checkpoint.Conformance.Spec.DeltaChannelHistory
+                  , LangGraph.Checkpoint.Conformance.Spec.GetTuple
+                  , LangGraph.Checkpoint.Conformance.Spec.List
+                  , LangGraph.Checkpoint.Conformance.Spec.Prune
+                  , LangGraph.Checkpoint.Conformance.Spec.Put
+                  , LangGraph.Checkpoint.Conformance.Spec.PutWrites
+                  , LangGraph.Checkpoint.Conformance.TestUtils
   build-depends:    base >=4.19 && <5
                   , aeson >=2.2 && <2.4
                   , containers >=0.6 && <0.8
