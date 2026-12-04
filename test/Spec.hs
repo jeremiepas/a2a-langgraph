@@ -23,6 +23,14 @@ import LangGraph.Checkpoint.DeltaHistorySpec qualified as DeltaHistorySpec
 import LangGraph.Checkpoint.IdSpec qualified as IdSpec
 import LangGraph.Checkpoint.MemorySpec qualified as MemorySpec
 import LangGraph.Checkpoint.PutWritesSpec qualified as PutWritesSpec
+import LangGraph.Store.BaseStoreSpec qualified as BaseStoreSpec
+import LangGraph.Store.EmbedSpec qualified as EmbedSpec
+import LangGraph.Store.FilterSpec qualified as FilterSpec
+import LangGraph.Store.LicenseSpec qualified as LicenseSpec
+import LangGraph.Store.MemoryStoreSpec qualified as MemoryStoreSpec
+import LangGraph.Store.SqliteSchemaSpec qualified as SqliteSchemaSpec
+import LangGraph.Store.SqliteStoreSpec qualified as SqliteStoreSpec
+import LangGraph.Store.StoreInterfaceSpec qualified as StoreInterfaceSpec
 import Network.A2A.ClientSpec qualified as ClientSpec
 import Network.A2A.IntegrationSpec qualified as IntegrationSpec
 import Network.A2A.Internal.JsonSpec qualified as JsonSpec
@@ -58,6 +66,14 @@ main = hspec $ do
   TestUtilsSpec.spec
   ValidateSpec.spec
   ValueSpec.spec
+  BaseStoreSpec.spec
+  EmbedSpec.spec
+  FilterSpec.spec
+  MemoryStoreSpec.spec
+  SqliteSchemaSpec.spec
+  SqliteStoreSpec.spec
+  StoreInterfaceSpec.spec
+  LicenseSpec.spec
   ClientSpec.spec
   IntegrationSpec.spec
   JsonSpec.spec
