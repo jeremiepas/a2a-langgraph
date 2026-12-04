@@ -8,6 +8,7 @@
 module LangGraph.Store.Base.Embed
   ( EmbeddingFunction
   , ensureEmbeddings
+  , extractTexts
   , cosineSimilarity
   , PathToken (..)
   , tokenizePath
@@ -201,6 +202,15 @@ getTextAtPath value path
       case tokenizePath field of
         Left _ -> []
         Right fieldTokens -> extract current (fieldTokens <> rest)
+
+-- | Extract the texts that the fields of an index select from a value.
+--
+-- One text is returned per match of each field, in field order, so the function
+-- gives the embedding function one text per vector it must return. An empty
+-- field list selects no text and the field @$@ selects the whole value, exactly
+-- as the Python @_extract_texts@ helper does.
+extractTexts :: [Text] -> Value -> [Text]
+extractTexts fields value = concatMap (getTextAtPath value) fields
 
 -- | Turn one selected value into its text form, or nothing when it is null.
 stringifyValue :: Value -> Maybe Text

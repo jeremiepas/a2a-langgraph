@@ -3,12 +3,14 @@ module LangGraph.Store.MemoryStoreSpec (spec) where
 import Control.Concurrent.STM (readTVarIO)
 import Data.Aeson (object, (.=))
 import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import LangGraph.Store.Base
-  ( IndexSpec (..)
+  ( IndexConfig (..)
+  , IndexSpec (..)
   , Item (..)
   , Namespace (..)
   , Op (..)
@@ -464,6 +466,249 @@ spec = describe "LangGraph.Store.Memory" $ do
     items <- readTVarIO (memoryItems store)
     Map.null items `shouldBe` True
 
+  it "closestRanksFirst: ranks the closest item first with a score" $ do
+    store <-
+      newMemoryStore
+        (Just (textIndex (bagOfWords ["apple", "pie", "zzz", "qqq"])))
+    let interface = memoryStore store
+        namespace = Namespace ["docs"]
+        put :: Text -> Text -> IO ()
+        put key text =
+          expectRight
+            =<< storePut
+              interface
+              namespace
+              key
+              (object ["text" .= text])
+              IndexDefault
+              Nothing
+    mapM_
+      (\index -> put ("doc" <> Text.pack (show index)) ("zzz qqq " <> Text.pack (show index)))
+      [0 .. 3 :: Int]
+    put "apple" "apple pie"
+    results <-
+      expectRight
+        =<< storeSearch
+          interface
+          namespace
+          defaultSearchQuery {queryText = Just "apple pie", queryLimit = 1}
+    case results of
+      [result] -> do
+        searchItemKey result `shouldBe` "apple"
+        searchItemValue result `shouldBe` object ["text" .= ("apple pie" :: Text)]
+        searchItemScore result `shouldSatisfy` isJust
+      _ -> expectationFailure ("expected one ranked result, got " <> show results)
+
+  it "updateReplacesVectors: replaces the vectors of an updated value" $ do
+    store <-
+      newMemoryStore
+        ( Just
+            ( textIndex
+                (bagOfWords ["zany", "zebra", "xerxes", "new", "text", "about", "dogs"])
+            )
+        )
+    let interface = memoryStore store
+        namespace = Namespace ["docs"]
+        key = "doc"
+        search query =
+          expectRight
+            =<< storeSearch
+              interface
+              namespace
+              defaultSearchQuery {queryText = Just query, queryLimit = 10}
+    expectRight
+      =<< storePut
+        interface
+        namespace
+        key
+        (object ["text" .= ("zany zebra Xerxes" :: Text)])
+        IndexDefault
+        Nothing
+    before <- search "Zany Xerxes"
+    let scoreBefore = scoreOf key before
+    scoreBefore `shouldSatisfy` isJust
+    expectRight
+      =<< storePut
+        interface
+        namespace
+        key
+        (object ["text" .= ("new text about dogs" :: Text)])
+        IndexDefault
+        Nothing
+    afterOldQuery <- search "Zany Xerxes"
+    afterNewQuery <- search "new text about dogs"
+    let scoreAfterUpdate = scoreOf key afterOldQuery
+        scoreNew = scoreOf key afterNewQuery
+    case (scoreBefore, scoreAfterUpdate, scoreNew) of
+      (Just beforeScore, Just loweredScore, Just newScore) -> do
+        loweredScore `shouldSatisfy` (< beforeScore)
+        newScore `shouldSatisfy` (> loweredScore)
+      _ ->
+        expectationFailure
+          ( "expected three scores, got "
+              <> show (scoreBefore, scoreAfterUpdate, scoreNew)
+          )
+
+  it "indexDisabledNotRanked: leaves an item put with the index disabled out of a query" $ do
+    store <-
+      newMemoryStore
+        (Just (textIndex (bagOfWords ["alpha", "beta"])))
+    let interface = memoryStore store
+        namespace = Namespace ["docs"]
+        put :: Text -> Text -> IndexSpec -> IO ()
+        put key text index =
+          expectRight
+            =<< storePut
+              interface
+              namespace
+              key
+              (object ["text" .= text])
+              index
+              Nothing
+    mapM_
+      (\index -> put ("doc" <> Text.pack (show index)) "alpha beta" IndexDefault)
+      [0 .. 4 :: Int]
+    put "unindexed" "alpha beta" IndexDisabled
+    results <-
+      expectRight
+        =<< storeSearch
+          interface
+          namespace
+          defaultSearchQuery {queryText = Just "alpha beta", queryLimit = 3}
+    length results `shouldBe` 3
+    map searchItemKey results `shouldSatisfy` notElem "unindexed"
+    map searchItemScore results `shouldSatisfy` all isJust
+
+  it "semanticPagination: paginates a ranked search with the offset and the limit" $ do
+    store <-
+      newMemoryStore
+        (Just (textIndex (bagOfWords ["test", "alpha", "beta", "gamma", "zzz"])))
+    let interface = memoryStore store
+        namespace = Namespace ["docs"]
+        texts :: [Text]
+        texts =
+          [ "test"
+          , "test alpha"
+          , "test alpha beta"
+          , "test alpha beta gamma"
+          , "zzz"
+          ]
+        put :: (Int, Text) -> IO ()
+        put (index, text) =
+          expectRight
+            =<< storePut
+              interface
+              namespace
+              ("doc" <> Text.pack (show index))
+              (object ["text" .= text])
+              IndexDefault
+              Nothing
+    mapM_ put (zip [0 :: Int ..] texts)
+    firstPage <-
+      expectRight
+        =<< storeSearch
+          interface
+          namespace
+          defaultSearchQuery {queryText = Just "test", queryLimit = 2}
+    secondPage <-
+      expectRight
+        =<< storeSearch
+          interface
+          namespace
+          defaultSearchQuery
+            { queryText = Just "test"
+            , queryLimit = 2
+            , queryOffset = 2
+            }
+    length firstPage `shouldBe` 2
+    length secondPage `shouldBe` 2
+    Set.disjoint
+      (Set.fromList (map searchItemKey firstPage))
+      (Set.fromList (map searchItemKey secondPage))
+      `shouldBe` True
+    scoresNonIncreasing firstPage
+    scoresNonIncreasing secondPage
+    everyResult <-
+      expectRight
+        =<< storeSearch
+          interface
+          namespace
+          defaultSearchQuery {queryText = Just "test", queryLimit = 10}
+    length everyResult `shouldBe` 5
+
+  it "scorelessFillsRemainingRoom: returns a scoreless item after the scored ones" $ do
+    store <-
+      newMemoryStore
+        (Just (textIndex (bagOfWords ["apple", "pie"])))
+    let interface = memoryStore store
+        namespace = Namespace ["docs"]
+        put :: Text -> Text -> IndexSpec -> IO ()
+        put key text index =
+          expectRight
+            =<< storePut
+              interface
+              namespace
+              key
+              (object ["text" .= text])
+              index
+              Nothing
+    mapM_
+      (\index -> put ("indexed" <> Text.pack (show index)) "apple pie" IndexDefault)
+      [0 .. 3 :: Int]
+    put "unindexed" "apple pie" IndexDisabled
+    results <-
+      expectRight
+        =<< storeSearch
+          interface
+          namespace
+          defaultSearchQuery {queryText = Just "apple pie", queryLimit = 5}
+    case results of
+      [first, second, third, fourth, scoreless] -> do
+        map searchItemScore [first, second, third, fourth]
+          `shouldBe` [Just 1, Just 1, Just 1, Just 1]
+        searchItemKey scoreless `shouldBe` "unindexed"
+        searchItemScore scoreless `shouldBe` Nothing
+      _ ->
+        expectationFailure
+          ("expected four scored items and one scoreless item, got " <> show results)
+
+  it "queryWithoutIndexIsPlainSearch: ignores a query when the store has no index" $ do
+    store <- newMemoryStore Nothing
+    let interface = memoryStore store
+        namespace = Namespace ["users"]
+        value = object ["memory" .= ("Will likes ai" :: Text)]
+    expectRight
+      =<< storePut interface namespace "prefs" value (IndexFields ["memory"]) Nothing
+    results <-
+      expectRight
+        =<< storeSearch
+          interface
+          namespace
+          defaultSearchQuery {queryText = Just "ai"}
+    case results of
+      [result] -> do
+        searchItemValue result `shouldBe` value
+        searchItemScore result `shouldBe` Nothing
+      _ -> expectationFailure ("expected one plain result, got " <> show results)
+
+  it "embeddingCountMismatchRejected: refuses a put whose embedding count differs" $ do
+    store <-
+      newMemoryStore
+        ( Just
+            IndexConfig
+              { indexDims = 2
+              , indexEmbed = \_ -> pure [[1.0, 0.0]]
+              , indexFields = ["*"]
+              }
+        )
+    let interface = memoryStore store
+        namespace = Namespace ["docs"]
+        value = object ["a" .= ("x" :: Text), "b" .= ("y" :: Text)]
+    result <- storePut interface namespace "doc" value IndexDefault Nothing
+    shouldBeEmbeddingError result
+    found <- expectRight =<< storeGet interface namespace "doc" Nothing
+    found `shouldBe` Nothing
+
 -- | Unwrap a successful store result or fail the test.
 expectRight :: Show e => Either e a -> IO a
 expectRight result =
@@ -492,3 +737,49 @@ shouldBeTTLError result =
       expectationFailure ("expected a TTL error, got " <> show other)
     Right _ ->
       expectationFailure "expected a TTL error, got a successful put"
+
+-- | Assert that a put failed with the embedding error.
+shouldBeEmbeddingError :: Either StoreError a -> IO ()
+shouldBeEmbeddingError result =
+  case result of
+    Left StoreEmbeddingError {} -> pure ()
+    Left other ->
+      expectationFailure ("expected an embedding error, got " <> show other)
+    Right _ ->
+      expectationFailure "expected an embedding error, got a successful put"
+
+-- | An index configuration that indexes one @text@ field.
+textIndex :: ([Text] -> IO [[Double]]) -> IndexConfig
+textIndex embed =
+  IndexConfig
+    { indexDims = 2
+    , indexEmbed = embed
+    , indexFields = ["text"]
+    }
+
+-- | A deterministic embedding over a fixed vocabulary: the vector counts, for
+-- each vocabulary word, how many times the lower-cased text contains it.
+bagOfWords :: [Text] -> [Text] -> IO [[Double]]
+bagOfWords vocabulary texts =
+  pure (map (vector . Text.words . Text.toLower) texts)
+  where
+    vector wordsInText =
+      [ fromIntegral (length (filter (== word) wordsInText))
+      | word <- vocabulary
+      ]
+
+-- | The score a search gave to the result at the given key, or 'Nothing'.
+scoreOf :: Text -> [SearchItem] -> Maybe Double
+scoreOf key results =
+  case filter ((== key) . searchItemKey) results of
+    result : _ -> searchItemScore result
+    [] -> Nothing
+
+-- | Assert that every result carries a score and that the scores never rise.
+scoresNonIncreasing :: [SearchItem] -> IO ()
+scoresNonIncreasing results =
+  case traverse searchItemScore results of
+    Just scores ->
+      and (zipWith (>=) scores (drop 1 scores)) `shouldBe` True
+    Nothing ->
+      expectationFailure "expected every ranked result to carry a score"
