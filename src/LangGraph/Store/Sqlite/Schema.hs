@@ -8,6 +8,9 @@
 module LangGraph.Store.Sqlite.Schema
   ( storeMigrations
   , vectorMigrations
+  , escapeGlobLiteral
+  , namespacePrefixCondition
+  , namespaceMatchPattern
   , filterToSql
   , validFilterKey
   ) where
@@ -19,7 +22,7 @@ import Database.SQLite.Simple (SQLData (..))
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
-import LangGraph.Store.Base (StoreError (..))
+import LangGraph.Store.Base (MatchType (..), StoreError (..))
 import LangGraph.Store.Filter (FilterOperator (..))
 
 -- | The migrations that create the @store@ table and its indexes.
@@ -67,6 +70,70 @@ vectorMigrations =
       , ")"
       ]
   ]
+
+-- | Escape the GLOB metacharacters of a literal text.
+--
+-- GLOB has no @ESCAPE@ clause, so a metacharacter is wrapped in a character
+-- class instead: @[@ becomes @[[]@, @*@ becomes @[*]@ and @?@ becomes @[?]@. A
+-- @]@ is literal outside a class and needs no escaping.
+escapeGlobLiteral :: Text -> Text
+escapeGlobLiteral = Text.concatMap escapeGlobCharacter
+
+-- | Escape one character for a GLOB literal.
+escapeGlobCharacter :: Char -> Text
+escapeGlobCharacter character = case character of
+  '[' -> "[[]"
+  '*' -> "[*]"
+  '?' -> "[?]"
+  _ -> Text.singleton character
+
+-- | The SQL condition and parameters that scope a query to a namespace and its
+-- descendants.
+--
+-- A non-empty prefix matches the namespace exactly or as a GLOB prefix followed
+-- by the @.@ separator, so @foo@ matches @foo@ and @foo.child@ but not
+-- @foobar@. The GLOB metacharacters of the literal are escaped, so a label such
+-- as @user_1@ stays literal. An empty prefix is unconstrained and matches every
+-- namespace.
+namespacePrefixCondition :: [Text] -> (Text, [SQLData])
+namespacePrefixCondition [] = ("TRUE", [])
+namespacePrefixCondition path =
+  ( "(prefix = ? OR prefix GLOB ?)"
+  , [SQLText text, SQLText (escapeGlobLiteral text <> ".*")]
+  )
+  where
+    text = Text.intercalate "." path
+
+-- | The regular expression that matches a listing prefix or suffix on whole
+-- namespace labels.
+--
+-- Neither LIKE nor GLOB can express one label without the period separator, so
+-- a listing with a wildcard or a suffix matches this expression. @*@ matches
+-- exactly one label; every other label is matched literally. A prefix stays
+-- open-ended but must end on a separator, while a suffix is anchored at the end
+-- and begins on one.
+namespaceMatchPattern :: [Text] -> MatchType -> Text
+namespaceMatchPattern path matchType = case matchType of
+  MatchSuffix -> "(^|\\.)" <> body <> "\\Z"
+  MatchPrefix -> "^" <> body <> "(\\.|\\Z)"
+  where
+    body = Text.intercalate "\\." (map segment path)
+    segment part
+      | part == "*" = "[^.]+"
+      | otherwise = escapeRegexLiteral part
+
+-- | Escape the regular-expression metacharacters of one literal label, as the
+-- Python @re.escape@ does.
+escapeRegexLiteral :: Text -> Text
+escapeRegexLiteral = Text.concatMap escapeRegexCharacter
+
+-- | Escape one character for a regular expression.
+escapeRegexCharacter :: Char -> Text
+escapeRegexCharacter character
+  | character `elem` specialCharacters = "\\" <> Text.singleton character
+  | otherwise = Text.singleton character
+  where
+    specialCharacters = "()[]{}?*+-|^$\\.&~# \t\n\r\v\f" :: String
 
 -- | Whether a filter key is safe to interpolate into a @json_extract@ path.
 --
