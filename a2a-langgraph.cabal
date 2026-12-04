@@ -19,7 +19,7 @@ category:           Network
 build-type:         Simple
 tested-with:        GHC ==9.8.4 || ==9.10.3 || ==9.12.2
 extra-doc-files:    README.md
-                    CHANGELOG.md
+                      CHANGELOG.md
 
 source-repository head
   type:     git
@@ -37,38 +37,42 @@ library
   import:           shared
   hs-source-dirs:   src
   exposed-modules:  LangGraph
-                  , LangGraph.Checkpoint.Base
-                  , LangGraph.Checkpoint.Conformance
-                  , LangGraph.Checkpoint.Conformance.Capabilities
-                  , LangGraph.Checkpoint.Conformance.Initializer
-                  , LangGraph.Checkpoint.Conformance.Report
-                  , LangGraph.Checkpoint.Conformance.Spec
-                  , LangGraph.Checkpoint.Conformance.TestUtils
-                  , LangGraph.Checkpoint.Conformance.Value
-                  , LangGraph.Checkpoint.Id
-                  , LangGraph.Checkpoint.Memory
-                  , LangGraph.Checkpoint.Serde.Base
-                  , LangGraph.Checkpoint.Serde.Types
+                   , LangGraph.Checkpoint.Base
+                   , LangGraph.Checkpoint.Conformance
+                   , LangGraph.Checkpoint.Conformance.Capabilities
+                   , LangGraph.Checkpoint.Conformance.Initializer
+                   , LangGraph.Checkpoint.Conformance.Report
+                   , LangGraph.Checkpoint.Conformance.Spec
+                   , LangGraph.Checkpoint.Conformance.TestUtils
+                   , LangGraph.Checkpoint.Conformance.Value
+                   , LangGraph.Checkpoint.Id
+                   , LangGraph.Checkpoint.Memory
+                   , LangGraph.Checkpoint.Serde.Base
+                   , LangGraph.Checkpoint.Serde.Types
+                   , LangGraph.Checkpoint.Sqlite
+                   , LangGraph.Checkpoint.Sqlite.Delta
+                   , LangGraph.Checkpoint.Sqlite.Utils
   other-modules:    LangGraph.Checkpoint.Conformance.Check
-                  , LangGraph.Checkpoint.Conformance.Spec.CopyThread
-                  , LangGraph.Checkpoint.Conformance.Spec.DeleteForRuns
-                  , LangGraph.Checkpoint.Conformance.Spec.DeleteThread
-                  , LangGraph.Checkpoint.Conformance.Spec.DeltaChannelHistory
-                  , LangGraph.Checkpoint.Conformance.Spec.GetTuple
-                  , LangGraph.Checkpoint.Conformance.Spec.List
-                  , LangGraph.Checkpoint.Conformance.Spec.Put
-                  , LangGraph.Checkpoint.Conformance.Spec.PutWrites
-                  , LangGraph.Checkpoint.Conformance.Spec.Prune
-                  , LangGraph.Checkpoint.Conformance.Validate
+                   , LangGraph.Checkpoint.Conformance.Spec.CopyThread
+                   , LangGraph.Checkpoint.Conformance.Spec.DeleteForRuns
+                   , LangGraph.Checkpoint.Conformance.Spec.DeleteThread
+                   , LangGraph.Checkpoint.Conformance.Spec.DeltaChannelHistory
+                   , LangGraph.Checkpoint.Conformance.Spec.GetTuple
+                   , LangGraph.Checkpoint.Conformance.Spec.List
+                   , LangGraph.Checkpoint.Conformance.Spec.Put
+                   , LangGraph.Checkpoint.Conformance.Spec.PutWrites
+                   , LangGraph.Checkpoint.Conformance.Spec.Prune
+                   , LangGraph.Checkpoint.Conformance.Validate
   build-depends:    base >=4.19 && <5
-                  , aeson >=2.2 && <2.4
-                  , bytestring >=0.11 && <0.13
-                  , containers >=0.6 && <0.8
-                  , hspec >=2.10 && <3
-                  , random >=1.2 && <1.4
-                  , stm >=2.5 && <2.6
-                  , text >=2.0 && <2.2
-                  , time >=1.12 && <1.15
+                   , aeson >=2.2 && <2.4
+                   , bytestring >=0.11 && <0.13
+                   , containers >=0.6 && <0.8
+                   , hspec >=2.10 && <3
+                   , random >=1.2 && <1.4
+                   , stm >=2.5 && <2.6
+                   , text >=2.0 && <2.2
+                   , time >=1.12 && <1.15
+                   , sqlite-simple >=0.4 && <0.6
 
 test-suite spec
   import:           shared
@@ -76,35 +80,35 @@ test-suite spec
   hs-source-dirs:   test
   main-is:          Spec.hs
   other-modules:    LangGraph.Checkpoint.BaseSpec
-                  , LangGraph.Checkpoint.DeltaFixtures
-                  , LangGraph.Checkpoint.DeltaHistorySpec
-                  , LangGraph.Checkpoint.IdSpec
-                  , LangGraph.Checkpoint.MemorySpec
-                  , LangGraph.Checkpoint.PutWritesSpec
-                  , LangGraph.Checkpoint.ConformanceSpec
-                  , LangGraph.Checkpoint.Conformance.CapabilitiesSpec
-                  , LangGraph.Checkpoint.Conformance.InitializerSpec
-                  , LangGraph.Checkpoint.Conformance.Spec.CopyThreadSpec
-                  , LangGraph.Checkpoint.Conformance.Spec.DeleteForRunsSpec
-                  , LangGraph.Checkpoint.Conformance.Spec.DeleteThreadSpec
-                  , LangGraph.Checkpoint.Conformance.Spec.DeltaChannelHistorySpec
-                  , LangGraph.Checkpoint.Conformance.Spec.GetTupleSpec
-                  , LangGraph.Checkpoint.Conformance.Spec.ListSpec
-                  , LangGraph.Checkpoint.Conformance.Spec.PruneSpec
-                  , LangGraph.Checkpoint.Conformance.Spec.PutSpec
-                  , LangGraph.Checkpoint.Conformance.Spec.PutWritesSpec
-                  , LangGraph.Checkpoint.Conformance.ReportSpec
-                  , LangGraph.Checkpoint.Conformance.SelfCheckSpec
-                  , LangGraph.Checkpoint.Conformance.TestUtilsSpec
-                  , LangGraph.Checkpoint.Conformance.ValidateSpec
-                  , LangGraph.Checkpoint.Conformance.ValueSpec
+                   , LangGraph.Checkpoint.DeltaFixtures
+                   , LangGraph.Checkpoint.DeltaHistorySpec
+                   , LangGraph.Checkpoint.IdSpec
+                   , LangGraph.Checkpoint.MemorySpec
+                   , LangGraph.Checkpoint.PutWritesSpec
+                   , LangGraph.Checkpoint.ConformanceSpec
+                   , LangGraph.Checkpoint.Conformance.CapabilitiesSpec
+                   , LangGraph.Checkpoint.Conformance.InitializerSpec
+                   , LangGraph.Checkpoint.Conformance.Spec.CopyThreadSpec
+                   , LangGraph.Checkpoint.Conformance.Spec.DeleteForRunsSpec
+                   , LangGraph.Checkpoint.Conformance.Spec.DeleteThreadSpec
+                   , LangGraph.Checkpoint.Conformance.Spec.DeltaChannelHistorySpec
+                   , LangGraph.Checkpoint.Conformance.Spec.GetTupleSpec
+                   , LangGraph.Checkpoint.Conformance.Spec.ListSpec
+                   , LangGraph.Checkpoint.Conformance.Spec.PruneSpec
+                   , LangGraph.Checkpoint.Conformance.Spec.PutSpec
+                   , LangGraph.Checkpoint.Conformance.Spec.PutWritesSpec
+                   , LangGraph.Checkpoint.Conformance.ReportSpec
+                   , LangGraph.Checkpoint.Conformance.SelfCheckSpec
+                   , LangGraph.Checkpoint.Conformance.TestUtilsSpec
+                   , LangGraph.Checkpoint.Conformance.ValidateSpec
+                   , LangGraph.Checkpoint.Conformance.ValueSpec
   ghc-options:      -threaded
   build-depends:    base
-                  , a2a-langgraph
-                  , aeson >=2.2 && <2.4
-                  , bytestring >=0.11 && <0.13
-                  , containers >=0.6 && <0.8
-                  , hspec >=2.10 && <3
-                  , stm >=2.5 && <2.6
-                  , text >=2.0 && <2.2
-                  , time >=1.12 && <1.15
+                   , a2a-langgraph
+                   , aeson >=2.2 && <2.4
+                   , bytestring >=0.11 && <0.13
+                   , containers >=0.6 && <0.8
+                   , hspec >=2.10 && <3
+                   , stm >=2.5 && <2.6
+                   , text >=2.0 && <2.2
+                   , time >=1.12 && <1.15
