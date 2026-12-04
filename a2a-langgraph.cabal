@@ -42,6 +42,15 @@ library
                   , LangGraph.Checkpoint.Memory
                   , LangGraph.Checkpoint.Serde.Base
                   , LangGraph.Checkpoint.Serde.Types
+                  , Network.A2A
+                  , Network.A2A.Client
+                  , Network.A2A.Internal.Json
+                  , Network.A2A.Internal.Sse
+                  , Network.A2A.Internal.Streams
+                  , Network.A2A.JsonRpc
+                  , Network.A2A.Server
+                  , Network.A2A.TaskStore
+                  , Network.A2A.Types
   build-depends:    base >=4.19 && <5
                   , aeson >=2.2 && <2.4
                   , base64-bytestring >=1.2 && <1.3
