@@ -1,0 +1,184 @@
+module LangGraph.Checkpoint.BaseSpec (spec) where
+
+import qualified Data.Map as Map
+import Data.Text (Text)
+import Data.Time.Calendar (fromGregorian)
+import Data.Time.Clock (UTCTime (..))
+import LangGraph.Checkpoint.Base
+import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
+
+spec :: Spec
+spec = describe "LangGraph.Checkpoint.Base" $ do
+  describe "Checkpoint" $ do
+    it "constructs every field and keeps the untouched fields after a record update" $ do
+      let original = sampleCheckpoint
+          updated =
+            original
+              { checkpointValues = Map.insert "msg" "goodbye" (checkpointValues original)
+              }
+      checkpointVersion original `shouldBe` 1
+      checkpointId original `shouldBe` CheckpointId sampleCheckpointId
+      checkpointTimestamp original `shouldBe` sampleTime
+      checkpointValues original `shouldBe` Map.fromList [("msg", "hello")]
+      checkpointChannelVersions original `shouldBe` sampleChannelVersions
+      checkpointVersionsSeen original
+        `shouldBe` Map.fromList [("node1", sampleChannelVersions)]
+      checkpointUpdatedChannels original `shouldBe` Just ["msg"]
+      updated
+        `shouldBe` ( original
+                       { checkpointValues = Map.fromList [("msg", "goodbye")]
+                       }
+                   )
+      checkpointValues original `shouldBe` Map.fromList [("msg", "hello")]
+
+    it "updates only the named field and leaves the other fields in place" $ do
+      let original = sampleCheckpoint
+          updated = original {checkpointUpdatedChannels = Just ["msg", "other"]}
+      checkpointUpdatedChannels updated `shouldBe` Just ["msg", "other"]
+      checkpointVersion updated `shouldBe` checkpointVersion original
+      checkpointId updated `shouldBe` checkpointId original
+      checkpointTimestamp updated `shouldBe` checkpointTimestamp original
+      checkpointValues updated `shouldBe` checkpointValues original
+      checkpointChannelVersions updated `shouldBe` checkpointChannelVersions original
+      checkpointVersionsSeen updated `shouldBe` checkpointVersionsSeen original
+
+  describe "CheckpointMetadata" $ do
+    it "constructs every field and keeps them after a source and step update" $ do
+      let original = sampleMetadata
+          updated = original {metadataSource = Just SourceLoop, metadataStep = Just 0}
+      metadataSource original `shouldBe` Just SourceInput
+      metadataStep original `shouldBe` Just (-1)
+      metadataParents original
+        `shouldBe` Map.fromList [(CheckpointNamespace "parent", CheckpointId sampleCheckpointId)]
+      metadataRunId original `shouldBe` Just "my_run_id"
+      metadataCountersSinceDeltaSnapshot original
+        `shouldBe` Map.fromList [("messages", (2, 3))]
+      metadataExtra original
+        `shouldBe` Map.fromList
+          [ ("score", MetaInt 1)
+          , ("writes", MetaMap Map.empty)
+          , ("tags", MetaList [MetaText "a", MetaBool True])
+          ]
+      metadataSource updated `shouldBe` Just SourceLoop
+      metadataStep updated `shouldBe` Just 0
+      metadataParents updated `shouldBe` metadataParents original
+      metadataRunId updated `shouldBe` metadataRunId original
+      metadataCountersSinceDeltaSnapshot updated
+        `shouldBe` metadataCountersSinceDeltaSnapshot original
+      metadataExtra updated `shouldBe` metadataExtra original
+
+  describe "CheckpointConfig and CheckpointTuple" $ do
+    it "constructs the configuration, pending write and tuple around a checkpoint" $ do
+      let config = sampleConfig
+          write =
+            PendingWrite
+              { pendingTaskId = "task1"
+              , pendingChannel = "msg"
+              , pendingValue = "hello"
+              }
+          tuple =
+            CheckpointTuple
+              { tupleConfig = config
+              , tupleCheckpoint = sampleCheckpoint
+              , tupleMetadata = sampleMetadata
+              , tupleParentConfig = Just config
+              , tuplePendingWrites = Just [write]
+              }
+      configThreadId config `shouldBe` ThreadId "t1"
+      configNamespace config `shouldBe` Nothing
+      configCheckpoint config `shouldBe` Just (CheckpointId sampleCheckpointId)
+      configMetadata config `shouldBe` Map.fromList [("run_id", MetaText "my_run_id")]
+      configExtra config `shouldBe` Map.empty
+      pendingTaskId write `shouldBe` "task1"
+      pendingChannel write `shouldBe` "msg"
+      pendingValue write `shouldBe` "hello"
+      tupleConfig tuple `shouldBe` config
+      tupleCheckpoint tuple `shouldBe` sampleCheckpoint
+      tupleMetadata tuple `shouldBe` sampleMetadata
+      tupleParentConfig tuple `shouldBe` Just config
+      tuplePendingWrites tuple `shouldBe` Just [write]
+      tupleParentConfig (tuple {tupleParentConfig = Nothing}) `shouldBe` Nothing
+
+  describe "DeltaChannelHistory" $ do
+    it "constructs the writes and the optional seed and updates the seed" $ do
+      let write :: PendingWrite Text
+          write =
+            PendingWrite
+              { pendingTaskId = "task1"
+              , pendingChannel = "msg"
+              , pendingValue = "hello"
+              }
+          history :: DeltaChannelHistory Text
+          history =
+            DeltaChannelHistory
+              { deltaHistoryWrites = [write]
+              , deltaHistorySeed = Just "seed"
+              }
+          seedless = history {deltaHistorySeed = Nothing}
+      deltaHistoryWrites history `shouldBe` [write]
+      deltaHistorySeed history `shouldBe` Just "seed"
+      deltaHistoryWrites seedless `shouldBe` [write]
+      deltaHistorySeed seedless `shouldBe` Nothing
+
+  describe "CheckpointSource and ChannelVersion" $ do
+    it "keeps the four sources distinct and orders channel versions" $ do
+      SourceInput `shouldSatisfy` (/= SourceLoop)
+      SourceLoop `shouldSatisfy` (/= SourceUpdate)
+      SourceUpdate `shouldSatisfy` (/= SourceFork)
+      VersionInt 1 `shouldSatisfy` (< VersionInt 2)
+      VersionFloat 1.5 `shouldSatisfy` (< VersionFloat 2.5)
+      VersionText "a" `shouldSatisfy` (< VersionText "b")
+
+-- | A checkpoint with every field set, used by the record tests.
+sampleCheckpoint :: Checkpoint Text
+sampleCheckpoint =
+  Checkpoint
+    { checkpointVersion = 1
+    , checkpointId = CheckpointId sampleCheckpointId
+    , checkpointTimestamp = sampleTime
+    , checkpointValues = Map.fromList [("msg", "hello")]
+    , checkpointChannelVersions = sampleChannelVersions
+    , checkpointVersionsSeen = Map.fromList [("node1", sampleChannelVersions)]
+    , checkpointUpdatedChannels = Just ["msg"]
+    }
+
+-- | The identifier of the sample checkpoint.
+sampleCheckpointId :: Text
+sampleCheckpointId = "00000000-0000-6000-8000-000000000000"
+
+-- | The timestamp of the sample checkpoint.
+sampleTime :: UTCTime
+sampleTime = UTCTime (fromGregorian 2024 1 2) 3
+
+-- | The channel versions of the sample checkpoint.
+sampleChannelVersions :: ChannelVersions
+sampleChannelVersions = Map.fromList [("msg", VersionInt 1)]
+
+-- | Metadata with every field set, used by the metadata tests.
+sampleMetadata :: CheckpointMetadata
+sampleMetadata =
+  CheckpointMetadata
+    { metadataSource = Just SourceInput
+    , metadataStep = Just (-1)
+    , metadataParents =
+        Map.fromList [(CheckpointNamespace "parent", CheckpointId sampleCheckpointId)]
+    , metadataRunId = Just "my_run_id"
+    , metadataCountersSinceDeltaSnapshot = Map.fromList [("messages", (2, 3))]
+    , metadataExtra =
+        Map.fromList
+          [ ("score", MetaInt 1)
+          , ("writes", MetaMap Map.empty)
+          , ("tags", MetaList [MetaText "a", MetaBool True])
+          ]
+    }
+
+-- | A configuration with every field set, used by the tuple tests.
+sampleConfig :: CheckpointConfig
+sampleConfig =
+  CheckpointConfig
+    { configThreadId = ThreadId "t1"
+    , configNamespace = Nothing
+    , configCheckpoint = Just (CheckpointId sampleCheckpointId)
+    , configMetadata = Map.fromList [("run_id", MetaText "my_run_id")]
+    , configExtra = Map.empty
+    }

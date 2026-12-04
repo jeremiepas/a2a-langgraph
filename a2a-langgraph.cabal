@@ -54,10 +54,12 @@ test-suite spec
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Spec.hs
-  other-modules:    LangGraph.Checkpoint.IdSpec
+  other-modules:    LangGraph.Checkpoint.BaseSpec
+                  , LangGraph.Checkpoint.IdSpec
   ghc-options:      -threaded
   build-depends:    base
                   , a2a-langgraph
+                  , containers >=0.6 && <0.8
                   , hspec >=2.10 && <3
                   , text >=2.0 && <2.2
                   , time >=1.12 && <1.15
