@@ -1,6 +1,7 @@
 module LangGraph.Checkpoint.MemorySpec (spec) where
 
-import Control.Concurrent.STM (readTVarIO)
+import Control.Concurrent.STM (atomically, readTVar, readTVarIO, writeTVar)
+import qualified Data.ByteString as ByteString
 import Data.Char (isDigit)
 import Data.Map (Map)
 import qualified Data.Map as Map
@@ -24,19 +25,25 @@ import LangGraph.Checkpoint.Base
   , MetadataValue (..)
   , PendingWrite (..)
   , PruneStrategy (..)
-  , SaverError
+  , SaverError (..)
   , ThreadId (..)
   , rootConfig
+  , withAllowlist
   , withCheckpointId
   )
 import LangGraph.Checkpoint.Memory
-  ( MemorySaver (..)
+  ( Blob (..)
+  , MemorySaver (..)
   , MemoryState (..)
   , memoryCheckpointSaver
   , newMemorySaver
   )
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeConfig
+  , SerdeError (..)
+  , SerdeType (..)
+  , TypeTag (..)
+  , TypedValue (..)
   , defaultSerdeConfig
   , serdeTags
   , withAllowedTags
@@ -52,6 +59,7 @@ import Test.Hspec
   , shouldSatisfy
   )
 
+-- | The tests of the in-memory saver and its state transitions.
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Memory" $ do
   it "exposes the record through memoryCheckpointSaver from one TVar" $ do
@@ -110,10 +118,59 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
         `shouldBe` Map.singleton "msg" "value-0"
       configCheckpoint (tupleConfig tuple) `shouldBe` Just (CheckpointId "cp0")
 
-    it "returns no tuple for a thread that was never written" $ do
+    it "returns the tuple for a known checkpoint identifier" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let config = rootConfig (ThreadId "t1")
+          secondConfig = withCheckpointId (CheckpointId "cp2") config
+      putTestCheckpoint checkpointSaver config (CheckpointId "cp1") 0
+      putTestCheckpoint checkpointSaver config (CheckpointId "cp2") 1
+      tuple <- expectTuple =<< saverGetTuple checkpointSaver secondConfig
+      configThreadId (tupleConfig tuple) `shouldBe` ThreadId "t1"
+      configNamespace (tupleConfig tuple)
+        `shouldBe` Just (CheckpointNamespace "")
+      configCheckpoint (tupleConfig tuple) `shouldBe` Just (CheckpointId "cp2")
+      checkpointId (tupleCheckpoint tuple) `shouldBe` CheckpointId "cp2"
+
+    it "returns an empty success for a missing thread" $ do
       checkpointSaver <- newTestCheckpointSaver
       saverGetTuple checkpointSaver (rootConfig (ThreadId "missing"))
         `shouldReturn` Right Nothing
+
+    it "returns SaverDecode instead of a partial checkpoint" $ do
+      memory <- newMemorySaver testSerdeConfig
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = memoryCheckpointSaver memory
+          config = rootConfig (ThreadId "t1")
+          identifier = CheckpointId "cp-corrupt"
+          checkpoint =
+            (testCheckpoint identifier 0)
+              { checkpointValues = Map.singleton "msg" "hello"
+              , checkpointChannelVersions = Map.singleton "msg" (VersionInt 1)
+              }
+      _ <-
+        expectRight
+          =<< saverPut
+            checkpointSaver
+            config
+            checkpoint
+            (testMetadata 0)
+            (Map.singleton "msg" (VersionInt 1))
+      atomically $ do
+        state <- readTVar (memoryState memory)
+        let blobKey =
+              (ThreadId "t1", CheckpointNamespace "", "msg", VersionInt 1)
+            corrupt = TypedValue (TypeTag "str") (ByteString.pack [0xff])
+        writeTVar
+          (memoryState memory)
+          state
+            { stateBlobs =
+                Map.insert blobKey (BlobValue corrupt) (stateBlobs state)
+            }
+      result <- saverGetTuple checkpointSaver (withCheckpointId identifier config)
+      result
+        `shouldSatisfy` \case
+          Left (SaverDecode (DecodeFailed (TypeTag "str") _)) -> True
+          _ -> False
 
     it "defaults a missing namespace to the root" $ do
       checkpointSaver <- newTestCheckpointSaver
@@ -145,17 +202,15 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
           configNamespace parent `shouldBe` Just (CheckpointNamespace "")
           configCheckpoint parent `shouldBe` Just (CheckpointId "cp1")
 
-    it "loads channel values from blobs and omits an empty blob" $ do
+    it "omits an empty blob from channel values" $ do
       checkpointSaver <- newTestCheckpointSaver
       let config = rootConfig (ThreadId "t1")
+          identifier = CheckpointId "cp-empty"
           checkpoint =
-            (testCheckpoint (CheckpointId "cp-blob") 0)
-              { checkpointValues = Map.singleton "msg" "hello"
+            (testCheckpoint identifier 0)
+              { checkpointValues = Map.empty
               , checkpointChannelVersions =
-                  Map.fromList
-                    [ ("msg", VersionInt 1)
-                    , ("messages", VersionText "v1")
-                    ]
+                  Map.singleton "messages" (VersionText "v1")
               }
       _ <-
         expectRight
@@ -169,11 +224,34 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
         expectTuple
           =<< saverGetTuple
             checkpointSaver
-            (withCheckpointId (CheckpointId "cp-blob") config)
-      checkpointValues (tupleCheckpoint tuple)
-        `shouldBe` Map.singleton "msg" "hello"
+            (withCheckpointId identifier config)
       Map.member "messages" (checkpointValues (tupleCheckpoint tuple))
         `shouldBe` False
+
+    it "loads a value blob into channel values" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let config = rootConfig (ThreadId "t1")
+          identifier = CheckpointId "cp-value"
+          checkpoint =
+            (testCheckpoint identifier 0)
+              { checkpointValues = Map.singleton "msg" "hello"
+              , checkpointChannelVersions = Map.singleton "msg" (VersionInt 1)
+              }
+      _ <-
+        expectRight
+          =<< saverPut
+            checkpointSaver
+            config
+            checkpoint
+            (testMetadata 0)
+            (checkpointChannelVersions checkpoint)
+      tuple <-
+        expectTuple
+          =<< saverGetTuple
+            checkpointSaver
+            (withCheckpointId identifier config)
+      Map.lookup "msg" (checkpointValues (tupleCheckpoint tuple))
+        `shouldBe` Just "hello"
 
   describe "list" $ do
     it "lists checkpoints filtered by metadata source" $ do
@@ -267,6 +345,25 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
           , Just (CheckpointNamespace "inner")
           ]
 
+    it "lists every thread and namespace when no base configuration is given" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let first = rootConfig (ThreadId "t1")
+          second = rootConfig (ThreadId "t2")
+          inner = second {configNamespace = Just (CheckpointNamespace "inner")}
+      putTestCheckpoint checkpointSaver first (CheckpointId "cp1") 0
+      putTestCheckpoint checkpointSaver second (CheckpointId "cp2") 1
+      putTestCheckpoint checkpointSaver inner (CheckpointId "cp3") 2
+      tuples <-
+        expectRight
+          =<< saverList checkpointSaver Nothing Map.empty Nothing Nothing
+      length tuples `shouldBe` 3
+      Set.fromList (map (checkpointId . tupleCheckpoint) tuples)
+        `shouldBe` Set.fromList
+          [ CheckpointId "cp1"
+          , CheckpointId "cp2"
+          , CheckpointId "cp3"
+          ]
+
   describe "put" $ do
     it "returns a configuration for the stored checkpoint and round-trips its value" $ do
       checkpointSaver <- newTestCheckpointSaver
@@ -298,6 +395,45 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
       Map.lookup "k" (checkpointChannelVersions (tupleCheckpoint tuple))
         `shouldBe` Just (VersionInt 1)
       configCheckpoint (tupleConfig tuple) `shouldBe` Just identifier
+
+    it "round-trips every checkpoint field through a saver" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let config = rootConfig (ThreadId "t1")
+          identifier = CheckpointId "cp-full"
+          versionsSeen =
+            Map.fromList [("node1", Map.singleton "ch" (VersionInt 1))]
+          checkpoint =
+            Checkpoint
+              { checkpointVersion = 1
+              , checkpointId = identifier
+              , checkpointTimestamp = testTime
+              , checkpointValues = Map.singleton "msg" "hello"
+              , checkpointChannelVersions = Map.singleton "msg" (VersionInt 1)
+              , checkpointVersionsSeen = versionsSeen
+              , checkpointUpdatedChannels = Just ["msg"]
+              }
+      _ <-
+        expectRight
+          =<< saverPut
+            checkpointSaver
+            config
+            checkpoint
+            (testMetadata 0)
+            (checkpointChannelVersions checkpoint)
+      tuple <-
+        expectTuple
+          =<< saverGetTuple
+            checkpointSaver
+            (withCheckpointId identifier config)
+      let stored = tupleCheckpoint tuple
+      checkpointId stored `shouldBe` identifier
+      checkpointTimestamp stored `shouldBe` testTime
+      checkpointVersion stored `shouldBe` 1
+      checkpointValues stored `shouldBe` Map.singleton "msg" "hello"
+      checkpointChannelVersions stored
+        `shouldBe` Map.singleton "msg" (VersionInt 1)
+      checkpointVersionsSeen stored `shouldBe` versionsSeen
+      checkpointUpdatedChannels stored `shouldBe` Just ["msg"]
 
     it "merges configuration metadata and skips reserved and __ keys" $ do
       checkpointSaver <- newTestCheckpointSaver
@@ -382,6 +518,61 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
           configNamespace parent `shouldBe` Just (CheckpointNamespace "")
           configCheckpoint parent `shouldBe` Just (CheckpointId "cp1")
 
+  describe "allowlist" $ do
+    it "derives a saver with a wider allowlist without mutating the original" $ do
+      let sampleTag = serdeTag (Proxy @Sample)
+          blockedConfig =
+            withAllowedTags
+              ( Set.fromList
+                  [ serdeTag (Proxy @(Checkpoint Sample))
+                  , serdeTag (Proxy @CheckpointMetadata)
+                  , serdeTag (Proxy @(PendingWrite Sample))
+                  ]
+              )
+              defaultSerdeConfig
+      memory <- newMemorySaver blockedConfig
+      let blockedSaver :: CheckpointSaver Sample
+          blockedSaver = memoryCheckpointSaver memory
+          config = rootConfig (ThreadId "t1")
+          identifier = CheckpointId "cp-sample"
+          checkpoint =
+            Checkpoint
+              { checkpointVersion = 1
+              , checkpointId = identifier
+              , checkpointTimestamp = testTime
+              , checkpointValues = Map.singleton "msg" (Sample "sample-value")
+              , checkpointChannelVersions = Map.singleton "msg" (VersionInt 1)
+              , checkpointVersionsSeen = Map.empty
+              , checkpointUpdatedChannels = Nothing
+              }
+      _ <-
+        expectRight
+          =<< saverPut
+            blockedSaver
+            config
+            checkpoint
+            (testMetadata 0)
+            (Map.singleton "msg" (VersionInt 1))
+      blockedResult <-
+        saverGetTuple blockedSaver (withCheckpointId identifier config)
+      blockedResult
+        `shouldSatisfy` \case
+          Left (SaverDecode (BlockedType tag)) -> tag == sampleTag
+          _ -> False
+      let derived =
+            withAllowlist (Set.singleton sampleTag) blockedSaver
+      tuple <-
+        expectTuple
+          =<< saverGetTuple derived (withCheckpointId identifier config)
+      Map.lookup "msg" (checkpointValues (tupleCheckpoint tuple))
+        `shouldBe` Just (Sample "sample-value")
+      stillBlocked <-
+        saverGetTuple blockedSaver (withCheckpointId identifier config)
+      stillBlocked
+        `shouldSatisfy` \case
+          Left (SaverDecode (BlockedType tag)) -> tag == sampleTag
+          _ -> False
+
   describe "delete for runs" $ do
     it "deletes only checkpoints whose metadata names a listed run" $ do
       checkpointSaver <- newTestCheckpointSaver
@@ -399,6 +590,29 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
         checkpointSaver
         (withCheckpointId (CheckpointId "cp-run1") config)
         `shouldReturn` Right Nothing
+
+    it "deletes a run across every namespace and leaves other runs" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let root = rootConfig (ThreadId "t1")
+          child = root {configNamespace = Just (CheckpointNamespace "child:1")}
+      putTestCheckpointForRun checkpointSaver root (CheckpointId "cp-root") 0 "run1"
+      putTestCheckpointForRun checkpointSaver child (CheckpointId "cp-child") 1 "run1"
+      putTestCheckpointForRun checkpointSaver root (CheckpointId "cp-other") 2 "run2"
+      expectRight =<< saverDeleteForRuns checkpointSaver ["run1"]
+      saverGetTuple
+        checkpointSaver
+        (withCheckpointId (CheckpointId "cp-root") root)
+        `shouldReturn` Right Nothing
+      saverGetTuple
+        checkpointSaver
+        (withCheckpointId (CheckpointId "cp-child") child)
+        `shouldReturn` Right Nothing
+      remaining <-
+        expectTuple
+          =<< saverGetTuple
+            checkpointSaver
+            (withCheckpointId (CheckpointId "cp-other") root)
+      metadataRunId (tupleMetadata remaining) `shouldBe` Just "run2"
 
     it "removes a deleted run's pending writes" $ do
       memory <- newMemorySaver testSerdeConfig
@@ -500,7 +714,7 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
       stateBlobs state `shouldBe` Map.empty
 
   describe "copy thread" $ do
-    it "copies all checkpoints, values, parents and writes to the target thread" $ do
+    it "copies all checkpoints, values and identifiers to the target thread" $ do
       memory <- newMemorySaver testSerdeConfig
       let checkpointSaver :: CheckpointSaver Text
           checkpointSaver = memoryCheckpointSaver memory
@@ -935,6 +1149,17 @@ testMetadata step =
 -- | The timestamp every test checkpoint carries.
 testTime :: UTCTime
 testTime = UTCTime (fromGregorian 2024 1 1) 0
+
+-- | A type that the default serializer allowlist blocks, used to show that a
+-- derived saver can read it while the original still cannot.
+newtype Sample = Sample Text
+  deriving stock (Eq, Show)
+
+-- | A sample serializes as the text it wraps.
+instance SerdeType Sample where
+  serdeTag _ = TypeTag "LangGraph.Checkpoint.MemorySpec.Sample"
+  serdeEncode (Sample text) = serdeEncode text
+  serdeDecode bytes = Sample <$> serdeDecode bytes
 
 -- | Whether a channel version is a 49-character in-memory version whose
 -- 32-digit integer part is the given text and whose 16-digit fraction is

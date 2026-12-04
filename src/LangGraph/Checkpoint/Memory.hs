@@ -54,6 +54,7 @@ import LangGraph.Checkpoint.Serde.Base
   , TypedValue (..)
   , dumpsTyped
   , loadsTyped
+  , withAllowedTags
   )
 import System.Random (randomRIO)
 import Text.Read (readMaybe)
@@ -138,6 +139,9 @@ memoryCheckpointSaver :: forall v. SerdeType v => MemorySaver -> CheckpointSaver
 memoryCheckpointSaver saver =
   CheckpointSaver
     { saverSerde = memorySerde saver
+    , saverWithAllowlist = \extraTags ->
+        memoryCheckpointSaver
+          saver {memorySerde = withAllowedTags extraTags (memorySerde saver)}
     , saverGetTuple = \config ->
         getTupleP (memorySerde saver) config <$> readTVarIO (memoryState saver)
     , saverList = \config metadataFilter before limit ->

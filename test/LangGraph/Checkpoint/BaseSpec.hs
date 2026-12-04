@@ -39,6 +39,8 @@ import Test.Hspec
   , shouldSatisfy
   )
 
+-- | The tests of the checkpoint record, its helpers and its serializer
+-- instances.
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Base" $ do
   describe "Checkpoint" $ do
@@ -566,6 +568,8 @@ sampleSaver :: CheckpointSaver Text
 sampleSaver =
   CheckpointSaver
     { saverSerde = defaultSerdeConfig
+    , saverWithAllowlist = \extraTags ->
+        sampleSaver {saverSerde = withAllowedTags extraTags (saverSerde sampleSaver)}
     , saverGetTuple = \_ -> pure (Right Nothing)
     , saverList = \_ _ _ _ -> pure (Right [])
     , saverPut = \_ _ _ _ -> pure (Right (rootConfig (ThreadId "t1")))

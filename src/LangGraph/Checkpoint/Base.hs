@@ -50,7 +50,6 @@ import LangGraph.Checkpoint.Serde.Base
   , TypeTag (..)
   , decodeFields
   , encodeField
-  , withAllowedTags
   )
 import Text.Read (readMaybe)
 
@@ -230,6 +229,9 @@ data PruneStrategy
 data CheckpointSaver v = CheckpointSaver
   { -- | The serializer configuration the saver reads and writes with.
     saverSerde :: SerdeConfig
+  , -- | Derive a saver over the same storage whose serializer also accepts the
+    -- given type tags, leaving the original saver's allowlist unchanged.
+    saverWithAllowlist :: Set TypeTag -> CheckpointSaver v
   , -- | Return the checkpoint tuple addressed by a configuration, or 'Nothing'
     -- when the thread, namespace or identifier does not exist.
     saverGetTuple ::
@@ -300,7 +302,7 @@ data CheckpointSaver v = CheckpointSaver
 -- allowlist is widened, and the original keeps its own allowlist.
 withAllowlist :: Set TypeTag -> CheckpointSaver v -> CheckpointSaver v
 withAllowlist extraTags saver =
-  saver {saverSerde = withAllowedTags extraTags (saverSerde saver)}
+  saverWithAllowlist saver extraTags
 
 -- | Return the checkpoint identifier named by a configuration, if any.
 --

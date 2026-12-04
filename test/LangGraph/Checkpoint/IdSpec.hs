@@ -10,6 +10,7 @@ import LangGraph.Checkpoint.Id (newCheckpointId, newCheckpointIdAt)
 import Numeric (readHex)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 
+-- | The tests of checkpoint identifier generation and ordering.
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Id" $ do
   it "generates 36-character UUIDv6 identifiers in generation order" $ do

@@ -37,6 +37,7 @@ import Test.Hspec
   , shouldReturn
   )
 
+-- | The tests of the delta channel history walk, seed and write order.
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Memory delta history" $ do
   it "returns ancestor writes oldest first and excludes the target's writes" $ do

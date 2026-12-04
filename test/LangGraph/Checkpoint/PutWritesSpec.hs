@@ -44,6 +44,7 @@ import Test.Hspec
   , shouldMatchList
   )
 
+-- | The tests of pending writes, their special indices and their order.
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Memory.putWrites" $ do
   it "does not duplicate a repeated task write" $ do
