@@ -1,5 +1,6 @@
 module LangGraph.Checkpoint.Conformance.TestUtilsSpec (spec) where
 
+import Control.Monad (forM_)
 import Data.Map qualified as Map
 import Data.Text (Text)
 import Data.Time.Clock (getCurrentTime)
@@ -14,6 +15,7 @@ import LangGraph.Checkpoint.Base
   , CheckpointSource (SourceInput, SourceLoop)
   , CheckpointTuple (..)
   , MetadataValue (MetaInt, MetaText)
+  , PendingWrite (pendingChannel, pendingValue)
   , SaverError
   , ThreadId (..)
   , checkpointNamespace
@@ -21,12 +23,14 @@ import LangGraph.Checkpoint.Base
   , saverGetTuple
   )
 import LangGraph.Checkpoint.Conformance.TestUtils
-  ( generateCheckpoint
+  ( buildDeltaChain
+  , generateCheckpoint
   , generateConfig
   , generateMetadata
   , putTestCheckpoint
   , putTestCheckpoints
   )
+import LangGraph.Checkpoint.Conformance.Value (ConformanceValue (valueInt))
 import LangGraph.Checkpoint.Memory
   ( memoryCheckpointSaver
   , newMemorySaver
@@ -196,6 +200,44 @@ spec = describe "test utils" $ do
       tupleParentConfig firstOfThread1 `shouldBe` Nothing
       (tupleParentConfig secondOfThread1 >>= configCheckpoint)
         `shouldBe` configCheckpoint (stored !! 2)
+
+  describe "buildDeltaChain" $ do
+    it "builds a delta chain with a stored value at step zero and a write at every later step" $ do
+      saver <- newTestSaver
+      let thread = ThreadId "delta-thread"
+      configs <-
+        expectRight
+          =<< buildDeltaChain saver (Just thread) Nothing "ch" [0] 4
+      length configs `shouldBe` 4
+      map configThreadId configs `shouldBe` replicate 4 thread
+      map configNamespace configs
+        `shouldBe` replicate 4 (Just (CheckpointNamespace ""))
+      tuples <-
+        mapM
+          (\config -> expectTuple =<< saverGetTuple saver config)
+          configs
+      map (metadataStep . tupleMetadata) tuples
+        `shouldBe` map Just [0 .. 3]
+      forM_ [0 .. 3] $ \step -> do
+        let tuple = tuples !! step
+            checkpoint = tupleCheckpoint tuple
+            expectedValue = valueInt step :: Text
+        configCheckpoint (tupleConfig tuple)
+          `shouldBe` Just (checkpointId checkpoint)
+        if step == 0
+          then do
+            checkpointValues checkpoint
+              `shouldBe` Map.singleton "ch" expectedValue
+            tuplePendingWrites tuple `shouldBe` Just []
+            tupleParentConfig tuple `shouldBe` Nothing
+          else do
+            checkpointValues checkpoint `shouldBe` Map.empty
+            (map pendingChannel <$> tuplePendingWrites tuple)
+              `shouldBe` Just ["ch"]
+            (map pendingValue <$> tuplePendingWrites tuple)
+              `shouldBe` Just [expectedValue]
+            (tupleParentConfig tuple >>= configCheckpoint)
+              `shouldBe` configCheckpoint (configs !! (step - 1))
 
 -- | The in-memory saver the storing helpers write into.
 newTestSaver :: IO (CheckpointSaver Text)

@@ -18,6 +18,9 @@ module LangGraph.Checkpoint.Conformance.TestUtils
     -- * Storing checkpoints
   , putTestCheckpoint
   , putTestCheckpoints
+
+    -- * Delta chains
+  , buildDeltaChain
   ) where
 
 import Data.Map (Map)
@@ -39,6 +42,7 @@ import LangGraph.Checkpoint.Base
   , SaverError
   , ThreadId (..)
   )
+import LangGraph.Checkpoint.Conformance.Value (ConformanceValue (valueInt))
 import LangGraph.Checkpoint.Id (newCheckpointId)
 
 -- | Build a well-formed checkpoint.
@@ -261,6 +265,79 @@ putTestCheckpoints checkpointSaver nThreads nNamespaces nCheckpoints =
             Left failure -> pure (Left failure)
             Right config ->
               putChain thread namespace (Just config) (config : stored)
+
+-- | Build a delta-chain fixture for the channel history group.
+--
+-- The chain holds one checkpoint per step from @0@ to @totalSteps - 1@, oldest
+-- first. A step listed in the snapshot steps stores the integer sample of its
+-- step as the channel value and derives channel version @step + 1@ for it.
+-- Every other step stores no channel value and gets one pending write of the
+-- integer sample of its step on the channel. Each checkpoint names its
+-- predecessor as parent. The returned configurations address the stored
+-- checkpoints in insertion order; a failed saver operation stops the chain and
+-- is returned as-is.
+buildDeltaChain ::
+  ConformanceValue v =>
+  CheckpointSaver v ->
+  Maybe ThreadId ->
+  Maybe CheckpointNamespace ->
+  Text ->
+  [Int] ->
+  Int ->
+  IO (Either SaverError [CheckpointConfig])
+buildDeltaChain
+  checkpointSaver
+  threadIdentifier
+  namespace
+  channel
+  snapshotSteps
+  totalSteps =
+    go Nothing 0 []
+    where
+      go _ step stored
+        | step >= totalSteps = pure (Right (reverse stored))
+      go previousConfig step stored = do
+        let snapshot = step `elem` snapshotSteps
+            value = valueInt step
+            values =
+              if snapshot
+                then Just (Map.singleton channel value)
+                else Nothing
+            versions =
+              if snapshot
+                then Just (Map.singleton channel (VersionInt (step + 1)))
+                else Nothing
+            metadata = (generateMetadata Map.empty) {metadataStep = Just step}
+        result <-
+          putTestCheckpoint
+            checkpointSaver
+            threadIdentifier
+            namespace
+            previousConfig
+            values
+            versions
+            (Just metadata)
+            versions
+        case result of
+          Left failure -> pure (Left failure)
+          Right config -> do
+            written <-
+              if snapshot
+                then pure (Right ())
+                else
+                  saverPutWrites
+                    checkpointSaver
+                    config
+                    [(channel, value)]
+                    (deltaTaskId step)
+                    ""
+            case written of
+              Left failure -> pure (Left failure)
+              Right () -> go (Just config) (step + 1) (config : stored)
+
+-- | The task identifier of the write stored at a delta-chain step.
+deltaTaskId :: Int -> Text
+deltaTaskId step = Text.pack ("delta-task-" <> show step)
 
 -- | The thread identifier at a grid position.
 threadFor :: Int -> ThreadId
