@@ -22,6 +22,10 @@
 -- * @LangGraph.Store.Memory@ is the in-memory store.
 -- * @LangGraph.Store.Sqlite@ is the SQLite store and @LangGraph.Store.Sqlite.Schema@ holds its
 --   migrations, namespace predicates and SQL filter translation.
+--
+-- The checkpoint saver conformance suite is provided by the
+-- @LangGraph.Checkpoint.Conformance@ modules. A saver is described by a registration, which builds
+-- an hspec suite and a validation report from the same checks.
 module LangGraph
   (
   ) where
