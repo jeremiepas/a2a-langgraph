@@ -7,6 +7,7 @@ import qualified LangGraph.Checkpoint.IdSpec as IdSpec
 import qualified LangGraph.Checkpoint.MemorySpec as MemorySpec
 import qualified LangGraph.Checkpoint.PutWritesSpec as PutWritesSpec
 import qualified Network.A2A.Internal.JsonSpec as JsonSpec
+import qualified Network.A2A.Internal.SseSpec as SseSpec
 import Test.Hspec (hspec)
 
 main :: IO ()
@@ -18,3 +19,4 @@ main = hspec $ do
   MemorySpec.spec
   PutWritesSpec.spec
   JsonSpec.spec
+  SseSpec.spec
