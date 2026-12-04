@@ -1,5 +1,7 @@
 module Main (main) where
 
+import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
+import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
 import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
 import LangGraph.Checkpoint.Conformance.CapabilitiesSpec qualified as CapabilitiesSpec
 import LangGraph.Checkpoint.Conformance.InitializerSpec qualified as InitializerSpec
@@ -23,10 +25,15 @@ import LangGraph.Checkpoint.DeltaHistorySpec qualified as DeltaHistorySpec
 import LangGraph.Checkpoint.IdSpec qualified as IdSpec
 import LangGraph.Checkpoint.MemorySpec qualified as MemorySpec
 import LangGraph.Checkpoint.PutWritesSpec qualified as PutWritesSpec
+import LangGraph.Checkpoint.Serde.AllowlistSpec qualified as AllowlistSpec
+import LangGraph.Checkpoint.Serde.EncryptedSpec qualified as EncryptedSpec
+import LangGraph.Checkpoint.Serde.EventHooksSpec qualified as EventHooksSpec
+import LangGraph.Checkpoint.Serde.SerdeSpec qualified as SerdeSpec
+import LangGraph.LicenseSpec qualified as LicenseSpec
 import LangGraph.Store.BaseStoreSpec qualified as BaseStoreSpec
 import LangGraph.Store.EmbedSpec qualified as EmbedSpec
 import LangGraph.Store.FilterSpec qualified as FilterSpec
-import LangGraph.Store.LicenseSpec qualified as LicenseSpec
+import LangGraph.Store.LicenseSpec qualified as StoreLicenseSpec
 import LangGraph.Store.MemoryStoreSpec qualified as MemoryStoreSpec
 import LangGraph.Store.SqliteSchemaSpec qualified as SqliteSchemaSpec
 import LangGraph.Store.SqliteStoreSpec qualified as SqliteStoreSpec
@@ -43,12 +50,9 @@ import Test.Hspec (hspec)
 
 main :: IO ()
 main = hspec $ do
+  MemoryCacheSpec.spec
+  SqliteCacheSpec.spec
   BaseSpec.spec
-  DeltaFixtures.spec
-  DeltaHistorySpec.spec
-  IdSpec.spec
-  MemorySpec.spec
-  PutWritesSpec.spec
   CapabilitiesSpec.spec
   ConformanceSpec.spec
   InitializerSpec.spec
@@ -66,14 +70,24 @@ main = hspec $ do
   TestUtilsSpec.spec
   ValidateSpec.spec
   ValueSpec.spec
+  DeltaFixtures.spec
+  DeltaHistorySpec.spec
+  IdSpec.spec
+  MemorySpec.spec
+  PutWritesSpec.spec
+  AllowlistSpec.spec
+  EncryptedSpec.spec
+  EventHooksSpec.spec
+  SerdeSpec.spec
+  LicenseSpec.spec
   BaseStoreSpec.spec
   EmbedSpec.spec
   FilterSpec.spec
+  StoreLicenseSpec.spec
   MemoryStoreSpec.spec
   SqliteSchemaSpec.spec
   SqliteStoreSpec.spec
   StoreInterfaceSpec.spec
-  LicenseSpec.spec
   ClientSpec.spec
   IntegrationSpec.spec
   JsonSpec.spec

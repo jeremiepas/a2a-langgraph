@@ -37,6 +37,9 @@ library
   import:           shared
   hs-source-dirs:   src
   exposed-modules:  LangGraph
+                  , LangGraph.Cache.Base
+                  , LangGraph.Cache.Memory
+                  , LangGraph.Cache.Sqlite
                   , LangGraph.Checkpoint.Base
                   , LangGraph.Checkpoint.Conformance
                   , LangGraph.Checkpoint.Conformance.Capabilities
@@ -47,7 +50,11 @@ library
                   , LangGraph.Checkpoint.Conformance.Value
                   , LangGraph.Checkpoint.Id
                   , LangGraph.Checkpoint.Memory
+                  , LangGraph.Checkpoint.Serde.Allowlist
                   , LangGraph.Checkpoint.Serde.Base
+                  , LangGraph.Checkpoint.Serde.Encrypted
+                  , LangGraph.Checkpoint.Serde.EventHooks
+                  , LangGraph.Checkpoint.Serde.JsonPlus
                   , LangGraph.Checkpoint.Serde.Types
                   , LangGraph.Store.Base
                   , LangGraph.Store.Base.Embed
@@ -80,10 +87,14 @@ library
                   , async >=2.2 && <2.3
                   , base64-bytestring >=1.2 && <1.3
                   , bytestring >=0.11 && <0.13
+                  , cborg >=0.2 && <0.3
                   , containers >=0.6 && <0.8
+                  , cryptonite >=0.30 && <0.31
+                  , Decimal >=0.5 && <0.6
                   , hspec >=2.10 && <3
                   , http-client >=0.7 && <0.8
                   , http-types >=0.12 && <0.13
+                  , memory >=0.18 && <0.19
                   , random >=1.2 && <1.4
                   , sqlite-simple >=0.4 && <0.5
                   , stm >=2.5 && <2.6
@@ -97,12 +108,18 @@ test-suite spec
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Spec.hs
-  other-modules:    LangGraph.Checkpoint.BaseSpec
+  other-modules:    LangGraph.Cache.MemoryCacheSpec
+                  , LangGraph.Cache.SqliteCacheSpec
+                  , LangGraph.Checkpoint.BaseSpec
                   , LangGraph.Checkpoint.DeltaFixtures
                   , LangGraph.Checkpoint.DeltaHistorySpec
                   , LangGraph.Checkpoint.IdSpec
                   , LangGraph.Checkpoint.MemorySpec
                   , LangGraph.Checkpoint.PutWritesSpec
+                  , LangGraph.Checkpoint.Serde.AllowlistSpec
+                  , LangGraph.Checkpoint.Serde.EncryptedSpec
+                  , LangGraph.Checkpoint.Serde.EventHooksSpec
+                  , LangGraph.Checkpoint.Serde.SerdeSpec
                   , LangGraph.Checkpoint.ConformanceSpec
                   , LangGraph.Checkpoint.Conformance.CapabilitiesSpec
                   , LangGraph.Checkpoint.Conformance.InitializerSpec
@@ -120,6 +137,7 @@ test-suite spec
                   , LangGraph.Checkpoint.Conformance.TestUtilsSpec
                   , LangGraph.Checkpoint.Conformance.ValidateSpec
                   , LangGraph.Checkpoint.Conformance.ValueSpec
+                  , LangGraph.LicenseSpec
                   , LangGraph.Store.BaseStoreSpec
                   , LangGraph.Store.EmbedSpec
                   , LangGraph.Store.FilterSpec
@@ -143,6 +161,8 @@ test-suite spec
                   , async >=2.2 && <2.3
                   , bytestring >=0.11 && <0.13
                   , containers >=0.6 && <0.8
+                  , Decimal >=0.5 && <0.6
+                  , directory >=1.3 && <1.4
                   , hspec >=2.10 && <3
                   , http-client >=0.7 && <0.8
                   , http-types >=0.12 && <0.13
@@ -150,5 +170,6 @@ test-suite spec
                   , stm >=2.5 && <2.6
                   , text >=2.0 && <2.2
                   , time >=1.12 && <1.15
+                  , uuid >=1.3 && <1.4
                   , wai >=3.2 && <3.3
                   , warp >=3.3 && <3.5
