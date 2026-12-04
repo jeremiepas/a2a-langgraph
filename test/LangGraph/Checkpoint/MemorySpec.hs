@@ -362,6 +362,51 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
           configNamespace parent `shouldBe` Just (CheckpointNamespace "")
           configCheckpoint parent `shouldBe` Just (CheckpointId "cp1")
 
+  describe "delete for runs" $ do
+    it "deletes only checkpoints whose metadata names a listed run" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let config = rootConfig (ThreadId "t1")
+      putTestCheckpointForRun checkpointSaver config (CheckpointId "cp-run1") 0 "run1"
+      putTestCheckpointForRun checkpointSaver config (CheckpointId "cp-run2") 1 "run2"
+      expectRight =<< saverDeleteForRuns checkpointSaver ["run1"]
+      tuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just config) Map.empty Nothing Nothing
+      map (checkpointId . tupleCheckpoint) tuples
+        `shouldBe` [CheckpointId "cp-run2"]
+      map (metadataRunId . tupleMetadata) tuples `shouldBe` [Just "run2"]
+      saverGetTuple
+        checkpointSaver
+        (withCheckpointId (CheckpointId "cp-run1") config)
+        `shouldReturn` Right Nothing
+
+    it "removes a deleted run's pending writes" $ do
+      memory <- newMemorySaver testSerdeConfig
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = memoryCheckpointSaver memory
+          config = rootConfig (ThreadId "t1")
+          runConfig = withCheckpointId (CheckpointId "cp-run1") config
+      stored <-
+        storeTestCheckpointForRun
+          checkpointSaver
+          config
+          (CheckpointId "cp-run1")
+          0
+          "run1"
+      expectRight
+        =<< saverPutWrites
+          checkpointSaver
+          stored
+          [("msg", "pending-write")]
+          "task1"
+          ""
+      preTuple <- expectTuple =<< saverGetTuple checkpointSaver runConfig
+      maybe 0 length (tuplePendingWrites preTuple) `shouldBe` 1
+      expectRight =<< saverDeleteForRuns checkpointSaver ["run1"]
+      saverGetTuple checkpointSaver runConfig `shouldReturn` Right Nothing
+      state <- readTVarIO (memoryState memory)
+      Map.null (stateWrites state) `shouldBe` True
+
   describe "delete thread" $ do
     it "deletes a thread across all its namespaces" $ do
       memory <- newMemorySaver testSerdeConfig
@@ -490,6 +535,37 @@ storeTestCheckpoint checkpointSaver config identifier step =
       config
       (testCheckpoint identifier step)
       (testMetadata step)
+      (Map.singleton "msg" (VersionInt (step + 1)))
+
+-- | Store one checkpoint at a step with the given run identifier in its
+-- metadata.
+putTestCheckpointForRun ::
+  CheckpointSaver Text ->
+  CheckpointConfig ->
+  CheckpointId ->
+  Int ->
+  Text ->
+  IO ()
+putTestCheckpointForRun checkpointSaver config identifier step runId = do
+  _ <- storeTestCheckpointForRun checkpointSaver config identifier step runId
+  pure ()
+
+-- | Store one checkpoint at a step with the given run identifier in its
+-- metadata and return the configuration that addresses it.
+storeTestCheckpointForRun ::
+  CheckpointSaver Text ->
+  CheckpointConfig ->
+  CheckpointId ->
+  Int ->
+  Text ->
+  IO CheckpointConfig
+storeTestCheckpointForRun checkpointSaver config identifier step runId =
+  expectRight
+    =<< saverPut
+      checkpointSaver
+      config
+      (testCheckpoint identifier step)
+      ((testMetadata step) {metadataRunId = Just runId})
       (Map.singleton "msg" (VersionInt (step + 1)))
 
 -- | Store one checkpoint at a step with the given metadata source.

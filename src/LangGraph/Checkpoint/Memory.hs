@@ -537,7 +537,8 @@ deleteThreadP thread state =
     }
 
 -- | Delete the checkpoints whose metadata names one of the given runs, and
--- their writes.
+-- their writes, across every namespace. An empty list or a list of unknown run
+-- identifiers is a no-operation; channel blobs are left for later collection.
 deleteForRunsP ::
   SerdeConfig ->
   [Text] ->
