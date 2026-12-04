@@ -51,6 +51,7 @@ import Network.A2A.Types
   , taskStateName
   , taskText
   , textPart
+  , trimTask
   , urlPart
   )
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
@@ -216,6 +217,43 @@ spec = describe "Network.A2A.Types" $ do
     KeyMap.lookup "history" (taskFields withEmptyLists) `shouldBe` Just (Array mempty)
     decode "{\"id\": \"t2\", \"status\": {\"state\": \"TASK_STATE_WORKING\"}, \"artifacts\": [], \"history\": []}"
       `shouldBe` Just (Task "t2" Nothing status (Just []) (Just []) Nothing)
+
+  it "trims one artifact and four messages at 0, 2 and absent" $ do
+    let artifact = artifactOf "a1" [textPart "one"]
+        messages =
+          [ Message
+              ("m" <> suffix)
+              Nothing
+              Nothing
+              RoleUser
+              [textPart ("message " <> suffix)]
+              Nothing
+              []
+              []
+          | suffix <- ["1", "2", "3", "4"]
+          ]
+        task =
+          Task
+            "t1"
+            (Just "c1")
+            (TaskStatus TaskCompleted Nothing Nothing)
+            (Just [artifact])
+            (Just messages)
+            Nothing
+        trimmedAt0 = trimTask (Just 0) False task
+        trimmedAt2 = trimTask (Just 2) False task
+        trimmedAbsent = trimTask Nothing False task
+        keepsArtifacts = trimTask (Just 2) True task
+    taskArtifacts trimmedAt0 `shouldBe` Nothing
+    taskHistory trimmedAt0 `shouldBe` Nothing
+    KeyMap.member "artifacts" (taskFields trimmedAt0) `shouldBe` False
+    KeyMap.member "history" (taskFields trimmedAt0) `shouldBe` False
+    taskArtifacts trimmedAt2 `shouldBe` Nothing
+    taskHistory trimmedAt2 `shouldBe` Just (drop 2 messages)
+    taskArtifacts trimmedAbsent `shouldBe` Nothing
+    taskHistory trimmedAbsent `shouldBe` Just messages
+    taskArtifacts keepsArtifacts `shouldBe` Just [artifact]
+    taskHistory keepsArtifacts `shouldBe` Just (drop 2 messages)
 
   it "rejects a task without id and a status without state" $ do
     (decode "{\"status\": {\"state\": \"TASK_STATE_WORKING\"}}" :: Maybe Task)

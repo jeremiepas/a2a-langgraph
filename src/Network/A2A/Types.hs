@@ -34,6 +34,7 @@ module Network.A2A.Types
   , Task (..)
   , TaskStatus (..)
   , taskText
+  , trimTask
 
     -- * Timestamps
   , formatTimestamp
@@ -451,6 +452,23 @@ data Task = Task
 -- | The texts of the parts of the artifacts of a task, one per line.
 taskText :: Task -> Text
 taskText = partsText . concatMap artifactParts . maybe [] id . taskArtifacts
+
+-- | A copy of a task trimmed for one caller. Without @includeArtifacts@ the task holds no
+-- artifacts. A history length of @0@ leaves the history out entirely, @n@ keeps its last @n@
+-- messages, and an absent length keeps every message.
+trimTask :: Maybe Int -> Bool -> Task -> Task
+trimTask historyLength includeArtifacts task =
+  task
+    { taskArtifacts = if includeArtifacts then taskArtifacts task else Nothing
+    , taskHistory = case historyLength of
+        Nothing -> taskHistory task
+        Just 0 -> Nothing
+        Just n -> fmap (takeLast n) (taskHistory task)
+    }
+  where
+    takeLast n messages
+      | n <= 0 = []
+      | otherwise = drop (length messages - n) messages
 
 instance ToJSON Task where
   toJSON task =
