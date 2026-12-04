@@ -94,6 +94,7 @@ test-suite spec
                   , LangGraph.Checkpoint.IdSpec
                   , LangGraph.Checkpoint.MemorySpec
                   , LangGraph.Checkpoint.PutWritesSpec
+                  , LangGraph.Checkpoint.Serde.AllowlistSpec
                   , LangGraph.Checkpoint.Serde.SerdeSpec
                   , LangGraph.Checkpoint.ConformanceSpec
                   , LangGraph.Checkpoint.Conformance.CapabilitiesSpec
