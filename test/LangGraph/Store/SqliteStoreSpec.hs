@@ -1,7 +1,9 @@
 module LangGraph.Store.SqliteStoreSpec (spec) where
 
 import Data.Aeson (object, (.=))
+import qualified Data.Set as Set
 import Data.Text (Text)
+import qualified Data.Text as Text
 import Data.Time.Clock (UTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Database.SQLite.Simple (Connection, Only (..), query_, withConnection)
@@ -13,13 +15,24 @@ import LangGraph.Store.Base
   , Op (..)
   , PutOp (..)
   , QueryResult (..)
+  , SearchItem (..)
+  , SearchQuery (..)
   , Store (..)
   , StoreError (..)
   , defaultGetOp
+  , defaultNamespacesQuery
   , defaultPutOp
+  , defaultSearchQuery
+  , namespacesDepth
+  , namespacesLimit
+  , namespacesOffset
+  , namespacesPrefix
+  , namespacesSuffix
   , storeDelete
   , storeGet
+  , storeListNamespaces
   , storePut
+  , storeSearch
   )
 import LangGraph.Store.Sqlite
   ( SqliteOptions (..)
@@ -213,6 +226,493 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         rowCount <- countRows connection
         rowCount `shouldBe` 1
 
+  describe "search" $ do
+    it "plainSearchHasNoScore: returns a result without a score when there is no query" $
+      withConnection ":memory:" $ \connection -> do
+        store <- newSqliteStore connection defaultSqliteOptions
+        let interface = sqliteStore store
+            namespace = Namespace ["users"]
+            value = object ["theme" .= ("dark" :: Text)]
+        expectRight
+          =<< storePut interface namespace "prefs" value IndexDefault Nothing
+        results <- expectRight =<< storeSearch interface namespace defaultSearchQuery
+        case results of
+          [result] -> do
+            searchItemNamespace result `shouldBe` namespace
+            searchItemKey result `shouldBe` "prefs"
+            searchItemValue result `shouldBe` value
+            searchItemScore result `shouldBe` Nothing
+          _ -> expectationFailure ("expected one plain result, got " <> show results)
+
+    it "searchPaginationReproducesFullListing: concatenates search pages into the full listing" $
+      withConnection ":memory:" $ \connection -> do
+        store <- newSqliteStore connection defaultSqliteOptions
+        let interface = sqliteStore store
+            searchNamespace = Namespace ["a"]
+            populated =
+              [ Namespace ["a"]
+              , Namespace ["a", "b"]
+              , Namespace ["a", "c", "d"]
+              , Namespace ["ab"]
+              ]
+            matches = take 3 populated
+            put namespace index =
+              expectRight
+                =<< storePut
+                  interface
+                  namespace
+                  ("item" <> Text.pack (show (index :: Int)))
+                  (object ["index" .= index])
+                  IndexDefault
+                  Nothing
+        mapM_ (\namespace -> mapM_ (put namespace) [0 .. 6]) populated
+
+        full <-
+          expectRight
+            =<< storeSearch
+              interface
+              searchNamespace
+              defaultSearchQuery {queryLimit = 100}
+        length full `shouldBe` 21
+        Set.fromList (map searchItemNamespace full)
+          `shouldBe` Set.fromList matches
+        map searchItemNamespace full
+          `shouldBe` concatMap (replicate 7) matches
+        let keys = ["item" <> Text.pack (show (index :: Int)) | index <- [0 .. 6]]
+        map searchItemKey full `shouldBe` concatMap (const keys) matches
+
+        pages <-
+          mapM
+            ( \offset ->
+                expectRight
+                  =<< storeSearch
+                    interface
+                    searchNamespace
+                    defaultSearchQuery {queryLimit = 4, queryOffset = offset}
+            )
+            [0, 4 .. 20]
+        concat pages `shouldBe` full
+
+    it "defaultSearchLimitAndEmptyPrefix: uses the default limit and an unconstrained empty prefix" $
+      withConnection ":memory:" $ \connection -> do
+        store <- newSqliteStore connection defaultSqliteOptions
+        let interface = sqliteStore store
+        mapM_
+          ( \index ->
+              expectRight
+                =<< storePut
+                  interface
+                  (Namespace ["a"])
+                  ("item" <> Text.pack (show (index :: Int)))
+                  (object ["index" .= index])
+                  IndexDefault
+                  Nothing
+          )
+          [0 .. 20]
+        limited <-
+          expectRight =<< storeSearch interface (Namespace ["a"]) defaultSearchQuery
+        length limited `shouldBe` 10
+
+        withConnection ":memory:" $ \otherConnection -> do
+          otherStore <- newSqliteStore otherConnection defaultSqliteOptions
+          let otherInterface = sqliteStore otherStore
+          expectRight
+            =<< storePut
+              otherInterface
+              (Namespace ["a"])
+              "one"
+              (object ["n" .= (1 :: Int)])
+              IndexDefault
+              Nothing
+          expectRight
+            =<< storePut
+              otherInterface
+              (Namespace ["b", "c"])
+              "two"
+              (object ["n" .= (2 :: Int)])
+              IndexDefault
+              Nothing
+          everywhere <-
+            expectRight
+              =<< storeSearch
+                otherInterface
+                (Namespace [])
+                defaultSearchQuery {queryLimit = 100}
+          length everywhere `shouldBe` 2
+
+    it "filterAndPaginationCompose: composes a filter with the limit and the offset" $
+      withConnection ":memory:" $ \connection -> do
+        store <- newSqliteStore connection defaultSqliteOptions
+        let interface = sqliteStore store
+            namespace = Namespace ["a"]
+            put index =
+              expectRight
+                =<< storePut
+                  interface
+                  namespace
+                  ("item" <> Text.pack (show (index :: Int)))
+                  (object ["even" .= even index, "index" .= index])
+                  IndexDefault
+                  Nothing
+        mapM_ put [0 .. 9]
+
+        let evenFilter = object ["even" .= True]
+        full <-
+          expectRight
+            =<< storeSearch
+              interface
+              namespace
+              defaultSearchQuery {queryLimit = 100, queryFilter = Just evenFilter}
+        length full `shouldBe` 5
+        page <-
+          expectRight
+            =<< storeSearch
+              interface
+              namespace
+              defaultSearchQuery
+                { queryLimit = 3
+                , queryOffset = 2
+                , queryFilter = Just evenFilter
+                }
+        page `shouldBe` take 3 (drop 2 full)
+
+    it "searchFiltersExactArraysAndNumericOperators: keeps only the items that match" $
+      withConnection ":memory:" $ \connection -> do
+        store <- newSqliteStore connection defaultSqliteOptions
+        let interface = sqliteStore store
+            namespace = Namespace ["docs"]
+            put key value =
+              expectRight
+                =<< storePut interface namespace key value IndexDefault Nothing
+            searchWith filterValue =
+              expectRight
+                =<< storeSearch
+                  interface
+                  namespace
+                  defaultSearchQuery {queryFilter = Just filterValue, queryLimit = 100}
+        put
+          "doc1"
+          ( object
+              [ "author" .= ("Alice" :: Text)
+              , "tags" .= (["draft"] :: [Text])
+              , "score" .= (4.5 :: Double)
+              , "meta" .= object ["level" .= (1 :: Int)]
+              ]
+          )
+        put
+          "doc2"
+          ( object
+              [ "author" .= ("Bob" :: Text)
+              , "tags" .= (["final"] :: [Text])
+              , "score" .= (3.0 :: Double)
+              , "meta" .= object ["level" .= (2 :: Int)]
+              ]
+          )
+        put
+          "doc3"
+          ( object
+              [ "author" .= ("Alice" :: Text)
+              , "tags" .= (["draft"] :: [Text])
+              , "score" .= (4.0 :: Double)
+              , "color" .= ("green" :: Text)
+              ]
+          )
+        put
+          "doc4"
+          ( object
+              [ "author" .= ("Carol" :: Text)
+              , "tags" .= (["final"] :: [Text])
+              , "score" .= (3.5 :: Double)
+              ]
+          )
+        put
+          "doc5"
+          ( object
+              [ "author" .= ("Dave" :: Text)
+              , "tags" .= (["draft"] :: [Text])
+              , "score" .= (3.2 :: Double)
+              ]
+          )
+
+        exact <- searchWith (object ["author" .= ("Alice" :: Text)])
+        map searchItemKey exact `shouldBe` ["doc1", "doc3"]
+        nested <- searchWith (object ["meta" .= object ["level" .= (1 :: Int)]])
+        map searchItemKey nested `shouldBe` ["doc1"]
+        arrays <- searchWith (object ["tags" .= (["draft"] :: [Text])])
+        map searchItemKey arrays `shouldBe` ["doc1", "doc3", "doc5"]
+        greater <- searchWith (object ["score" .= object ["$gt" .= (3.2 :: Double)]])
+        map searchItemKey greater `shouldBe` ["doc1", "doc3", "doc4"]
+        green <-
+          searchWith
+            ( object
+                [ "score" .= object ["$gte" .= (4.0 :: Double)]
+                , "color" .= ("green" :: Text)
+                ]
+            )
+        map searchItemKey green `shouldBe` ["doc3"]
+
+    it "unknownFilterOperatorRejected: fails a search that uses an unknown operator" $
+      withConnection ":memory:" $ \connection -> do
+        store <- newSqliteStore connection defaultSqliteOptions
+        let interface = sqliteStore store
+        result <-
+          storeSearch
+            interface
+            (Namespace ["docs"])
+            defaultSearchQuery
+              { queryFilter = Just (object ["score" .= object ["$foo" .= (1 :: Int)]])
+              }
+        shouldBeFilterError result
+
+  describe "namespace matching" $ do
+    it "prefixStopsAtLabelBoundary: does not let the prefix foo match foobar or foo2" $
+      withConnection ":memory:" $ \connection -> do
+        store <- newSqliteStore connection defaultSqliteOptions
+        let interface = sqliteStore store
+            namespaces =
+              [ Namespace ["foo"]
+              , Namespace ["foo", "child"]
+              , Namespace ["foo", "child", "deep"]
+              , Namespace ["foobar"]
+              , Namespace ["foobar", "baz"]
+              , Namespace ["foo2"]
+              ]
+        mapM_ (putOne interface) namespaces
+        found <-
+          expectRight
+            =<< storeSearch
+              interface
+              (Namespace ["foo"])
+              defaultSearchQuery {queryLimit = 100}
+        length found `shouldBe` 3
+        Set.fromList (map searchItemNamespace found)
+          `shouldBe` Set.fromList
+            [ Namespace ["foo"]
+            , Namespace ["foo", "child"]
+            , Namespace ["foo", "child", "deep"]
+            ]
+        none <-
+          expectRight
+            =<< storeSearch
+              interface
+              (Namespace ["fo"])
+              defaultSearchQuery {queryLimit = 100}
+        none `shouldBe` []
+
+    it "matchingIsCaseSensitive: searches only the namespace whose labels match the case" $
+      withConnection ":memory:" $ \connection -> do
+        store <- newSqliteStore connection defaultSqliteOptions
+        let interface = sqliteStore store
+        mapM_ (putOne interface) [Namespace ["Foo"], Namespace ["foo"]]
+        found <-
+          expectRight
+            =<< storeSearch
+              interface
+              (Namespace ["foo"])
+              defaultSearchQuery {queryLimit = 100}
+        map searchItemNamespace found `shouldBe` [Namespace ["foo"]]
+
+    it "metacharactersAreLiteral: matches an underscore literally in a search prefix" $
+      withConnection ":memory:" $ \connection -> do
+        store <- newSqliteStore connection defaultSqliteOptions
+        let interface = sqliteStore store
+        mapM_
+          (putOne interface)
+          [ Namespace ["user_1"]
+          , Namespace ["user_1", "child"]
+          , Namespace ["userX1"]
+          ]
+        found <-
+          expectRight
+            =<< storeSearch
+              interface
+              (Namespace ["user_1"])
+              defaultSearchQuery {queryLimit = 100}
+        Set.fromList (map searchItemNamespace found)
+          `shouldBe` Set.fromList
+            [Namespace ["user_1"], Namespace ["user_1", "child"]]
+
+    it "suffixAlignsToWholeLabels: matches a suffix only on whole labels" $
+      withConnection ":memory:" $ \connection -> do
+        store <- newSqliteStore connection defaultSqliteOptions
+        let interface = sqliteStore store
+        mapM_
+          (putOne interface)
+          [ Namespace ["uid", "users", "alice"]
+          , Namespace ["uid", "users", "malice"]
+          , Namespace ["uid", "a", "b", "alice"]
+          ]
+        found <-
+          expectRight
+            =<< storeListNamespaces
+              interface
+              defaultNamespacesQuery {namespacesSuffix = Just ["alice"]}
+        found
+          `shouldBe` [ Namespace ["uid", "a", "b", "alice"]
+                     , Namespace ["uid", "users", "alice"]
+                     ]
+
+  describe "listNamespaces" $ do
+    it "prefixSuffixAndBoth: lists namespaces by prefix, suffix and both" $
+      withConnection ":memory:" $ \connection -> do
+        store <- newSqliteStore connection defaultSqliteOptions
+        let interface = sqliteStore store
+            namespaces =
+              [ Namespace ["a", "b", "c"]
+              , Namespace ["a", "b", "d", "e"]
+              , Namespace ["a", "b", "d", "i"]
+              , Namespace ["a", "b", "f"]
+              , Namespace ["a", "c", "f"]
+              , Namespace ["b", "a", "f"]
+              , Namespace ["users", "123"]
+              , Namespace ["users", "456", "settings"]
+              , Namespace ["admin", "users", "789"]
+              ]
+        mapM_ (putOne interface) namespaces
+        listedPrefixAB <-
+          expectRight
+            =<< storeListNamespaces
+              interface
+              defaultNamespacesQuery {namespacesPrefix = Just ["a", "b"]}
+        listedPrefixAB
+          `shouldBe` [ Namespace ["a", "b", "c"]
+                     , Namespace ["a", "b", "d", "e"]
+                     , Namespace ["a", "b", "d", "i"]
+                     , Namespace ["a", "b", "f"]
+                     ]
+        listedSuffixF <-
+          expectRight
+            =<< storeListNamespaces
+              interface
+              defaultNamespacesQuery {namespacesSuffix = Just ["f"]}
+        listedSuffixF
+          `shouldBe` [ Namespace ["a", "b", "f"]
+                     , Namespace ["a", "c", "f"]
+                     , Namespace ["b", "a", "f"]
+                     ]
+        listedBoth <-
+          expectRight
+            =<< storeListNamespaces
+              interface
+              defaultNamespacesQuery
+                { namespacesPrefix = Just ["a"]
+                , namespacesSuffix = Just ["f"]
+                }
+        listedBoth
+          `shouldBe` [ Namespace ["a", "b", "f"]
+                     , Namespace ["a", "c", "f"]
+                     ]
+
+    it "wildcardMatchesOneLabel: matches exactly one label with the wildcard" $
+      withConnection ":memory:" $ \connection -> do
+        store <- newSqliteStore connection defaultSqliteOptions
+        let interface = sqliteStore store
+            namespaces =
+              [ Namespace ["users", "123"]
+              , Namespace ["users", "456"]
+              , Namespace ["users", "789", "settings"]
+              , Namespace ["admin", "users", "789"]
+              , Namespace ["guests", "123"]
+              , Namespace ["guests", "456", "preferences"]
+              ]
+        mapM_ (putOne interface) namespaces
+        prefixUsersStar <-
+          expectRight
+            =<< storeListNamespaces
+              interface
+              defaultNamespacesQuery {namespacesPrefix = Just ["users", "*"]}
+        prefixUsersStar
+          `shouldBe` [ Namespace ["users", "123"]
+                     , Namespace ["users", "456"]
+                     , Namespace ["users", "789", "settings"]
+                     ]
+        suffixStarPreferences <-
+          expectRight
+            =<< storeListNamespaces
+              interface
+              defaultNamespacesQuery {namespacesSuffix = Just ["*", "preferences"]}
+        suffixStarPreferences
+          `shouldBe` [Namespace ["guests", "456", "preferences"]]
+
+    it "maxDepthTruncatesAndDedupes: truncates every result and removes the duplicates" $
+      withConnection ":memory:" $ \connection -> do
+        store <- newSqliteStore connection defaultSqliteOptions
+        let interface = sqliteStore store
+            namespaces =
+              [ Namespace ["a", "b", "c", "d"]
+              , Namespace ["a", "b", "c", "e"]
+              , Namespace ["a", "b", "f"]
+              , Namespace ["a", "g"]
+              , Namespace ["h", "i", "j", "k"]
+              ]
+        mapM_ (putOne interface) namespaces
+        truncated <-
+          expectRight
+            =<< storeListNamespaces
+              interface
+              defaultNamespacesQuery {namespacesDepth = Just 2}
+        truncated
+          `shouldBe` [ Namespace ["a", "b"]
+                     , Namespace ["a", "g"]
+                     , Namespace ["h", "i"]
+                     ]
+
+    it "listingPagination: follows the sorted order with the limit and the offset" $
+      withConnection ":memory:" $ \connection -> do
+        store <- newSqliteStore connection defaultSqliteOptions
+        let interface = sqliteStore store
+            namespaces =
+              [ Namespace ["a", "b", "c"]
+              , Namespace ["a", "b", "d", "e"]
+              , Namespace ["a", "b", "d", "i"]
+              , Namespace ["a", "b", "f"]
+              ]
+        mapM_ (putOne interface) namespaces
+        limited <-
+          expectRight
+            =<< storeListNamespaces
+              interface
+              defaultNamespacesQuery
+                { namespacesPrefix = Just ["a", "b"]
+                , namespacesLimit = 2
+                }
+        limited
+          `shouldBe` [ Namespace ["a", "b", "c"]
+                     , Namespace ["a", "b", "d", "e"]
+                     ]
+        offset <-
+          expectRight
+            =<< storeListNamespaces
+              interface
+              defaultNamespacesQuery
+                { namespacesPrefix = Just ["a", "b"]
+                , namespacesOffset = 2
+                }
+        offset
+          `shouldBe` [ Namespace ["a", "b", "d", "i"]
+                     , Namespace ["a", "b", "f"]
+                     ]
+
+    it "emptyStoreListsNothing: lists no namespace on a store that holds no item" $
+      withConnection ":memory:" $ \connection -> do
+        store <- newSqliteStore connection defaultSqliteOptions
+        let interface = sqliteStore store
+        namespaces <-
+          expectRight =<< storeListNamespaces interface defaultNamespacesQuery
+        namespaces `shouldBe` []
+
+-- | Store one item at the namespace under a fixed key and value.
+putOne :: Store -> Namespace -> IO ()
+putOne interface namespace =
+  expectRight
+    =<< storePut
+      interface
+      namespace
+      "item"
+      (object ["key" .= ("stored" :: Text)])
+      IndexDefault
+      Nothing
+
 -- | Count the rows the store table holds.
 countRows :: Connection -> IO Int
 countRows connection = do
@@ -239,6 +739,16 @@ expectItem result = do
     Nothing ->
       expectationFailure "expected an item, got nothing"
         >> fail "unreachable after expectationFailure"
+
+-- | Assert that a search failed with the filter error.
+shouldBeFilterError :: Either StoreError a -> IO ()
+shouldBeFilterError result =
+  case result of
+    Left StoreFilterError {} -> pure ()
+    Left other ->
+      expectationFailure ("expected a filter error, got " <> show other)
+    Right _ ->
+      expectationFailure "expected a filter error, got a successful search"
 
 -- | The time the fixed clock reports.
 fixedTime :: UTCTime

@@ -23,6 +23,7 @@ import Control.Monad (forM_, unless, when)
 import Data.Aeson (Value, eitherDecodeStrict', encode)
 import qualified Data.ByteString.Lazy as LazyBytes
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.List (sortOn)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -33,6 +34,7 @@ import Database.SQLite.Simple
   ( Connection
   , Only (..)
   , Query (..)
+  , SQLData
   , SQLError
   , execute
   , execute_
@@ -45,17 +47,25 @@ import LangGraph.Store.Base
   ( GetOp (..)
   , IndexConfig
   , Item (..)
-  , Namespace
+  , ListNamespacesOp (..)
+  , Namespace (..)
   , Op (..)
   , PutOp (..)
   , QueryResult (..)
+  , SearchItem (..)
+  , SearchOp (..)
   , Store (..)
   , StoreError (..)
   , TTLConfig
   , validateOp
   )
+import LangGraph.Store.Filter (Filter, filterFromValue, matchesFilter)
 import LangGraph.Store.Sqlite.Schema
-  ( formatTimestamp
+  ( filterToCondition
+  , formatTimestamp
+  , namespaceFromText
+  , namespaceMatchesCondition
+  , namespacePrefixCondition
   , namespaceToText
   , parseTimestamp
   , storeMigrations
@@ -275,8 +285,12 @@ runSqliteOp store connection = \case
           , formatTimestamp now
           )
         pure (ResultItems [])
-  OpSearch _ -> pure (ResultItems [])
-  OpListNamespaces _ -> pure (ResultNamespaces [])
+  OpSearch op -> do
+    results <- either throwStoreError pure =<< searchStoredItems connection op
+    pure (ResultItems results)
+  OpListNamespaces op -> do
+    namespaces <- listStoredNamespaces connection op
+    pure (ResultNamespaces namespaces)
 
 -- | The upsert that stores a put. The conflict branch keeps the creation time
 -- of the replaced item and moves the update time to the time of the write.
@@ -306,6 +320,121 @@ lookupStoredItem connection namespace key =
         "SELECT value, created_at, updated_at FROM store WHERE prefix = ? AND key = ?"
     )
     (namespaceToText namespace, key)
+
+-- | Search the stored items whose namespace starts with the operation's
+-- prefix.
+--
+-- The prefix condition compares whole labels and the filter contributes the SQL
+-- fragment that narrows the scan. The decoded items are filtered again with the
+-- parsed filter, so an exact object or array is compared structurally, then
+-- sorted by namespace and key and paginated. A plain search sets no score.
+searchStoredItems :: Connection -> SearchOp -> IO (Either StoreError [SearchItem])
+searchStoredItems connection op =
+  case compileSearch op of
+    Left failure -> pure (Left failure)
+    Right (statement, parameters, maybeFilter) -> do
+      rows <-
+        query connection (Query statement) parameters ::
+          IO [(Text, Text, Text, Text, Text)]
+      pure $ do
+        items <- traverse decodeStoredRow rows
+        let matching = filter (matchesStoredFilter maybeFilter) items
+            ordered = sortOn (\item -> (itemNamespace item, itemKey item)) matching
+            results = map searchItemFromItem ordered
+        pure
+          ( take (max 0 (searchLimit op))
+              . drop (max 0 (searchOffset op))
+              $ results
+          )
+
+-- | Compile a plain search into its SQL statement, its parameters and the
+-- filter the decoded items are checked against.
+compileSearch :: SearchOp -> Either StoreError (Text, [SQLData], Maybe Filter)
+compileSearch op = do
+  let (prefixCondition, prefixParameters) =
+        namespacePrefixCondition (unNamespace (searchNamespace op))
+  (filterCondition, filterParameters, parsedFilter) <-
+    case searchFilter op of
+      Nothing -> pure ("TRUE", [], Nothing)
+      Just value -> do
+        parsed <- filterFromValue value
+        (condition, parameters) <- filterToCondition parsed
+        pure (condition, parameters, Just parsed)
+  let statement =
+        "SELECT prefix, key, value, created_at, updated_at FROM store WHERE "
+          <> prefixCondition
+          <> " AND "
+          <> filterCondition
+  pure
+    ( statement
+    , prefixParameters <> filterParameters
+    , parsedFilter
+    )
+
+-- | Decode one stored row into an item, with its namespace read back from the
+-- dot-joined prefix.
+decodeStoredRow :: (Text, Text, Text, Text, Text) -> Either StoreError Item
+decodeStoredRow (prefix, key, storedValue, storedCreatedAt, storedUpdatedAt) = do
+  value <- decodeValue storedValue
+  createdAt <- parseTimestamp storedCreatedAt
+  updatedAt <- parseTimestamp storedUpdatedAt
+  pure
+    Item
+      { itemNamespace = namespaceFromText prefix
+      , itemKey = key
+      , itemValue = value
+      , itemCreatedAt = createdAt
+      , itemUpdatedAt = updatedAt
+      }
+
+-- | Whether a decoded item satisfies the parsed filter, or every item when the
+-- search has no filter.
+matchesStoredFilter :: Maybe Filter -> Item -> Bool
+matchesStoredFilter maybeFilter item =
+  maybe True (\filterValue -> matchesFilter filterValue (itemValue item)) maybeFilter
+
+-- | Turn a stored item into a scoreless search result.
+searchItemFromItem :: Item -> SearchItem
+searchItemFromItem item =
+  SearchItem
+    { searchItemNamespace = itemNamespace item
+    , searchItemKey = itemKey item
+    , searchItemValue = itemValue item
+    , searchItemCreatedAt = itemCreatedAt item
+    , searchItemUpdatedAt = itemUpdatedAt item
+    , searchItemScore = Nothing
+    }
+
+-- | List the namespaces that hold at least one item.
+--
+-- Every prefix in the store becomes a namespace and must satisfy every listing
+-- condition, comparing whole labels with @*@ matching exactly one label. A
+-- maximum depth truncates every result and removes the duplicates; the
+-- namespaces are sorted, the first offset is skipped and at most the limit is
+-- returned.
+listStoredNamespaces :: Connection -> ListNamespacesOp -> IO [Namespace]
+listStoredNamespaces connection op = do
+  prefixes <-
+    query_ connection "SELECT DISTINCT prefix FROM store" :: IO [Only Text]
+  let candidates = map (namespaceFromText . fromOnly) prefixes
+      matching = filter satisfies candidates
+      truncated = map (truncateNamespace (listMaxDepth op)) matching
+      ordered = Set.toAscList (Set.fromList truncated)
+  pure
+    ( take (max 0 (listLimit op))
+        . drop (max 0 (listOffset op))
+        $ ordered
+    )
+  where
+    satisfies namespace =
+      all (`namespaceMatchesCondition` namespace) (listConditions op)
+
+-- | Keep at most the given number of leading labels of a namespace.
+truncateNamespace :: Maybe Int -> Namespace -> Namespace
+truncateNamespace depth (Namespace labels) =
+  case depth of
+    Nothing -> Namespace labels
+    Just count -> Namespace (take (max 0 count) labels)
 
 -- | Encode a JSON value as the compact text the @store.value@ column holds.
 encodeValue :: Value -> Text

@@ -15,7 +15,9 @@ module LangGraph.Store.Sqlite.Schema
   , escapeGlobLiteral
   , namespacePrefixCondition
   , namespaceMatchPattern
+  , namespaceMatchesCondition
   , filterToSql
+  , filterToCondition
   , validFilterKey
   ) where
 
@@ -28,8 +30,13 @@ import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import Data.Time.Clock (UTCTime)
 import Data.Time.Format.ISO8601 (iso8601ParseM, iso8601Show)
-import LangGraph.Store.Base (MatchType (..), Namespace (..), StoreError (..))
-import LangGraph.Store.Filter (FilterOperator (..))
+import LangGraph.Store.Base
+  ( MatchCondition (..)
+  , MatchType (..)
+  , Namespace (..)
+  , StoreError (..)
+  )
+import LangGraph.Store.Filter (Filter (..), FilterOperator (..), FilterValue (..))
 
 -- | The migrations that create the @store@ table and its indexes.
 --
@@ -155,6 +162,30 @@ namespaceMatchPattern path matchType = case matchType of
       | part == "*" = "[^.]+"
       | otherwise = escapeRegexLiteral part
 
+-- | Whether a namespace satisfies a listing condition, comparing whole labels.
+--
+-- A prefix compares from the start of the namespace and a suffix from its end.
+-- A pattern label @*@ matches exactly one label and every other label is
+-- compared literally, so the suffix @alice@ does not match @malice@. A
+-- namespace shorter than the pattern cannot satisfy it.
+namespaceMatchesCondition :: MatchCondition -> Namespace -> Bool
+namespaceMatchesCondition condition (Namespace labels) =
+  case matchType condition of
+    MatchPrefix -> matchesPath (matchPath condition) labels
+    MatchSuffix ->
+      matchesPath
+        (matchPath condition)
+        (drop (length labels - length (matchPath condition)) labels)
+
+-- | Whether the labels of a namespace match a pattern label by label.
+matchesPath :: [Text] -> [Text] -> Bool
+matchesPath pattern labels =
+  length labels >= length pattern
+    && and (zipWith matchesLabel pattern labels)
+  where
+    matchesLabel patternLabel label =
+      patternLabel == "*" || patternLabel == label
+
 -- | Escape the regular-expression metacharacters of one literal label, as the
 -- Python @re.escape@ does.
 escapeRegexLiteral :: Text -> Text
@@ -222,6 +253,70 @@ filterToSql key operator value
         ("CAST(" <> path <> " AS REAL) " <> symbol <> " ?", [SQLFloat (realToFrac number)])
       String text -> (path <> " " <> symbol <> " ?", [SQLText text])
       _ -> (path <> " " <> symbol <> " ?", [SQLText (jsonText value)])
+
+-- | Translate a parsed filter into the SQL condition that prefilters a search
+-- and the parameters it binds.
+--
+-- A scalar exact comparison and every operator map become one conjunct per
+-- filter entry and are joined with @AND@. An exact object or array is left to
+-- the caller, because the text form SQLite gives a JSON object does not promise
+-- the object's key order; the caller re-checks the whole filter against the
+-- decoded value. A filter that contributes no conjunct is @TRUE@.
+filterToCondition :: Filter -> Either StoreError (Text, [SQLData])
+filterToCondition (Filter entries) = do
+  compiled <- traverse entry entries
+  pure (combine [condition | Just condition <- compiled])
+  where
+    entry (key, FilterExact value) = exactCondition key value
+    entry (key, FilterOperators operators) = do
+      conditions <- traverse (operatorCondition key) operators
+      pure (Just (combine [condition | Just condition <- conditions]))
+
+-- | The SQL condition of an exact filter value, or 'Nothing' when the value is
+-- an object or an array that the caller must compare itself. The key is always
+-- checked, even when no fragment is emitted.
+exactCondition :: Text -> Value -> Either StoreError (Maybe (Text, [SQLData]))
+exactCondition key value = do
+  checkFilterKey key
+  case value of
+    Object _ -> pure Nothing
+    Array _ -> pure Nothing
+    _ -> Just <$> filterToSql key OpEq value
+
+-- | The SQL condition of one operator, or 'Nothing' when the caller must
+-- compare the operand itself.
+--
+-- An equality on an object or an array is left to the caller, and so is @$ne@,
+-- because SQLite tests a missing field as null and @json_extract(...) != ?@
+-- would drop an item that the filter treats as differing from a non-null
+-- operand. The key is checked even when no fragment is emitted.
+operatorCondition :: Text -> (FilterOperator, Value) -> Either StoreError (Maybe (Text, [SQLData]))
+operatorCondition key (operator, value) = do
+  checkFilterKey key
+  if skipSql
+    then pure Nothing
+    else Just <$> filterToSql key operator value
+  where
+    skipSql =
+      operator == OpNe
+        || (operator == OpEq && isContainer value)
+    isContainer (Object _) = True
+    isContainer (Array _) = True
+    isContainer _ = False
+
+-- | Check a filter key before it is interpolated into a @json_extract@ path.
+checkFilterKey :: Text -> Either StoreError ()
+checkFilterKey key
+  | validFilterKey key = Right ()
+  | otherwise = Left (StoreFilterError ("invalid filter key: " <> key))
+
+-- | Join the compiled conditions with @AND@; no condition is @TRUE@.
+combine :: [(Text, [SQLData])] -> (Text, [SQLData])
+combine [] = ("TRUE", [])
+combine conditions =
+  ( Text.intercalate " AND " (map fst conditions)
+  , concatMap snd conditions
+  )
 
 -- | Encode a JSON value as the compact text a SQLite @json_extract@ comparison
 -- binds.
