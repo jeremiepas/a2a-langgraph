@@ -7,3 +7,4 @@ breaks, `C` when something is added and `D` for a fix.
 ## Unreleased
 
 - First version, extracted from two applications that each had their own copy of this code.
+- Add a checkpoint saver conformance suite.
