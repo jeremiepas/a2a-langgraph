@@ -38,6 +38,11 @@ library
   hs-source-dirs:   src
   exposed-modules:  LangGraph
   build-depends:    base >=4.19 && <5
+                  , aeson >=2.2 && <2.4
+                  , containers >=0.6 && <0.8
+                  , hspec >=2.10 && <3
+                  , text >=2.0 && <2.2
+                  , time >=1.9 && <2
 
 test-suite spec
   import:           shared
