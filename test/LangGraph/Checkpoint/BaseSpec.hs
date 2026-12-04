@@ -218,7 +218,7 @@ spec = describe "LangGraph.Checkpoint.Base" $ do
       metadataExtra merged
         `shouldSatisfy` Map.notMember "__super_private_key"
 
-    it "keeps source input and step -1 through the metadata merge" $ do
+    it "Input source and negative step" $ do
       let merged = getCheckpointMetadata (rootConfig (ThreadId "t1")) sampleMetadata
       metadataSource merged `shouldBe` Just SourceInput
       metadataStep merged `shouldBe` Just (-1)
@@ -281,7 +281,7 @@ spec = describe "LangGraph.Checkpoint.Base" $ do
       writesSortKey "" "task1" 0 `shouldSatisfy` (< writesSortKey "" "task1" 1)
 
   describe "defaultNextVersion" $ do
-    it "returns 1 for no current version and increments an integer version" $ do
+    it "Default version increments by one" $ do
       defaultNextVersion Nothing `shouldBe` Right (VersionInt 1)
       defaultNextVersion (Just (VersionInt 1)) `shouldBe` Right (VersionInt 2)
 
@@ -289,7 +289,7 @@ spec = describe "LangGraph.Checkpoint.Base" $ do
       defaultNextVersion (Just (VersionFloat 1.5))
         `shouldBe` Right (VersionFloat 2.5)
 
-    it "returns SaverUnsupported for a text version" $
+    it "Text version is unsupported by the default" $
       defaultNextVersion (Just (VersionText "x"))
         `shouldSatisfy` \case
           Left (SaverUnsupported _) -> True

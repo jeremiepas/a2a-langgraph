@@ -40,7 +40,7 @@ import Test.Hspec
 -- | The tests of the delta channel history walk, seed and write order.
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Memory delta history" $ do
-  it "returns ancestor writes oldest first and excludes the target's writes" $ do
+  it "Writes are returned oldest first without the target's writes" $ do
     saver <- newDeltaChainSaver
     configs <- buildDeltaChain saver (fixtureOptions [0] 5)
     history <- historyAt saver configs 4 "messages"
@@ -52,7 +52,7 @@ spec = describe "LangGraph.Checkpoint.Memory delta history" $ do
     deltaHistorySeed history
       `shouldBe` Just (FixtureSnapshot (DeltaSnapshot (MetaInt 0)))
 
-  it "seeds from the nearest snapshot and returns only newer writes" $ do
+  it "Seed is the nearest snapshot" $ do
     saver <- newDeltaChainSaver
     configs <- buildDeltaChain saver (fixtureOptions [0, 3] 6)
     history <- historyAt saver configs 5 "messages"
@@ -75,7 +75,7 @@ spec = describe "LangGraph.Checkpoint.Memory delta history" $ do
     saverDeltaHistory saver (last configs) []
       `shouldReturn` Right Map.empty
 
-  it "treats a plain value before the delta channel as a seed" $ do
+  it "A plain value is a seed" $ do
     saver <- newDeltaChainSaver
     let plainSeed =
           FixturePlain (MetaList [MetaInt 10, MetaInt 20, MetaInt 30])
@@ -89,7 +89,7 @@ spec = describe "LangGraph.Checkpoint.Memory delta history" $ do
       `shouldBe` [FixturePlain (MetaInt 2)]
     deltaHistorySeed history `shouldBe` Just plainSeed
 
-  it "replays the seed ancestor's own writes" $ do
+  it "The seed ancestor's own writes are replayed" $ do
     saver <- newDeltaChainSaver
     let plainSeed = FixturePlain (MetaList [MetaInt 10, MetaInt 20])
         olderSeed = FixturePlain (MetaList [MetaInt 10])
@@ -178,7 +178,7 @@ spec = describe "LangGraph.Checkpoint.Memory delta history" $ do
     deltaHistorySeed other
       `shouldBe` Just (FixturePlain (MetaText "other-seed"))
 
-  it "orders parallel writes by task path, not task id" $ do
+  it "Parallel writes order by task path" $ do
     saver <- newDeltaChainSaver
     configs <- buildDeltaChain saver (fixtureOptions [0] 3)
     let parent = configs !! 1
@@ -203,7 +203,7 @@ spec = describe "LangGraph.Checkpoint.Memory delta history" $ do
                  , FixturePlain (MetaText "second")
                  ]
 
-  it "puts pathless writes before task-path writes" $ do
+  it "Pathless writes come first" $ do
     saver <- newDeltaChainSaver
     configs <- buildDeltaChain saver (fixtureOptions [0] 3)
     let parent = configs !! 1

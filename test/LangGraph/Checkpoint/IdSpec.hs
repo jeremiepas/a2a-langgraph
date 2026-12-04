@@ -13,7 +13,7 @@ import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 -- | The tests of checkpoint identifier generation and ordering.
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Id" $ do
-  it "generates 36-character UUIDv6 identifiers in generation order" $ do
+  it "Two identifiers generated in sequence sort by generation" $ do
     first <- newCheckpointId Nothing
     second <- newCheckpointId Nothing
     let firstText = unCheckpointId first
@@ -30,7 +30,7 @@ spec = describe "LangGraph.Checkpoint.Id" $ do
     identifiers <- mapM (const (newCheckpointId Nothing)) [1 .. 64 :: Int]
     identifiers `shouldSatisfy` strictlyIncreasing
 
-  it "carries clock sequence 7 in the low 14 bits" $ do
+  it "Clock sequence is carried into the identifier" $ do
     checkpoint <- newCheckpointId (Just 7)
     clockSequenceField (unCheckpointId checkpoint) `shouldBe` 7
 

@@ -47,7 +47,7 @@ import Test.Hspec
 -- | The tests of pending writes, their special indices and their order.
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Memory.putWrites" $ do
-  it "does not duplicate a repeated task write" $ do
+  it "A repeated write is not duplicated" $ do
     (_, checkpointSaver) <- newTestSaver
     stored <- putTestCheckpoint checkpointSaver (CheckpointId "cp1") 0
     expectRight
@@ -63,7 +63,7 @@ spec = describe "LangGraph.Checkpoint.Memory.putWrites" $ do
                     }
                  ]
 
-  it "stores the special channels at their negative indices" $ do
+  it "Special channels are kept apart" $ do
     (memory, checkpointSaver) <- newTestSaver
     stored <- putTestCheckpoint checkpointSaver (CheckpointId "cp1") 0
     let errorWrite = ("__error__", MetaText "something went wrong")
@@ -99,7 +99,7 @@ spec = describe "LangGraph.Checkpoint.Memory.putWrites" $ do
                             (MetaMap (Map.fromList [("reason", MetaText "human_input")]))
                         ]
 
-  it "starts a new checkpoint with no pending writes" $ do
+  it "A new checkpoint has no pending writes" $ do
     (_, checkpointSaver) <- newTestSaver
     first <- putTestCheckpoint checkpointSaver (CheckpointId "cp1") 0
     expectRight
@@ -115,7 +115,7 @@ spec = describe "LangGraph.Checkpoint.Memory.putWrites" $ do
     tuple <- expectTuple =<< saverGetTuple checkpointSaver second
     tuplePendingWrites tuple `shouldBe` Just []
 
-  it "orders pending writes by task path, then task id, then index" $ do
+  it "Parallel writes replay by task path" $ do
     (_, checkpointSaver) <- newTestSaver
     stored <- putTestCheckpoint checkpointSaver (CheckpointId "cp1") 0
     expectRight
