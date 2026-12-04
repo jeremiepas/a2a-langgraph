@@ -2,6 +2,7 @@ module LangGraph.Store.BaseStoreSpec (spec) where
 
 import Data.Aeson (Value, object, (.=))
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import qualified Data.List as List
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import Data.Time.Clock (UTCTime)
@@ -531,7 +532,7 @@ validatingStore items =
     , storeTTLConfig = Nothing
     }
   where
-    applyOps ops state = foldl' applyOp state ops
+    applyOps ops state = List.foldl' applyOp state ops
     applyOp state op = case op of
       OpPut put ->
         case putValue put of
