@@ -37,6 +37,10 @@ library
   import:           shared
   hs-source-dirs:   src
   exposed-modules:  LangGraph
+                  , LangGraph.Checkpoint.Base
+                  , LangGraph.Checkpoint.Id
+                  , LangGraph.Checkpoint.Memory
+                  , LangGraph.Checkpoint.Serde.Types
   build-depends:    base >=4.19 && <5
                   , bytestring >=0.11 && <0.13
                   , containers >=0.6 && <0.8
