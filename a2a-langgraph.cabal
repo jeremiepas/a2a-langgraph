@@ -86,6 +86,7 @@ test-suite spec
                   , LangGraph.Checkpoint.Conformance.Spec.PutWritesSpec
                   , LangGraph.Checkpoint.Conformance.ReportSpec
                   , LangGraph.Checkpoint.Conformance.TestUtilsSpec
+                  , LangGraph.Checkpoint.Conformance.ValidateSpec
   ghc-options:      -threaded
   build-depends:    base
                   , a2a-langgraph

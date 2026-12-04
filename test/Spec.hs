@@ -11,6 +11,7 @@ import LangGraph.Checkpoint.Conformance.Spec.PruneSpec qualified as PruneSpec
 import LangGraph.Checkpoint.Conformance.Spec.PutWritesSpec qualified as PutWritesSpec
 import LangGraph.Checkpoint.Conformance.ReportSpec qualified as ReportSpec
 import LangGraph.Checkpoint.Conformance.TestUtilsSpec qualified as TestUtilsSpec
+import LangGraph.Checkpoint.Conformance.ValidateSpec qualified as ValidateSpec
 import LangGraph.Checkpoint.ConformanceSpec qualified as ConformanceSpec
 import Test.Hspec (hspec)
 
@@ -28,3 +29,4 @@ main = hspec $ do
   ReportSpec.spec
   PruneSpec.spec
   TestUtilsSpec.spec
+  ValidateSpec.spec
