@@ -216,6 +216,46 @@ sharedScenarios name withBackend = describe name $ do
               `shouldBe` [Namespace ["test", "bar"], Namespace ["test", "foo"]]
         _ -> expectationFailure ("unexpected batch results: " <> show results)
 
+  it "lastPutWins: keeps the last put of one key in a batch" $
+    withBackend $ \store -> do
+      let namespace = Namespace ["test"]
+          firstValue = object ["value" .= (1 :: Int)]
+          secondValue = object ["value" .= (2 :: Int)]
+      results <-
+        expectRight
+          =<< storeBatch
+            store
+            [ OpPut (defaultPutOp namespace "key" firstValue)
+            , OpPut (defaultPutOp namespace "key" secondValue)
+            , OpGet (defaultGetOp namespace "key")
+            ]
+      case results of
+        [ResultItems [], ResultItems [], ResultItem (Just found)] ->
+          itemValue found `shouldBe` secondValue
+        _ -> expectationFailure ("unexpected batch results: " <> show results)
+
+  it "invalidOpRejectsWholeBatch: rejects the whole batch when one namespace is invalid" $
+    withBackend $ \store -> do
+      let validNamespace = Namespace ["valid"]
+          originalNamespace = Namespace ["foo", "bar"]
+          invalidNamespace = Namespace ["foo.bar"]
+          key = "key"
+          original = object ["original" .= True]
+          changed = object ["changed" .= True]
+      expectRight
+        =<< storePut store originalNamespace key original IndexDefault Nothing
+      result <-
+        storeBatch
+          store
+          [ OpPut (defaultPutOp validNamespace key changed)
+          , OpPut (defaultPutOp invalidNamespace key changed)
+          ]
+      shouldBeNamespaceError result
+      notStored <- expectRight =<< storeGet store validNamespace key Nothing
+      notStored `shouldBe` Nothing
+      unchanged <- expectItem =<< storeGet store originalNamespace key Nothing
+      itemValue unchanged `shouldBe` original
+
   it "defaultSearchLimitAndEmptyPrefix: uses the default limit and matches every namespace" $
     withBackend $ \store -> do
       let namespace = Namespace ["a"]
