@@ -43,6 +43,7 @@ library
                   , LangGraph.Checkpoint.Conformance.Initializer
                   , LangGraph.Checkpoint.Conformance.Report
                   , LangGraph.Checkpoint.Conformance.Spec
+                  , LangGraph.Checkpoint.Conformance.Spec.Put
                   , LangGraph.Checkpoint.Conformance.TestUtils
                   , LangGraph.Checkpoint.Conformance.Validate
                   , LangGraph.Checkpoint.Conformance.Value
@@ -57,7 +58,6 @@ library
                   , LangGraph.Checkpoint.Conformance.Spec.GetTuple
                   , LangGraph.Checkpoint.Conformance.Spec.List
                   , LangGraph.Checkpoint.Conformance.Spec.Prune
-                  , LangGraph.Checkpoint.Conformance.Spec.Put
                   , LangGraph.Checkpoint.Conformance.Spec.PutWrites
   build-depends:    base >=4.19 && <5
                   , aeson >=2.2 && <2.4
@@ -75,6 +75,7 @@ test-suite spec
   hs-source-dirs:   test
   main-is:          Spec.hs
   other-modules:    LangGraph.Checkpoint.ConformanceSpec
+                  , LangGraph.Checkpoint.Conformance.Spec.PutSpec
                   , LangGraph.Checkpoint.Conformance.TestUtilsSpec
   ghc-options:      -threaded
   build-depends:    base
