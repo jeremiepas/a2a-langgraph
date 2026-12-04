@@ -44,6 +44,7 @@ library
                   , LangGraph.Checkpoint.Conformance.Report
                   , LangGraph.Checkpoint.Conformance.Spec
                   , LangGraph.Checkpoint.Conformance.Spec.GetTuple
+                  , LangGraph.Checkpoint.Conformance.Spec.List
                   , LangGraph.Checkpoint.Conformance.Spec.Put
                   , LangGraph.Checkpoint.Conformance.Spec.PutWrites
                   , LangGraph.Checkpoint.Conformance.TestUtils
@@ -57,7 +58,6 @@ library
                   , LangGraph.Checkpoint.Conformance.Spec.DeleteForRuns
                   , LangGraph.Checkpoint.Conformance.Spec.DeleteThread
                   , LangGraph.Checkpoint.Conformance.Spec.DeltaChannelHistory
-                  , LangGraph.Checkpoint.Conformance.Spec.List
                   , LangGraph.Checkpoint.Conformance.Spec.Prune
   build-depends:    base >=4.19 && <5
                   , aeson >=2.2 && <2.4
@@ -76,6 +76,7 @@ test-suite spec
   main-is:          Spec.hs
   other-modules:    LangGraph.Checkpoint.ConformanceSpec
                   , LangGraph.Checkpoint.Conformance.Spec.GetTupleSpec
+                  , LangGraph.Checkpoint.Conformance.Spec.ListSpec
                   , LangGraph.Checkpoint.Conformance.Spec.PutSpec
                   , LangGraph.Checkpoint.Conformance.Spec.PutWritesSpec
                   , LangGraph.Checkpoint.Conformance.TestUtilsSpec
