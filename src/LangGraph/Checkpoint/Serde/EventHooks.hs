@@ -21,9 +21,17 @@ module LangGraph.Checkpoint.Serde.EventHooks
   , emitSerdeEvent
   , loadsTypedIO
   , serdeEventListenerCount
+  , typeBlockedEvent
+  , typeUnregisteredEvent
+  , methodBlockedEvent
+  , serdeMethodAllowed
+  , refuseSerdeMethod
   ) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, withMVar)
+import Data.Set (Set)
+import qualified Data.Set as Set
+import Data.Text (Text)
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeConfig
   , SerdeError
@@ -32,6 +40,9 @@ import LangGraph.Checkpoint.Serde.Base
   , SerdeType
   , TypedValue
   , loadsTypedWithEvents
+  , methodBlockedEvent
+  , typeBlockedEvent
+  , typeUnregisteredEvent
   )
 import System.IO.Unsafe (unsafePerformIO)
 
@@ -57,6 +68,34 @@ loadsTypedIO serde typed = do
   let (result, events) = loadsTypedWithEvents (serdeConfig serde) typed
   mapM_ (serdeEmit serde) events
   pure result
+
+-- | The method invocations a read may make.
+--
+-- The safe set follows @SAFE_MSGPACK_METHODS@ of @_msgpack.py@: only
+-- @datetime.datetime.fromisoformat@ is permitted. A method outside this set is
+-- refused, and the read emits a 'MethodBlocked' event.
+safeSerdeMethods :: Set (Text, Text, Text)
+safeSerdeMethods =
+  Set.singleton ("datetime", "datetime", "fromisoformat")
+
+-- | Whether a method named by a serialized value may be invoked.
+--
+-- The arguments are the type's module, the type's name and the method name.
+serdeMethodAllowed :: Text -> Text -> Text -> Bool
+serdeMethodAllowed moduleName name method =
+  Set.member (moduleName, name, method) safeSerdeMethods
+
+-- | Refuse a method invocation and emit its blocked-method event.
+--
+-- The result is 'True' when the method is in the safe set and 'False' when it
+-- is refused. A refused method emits exactly one 'MethodBlocked' event through
+-- the serializer; an allowed method emits none.
+refuseSerdeMethod :: Serde -> Text -> Text -> Text -> IO Bool
+refuseSerdeMethod serde moduleName name method
+  | serdeMethodAllowed moduleName name method = pure True
+  | otherwise = do
+      serdeEmit serde (methodBlockedEvent moduleName name method)
+      pure False
 
 -- | A registered listener, with the identifier that unregisters it.
 data Listener = Listener

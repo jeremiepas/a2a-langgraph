@@ -17,8 +17,11 @@ import LangGraph.Checkpoint.Serde.EventHooks
   , SerdeEventKind (..)
   , emitSerdeEvent
   , loadsTypedIO
+  , methodBlockedEvent
+  , refuseSerdeMethod
   , registerSerdeEventListener
   , serdeEventListenerCount
+  , serdeMethodAllowed
   )
 import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn)
 
@@ -38,6 +41,22 @@ instance SerdeType Other where
     case reads (ByteString8.unpack bytes) of
       [(number, "")] -> Right (Other number)
       _ -> Left "invalid Other"
+
+-- | A declared type that reaches 'Other' through its field tags.
+newtype Wrapper = Wrapper Other
+  deriving stock (Eq, Show)
+
+-- | The tag of 'Wrapper'.
+wrapperTag :: TypeTag
+wrapperTag = TypeTag "tests.Wrapper"
+
+-- | The serializer declaration of 'Wrapper'. Its tag set names 'Other' even
+-- though the graph allowlist may omit it.
+instance SerdeType Wrapper where
+  serdeTag _ = wrapperTag
+  serdeTags _ = Set.fromList [wrapperTag, otherTag]
+  serdeEncode (Wrapper other) = serdeEncode other
+  serdeDecode bytes = Wrapper <$> serdeDecode bytes
 
 -- | The test helper that observes how many listeners the registry holds.
 registeredListenerCount :: IO Int
@@ -126,4 +145,67 @@ spec = describe "LangGraph.Checkpoint.Serde.EventHooks" $ do
         )
       result `shouldBe` Right (Other 7)
       readIORef events `shouldReturn` []
+      unregister
+
+    it "emits an unregistered-type event for a declared field tag outside the allowlist" $ do
+      events <- newIORef []
+      unregister <-
+        registerSerdeEventListener $ \event ->
+          modifyIORef' events (<> [event])
+      let config = withAllowedTags (Set.singleton wrapperTag) defaultSerdeConfig
+      result <-
+        ( loadsTypedIO
+            (Serde config emitSerdeEvent)
+            (dumpsTyped (Other 7))
+            :: IO (Either SerdeError Wrapper)
+        )
+      result `shouldBe` Left (BlockedType otherTag)
+      readIORef events
+        `shouldReturn` [SerdeEvent TypeUnregistered "tests" "Other" Nothing]
+      unregister
+
+    it "emits an unregistered-type event for a declared tag outside a graph allowlist" $ do
+      events <- newIORef []
+      unregister <-
+        registerSerdeEventListener $ \event ->
+          modifyIORef' events (<> [event])
+      let config = withAllowedTags (Set.singleton wrapperTag) defaultSerdeConfig
+      result <-
+        ( loadsTypedIO
+            (Serde config emitSerdeEvent)
+            (dumpsTyped (Other 7))
+            :: IO (Either SerdeError Other)
+        )
+      result `shouldBe` Left (BlockedType otherTag)
+      readIORef events
+        `shouldReturn` [SerdeEvent TypeUnregistered "tests" "Other" Nothing]
+      unregister
+
+  describe "method decisions" $ do
+    it "allows the safe datetime method and emits nothing" $ do
+      events <- newIORef []
+      unregister <-
+        registerSerdeEventListener $ \event ->
+          modifyIORef' events (<> [event])
+      let serde = Serde defaultSerdeConfig emitSerdeEvent
+      serdeMethodAllowed "datetime" "datetime" "fromisoformat"
+        `shouldBe` True
+      allowed <- refuseSerdeMethod serde "datetime" "datetime" "fromisoformat"
+      allowed `shouldBe` True
+      readIORef events `shouldReturn` []
+      unregister
+
+    it "emits a method-blocked event for a refused method" $ do
+      events <- newIORef []
+      unregister <-
+        registerSerdeEventListener $ \event ->
+          modifyIORef' events (<> [event])
+      let serde = Serde defaultSerdeConfig emitSerdeEvent
+      serdeMethodAllowed "tests" "Other" "dangerous" `shouldBe` False
+      refused <- refuseSerdeMethod serde "tests" "Other" "dangerous"
+      refused `shouldBe` False
+      readIORef events
+        `shouldReturn` [methodBlockedEvent "tests" "Other" "dangerous"]
+      readIORef events
+        `shouldReturn` [SerdeEvent MethodBlocked "tests" "Other" (Just "dangerous")]
       unregister

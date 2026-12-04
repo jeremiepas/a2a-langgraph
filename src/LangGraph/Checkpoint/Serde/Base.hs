@@ -30,6 +30,9 @@ module LangGraph.Checkpoint.Serde.Base
   , dumpsTyped
   , loadsTyped
   , loadsTypedWithEvents
+  , typeBlockedEvent
+  , typeUnregisteredEvent
+  , methodBlockedEvent
   , encodeField
   , decodeFields
   ) where
@@ -217,9 +220,10 @@ loadsTyped config typed = fst (loadsTypedWithEvents config typed)
 -- | Decode a value at the requested type and report the allowlist events.
 --
 -- The result is the same as 'loadsTyped'. A tag outside the allowlist adds one
--- 'TypeBlocked' event; a tag in the built-in safe set or in the allowlist adds
--- no event. An unknown encoding, a tag for another type and a payload that
--- does not decode add no event.
+-- event: 'TypeBlocked' for an unlisted tag and 'TypeUnregistered' for a tag
+-- that the requested type declares but the graph allowlist omits. A tag in the
+-- built-in safe set or in the allowlist adds no event. An unknown encoding, a
+-- tag for another type and a payload that does not decode add no event.
 loadsTypedWithEvents
   :: forall a. SerdeType a
   => SerdeConfig
@@ -229,7 +233,9 @@ loadsTypedWithEvents config typed
   | not (isDeclaredTypeTag (Proxy @a) config (typedTag typed)) =
       (Left (UnknownEncoding (unTypeTag (typedTag typed))), [])
   | not (Set.member (typedTag typed) (serdeAllowedTags config)) =
-      (Left (BlockedType (typedTag typed)), [blockedTypeEvent (typedTag typed)])
+      ( Left (BlockedType (typedTag typed))
+      , [blockedEvent config (Proxy @a) (typedTag typed)]
+      )
   | typedTag typed /= serdeTag (Proxy @a) =
       (Left (UnknownTypeTag (typedTag typed)), [])
   | otherwise =
@@ -251,9 +257,12 @@ isDeclaredTypeTag proxy config tag =
     || Set.member tag (serdeTags proxy)
     || Text.any (== '.') (unTypeTag tag)
 
--- | Build the event of a blocked type from its tag.
-blockedTypeEvent :: TypeTag -> SerdeEvent
-blockedTypeEvent tag =
+-- | Build the event of an unlisted tag that the serializer blocks.
+--
+-- The module and name are the two parts of the tag around its last dot; the
+-- method is absent because the decision is about a type.
+typeBlockedEvent :: TypeTag -> SerdeEvent
+typeBlockedEvent tag =
   let (moduleName, name) = splitTag (unTypeTag tag)
    in SerdeEvent
         { serdeEventKind = TypeBlocked
@@ -261,6 +270,52 @@ blockedTypeEvent tag =
         , serdeEventName = name
         , serdeEventMethod = Nothing
         }
+
+-- | Build the event of a declared tag that is absent from the graph
+-- allowlist.
+--
+-- This is the vocabulary of the Python @msgpack_unregistered_allowed@ case:
+-- the requested type declares the tag, but the graph does not admit it, so the
+-- read still blocks it.
+typeUnregisteredEvent :: TypeTag -> SerdeEvent
+typeUnregisteredEvent tag =
+  let (moduleName, name) = splitTag (unTypeTag tag)
+   in SerdeEvent
+        { serdeEventKind = TypeUnregistered
+        , serdeEventModule = moduleName
+        , serdeEventName = name
+        , serdeEventMethod = Nothing
+        }
+
+-- | Build the event of a method invocation the serializer refuses.
+--
+-- The module and name identify the type that declares the method, and the
+-- method name is carried separately for the listener.
+methodBlockedEvent :: Text -> Text -> Text -> SerdeEvent
+methodBlockedEvent moduleName name method =
+  SerdeEvent
+    { serdeEventKind = MethodBlocked
+    , serdeEventModule = moduleName
+    , serdeEventName = name
+    , serdeEventMethod = Just method
+    }
+
+-- | Choose the event for a tag outside the allowlist.
+--
+-- With no graph allowlist a tag is unlisted and the event is 'TypeBlocked'.
+-- Once a graph has added its own tags, a tag its requested type declares but
+-- the graph omits is 'TypeUnregistered'.
+blockedEvent :: SerdeType a => SerdeConfig -> Proxy a -> TypeTag -> SerdeEvent
+blockedEvent config proxy tag
+  | hasCustomAllowlist config
+  , tag == serdeTag proxy || Set.member tag (serdeTags proxy) =
+      typeUnregisteredEvent tag
+  | otherwise = typeBlockedEvent tag
+
+-- | Whether the configuration has tags beyond the built-in safe set.
+hasCustomAllowlist :: SerdeConfig -> Bool
+hasCustomAllowlist config =
+  serdeAllowedTags config /= serdeAllowedTags defaultSerdeConfig
 
 -- | Split a tag into its module part and its name part at the last dot.
 splitTag :: Text -> (Text, Text)
