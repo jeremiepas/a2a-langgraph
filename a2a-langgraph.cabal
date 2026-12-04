@@ -88,7 +88,8 @@ test-suite spec
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Spec.hs
-  other-modules:    LangGraph.Checkpoint.BaseSpec
+  other-modules:    LangGraph.Cache.MemoryCacheSpec
+                  , LangGraph.Checkpoint.BaseSpec
                   , LangGraph.Checkpoint.DeltaFixtures
                   , LangGraph.Checkpoint.DeltaHistorySpec
                   , LangGraph.Checkpoint.IdSpec
