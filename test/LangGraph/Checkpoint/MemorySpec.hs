@@ -362,6 +362,78 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
           configNamespace parent `shouldBe` Just (CheckpointNamespace "")
           configCheckpoint parent `shouldBe` Just (CheckpointId "cp1")
 
+  describe "delete thread" $ do
+    it "deletes a thread across all its namespaces" $ do
+      memory <- newMemorySaver testSerdeConfig
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = memoryCheckpointSaver memory
+          root = rootConfig (ThreadId "t1")
+          child = root {configNamespace = Just (CheckpointNamespace "child:1")}
+          other = rootConfig (ThreadId "t2")
+      rootStored <-
+        storeTestCheckpoint checkpointSaver root (CheckpointId "cp-root") 0
+      childStored <-
+        storeTestCheckpoint checkpointSaver child (CheckpointId "cp-child") 1
+      otherStored <-
+        storeTestCheckpoint checkpointSaver other (CheckpointId "cp-other") 2
+      expectRight
+        =<< saverPutWrites
+          checkpointSaver
+          rootStored
+          [("msg", "root-write")]
+          "task-root"
+          ""
+      expectRight
+        =<< saverPutWrites
+          checkpointSaver
+          childStored
+          [("msg", "child-write")]
+          "task-child"
+          ""
+      expectRight
+        =<< saverPutWrites
+          checkpointSaver
+          otherStored
+          [("msg", "other-write")]
+          "task-other"
+          ""
+      expectRight =<< saverDeleteThread checkpointSaver (ThreadId "t1")
+      saverGetTuple checkpointSaver root `shouldReturn` Right Nothing
+      saverGetTuple checkpointSaver child `shouldReturn` Right Nothing
+      otherTuple <- expectTuple =<< saverGetTuple checkpointSaver other
+      checkpointId (tupleCheckpoint otherTuple) `shouldBe` CheckpointId "cp-other"
+      state <- readTVarIO (memoryState memory)
+      Map.member (ThreadId "t1") (stateCheckpoints state) `shouldBe` False
+      let t1Writes =
+            Map.filterWithKey
+              (\(thread, _, _) _ -> thread == ThreadId "t1")
+              (stateWrites state)
+          t1Blobs =
+            Map.filterWithKey
+              (\(thread, _, _, _) _ -> thread == ThreadId "t1")
+              (stateBlobs state)
+      Map.null t1Writes `shouldBe` True
+      Map.null t1Blobs `shouldBe` True
+      Map.member
+        (ThreadId "t2", CheckpointNamespace "", CheckpointId "cp-other")
+        (stateWrites state)
+        `shouldBe` True
+      Map.member
+        (ThreadId "t2", CheckpointNamespace "", "msg", VersionInt 3)
+        (stateBlobs state)
+        `shouldBe` True
+
+    it "succeeds when the thread does not exist" $ do
+      memory <- newMemorySaver testSerdeConfig
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = memoryCheckpointSaver memory
+      saverDeleteThread checkpointSaver (ThreadId "missing")
+        `shouldReturn` Right ()
+      state <- readTVarIO (memoryState memory)
+      stateCheckpoints state `shouldBe` Map.empty
+      stateWrites state `shouldBe` Map.empty
+      stateBlobs state `shouldBe` Map.empty
+
 -- | Store four checkpoints at steps 0 to 3 on one thread.
 putFourCheckpoints :: CheckpointSaver Text -> CheckpointConfig -> IO ()
 putFourCheckpoints checkpointSaver config =
@@ -400,15 +472,25 @@ putTestCheckpoint ::
   Int ->
   IO ()
 putTestCheckpoint checkpointSaver config identifier step = do
-  _ <-
-    expectRight
-      =<< saverPut
-        checkpointSaver
-        config
-        (testCheckpoint identifier step)
-        (testMetadata step)
-        (Map.singleton "msg" (VersionInt (step + 1)))
+  _ <- storeTestCheckpoint checkpointSaver config identifier step
   pure ()
+
+-- | Store one checkpoint at a step and return the configuration that addresses
+-- it.
+storeTestCheckpoint ::
+  CheckpointSaver Text ->
+  CheckpointConfig ->
+  CheckpointId ->
+  Int ->
+  IO CheckpointConfig
+storeTestCheckpoint checkpointSaver config identifier step =
+  expectRight
+    =<< saverPut
+      checkpointSaver
+      config
+      (testCheckpoint identifier step)
+      (testMetadata step)
+      (Map.singleton "msg" (VersionInt (step + 1)))
 
 -- | Store one checkpoint at a step with the given metadata source.
 putTestCheckpointWithSource ::
