@@ -76,6 +76,7 @@ test-suite spec
                   , LangGraph.Store.LicenseSpec
                   , LangGraph.Store.MemoryStoreSpec
                   , LangGraph.Store.SqliteSchemaSpec
+                  , LangGraph.Store.SqliteStoreSpec
   ghc-options:      -threaded
   build-depends:    base
                   , a2a-langgraph

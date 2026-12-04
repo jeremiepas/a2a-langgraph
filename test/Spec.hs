@@ -12,6 +12,7 @@ import qualified LangGraph.Store.FilterSpec as FilterSpec
 import qualified LangGraph.Store.LicenseSpec as LicenseSpec
 import qualified LangGraph.Store.MemoryStoreSpec as MemoryStoreSpec
 import qualified LangGraph.Store.SqliteSchemaSpec as SqliteSchemaSpec
+import qualified LangGraph.Store.SqliteStoreSpec as SqliteStoreSpec
 import Test.Hspec (hspec)
 
 main :: IO ()
@@ -27,4 +28,5 @@ main = hspec $ do
   FilterSpec.spec
   MemoryStoreSpec.spec
   SqliteSchemaSpec.spec
+  SqliteStoreSpec.spec
   LicenseSpec.spec

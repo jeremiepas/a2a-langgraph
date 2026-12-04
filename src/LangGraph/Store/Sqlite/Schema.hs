@@ -6,7 +6,9 @@
 -- | The SQLite schema: the store and vector migrations, the whole-label
 -- namespace matching, and the SQL fragments a filter and a listing compile to.
 module LangGraph.Store.Sqlite.Schema
-  ( filterToSql
+  ( storeMigrations
+  , vectorMigrations
+  , filterToSql
   , validFilterKey
   ) where
 
@@ -19,6 +21,52 @@ import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import LangGraph.Store.Base (StoreError (..))
 import LangGraph.Store.Filter (FilterOperator (..))
+
+-- | The migrations that create the @store@ table and its indexes.
+--
+-- The position of a statement in the list is its version, recorded in the
+-- @store_migrations@ table once the statement has been applied. The table
+-- starts with the key columns and the creation and update times; the later
+-- migrations add the expiry columns and the indexes.
+storeMigrations :: [Text]
+storeMigrations =
+  [ Text.unlines
+      [ "CREATE TABLE IF NOT EXISTS store ("
+      , "  prefix TEXT NOT NULL,"
+      , "  key TEXT NOT NULL,"
+      , "  value TEXT NOT NULL,"
+      , "  created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) NOT NULL,"
+      , "  updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) NOT NULL,"
+      , "  PRIMARY KEY (prefix, key)"
+      , ")"
+      ]
+  , "CREATE INDEX IF NOT EXISTS idx_store_prefix ON store (prefix)"
+  , "ALTER TABLE store ADD COLUMN expires_at TEXT"
+  , "ALTER TABLE store ADD COLUMN ttl_minutes REAL"
+  , "CREATE INDEX IF NOT EXISTS idx_store_expires_at ON store (expires_at) WHERE expires_at IS NOT NULL"
+  ]
+
+-- | The migrations that create the @store_vectors@ table.
+--
+-- The position of a statement in the list is its version, recorded in the
+-- @vector_migrations@ table once the statement has been applied. The table
+-- keeps one vector per indexed field of an item and deletes its rows when the
+-- item leaves the @store@ table.
+vectorMigrations :: [Text]
+vectorMigrations =
+  [ Text.unlines
+      [ "CREATE TABLE IF NOT EXISTS store_vectors ("
+      , "  prefix TEXT NOT NULL,"
+      , "  key TEXT NOT NULL,"
+      , "  field_name TEXT NOT NULL,"
+      , "  embedding BLOB NOT NULL,"
+      , "  created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) NOT NULL,"
+      , "  updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) NOT NULL,"
+      , "  PRIMARY KEY (prefix, key, field_name),"
+      , "  FOREIGN KEY (prefix, key) REFERENCES store (prefix, key) ON DELETE CASCADE"
+      , ")"
+      ]
+  ]
 
 -- | Whether a filter key is safe to interpolate into a @json_extract@ path.
 --
