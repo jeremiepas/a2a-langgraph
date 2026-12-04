@@ -14,6 +14,7 @@ module LangGraph.Store.Sqlite
   , newSqliteStore
   , withSqliteStore
   , sqliteSetup
+  , sqliteSweepTTL
   ) where
 
 import Control.Concurrent.Async (Async)
@@ -61,13 +62,15 @@ import LangGraph.Store.Base
   )
 import LangGraph.Store.Filter (Filter, filterFromValue, matchesFilter)
 import LangGraph.Store.Sqlite.Schema
-  ( filterToCondition
+  ( expiryFromTTL
+  , filterToCondition
   , formatTimestamp
   , namespaceFromText
   , namespaceMatchesCondition
   , namespacePrefixCondition
   , namespaceToText
   , parseTimestamp
+  , resolvePutTTL
   , storeMigrations
   , vectorMigrations
   )
@@ -214,6 +217,38 @@ runMigrations connection versionTable migrations = do
     insertVersion =
       Query ("INSERT INTO " <> versionTable <> " (version) VALUES (?)")
 
+-- | Delete the items whose expiry is in the past and return how many rows were
+-- deleted.
+--
+-- The clock of the store decides what is past. An item without an expiry is
+-- never deleted, and a sweep over a store that holds no expired item returns
+-- @0@.
+sqliteSweepTTL :: SqliteStore -> IO Int
+sqliteSweepTTL store = do
+  now <- currentTime (sqliteClock store)
+  withMVar (sqliteConnection store) $ \connection ->
+    withTransaction connection $ do
+      rows <-
+        query_
+          connection
+          "SELECT prefix, key, expires_at FROM store WHERE expires_at IS NOT NULL" ::
+          IO [(Text, Text, Text)]
+      let expired =
+            [ (prefix, key)
+            | (prefix, key, expiryText) <- rows
+            , isPast expiryText
+            ]
+          isPast expiryText =
+            case parseTimestamp expiryText of
+              Right expiry -> expiry < now
+              Left _ -> False
+      forM_ expired $ \(prefix, key) ->
+        execute
+          connection
+          (Query "DELETE FROM store WHERE prefix = ? AND key = ?")
+          (prefix, key)
+      pure (length expired)
+
 -- | Run a batch in one transaction behind the connection lock.
 --
 -- Every operation is checked with 'validateOp' before any of them executes, so
@@ -249,10 +284,17 @@ runSqliteOp store connection = \case
     rows <- lookupStoredItem connection (getNamespace op) (getKey op)
     case rows of
       [] -> pure (ResultItem Nothing)
-      (storedValue, storedCreatedAt, storedUpdatedAt) : _ -> do
+      (storedValue, storedCreatedAt, storedUpdatedAt, storedTTL) : _ -> do
         value <- either throwStoreError pure (decodeValue storedValue)
         createdAt <- either throwStoreError pure (parseTimestamp storedCreatedAt)
         updatedAt <- either throwStoreError pure (parseTimestamp storedUpdatedAt)
+        refreshStoredItemTTL
+          store
+          connection
+          (getRefreshTTL op)
+          (getNamespace op)
+          (getKey op)
+          storedTTL
         pure
           ( ResultItem
               ( Just
@@ -275,6 +317,8 @@ runSqliteOp store connection = \case
         pure (ResultItems [])
       Just value -> do
         now <- currentTime (sqliteClock store)
+        let ttlMinutes = resolvePutTTL (sqliteTTL store) (putTTL op)
+            expiresAt = expiryFromTTL now ttlMinutes
         execute
           connection
           (Query upsertItemStatement)
@@ -283,10 +327,12 @@ runSqliteOp store connection = \case
           , encodeValue value
           , formatTimestamp now
           , formatTimestamp now
+          , fmap formatTimestamp expiresAt
+          , ttlMinutes
           )
         pure (ResultItems [])
   OpSearch op -> do
-    results <- either throwStoreError pure =<< searchStoredItems connection op
+    results <- either throwStoreError pure =<< searchStoredItems store connection op
     pure (ResultItems results)
   OpListNamespaces op -> do
     namespaces <- listStoredNamespaces connection op
@@ -299,7 +345,7 @@ upsertItemStatement =
   Text.unlines
     [ "INSERT INTO store"
     , "  (prefix, key, value, created_at, updated_at, expires_at, ttl_minutes)"
-    , "VALUES (?, ?, ?, ?, ?, NULL, NULL)"
+    , "VALUES (?, ?, ?, ?, ?, ?, ?)"
     , "ON CONFLICT(prefix, key) DO UPDATE SET"
     , "  value = excluded.value,"
     , "  updated_at = excluded.updated_at,"
@@ -312,14 +358,40 @@ lookupStoredItem ::
   Connection ->
   Namespace ->
   Text ->
-  IO [(Text, Text, Text)]
+  IO [(Text, Text, Text, Maybe Double)]
 lookupStoredItem connection namespace key =
   query
     connection
     ( Query
-        "SELECT value, created_at, updated_at FROM store WHERE prefix = ? AND key = ?"
+        "SELECT value, created_at, updated_at, ttl_minutes FROM store WHERE prefix = ? AND key = ?"
     )
     (namespaceToText namespace, key)
+
+-- | Move the expiry of one item to the current time plus its time to live.
+--
+-- The refresh happens only when the operation asks for it and the item has a
+-- time to live. An item without one keeps its null expiry.
+refreshStoredItemTTL ::
+  SqliteStore ->
+  Connection ->
+  Bool ->
+  Namespace ->
+  Text ->
+  Maybe Double ->
+  IO ()
+refreshStoredItemTTL store connection refresh namespace key maybeTTL =
+  when refresh $
+    forM_ maybeTTL $ \minutes -> do
+      now <- currentTime (sqliteClock store)
+      execute
+        connection
+        ( Query
+            "UPDATE store SET expires_at = ? WHERE prefix = ? AND key = ?"
+        )
+        ( fmap formatTimestamp (expiryFromTTL now (Just minutes))
+        , namespaceToText namespace
+        , key
+        )
 
 -- | Search the stored items whose namespace starts with the operation's
 -- prefix.
@@ -327,25 +399,36 @@ lookupStoredItem connection namespace key =
 -- The prefix condition compares whole labels and the filter contributes the SQL
 -- fragment that narrows the scan. The decoded items are filtered again with the
 -- parsed filter, so an exact object or array is compared structurally, then
--- sorted by namespace and key and paginated. A plain search sets no score.
-searchStoredItems :: Connection -> SearchOp -> IO (Either StoreError [SearchItem])
-searchStoredItems connection op =
+-- sorted by namespace and key and paginated. A plain search sets no score. A
+-- search that refreshes moves the expiry of every returned item that has a time
+-- to live to the current time plus that time to live.
+searchStoredItems :: SqliteStore -> Connection -> SearchOp -> IO (Either StoreError [SearchItem])
+searchStoredItems store connection op =
   case compileSearch op of
     Left failure -> pure (Left failure)
     Right (statement, parameters, maybeFilter) -> do
       rows <-
         query connection (Query statement) parameters ::
-          IO [(Text, Text, Text, Text, Text)]
-      pure $ do
-        items <- traverse decodeStoredRow rows
-        let matching = filter (matchesStoredFilter maybeFilter) items
-            ordered = sortOn (\item -> (itemNamespace item, itemKey item)) matching
-            results = map searchItemFromItem ordered
-        pure
-          ( take (max 0 (searchLimit op))
-              . drop (max 0 (searchOffset op))
-              $ results
-          )
+          IO [(Text, Text, Text, Text, Text, Maybe Double)]
+      case traverse decodeStoredRow rows of
+        Left failure -> pure (Left failure)
+        Right storedItems -> do
+          let matching = filter (matchesStoredFilter maybeFilter . fst) storedItems
+              ordered = sortOn (\(item, _) -> (itemNamespace item, itemKey item)) matching
+              page =
+                take (max 0 (searchLimit op))
+                  . drop (max 0 (searchOffset op))
+                  $ ordered
+              refresh (item, storedTTL) =
+                refreshStoredItemTTL
+                  store
+                  connection
+                  (searchRefreshTTL op)
+                  (itemNamespace item)
+                  (itemKey item)
+                  storedTTL
+          mapM_ refresh page
+          pure (Right (map (searchItemFromItem . fst) page))
 
 -- | Compile a plain search into its SQL statement, its parameters and the
 -- filter the decoded items are checked against.
@@ -361,7 +444,7 @@ compileSearch op = do
         (condition, parameters) <- filterToCondition parsed
         pure (condition, parameters, Just parsed)
   let statement =
-        "SELECT prefix, key, value, created_at, updated_at FROM store WHERE "
+        "SELECT prefix, key, value, created_at, updated_at, ttl_minutes FROM store WHERE "
           <> prefixCondition
           <> " AND "
           <> filterCondition
@@ -371,21 +454,25 @@ compileSearch op = do
     , parsedFilter
     )
 
--- | Decode one stored row into an item, with its namespace read back from the
--- dot-joined prefix.
-decodeStoredRow :: (Text, Text, Text, Text, Text) -> Either StoreError Item
-decodeStoredRow (prefix, key, storedValue, storedCreatedAt, storedUpdatedAt) = do
+-- | Decode one stored row into an item and its time to live in minutes, with
+-- its namespace read back from the dot-joined prefix.
+decodeStoredRow ::
+  (Text, Text, Text, Text, Text, Maybe Double) ->
+  Either StoreError (Item, Maybe Double)
+decodeStoredRow (prefix, key, storedValue, storedCreatedAt, storedUpdatedAt, storedTTL) = do
   value <- decodeValue storedValue
   createdAt <- parseTimestamp storedCreatedAt
   updatedAt <- parseTimestamp storedUpdatedAt
   pure
-    Item
-      { itemNamespace = namespaceFromText prefix
-      , itemKey = key
-      , itemValue = value
-      , itemCreatedAt = createdAt
-      , itemUpdatedAt = updatedAt
-      }
+    ( Item
+        { itemNamespace = namespaceFromText prefix
+        , itemKey = key
+        , itemValue = value
+        , itemCreatedAt = createdAt
+        , itemUpdatedAt = updatedAt
+        }
+    , storedTTL
+    )
 
 -- | Whether a decoded item satisfies the parsed filter, or every item when the
 -- search has no filter.

@@ -1,10 +1,12 @@
 module LangGraph.Store.SqliteStoreSpec (spec) where
 
 import Data.Aeson (object, (.=))
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.Maybe (isJust)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
-import Data.Time.Clock (UTCTime)
+import Data.Time.Clock (UTCTime, addUTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Database.SQLite.Simple (Connection, Only (..), query_, withConnection)
 import LangGraph.Store.Base
@@ -19,6 +21,7 @@ import LangGraph.Store.Base
   , SearchQuery (..)
   , Store (..)
   , StoreError (..)
+  , TTLConfig (..)
   , defaultGetOp
   , defaultNamespacesQuery
   , defaultPutOp
@@ -41,6 +44,7 @@ import LangGraph.Store.Sqlite
   , defaultSqliteOptions
   , newSqliteStore
   , sqliteSetup
+  , sqliteSweepTTL
   )
 import LangGraph.Store.Sqlite.Schema (formatTimestamp)
 import Test.Hspec
@@ -701,6 +705,241 @@ spec = describe "LangGraph.Store.Sqlite" $ do
           expectRight =<< storeListNamespaces interface defaultNamespacesQuery
         namespaces `shouldBe` []
 
+  describe "time to live" $ do
+    it "defaultTTLExpires: a sweep deletes 0 then the item that used the default TTL" $
+      withConnection ":memory:" $ \connection -> do
+        clock <- newFakeClock fixedTime
+        store <-
+          newSqliteStore
+            connection
+            (ttlOptions clock (Just (secondsToMinutes 1)) False)
+        let interface = sqliteStore store
+            namespace = Namespace ["ttl"]
+        expectRight
+          =<< storePut
+            interface
+            namespace
+            "item"
+            (object ["n" .= (1 :: Int)])
+            IndexDefault
+            Nothing
+        firstSweep <- sqliteSweepTTL store
+        firstSweep `shouldBe` 0
+        readable <- expectRight =<< storeGet interface namespace "item" (Just False)
+        readable `shouldSatisfy` isJust
+        advanceClock clock 2
+        secondSweep <- sqliteSweepTTL store
+        secondSweep `shouldBe` 1
+        after <- expectRight =<< storeGet interface namespace "item" (Just False)
+        after `shouldBe` Nothing
+
+    it "sweepCountsAndDeletes: returns 0 then 2 and deletes the expired rows" $
+      withConnection ":memory:" $ \connection -> do
+        clock <- newFakeClock fixedTime
+        store <-
+          newSqliteStore
+            connection
+            (ttlOptions clock (Just (secondsToMinutes 1)) False)
+        let interface = sqliteStore store
+            namespace = Namespace ["ttl"]
+        mapM_
+          ( \key ->
+              expectRight
+                =<< storePut
+                  interface
+                  namespace
+                  key
+                  (object ["key" .= key])
+                  IndexDefault
+                  Nothing
+          )
+          ["one", "two"]
+        firstSweep <- sqliteSweepTTL store
+        firstSweep `shouldBe` 0
+        bothReadable <-
+          mapM
+            (\key -> expectRight =<< storeGet interface namespace key (Just False))
+            ["one", "two"]
+        bothReadable `shouldSatisfy` all isJust
+        advanceClock clock 2
+        secondSweep <- sqliteSweepTTL store
+        secondSweep `shouldBe` 2
+        bothGone <-
+          mapM
+            (\key -> expectRight =<< storeGet interface namespace key (Just False))
+            ["one", "two"]
+        bothGone `shouldBe` [Nothing, Nothing]
+
+    it "perItemTTLOverridesDefault: uses a per-item TTL over the default and keeps ttl = Nothing forever" $
+      withConnection ":memory:" $ \connection -> do
+        clock <- newFakeClock fixedTime
+        store <-
+          newSqliteStore
+            connection
+            (ttlOptions clock (Just (secondsToMinutes 5)) False)
+        let interface = sqliteStore store
+            namespace = Namespace ["ttl"]
+            put key ttl =
+              expectRight
+                =<< storePut
+                  interface
+                  namespace
+                  key
+                  (object ["key" .= key])
+                  IndexDefault
+                  ttl
+        put "explicit" (Just (Just (secondsToMinutes 1)))
+        put "default" Nothing
+        put "forever" (Just Nothing)
+
+        advanceClock clock 2
+        firstSweep <- sqliteSweepTTL store
+        firstSweep `shouldBe` 1
+        explicit <- expectRight =<< storeGet interface namespace "explicit" (Just False)
+        explicit `shouldBe` Nothing
+        defaultItem <- expectRight =<< storeGet interface namespace "default" (Just False)
+        defaultItem `shouldSatisfy` isJust
+        forever <- expectRight =<< storeGet interface namespace "forever" (Just False)
+        forever `shouldSatisfy` isJust
+
+        advanceClock clock 4
+        secondSweep <- sqliteSweepTTL store
+        secondSweep `shouldBe` 1
+        defaultAfter <- expectRight =<< storeGet interface namespace "default" (Just False)
+        defaultAfter `shouldBe` Nothing
+        foreverAfter <- expectRight =<< storeGet interface namespace "forever" (Just False)
+        foreverAfter `shouldSatisfy` isJust
+
+    it "readRefreshesExpiry: a get moves the expiry to the current time plus the TTL" $
+      withConnection ":memory:" $ \connection -> do
+        clock <- newFakeClock fixedTime
+        store <-
+          newSqliteStore
+            connection
+            (ttlOptions clock (Just (secondsToMinutes 1)) True)
+        let interface = sqliteStore store
+            namespace = Namespace ["ttl"]
+        expectRight
+          =<< storePut
+            interface
+            namespace
+            "item"
+            (object ["n" .= (1 :: Int)])
+            IndexDefault
+            Nothing
+        advanceClock clock 0.5
+        refreshed <- expectRight =<< storeGet interface namespace "item" (Just True)
+        refreshed `shouldSatisfy` isJust
+        advanceClock clock 0.5
+        swept <- sqliteSweepTTL store
+        swept `shouldBe` 0
+        after <- expectRight =<< storeGet interface namespace "item" (Just False)
+        after `shouldSatisfy` isJust
+
+    it "searchRefreshesExpiry: a search moves the expiry of its returned items" $
+      withConnection ":memory:" $ \connection -> do
+        clock <- newFakeClock fixedTime
+        store <-
+          newSqliteStore
+            connection
+            (ttlOptions clock (Just (secondsToMinutes 1)) True)
+        let interface = sqliteStore store
+            namespace = Namespace ["ttl"]
+        expectRight
+          =<< storePut
+            interface
+            namespace
+            "item"
+            (object ["n" .= (1 :: Int)])
+            IndexDefault
+            Nothing
+        advanceClock clock 0.5
+        results <-
+          expectRight
+            =<< storeSearch
+              interface
+              namespace
+              defaultSearchQuery {queryRefresh = Just True}
+        length results `shouldBe` 1
+        advanceClock clock 0.5
+        swept <- sqliteSweepTTL store
+        swept `shouldBe` 0
+        after <- expectRight =<< storeGet interface namespace "item" (Just False)
+        after `shouldSatisfy` isJust
+
+    it "noExplicitTTLNeverExpires: stores a null TTL and a null expiry for ttl = Nothing" $
+      withConnection ":memory:" $ \connection -> do
+        clock <- newFakeClock fixedTime
+        store <-
+          newSqliteStore
+            connection
+            (ttlOptions clock (Just (secondsToMinutes 1)) False)
+        let interface = sqliteStore store
+            namespace = Namespace ["ttl"]
+        expectRight
+          =<< storePut
+            interface
+            namespace
+            "item"
+            (object ["n" .= (1 :: Int)])
+            IndexDefault
+            (Just Nothing)
+        advanceClock clock 10
+        swept <- sqliteSweepTTL store
+        swept `shouldBe` 0
+        after <- expectRight =<< storeGet interface namespace "item" (Just False)
+        after `shouldSatisfy` isJust
+
+    it "putWritesTTLColumns: writes the per-item, default and absent TTL and expiry columns" $
+      withConnection ":memory:" $ \connection -> do
+        clock <- newFakeClock fixedTime
+        store <-
+          newSqliteStore
+            connection
+            (ttlOptions clock (Just (secondsToMinutes 5)) False)
+        let interface = sqliteStore store
+            namespace = Namespace ["ttl"]
+        expectRight
+          =<< storePut
+            interface
+            namespace
+            "default"
+            (object ["n" .= (1 :: Int)])
+            IndexDefault
+            Nothing
+        expectRight
+          =<< storePut
+            interface
+            namespace
+            "explicit"
+            (object ["n" .= (2 :: Int)])
+            IndexDefault
+            (Just (Just (secondsToMinutes 1)))
+        expectRight
+          =<< storePut
+            interface
+            namespace
+            "never"
+            (object ["n" .= (3 :: Int)])
+            IndexDefault
+            (Just Nothing)
+        rows <-
+          query_
+            connection
+            "SELECT key, ttl_minutes, expires_at FROM store ORDER BY key" ::
+            IO [(Text, Maybe Double, Maybe Text)]
+        rows
+          `shouldBe` [ ( "default"
+                       , Just (secondsToMinutes 5)
+                       , Just (expiryAt (secondsToMinutes 5))
+                       )
+                     , ( "explicit"
+                       , Just (secondsToMinutes 1)
+                       , Just (expiryAt (secondsToMinutes 1))
+                       )
+                     , ("never", Nothing, Nothing)
+                     ]
+
 -- | Store one item at the namespace under a fixed key and value.
 putOne :: Store -> Namespace -> IO ()
 putOne interface namespace =
@@ -760,6 +999,40 @@ fixedClockOptions =
   defaultSqliteOptions
     { sqliteOptionsClock = StoreClock {currentTime = pure fixedTime}
     }
+
+-- | Create a clock whose time the test moves by hand.
+newFakeClock :: UTCTime -> IO (IORef UTCTime)
+newFakeClock = newIORef
+
+-- | Move a fake clock forward by a number of seconds.
+advanceClock :: IORef UTCTime -> Double -> IO ()
+advanceClock clock seconds =
+  modifyIORef' clock (addUTCTime (realToFrac seconds))
+
+-- | Options whose clock reads the fake clock and whose time-to-live
+-- configuration carries a default in minutes and a refresh flag.
+ttlOptions :: IORef UTCTime -> Maybe Double -> Bool -> SqliteOptions
+ttlOptions clock defaultMinutes refresh =
+  defaultSqliteOptions
+    { sqliteOptionsTTL =
+        Just
+          TTLConfig
+            { refreshOnRead = refresh
+            , omitExpired = False
+            , defaultTTL = defaultMinutes
+            , sweepIntervalMinutes = Just 5
+            }
+    , sqliteOptionsClock = StoreClock {currentTime = readIORef clock}
+    }
+
+-- | Convert a number of seconds to the minutes a time to live uses.
+secondsToMinutes :: Double -> Double
+secondsToMinutes = (/ 60)
+
+-- | The expiry text a time to live in minutes produces at 'fixedTime'.
+expiryAt :: Double -> Text
+expiryAt minutes =
+  formatTimestamp (addUTCTime (realToFrac (minutes * 60)) fixedTime)
 
 -- | An index configuration whose embedding function is never called by the
 -- set-up; only its presence enables the vector migrations.

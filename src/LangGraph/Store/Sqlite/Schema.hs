@@ -12,6 +12,8 @@ module LangGraph.Store.Sqlite.Schema
   , namespaceFromText
   , formatTimestamp
   , parseTimestamp
+  , resolvePutTTL
+  , expiryFromTTL
   , escapeGlobLiteral
   , namespacePrefixCondition
   , namespaceMatchPattern
@@ -28,13 +30,14 @@ import Database.SQLite.Simple (SQLData (..))
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
-import Data.Time.Clock (UTCTime)
+import Data.Time.Clock (UTCTime, addUTCTime)
 import Data.Time.Format.ISO8601 (iso8601ParseM, iso8601Show)
 import LangGraph.Store.Base
   ( MatchCondition (..)
   , MatchType (..)
   , Namespace (..)
   , StoreError (..)
+  , TTLConfig (..)
   )
 import LangGraph.Store.Filter (Filter (..), FilterOperator (..), FilterValue (..))
 
@@ -110,6 +113,23 @@ parseTimestamp text =
     Just time -> Right time
     Nothing ->
       Left (StoreBackendError ("invalid ISO-8601 timestamp: " <> text))
+
+-- | The time to live in minutes a put writes to @ttl_minutes@.
+--
+-- The three states of the put argument follow the Python @ttl@ argument:
+-- 'Nothing' asks for the store default, @Just Nothing@ stores no expiry, and
+-- @Just (Just minutes)@ stores that many minutes. A store without a default
+-- keeps no expiry when the put does not name one.
+resolvePutTTL :: Maybe TTLConfig -> Maybe (Maybe Double) -> Maybe Double
+resolvePutTTL config requested =
+  case requested of
+    Just explicit -> explicit
+    Nothing -> config >>= defaultTTL
+
+-- | The expiry a put writes to @expires_at@ for a time to live in minutes, or
+-- 'Nothing' when the item has no time to live.
+expiryFromTTL :: UTCTime -> Maybe Double -> Maybe UTCTime
+expiryFromTTL now = fmap (\minutes -> addUTCTime (realToFrac (minutes * 60)) now)
 
 -- | Escape the GLOB metacharacters of a literal text.
 --
