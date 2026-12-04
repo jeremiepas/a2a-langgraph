@@ -20,11 +20,13 @@ import Network.A2A.Types
   , TaskStatusUpdateEvent (..)
   , artifactOf
   , dataPart
+  , formatTimestamp
   , isInterrupted
   , isTerminal
   , messageText
   , newId
   , newMessage
+  , parseTimestamp
   , partsText
   , rawPart
   , roleName
@@ -176,6 +178,16 @@ spec = describe "Network.A2A.Types" $ do
                   ]
             ]
         )
+
+  it "writes timestamps as UTC with three fractional digits and refuses an offset" $ do
+    let whole = "2024-03-15T10:15:00Z"
+        half = "2024-03-15T10:15:00.5Z"
+        offset = "2024-03-15T11:15:00+01:00"
+    fmap formatTimestamp (parseTimestamp whole)
+      `shouldBe` Just "2024-03-15T10:15:00.000Z"
+    fmap formatTimestamp (parseTimestamp half)
+      `shouldBe` Just "2024-03-15T10:15:00.500Z"
+    (parseTimestamp offset :: Maybe UTCTime) `shouldBe` Nothing
 
   it "writes Just [] as an empty array and Nothing as no key" $ do
     let status = TaskStatus TaskWorking Nothing Nothing

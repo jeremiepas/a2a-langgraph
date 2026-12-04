@@ -35,6 +35,10 @@ module Network.A2A.Types
   , TaskStatus (..)
   , taskText
 
+    -- * Timestamps
+  , formatTimestamp
+  , parseTimestamp
+
     -- * Artifacts
   , Artifact (..)
   , artifactOf
