@@ -1,5 +1,6 @@
 module Main (main) where
 
+import LangGraph.Checkpoint.Conformance.Spec.CopyThreadSpec qualified as CopyThreadSpec
 import LangGraph.Checkpoint.Conformance.Spec.DeleteForRunsSpec qualified as DeleteForRunsSpec
 import LangGraph.Checkpoint.Conformance.Spec.DeleteThreadSpec qualified as DeleteThreadSpec
 import LangGraph.Checkpoint.Conformance.Spec.GetTupleSpec qualified as GetTupleSpec
@@ -13,6 +14,7 @@ import Test.Hspec (hspec)
 main :: IO ()
 main = hspec $ do
   ConformanceSpec.spec
+  CopyThreadSpec.spec
   DeleteForRunsSpec.spec
   DeleteThreadSpec.spec
   GetTupleSpec.spec
