@@ -813,7 +813,16 @@ memoryNextVersion fraction current =
             Just number -> number
             Nothing -> 0
 
--- | Return the delta history of each requested channel.
+-- | Return the delta history of each requested channel for the target
+-- checkpoint.
+--
+-- The parent chain is walked once, newest ancestor first, and the target's own
+-- writes are excluded. Each channel terminates independently at the nearest
+-- ancestor whose channel blob is non-empty; that blob is the channel's seed,
+-- whether it is a delta snapshot or a plain pre-delta value. The seed
+-- ancestor's own writes are collected because they produce its child
+-- checkpoint, while writes at older checkpoints are subsumed by the seed and
+-- never reached.
 deltaHistoryP ::
   forall v.
   SerdeType v =>
@@ -883,7 +892,9 @@ deltaHistoryP serde config channels state = do
                   )
                   Map.empty
                   hereWrites
-              collected = Map.unionWith (\newer older -> newer <> older) hereMap writes
+              -- The walk visits ancestors newest first, so @hereMap@ is the
+              -- older checkpoint and @writes@ holds the newer checkpoints.
+              collected = Map.unionWith (\older newer -> older <> newer) hereMap writes
               terminated = map fst seedPairs
               seeds' =
                 foldl'
