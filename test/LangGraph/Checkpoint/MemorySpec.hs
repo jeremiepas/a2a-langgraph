@@ -18,6 +18,7 @@ import LangGraph.Checkpoint.Base
   , CheckpointSaver (..)
   , CheckpointSource (..)
   , CheckpointTuple (..)
+  , MetadataValue (..)
   , PendingWrite
   , SaverError
   , ThreadId (..)
@@ -154,6 +155,109 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
       Map.member "messages" (checkpointValues (tupleCheckpoint tuple))
         `shouldBe` False
 
+  describe "list" $ do
+    it "lists checkpoints filtered by metadata source" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let config = rootConfig (ThreadId "t1")
+      putTestCheckpointWithSource checkpointSaver config (CheckpointId "cp0") 0 SourceInput
+      putTestCheckpointWithSource checkpointSaver config (CheckpointId "cp1") 1 SourceLoop
+      putTestCheckpointWithSource checkpointSaver config (CheckpointId "cp2") 2 SourceInput
+      putTestCheckpointWithSource checkpointSaver config (CheckpointId "cp3") 3 SourceLoop
+      tuples <-
+        expectRight
+          =<< saverList
+            checkpointSaver
+            (Just config)
+            (Map.singleton "source" (MetaText "input"))
+            Nothing
+            Nothing
+      map (checkpointId . tupleCheckpoint) tuples
+        `shouldBe` [CheckpointId "cp2", CheckpointId "cp0"]
+      map (metadataSource . tupleMetadata) tuples
+        `shouldBe` [Just SourceInput, Just SourceInput]
+
+    it "lists only checkpoints older than the before cursor" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let config = rootConfig (ThreadId "t1")
+          before = withCheckpointId (CheckpointId "cp2") config
+      putFourCheckpoints checkpointSaver config
+      tuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just config) Map.empty (Just before) Nothing
+      map (checkpointId . tupleCheckpoint) tuples
+        `shouldBe` [CheckpointId "cp1", CheckpointId "cp0"]
+      map (metadataStep . tupleMetadata) tuples
+        `shouldBe` [Just 1, Just 0]
+
+    it "lists at most the limit newest checkpoints in descending identifier order" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let config = rootConfig (ThreadId "t1")
+      putFourCheckpoints checkpointSaver config
+      tuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just config) Map.empty Nothing (Just 2)
+      map (checkpointId . tupleCheckpoint) tuples
+        `shouldBe` [CheckpointId "cp3", CheckpointId "cp2"]
+      length tuples `shouldBe` 2
+      emptyTuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just config) Map.empty Nothing (Just 0)
+      emptyTuples `shouldBe` []
+      nonPositiveTuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just config) Map.empty Nothing (Just (-1))
+      nonPositiveTuples `shouldBe` []
+
+    it "lists checkpoints newest first by descending identifier" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let config = rootConfig (ThreadId "t1")
+      putFourCheckpoints checkpointSaver config
+      tuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just config) Map.empty Nothing Nothing
+      map (checkpointId . tupleCheckpoint) tuples
+        `shouldBe` [CheckpointId "cp3", CheckpointId "cp2", CheckpointId "cp1", CheckpointId "cp0"]
+      map (metadataStep . tupleMetadata) tuples
+        `shouldBe` [Just 3, Just 2, Just 1, Just 0]
+
+    it "lists only the checkpoint identifier named by the base configuration" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let config = rootConfig (ThreadId "t1")
+          exactConfig = withCheckpointId (CheckpointId "cp2") config
+      putFourCheckpoints checkpointSaver config
+      tuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just exactConfig) Map.empty Nothing Nothing
+      map (checkpointId . tupleCheckpoint) tuples
+        `shouldBe` [CheckpointId "cp2"]
+
+    it "lists every namespace when the configuration names no namespace" $ do
+      checkpointSaver <- newTestCheckpointSaver
+      let config = rootConfig (ThreadId "t2")
+          innerConfig = config {configNamespace = Just (CheckpointNamespace "inner")}
+      putTestCheckpoint checkpointSaver config (CheckpointId "cp-root") 0
+      putTestCheckpoint checkpointSaver innerConfig (CheckpointId "cp-inner") 1
+      tuples <-
+        expectRight
+          =<< saverList checkpointSaver (Just config) Map.empty Nothing Nothing
+      length tuples `shouldBe` 2
+      Set.fromList (map (configNamespace . tupleConfig) tuples)
+        `shouldBe` Set.fromList
+          [ Just (CheckpointNamespace "")
+          , Just (CheckpointNamespace "inner")
+          ]
+
+-- | Store four checkpoints at steps 0 to 3 on one thread.
+putFourCheckpoints :: CheckpointSaver Text -> CheckpointConfig -> IO ()
+putFourCheckpoints checkpointSaver config =
+  mapM_
+    (\(identifier, step) -> putTestCheckpoint checkpointSaver config identifier step)
+    [ (CheckpointId "cp0", 0)
+    , (CheckpointId "cp1", 1)
+    , (CheckpointId "cp2", 2)
+    , (CheckpointId "cp3", 3)
+    ]
+
 -- | A saver whose serializer accepts the checkpoint types used by the tests.
 newTestCheckpointSaver :: IO (CheckpointSaver Text)
 newTestCheckpointSaver = do
@@ -188,6 +292,25 @@ putTestCheckpoint checkpointSaver config identifier step = do
         config
         (testCheckpoint identifier step)
         (testMetadata step)
+        (Map.singleton "msg" (VersionInt (step + 1)))
+  pure ()
+
+-- | Store one checkpoint at a step with the given metadata source.
+putTestCheckpointWithSource ::
+  CheckpointSaver Text ->
+  CheckpointConfig ->
+  CheckpointId ->
+  Int ->
+  CheckpointSource ->
+  IO ()
+putTestCheckpointWithSource checkpointSaver config identifier step source = do
+  _ <-
+    expectRight
+      =<< saverPut
+        checkpointSaver
+        config
+        (testCheckpoint identifier step)
+        ((testMetadata step) {metadataSource = Just source})
         (Map.singleton "msg" (VersionInt (step + 1)))
   pure ()
 
