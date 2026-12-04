@@ -8,7 +8,8 @@ import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
 import LangGraph.Checkpoint.Base
 import LangGraph.Checkpoint.Serde.Base
-  ( SerdeType
+  ( SerdeConfig (..)
+  , SerdeType
   , TypeTag (..)
   , TypedValue (..)
   , defaultSerdeConfig
@@ -147,6 +148,19 @@ spec = describe "LangGraph.Checkpoint.Base" $ do
 
     it "keeps the two pruning strategies distinct" $
       KeepLatest `shouldSatisfy` (/= DeleteAll)
+
+    it "widens the clone's allowlist and keeps the original's allowlist" $ do
+      let sampleTag = TypeTag "LangGraph.Checkpoint.BaseSpec.Sample"
+          clone = withAllowlist (Set.singleton sampleTag) sampleSaver
+      saverSerde sampleSaver `shouldBe` defaultSerdeConfig
+      serdeAllowedTags (saverSerde sampleSaver)
+        `shouldSatisfy` Set.notMember sampleTag
+      serdeAllowedTags (saverSerde clone)
+        `shouldSatisfy` Set.member sampleTag
+      serdeAllowedTags (saverSerde clone)
+        `shouldBe` Set.union (Set.singleton sampleTag) (serdeAllowedTags defaultSerdeConfig)
+      saverGetTuple clone sampleConfig `shouldReturn` Right Nothing
+      saverGetTuple sampleSaver sampleConfig `shouldReturn` Right Nothing
 
   describe "Checkpoint configuration helpers" $ do
     it "builds a root configuration and gets and sets its checkpoint identifier" $ do

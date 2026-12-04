@@ -21,6 +21,7 @@ module LangGraph.Checkpoint.Base
   , SaverError (..)
   , PruneStrategy (..)
   , CheckpointSaver (..)
+  , withAllowlist
   , getCheckpointId
   , checkpointNamespace
   , rootConfig
@@ -35,6 +36,7 @@ import qualified Data.ByteString.Char8 as ByteString8
 import Data.Map (Map)
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
+import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -46,6 +48,7 @@ import LangGraph.Checkpoint.Serde.Base
   , TypeTag (..)
   , decodeFields
   , encodeField
+  , withAllowedTags
   )
 import Text.Read (readMaybe)
 
@@ -287,6 +290,15 @@ data CheckpointSaver v = CheckpointSaver
         [Text] ->
         IO (Either SaverError (Map Text (DeltaChannelHistory v)))
   }
+
+-- | Return a saver over the same storage whose serializer also accepts the
+-- given type tags.
+--
+-- The derived saver shares the storage of the original: only its serializer
+-- allowlist is widened, and the original keeps its own allowlist.
+withAllowlist :: Set TypeTag -> CheckpointSaver v -> CheckpointSaver v
+withAllowlist extraTags saver =
+  saver {saverSerde = withAllowedTags extraTags (saverSerde saver)}
 
 -- | Return the checkpoint identifier named by a configuration, if any.
 --
