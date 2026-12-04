@@ -260,12 +260,17 @@ spec = do
       namespacesOffset defaultNamespacesQuery `shouldBe` 0
 
   describe "LangGraph.Store.Base.Store wrappers" $ do
-    it "wraps a get and records the default operation" $ do
+    it "wraps a get with refresh off when there is no TTL configuration" $ do
       (operations, store) <- newStubStore Nothing
       result <- storeGet store (Namespace ["users", "123"]) "prefs" Nothing
       result `shouldBe` Right (Just sampleItem)
       recorded <- readIORef operations
-      recorded `shouldBe` [OpGet (defaultGetOp (Namespace ["users", "123"]) "prefs")]
+      recorded
+        `shouldBe` [ OpGet
+                      ( (defaultGetOp (Namespace ["users", "123"]) "prefs")
+                          {getRefreshTTL = False}
+                      )
+                   ]
 
     it "takes the default refresh of a get from the TTL configuration" $ do
       let ttl =
@@ -281,12 +286,31 @@ spec = do
       recorded
         `shouldBe` [OpGet ((defaultGetOp (Namespace ["users"]) "prefs") {getRefreshTTL = False})]
 
-    it "wraps a search with the default query" $ do
+    it "takes the default refresh of a search from the TTL configuration" $ do
+      let ttl =
+            TTLConfig
+              { refreshOnRead = True
+              , omitExpired = False
+              , defaultTTL = Nothing
+              , sweepIntervalMinutes = Nothing
+              }
+      (operations, store) <- newStubStore (Just ttl)
+      _ <- storeSearch store (Namespace ["users"]) defaultSearchQuery
+      recorded <- readIORef operations
+      recorded
+        `shouldBe` [OpSearch ((defaultSearchOp (Namespace ["users"])) {searchRefreshTTL = True})]
+
+    it "wraps a search with refresh off when there is no TTL configuration" $ do
       (operations, store) <- newStubStore Nothing
       result <- storeSearch store (Namespace ["users"]) defaultSearchQuery
       result `shouldBe` Right [sampleSearchItem]
       recorded <- readIORef operations
-      recorded `shouldBe` [OpSearch (defaultSearchOp (Namespace ["users"]))]
+      recorded
+        `shouldBe` [ OpSearch
+                      ( (defaultSearchOp (Namespace ["users"]))
+                          {searchRefreshTTL = False}
+                      )
+                   ]
 
     it "carries the filter, query, pagination and refresh of a search" $ do
       let query =
@@ -451,6 +475,18 @@ spec = do
                   }
             )
         )
+
+    it "validates a deletion with the read rules" $ do
+      let value = object ["changed" .= True]
+          deleteAt namespace =
+            OpPut
+              ( (defaultPutOp namespace "key" value)
+                  {putValue = Nothing}
+              )
+      validateOp (deleteAt (Namespace ["langgraph", "foo"])) `shouldBe` Right ()
+      validateOp (deleteAt (Namespace [])) `shouldBe` Right ()
+      shouldBeNamespaceError
+        (validateOp (OpPut (defaultPutOp (Namespace ["langgraph", "foo"]) "key" value)))
 
     it "rejects a batch that holds a valid put followed by a put at foo.bar" $ do
       let original = object ["original" .= True]

@@ -125,11 +125,11 @@ validateSearchFilter (OpSearch op) =
     Just value -> () <$ filterFromValue value
 validateSearchFilter _ = Right ()
 
--- | Refuse an explicit time to live because the in-memory store does not
--- support one.
+-- | Refuse an explicit positive time to live because the in-memory store does
+-- not support one. @Just Nothing@ asks for no expiry, which the store accepts.
 validatePutTTL :: Op -> Either StoreError ()
 validatePutTTL (OpPut op)
-  | Just _ <- putTTL op =
+  | Just (Just _) <- putTTL op =
       Left (StoreTTLError "the in-memory store does not support a time to live")
 validatePutTTL _ = Right ()
 
@@ -148,7 +148,9 @@ runMemoryOp items vectorsVar index = \case
     current <- readTVarIO items
     vectors <- readTVarIO vectorsVar
     results <- searchResults index op current vectors
-    pure (Right (ResultItems results))
+    pure $ case results of
+      Left failure -> Left failure
+      Right searchItems -> Right (ResultItems searchItems)
   OpPut op ->
     case putValue op of
       Nothing -> do
@@ -229,22 +231,27 @@ searchResults ::
   SearchOp ->
   Map (Namespace, Text) Item ->
   Map (Namespace, Text) [[Double]] ->
-  IO [SearchItem]
+  IO (Either StoreError [SearchItem])
 searchResults index op current vectors = do
   queryEmbed <- embedQuery
-  let candidates =
-        map toSearchItem
-          . filter matches
-          $ [ item
-            | ((namespace, _), item) <- Map.toAscList current
-            , namespaceHasPrefix (searchNamespace op) namespace
-            ]
-  pure
-    ( take (max 0 (searchLimit op))
-        . drop (max 0 (searchOffset op))
-        . rank queryEmbed vectors
-        $ candidates
-    )
+  case queryEmbed of
+    Left failure -> pure (Left failure)
+    Right maybeQuery ->
+      let candidates =
+            map toSearchItem
+              . filter matches
+              $ [ item
+                | ((namespace, _), item) <- Map.toAscList current
+                , namespaceHasPrefix (searchNamespace op) namespace
+                ]
+       in pure
+            ( Right
+                ( take (max 0 (searchLimit op))
+                    . drop (max 0 (searchOffset op))
+                    . rank maybeQuery vectors
+                    $ candidates
+                )
+            )
   where
     matches item = case searchFilter op of
       Nothing -> True
@@ -252,15 +259,21 @@ searchResults index op current vectors = do
         Right filterValue -> matchesFilter filterValue (itemValue item)
         Left _ -> False
 
+    embedQuery :: IO (Either StoreError (Maybe [Double]))
     embedQuery = case searchQuery op of
       Just text
         | not (Text.null text)
         , Just indexConfig <- index -> do
             result <- ensureEmbeddings (indexEmbed indexConfig) [text]
             pure $ case result of
-              Right (vector : _) -> Just vector
-              _ -> Nothing
-      _ -> pure Nothing
+              Left failure -> Left failure
+              Right (vector : _) -> Right (Just vector)
+              Right [] ->
+                Left
+                  ( StoreEmbeddingError
+                      "the embedding function returned no vector for the query"
+                  )
+      _ -> pure (Right Nothing)
 
 -- | Assign each item its best cosine score and sort the scored items first.
 --

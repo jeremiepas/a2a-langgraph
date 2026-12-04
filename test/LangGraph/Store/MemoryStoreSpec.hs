@@ -466,6 +466,16 @@ spec = describe "LangGraph.Store.Memory" $ do
     items <- readTVarIO (memoryItems store)
     Map.null items `shouldBe` True
 
+  it "A store without TTL support accepts an explicit no-expiry TTL" $ do
+    store <- newMemoryStore Nothing
+    let interface = memoryStore store
+        namespace = Namespace ["users", "123"]
+        value = object ["theme" .= ("dark" :: Text)]
+    expectRight
+      =<< storePut interface namespace "prefs" value IndexDefault (Just Nothing)
+    found <- expectRight =<< storeGet interface namespace "prefs" Nothing
+    found `shouldSatisfy` isJust
+
   it "The closest item ranks first: ranks the closest item first with a score" $ do
     store <-
       newMemoryStore
@@ -708,6 +718,33 @@ spec = describe "LangGraph.Store.Memory" $ do
     shouldBeEmbeddingError result
     found <- expectRight =<< storeGet interface namespace "doc" Nothing
     found `shouldBe` Nothing
+
+  it "A query whose embedding count differs is an error" $ do
+    store <-
+      newMemoryStore
+        ( Just
+            IndexConfig
+              { indexDims = 2
+              , indexEmbed = \_ -> pure []
+              , indexFields = ["text"]
+              }
+        )
+    let interface = memoryStore store
+        namespace = Namespace ["docs"]
+    expectRight
+      =<< storePut
+        interface
+        namespace
+        "doc"
+        (object ["text" .= ("alpha" :: Text)])
+        IndexDisabled
+        Nothing
+    result <-
+      storeSearch
+        interface
+        namespace
+        defaultSearchQuery {queryText = Just "alpha"}
+    shouldBeEmbeddingError result
 
 -- | Unwrap a successful store result or fail the test.
 expectRight :: Show e => Either e a -> IO a

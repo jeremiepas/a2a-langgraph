@@ -121,7 +121,8 @@ data TTLConfig = TTLConfig
     omitExpired :: !Bool
   , -- | The default time to live in minutes, or 'Nothing' for no expiry.
     defaultTTL :: !(Maybe Double)
-  , -- | The interval of the background sweeper in minutes, or 'Nothing' for no
+  , -- | The interval of the background sweeper in minutes. 'Nothing' uses the
+    -- default of five minutes; a store with no TTL configuration has no
     -- sweeper.
     sweepIntervalMinutes :: !(Maybe Int)
   }
@@ -501,12 +502,12 @@ unexpectedResult operation result =
     ("unexpected result for " <> operation <> ": " <> Text.pack (show result))
 
 -- | Resolve the refresh flag of a read: an explicit value wins, otherwise the
--- store's configuration decides and a store without one refreshes.
+-- store's configuration decides and a store without one does not refresh.
 effectiveRefresh :: Store -> Maybe Bool -> Bool
 effectiveRefresh store requested =
   case requested of
     Just value -> value
-    Nothing -> maybe True refreshOnRead (storeTTLConfig store)
+    Nothing -> maybe False refreshOnRead (storeTTLConfig store)
 
 -- | Build the listing conditions from the prefix and the suffix of a query.
 namespaceConditions :: NamespacesQuery -> [MatchCondition]
@@ -546,14 +547,18 @@ validatePutTarget namespace@(Namespace labels) =
 -- | Check the namespace of one operation against the namespace rules.
 --
 -- A get and a search validate the labels of their namespace and accept the
--- empty namespace as a read prefix; a put applies 'validatePutTarget'; a listing
--- validates the path of every condition and accepts a @*@ wildcard. A batch
--- calls this for every operation before it executes any of them.
+-- empty namespace as a read prefix; a put applies 'validatePutTarget', while a
+-- deletion, which is a put with no value, uses the label rules and therefore
+-- accepts the root and the reserved label; a listing validates the path of
+-- every condition and accepts a @*@ wildcard. A batch calls this for every
+-- operation before it executes any of them.
 validateOp :: Op -> Either StoreError ()
 validateOp = \case
   OpGet op -> validateLabels (getNamespace op)
   OpSearch op -> validateLabels (searchNamespace op)
-  OpPut op -> validatePutTarget (putNamespace op)
+  OpPut op -> case putValue op of
+    Nothing -> validateLabels (putNamespace op)
+    Just _ -> validatePutTarget (putNamespace op)
   OpListNamespaces op -> mapM_ validateCondition (listConditions op)
   where
     validateCondition = validateLabels . Namespace . matchPath

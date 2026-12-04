@@ -118,6 +118,21 @@ sharedScenarios name withBackend = describe name $ do
       results <- expectRight =<< storeSearch store allowed defaultSearchQuery
       map searchItemKey results `shouldBe` ["key"]
 
+  it "Delete accepts langgraph and the root: deletes at langgraph as a no-op and removes an allowed item" $
+    withBackend $ \store -> do
+      let value = object ["theme" .= ("dark" :: Text)]
+          reserved = Namespace ["langgraph", "foo"]
+          allowed = Namespace ["foo", "langgraph", "foo"]
+      shouldBeNamespaceError
+        =<< storePut store reserved "key" value IndexDefault Nothing
+      expectRight =<< storeDelete store reserved "key"
+      expectRight
+        =<< storePut store allowed "key" value IndexDefault Nothing
+      expectRight =<< storeDelete store allowed "key"
+      removed <- expectRight =<< storeGet store allowed "key" Nothing
+      removed `shouldBe` Nothing
+      expectRight =<< storeDelete store (Namespace []) "key"
+
   it "Missing key and other namespace return nothing: keeps a key invisible in another namespace and for a missing key" $
     withBackend $ \store -> do
       let documents = Namespace ["test", "documents"]

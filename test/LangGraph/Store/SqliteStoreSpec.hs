@@ -543,6 +543,37 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         map searchItemKey results `shouldBe` ["red-apple", "red-car"]
         map searchItemScore results `shouldSatisfy` all isBoundedScore
 
+    it "A query whose embedding count differs is an error: fails a query whose embedding count differs" $
+      withConnection ":memory:" $ \connection -> do
+        store <-
+          newSqliteStore
+            connection
+            defaultSqliteOptions
+              { sqliteOptionsIndex =
+                  Just
+                    IndexConfig
+                      { indexDims = 2
+                      , indexEmbed = \_ -> pure []
+                      , indexFields = ["text"]
+                      }
+              }
+        let interface = sqliteStore store
+            namespace = Namespace ["docs"]
+        expectRight
+          =<< storePut
+            interface
+            namespace
+            "doc"
+            (object ["text" .= ("alpha" :: Text)])
+            IndexDisabled
+            Nothing
+        result <-
+          storeSearch
+            interface
+            namespace
+            defaultSearchQuery {queryText = Just "alpha"}
+        shouldBeEmbeddingError result
+
     it "A field path limits the indexed text: indexes only the configured field paths" $
       withConnection ":memory:" $ \connection -> do
         store <-
@@ -1173,6 +1204,34 @@ spec = describe "LangGraph.Store.Sqlite" $ do
         after <- expectRight =<< storeGet interface namespace "item" (Just False)
         after `shouldSatisfy` isJust
 
+    it "A read without a TTL configuration does not refresh: leaves a per-item expiry unchanged" $
+      withConnection ":memory:" $ \connection -> do
+        clock <- newFakeClock fixedTime
+        store <-
+          newSqliteStore
+            connection
+            defaultSqliteOptions
+              { sqliteOptionsClock = StoreClock {currentTime = readIORef clock}
+              }
+        let interface = sqliteStore store
+            namespace = Namespace ["ttl"]
+        expectRight
+          =<< storePut
+            interface
+            namespace
+            "item"
+            (object ["n" .= (1 :: Int)])
+            IndexDefault
+            (Just (Just (secondsToMinutes 1)))
+        advanceClock clock 0.75
+        readItem <- expectRight =<< storeGet interface namespace "item" Nothing
+        readItem `shouldSatisfy` isJust
+        advanceClock clock 0.5
+        swept <- sqliteSweepTTL store
+        swept `shouldBe` 1
+        after <- expectRight =<< storeGet interface namespace "item" (Just False)
+        after `shouldBe` Nothing
+
     it "noExplicitTTLNeverExpires: stores a null TTL and a null expiry for ttl = Nothing" $
       withConnection ":memory:" $ \connection -> do
         clock <- newFakeClock fixedTime
@@ -1349,6 +1408,16 @@ expectItem result = do
     Nothing ->
       expectationFailure "expected an item, got nothing"
         >> fail "unreachable after expectationFailure"
+
+-- | Assert that a search failed with the embedding error.
+shouldBeEmbeddingError :: Either StoreError a -> IO ()
+shouldBeEmbeddingError result =
+  case result of
+    Left StoreEmbeddingError {} -> pure ()
+    Left other ->
+      expectationFailure ("expected an embedding error, got " <> show other)
+    Right _ ->
+      expectationFailure "expected an embedding error, got a successful search"
 
 -- | Assert that a search failed with the filter error.
 shouldBeFilterError :: Either StoreError a -> IO ()
