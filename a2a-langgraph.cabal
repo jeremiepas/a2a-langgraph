@@ -63,9 +63,13 @@ library
   build-depends:    base >=4.19 && <5
                   , aeson >=2.2 && <2.4
                   , bytestring >=0.11 && <0.13
+                  , cborg >=0.2 && <0.3
                   , containers >=0.6 && <0.8
+                  , cryptonite >=0.30 && <0.31
                   , hspec >=2.10 && <3
+                  , memory >=0.18 && <0.19
                   , random >=1.2 && <1.4
+                  , sqlite-simple >=0.4 && <0.5
                   , stm >=2.5 && <2.6
                   , text >=2.0 && <2.2
                   , time >=1.12 && <1.15
