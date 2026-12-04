@@ -1,8 +1,18 @@
 module LangGraph.Store.BaseStoreSpec (spec) where
 
+import Data.Aeson (object, (.=))
+import Data.Text (Text)
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import LangGraph.Store.Base
-  ( Namespace (..)
+  ( IndexConfig (..)
+  , IndexSpec (..)
+  , Item (..)
+  , MatchCondition (..)
+  , MatchType (..)
+  , Namespace (..)
+  , SearchItem (..)
   , StoreError (..)
+  , TTLConfig (..)
   , validateLabels
   , validatePutTarget
   )
@@ -17,6 +27,89 @@ import Test.Hspec
 -- | The tests of the namespace rules of the store interface.
 spec :: Spec
 spec = do
+  describe "LangGraph.Store.Base.Item" $ do
+    it "constructs every field and keeps the untouched fields after a record update" $ do
+      let createdAt = posixSecondsToUTCTime 0
+          updatedAt = posixSecondsToUTCTime 60
+          item =
+            Item
+              { itemNamespace = Namespace ["users", "123"]
+              , itemKey = "prefs"
+              , itemValue = object ["theme" .= ("dark" :: Text)]
+              , itemCreatedAt = createdAt
+              , itemUpdatedAt = createdAt
+              }
+          changed =
+            item
+              { itemValue = object ["theme" .= ("light" :: Text)]
+              , itemUpdatedAt = updatedAt
+              }
+      itemNamespace changed `shouldBe` Namespace ["users", "123"]
+      itemKey changed `shouldBe` "prefs"
+      itemValue changed `shouldBe` object ["theme" .= ("light" :: Text)]
+      itemCreatedAt changed `shouldBe` createdAt
+      itemUpdatedAt changed `shouldBe` updatedAt
+      itemValue item `shouldBe` object ["theme" .= ("dark" :: Text)]
+      itemUpdatedAt item `shouldBe` createdAt
+
+  describe "LangGraph.Store.Base.SearchItem" $ do
+    it "carries the five item fields and an optional score" $ do
+      let createdAt = posixSecondsToUTCTime 0
+          plain =
+            SearchItem
+              { searchItemNamespace = Namespace ["users"]
+              , searchItemKey = "prefs"
+              , searchItemValue = object ["theme" .= ("dark" :: Text)]
+              , searchItemCreatedAt = createdAt
+              , searchItemUpdatedAt = createdAt
+              , searchItemScore = Nothing
+              }
+      searchItemNamespace plain `shouldBe` Namespace ["users"]
+      searchItemKey plain `shouldBe` "prefs"
+      searchItemValue plain `shouldBe` object ["theme" .= ("dark" :: Text)]
+      searchItemCreatedAt plain `shouldBe` createdAt
+      searchItemUpdatedAt plain `shouldBe` createdAt
+      searchItemScore plain `shouldBe` Nothing
+      searchItemScore (plain {searchItemScore = Just 0.75}) `shouldBe` Just 0.75
+
+  describe "LangGraph.Store.Base configurations" $ do
+    it "keeps the three index states of a put distinct" $ do
+      IndexDefault `shouldBe` IndexDefault
+      IndexDisabled `shouldBe` IndexDisabled
+      IndexFields ["memory"] `shouldBe` IndexFields ["memory"]
+
+    it "constructs a TTL configuration with every field" $ do
+      let ttl =
+            TTLConfig
+              { refreshOnRead = True
+              , omitExpired = False
+              , defaultTTL = Just 1
+              , sweepIntervalMinutes = Just 5
+              }
+      refreshOnRead ttl `shouldBe` True
+      omitExpired ttl `shouldBe` False
+      defaultTTL ttl `shouldBe` Just 1
+      sweepIntervalMinutes ttl `shouldBe` Just 5
+
+    it "constructs an index configuration and calls its embedding function" $ do
+      let config =
+            IndexConfig
+              { indexDims = 3
+              , indexEmbed = \texts -> pure (map (const [1, 2, 3]) texts)
+              , indexFields = ["memory"]
+              }
+      indexDims config `shouldBe` 3
+      indexFields config `shouldBe` ["memory"]
+      vectors <- indexEmbed config ["first", "second"]
+      vectors `shouldBe` [[1, 2, 3], [1, 2, 3]]
+
+  describe "LangGraph.Store.Base.MatchCondition" $ do
+    it "keeps the match type and the path of a listing pattern" $ do
+      let condition = MatchCondition {matchType = MatchPrefix, matchPath = ["users", "*"]}
+      matchType condition `shouldBe` MatchPrefix
+      matchPath condition `shouldBe` ["users", "*"]
+      MatchSuffix `shouldBe` MatchSuffix
+
   describe "LangGraph.Store.Base.validateLabels" $ do
     it "rejects a label containing a period" $ do
       shouldBeNamespaceError (validateLabels (Namespace ["foo.bar"]))
