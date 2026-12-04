@@ -11,10 +11,12 @@ import Data.Text (Text)
 import Data.Text.Encoding (encodeUtf8)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import qualified Database.SQLite.Simple as Sqlite
-import LangGraph.Cache.Base (Cache (..), Namespace (..))
+import LangGraph.Cache.Base (Cache (..), CacheError (..), Namespace (..))
 import LangGraph.Cache.Sqlite (SqliteCache (..), openSqliteCache)
 import LangGraph.Checkpoint.Serde.Base
-  ( TypedValue (..)
+  ( SerdeError (..)
+  , TypeTag (..)
+  , TypedValue (..)
   , defaultSerdeConfig
   , dumpsTyped
   )
@@ -204,4 +206,38 @@ spec = describe "LangGraph.Cache.Sqlite" $ do
         `shouldReturn` Right ()
       cacheGet (sqliteCache cache) [firstKey, secondKey]
         `shouldReturn` Right (Map.singleton secondKey 2)
+      sqliteClose cache
+
+  it "reports a corrupted payload with the full key and the decode failure" $
+    withTempDatabasePath $ \path -> do
+      let namespace = Namespace ["graph", "node"]
+          key = (namespace, "corrupt_key" :: Text)
+      cache <- openSqliteCache path defaultSerdeConfig :: IO (SqliteCache Int)
+      cacheSet (sqliteCache cache) (Map.singleton key (42 :: Int, Nothing))
+        `shouldReturn` Right ()
+      connection <- Sqlite.open path
+      Sqlite.execute
+        connection
+        "UPDATE cache SET val = ?"
+        (Sqlite.Only ("not-cbor" :: ByteString))
+      Sqlite.close connection
+      result <- cacheGet (sqliteCache cache) [key]
+      result
+        `shouldSatisfy` \case
+          Left (CacheDecodeError failedKey (DecodeFailed tag _)) ->
+            failedKey == key && tag == TypeTag "int"
+          _ -> False
+      sqliteClose cache
+
+  it "reports a SQLite failure as a backend error without throwing" $
+    withTempDatabasePath $ \path -> do
+      let key = (Namespace ["graph", "node"], "key" :: Text)
+      cache <- openSqliteCache path defaultSerdeConfig :: IO (SqliteCache Int)
+      connection <- Sqlite.open path
+      Sqlite.execute_ connection "DROP TABLE cache"
+      Sqlite.close connection
+      result <- cacheGet (sqliteCache cache) [key]
+      result `shouldSatisfy` \case
+        Left (CacheBackendError _) -> True
+        _ -> False
       sqliteClose cache
