@@ -698,6 +698,68 @@ size outside 1 to 100 and a token the store did not issue.
 `TVar` of a map, which is enough for tests and for a single process; another store can keep the
 same pagination elsewhere.
 
+## Chat models
+
+The chat-model layer wraps a large language model: it turns a list of messages into a chat message, streams the answer token by token, caches requests, limits how many calls run at once, binds tools so the model can call them and parses structured output. The output types live in three modules, the layer itself in five language-model modules and the cache, the globals and the rate limiter in three more, and the umbrella module re-exports the whole area:
+
+- `LangGraph.Outputs.Basic`: the `Generation`, which is the text a model produces with its optional message and generation info, and the `GenerationChunk`, the same fields for one streamed chunk.
+- `LangGraph.Outputs.Chat`: the `ChatGeneration`, a generation whose text is a chat message, its chunk and the `ChatResult`, the generations of one call with the optional model output and run info.
+- `LangGraph.Outputs.LLM`: the `LLMResult`, the generations of a whole batched call with the model output and run info, and the `FunctionCall` a tool call carries.
+- `LangGraph.LanguageModels.Base`: the base chat model record and its configuration, the cache, the rate limiter, the callbacks and the output version.
+- `LangGraph.LanguageModels.ChatModels`: invoking, batching and streaming a chat model, accumulating a stream into one message and binding tools.
+- `LangGraph.LanguageModels.Structured`: turning a chat model into one that returns a structured value.
+- `LangGraph.LanguageModels.Fake`: the fake chat model used in tests.
+- `LangGraph.LanguageModels.ModelProfile`: the capabilities of a model.
+- `LangGraph.Caches`: the cache a model can use to skip repeated calls.
+- `LangGraph.RateLimiters`: the rate limiter that bounds how many calls run at once.
+- `LangGraph.Globals`: the process-wide settings, including the global rate limiter a model shares.
+
+The public entry point is `LangGraph.ChatModels`, which re-exports the output types, the language-model layer, the cache, the rate limiter and the globals.
+
+### Result types
+
+A `Generation` carries the text a model produces, the optional message the text came from and optional generation info such as a stop reason or token log-probabilities. A `GenerationChunk` is the same record for one chunk of a stream. `ChatResult` is what one call returns: the generations, the optional model output and the run info, and a chat generation is a generation whose text is a chat message, its chunk being the `ChatGenerationChunk`. `LLMResult` is what a whole batched call returns: the generations of every input, the model output and the run info. A `FunctionCall` names a tool and carries its arguments, and a function generation pairs it with the message the call fills.
+
+### Invoking, batching and streaming
+
+A chat model invokes a single list of messages and returns one chat message, batches a list of message lists concurrently and streams one list of messages, yielding one message chunk at a time. `batch` runs its calls concurrently and stops at a configured maximum concurrency, so a large batch never opens more connections than the model allows. `invoke` and `stream` share the model: a stream yields the chunks and `invoke` reads the stream and returns the message the chunks build up to.
+
+### Streaming switch
+
+`invoke` does not duplicate the model logic. It calls the streaming method and accumulates the chunks into the final message, so a caller gets one message either way. The accumulation adds each chunk's delta to an accumulating message and, at the end, returns the message with the full content and the merged info. A stream that yields no chunk returns the empty message the model started from.
+
+### Output version
+
+During a stream the model emits message chunks. The `outputVersion` in the configuration says which version of that chunk to emit, so a stream matches the message-chunk version the caller expects. When it is set a chunk carries that version, and when it is absent the chunk carries the model default. A caller concatenates the chunks of a stream only when they share a version, so the version is part of the configuration and not guessed from the text.
+
+### Callbacks
+
+A call runs with a configuration that carries callbacks, which the model fires at each stage: before the call, after the call, at each new token and on an error. A callback that throws is caught and reported on the error channel, and the call continues with the remaining callbacks. The callbacks receive the same input, the streamed tokens and the result, so a trace shows the whole call without the model leaking its internals.
+
+### Binding tools
+
+A chat model can be bound to a list of tools with `bindTools`, attaching the tool schemas to the model so it can produce tool calls in its output. The bound model adds the tools to the request the model sees, and a generation that calls a tool carries a `FunctionCall`. Binding does not run the tools; it only teaches the model their names and arguments, and a second binding replaces the first.
+
+### Structured output
+
+`withStructuredOutput` wraps a chat model in one that returns a structured value instead of a message. It asks the model to produce JSON that matches a schema and parses the text into the value, and uses the model's native structured-output feature when it has one. A parse that does not match the schema is an error that names the schema and the offending text, and a model without structured output falls back to a JSON prompt. The wrapped model keeps the original's cache, rate limiter and callbacks.
+
+### Caching
+
+A chat model holds an optional cache. Before it calls the model it hashes the request and, when the cache has it, returns the cached result; otherwise it calls the model, stores the result and returns it. The cache is keyed by the input messages, the tool bindings and the parameters, so two calls with the same input and parameters share the cached result and a different parameter misses. A stored result is written and read through the typed serializer, so a cache miss and a decode error are distinct and a decode error names the key rather than being reported as a miss.
+
+### Rate limiting
+
+`batch` runs its calls concurrently but no more than the maximum concurrency, which is bounded by a rate limiter. `LangGraph.RateLimiters` holds the limiter and `LangGraph.Globals` holds the global limiter a process shares. A call that exceeds the limit waits until a slot is free, and the limit is measured as calls per second, so a limiter with no limit allows all. The global limiter is configured through the globals, so every model in the process shares one budget and a batch of models does not exceed it.
+
+### Model profile
+
+`LangGraph.LanguageModels.ModelProfile` describes the capabilities of a model: the maximum concurrency a batch can use, whether it supports parallel tool calls, streaming and structured output. A batch reads the profile to size its concurrency, and a wrapper reads it to know whether it can offer streaming or structured output. A model without a profile has safe defaults: one concurrent call and no advanced capability.
+
+### Fake models
+
+`LangGraph.LanguageModels.Fake` holds a fake chat model for tests: it returns a canned message for every call and counts how many times it was called, or it returns the messages of a fixed list one at a time. It implements the same interface as a real model, so a test runs the same invocation, batching and streaming code without a network call, and the call count asserts the model was invoked the expected number of times.
+
 ## Build and test
 
 The compiler and cabal are pinned with [devenv](https://devenv.sh):

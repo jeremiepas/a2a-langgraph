@@ -26,6 +26,19 @@
 -- The checkpoint saver conformance suite is provided by the
 -- @LangGraph.Checkpoint.Conformance@ modules. A saver is described by a registration, which builds
 -- an hspec suite and a validation report from the same checks.
+--
+-- The chat-model layer lives under @LangGraph.ChatModels@:
+--
+-- * @LangGraph.Outputs.Basic@ holds the generation and its chunk, and
+--   @LangGraph.Outputs.Chat@ and @LangGraph.Outputs.LLM@ hold the chat and batched results and the
+--   function call a tool call carries.
+-- * @LangGraph.LanguageModels.Base@ holds the base chat model and its configuration,
+--   @LangGraph.LanguageModels.ChatModels@ invokes, batches and streams it and binds its tools, and
+--   @LangGraph.LanguageModels.Structured@ turns it into one that returns a structured value.
+-- * @LangGraph.LanguageModels.ModelProfile@ describes the capabilities of a model and
+--   @LangGraph.LanguageModels.Fake@ is the fake model used in tests.
+-- * @LangGraph.Caches@, @LangGraph.RateLimiters@ and @LangGraph.Globals@ provide the cache, the rate
+--   limiter and the process-wide settings the model uses.
 module LangGraph
   (
   ) where
