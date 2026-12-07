@@ -7,11 +7,22 @@ module LangGraph.Checkpoint.Sqlite.DeltaSpec (spec) where
 
 import Control.Exception (finally)
 import Control.Monad (foldM)
+import Data.Int (Int64)
+import Data.IORef (newIORef)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..), getCurrentTime)
+import Database.SQLite.Simple
+  ( Query (..)
+  , close
+  , execute
+  , execute_
+  , open
+  )
+import Database.SQLite.Simple.Internal (Connection (Connection))
+import Database.SQLite3 (SQLOpenFlag (SQLOpenReadOnly), SQLVFS (SQLVFSDefault), open2)
 import System.Directory (doesFileExist, getTemporaryDirectory, removeFile)
 import System.FilePath ((</>))
 import Test.Hspec
@@ -37,8 +48,15 @@ import LangGraph.Checkpoint.Base
   , defaultDeltaChannelHistory
   , rootConfig
   )
+import LangGraph.Checkpoint.Serde.Base
+  ( TypeTag (..)
+  , TypedValue (..)
+  , dumpsTyped
+  )
 import LangGraph.Checkpoint.Sqlite
   ( SqliteSaver
+  , closeSqliteSaver
+  , newSqliteSaverFromConnection
   , sqliteCheckpointSaver
   , withSqliteSaver
   )
@@ -272,6 +290,87 @@ spec = describe "LangGraph.Checkpoint.Sqlite.Delta" $ do
       history <- historyAt checkpointSaver secondCheckpoint "ch"
       history `shouldBe` DeltaChannelHistory [] Nothing
 
+  it "returns an empty map for an empty channel list" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver = sqliteCheckpointSaver saver
+      target <-
+        storeCheckpoint
+          checkpointSaver
+          (rootConfig (ThreadId "empty-channels"))
+          (CheckpointId "cp0")
+          (Map.singleton "ch" "seed")
+      histories <- saverDeltaHistory checkpointSaver target []
+      histories `shouldBe` Right Map.empty
+
+  it "starts from the latest checkpoint when the configuration has no identifier" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver = sqliteCheckpointSaver saver
+          config = rootConfig (ThreadId "latest-target")
+      root <-
+        storeCheckpoint
+          checkpointSaver
+          config
+          (CheckpointId "cp0")
+          (Map.singleton "ch" "seed")
+      storeWrite checkpointSaver root "write-cp0"
+      firstStep <-
+        storeCheckpoint checkpointSaver root (CheckpointId "cp1") Map.empty
+      storeWrite checkpointSaver firstStep "write-cp1"
+      latest <-
+        storeCheckpoint checkpointSaver firstStep (CheckpointId "cp2") Map.empty
+      storeWrite checkpointSaver latest "target-write"
+      histories <-
+        expectRight =<< saverDeltaHistory checkpointSaver config ["ch"]
+      let history =
+            Map.findWithDefault
+              (DeltaChannelHistory [] Nothing)
+              "ch"
+              histories
+      deltaHistorySeed history `shouldBe` Just "seed"
+      map pendingValue (deltaHistoryWrites history)
+        `shouldBe` ["write-cp0", "write-cp1"]
+
+  it "returns an empty map and resolves the latest on a read-only legacy database" $ do
+    path <- tempDbPath
+    writable <- open path
+    execute_ writable checkpointsCreateTable
+    execute_ writable legacyWritesCreateTable
+    insertCheckpointRow
+      writable
+      legacyThread
+      (CheckpointId "cp0")
+      Nothing
+      (Map.singleton "ch" "seed")
+    insertCheckpointRow
+      writable
+      legacyThread
+      (CheckpointId "cp1")
+      (Just (CheckpointId "cp0"))
+      Map.empty
+    insertLegacyWrite writable legacyThread "cp0" "old-task" "ch" "write" 0
+    execute_ writable "PRAGMA journal_mode = WAL"
+    close writable
+
+    readOnly <- openReadOnly path
+    saver <- newSqliteSaverFromConnection checkpointSerdeConfig readOnly
+    let checkpointSaver :: CheckpointSaver Text
+        checkpointSaver = sqliteCheckpointSaver saver
+        config = rootConfig (ThreadId legacyThread)
+    empty <- saverDeltaHistory checkpointSaver config []
+    empty `shouldBe` Right Map.empty
+    histories <-
+      expectRight =<< saverDeltaHistory checkpointSaver config ["ch"]
+    let history =
+          Map.findWithDefault
+            (DeltaChannelHistory [] Nothing)
+            "ch"
+            histories
+    deltaHistorySeed history `shouldBe` Just "seed"
+    map pendingTaskId (deltaHistoryWrites history) `shouldBe` ["old-task"]
+    map pendingValue (deltaHistoryWrites history) `shouldBe` ["write"]
+    closeSqliteSaver saver
+    removeDb path
+
 -- | Store a parent holding @seed@ and @write-root@ for channel @ch@, then a
 -- child whose parent identifier sorts either above or below the child, and
 -- check that both the fast walk and the generic walk return the same history.
@@ -384,6 +483,102 @@ emptyMetadata =
 -- @id-001@ sorts above @id-040@.
 checkpointName :: Int -> Text
 checkpointName step = "id-" <> T.justifyRight 3 '0' (T.pack (show step))
+
+-- | The thread of the read-only legacy fixture.
+legacyThread :: Text
+legacyThread = "legacy-read-only"
+
+-- | The statement that creates the @checkpoints@ table in the legacy fixture,
+-- matching the schema of the saver.
+checkpointsCreateTable :: Query
+checkpointsCreateTable =
+  "CREATE TABLE IF NOT EXISTS checkpoints ("
+    <> "  thread_id TEXT NOT NULL,"
+    <> "  checkpoint_ns TEXT NOT NULL DEFAULT '',"
+    <> "  checkpoint_id TEXT NOT NULL,"
+    <> "  parent_checkpoint_id TEXT,"
+    <> "  type TEXT,"
+    <> "  checkpoint BLOB,"
+    <> "  metadata BLOB,"
+    <> "  PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)"
+    <> ")"
+
+-- | The statement that creates a @writes@ table as it looked before the
+-- @task_path@ column existed.
+legacyWritesCreateTable :: Query
+legacyWritesCreateTable =
+  "CREATE TABLE writes ("
+    <> "  thread_id TEXT NOT NULL,"
+    <> "  checkpoint_ns TEXT NOT NULL DEFAULT '',"
+    <> "  checkpoint_id TEXT NOT NULL,"
+    <> "  task_id TEXT NOT NULL,"
+    <> "  idx INTEGER NOT NULL,"
+    <> "  channel TEXT NOT NULL,"
+    <> "  type TEXT,"
+    <> "  value BLOB,"
+    <> "  PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)"
+    <> ")"
+
+-- | Insert one serialized checkpoint row directly, so a legacy database can be
+-- built without running a saver that would migrate its @writes@ table.
+insertCheckpointRow ::
+  Connection ->
+  Text ->
+  CheckpointId ->
+  Maybe CheckpointId ->
+  Map.Map Text Text ->
+  IO ()
+insertCheckpointRow connection thread identifier parent values = do
+  let typed = dumpsTyped (testCheckpoint identifier values)
+  execute
+    connection
+    ( "INSERT INTO checkpoints "
+        <> "(thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata) "
+        <> "VALUES (?, '', ?, ?, ?, ?, NULL)"
+    )
+    ( thread
+    , unCheckpointId identifier
+    , fmap unCheckpointId parent
+    , unTypeTag (typedTag typed)
+    , typedPayload typed
+    )
+
+-- | Insert one serialized write row into a @writes@ table that predates the
+-- @task_path@ column, so the read must select the empty string in its place.
+insertLegacyWrite ::
+  Connection ->
+  Text ->
+  Text ->
+  Text ->
+  Text ->
+  Text ->
+  Int64 ->
+  IO ()
+insertLegacyWrite connection thread checkpoint taskId channel value idx = do
+  let typed = dumpsTyped value
+  execute
+    connection
+    ( "INSERT INTO writes "
+        <> "(thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type, value) "
+        <> "VALUES (?, '', ?, ?, ?, ?, ?, ?)"
+    )
+    ( thread
+    , checkpoint
+    , taskId
+    , idx
+    , channel
+    , unTypeTag (typedTag typed)
+    , typedPayload typed
+    )
+
+-- | Open a database file read-only, mirroring the @mode=ro@ URI of the Python
+-- legacy test. The internal constructor is used because sqlite-simple only
+-- exposes a read-write 'open'.
+openReadOnly :: FilePath -> IO Connection
+openReadOnly path = do
+  database <- open2 (T.pack path) [SQLOpenReadOnly] SQLVFSDefault
+  counter <- newIORef 0
+  pure (Connection database counter)
 
 -- | The timestamp every test checkpoint carries.
 testTime :: UTCTime
