@@ -12,3 +12,4 @@ breaks, `C` when something is added and `D` for a fix.
 - Add the A2A 1.0 protocol over JSON-RPC: the data model, the client, the WAI server and the in-memory task store.
 - Add a checkpoint saver conformance suite.
 - Add the typed serializer (`LangGraph.Checkpoint.Serde.*`) and the task cache (`LangGraph.Cache.*`).
+- Port the message layer of `langchain-core` 1.8.6.
