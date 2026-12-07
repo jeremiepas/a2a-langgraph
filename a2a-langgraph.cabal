@@ -38,6 +38,7 @@ library
   hs-source-dirs:   src
   exposed-modules:  LangChain.Core.Caches
                   , LangChain.Core.Callbacks.Base
+                  , LangChain.Core.LanguageModels.Base
                   , LangChain.Core.Load.Serializable
                   , LangChain.Core.Messages
                   , LangChain.Core.Outputs
@@ -119,6 +120,7 @@ test-suite spec
   hs-source-dirs:   test
   main-is:          Spec.hs
   other-modules:    LangChain.Core.CachesSpec
+                  , LangChain.Core.LanguageModels.BaseSpec
                   , LangChain.Core.OutputsSpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec

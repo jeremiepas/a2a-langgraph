@@ -20,6 +20,8 @@ module LangChain.Core.Messages
   , humanMessage
   , HumanMessageChunk (..)
   , humanMessageChunk
+  , SystemMessage (..)
+  , systemMessage
   , AIMessage (..)
   , aiMessage
   , AIMessageChunk (..)
@@ -30,6 +32,9 @@ module LangChain.Core.Messages
   , MessageChunk (..)
   , MessageError (..)
   , addMessageChunk
+  , BufferFormat (..)
+  , BufferOptions (..)
+  , getBufferString
   , messageBase
   , messageContent
   , messageText
@@ -114,6 +119,17 @@ newtype HumanMessageChunk = HumanMessageChunk
 humanMessageChunk :: Content -> HumanMessageChunk
 humanMessageChunk = HumanMessageChunk . humanMessage
 
+-- | A system message.
+newtype SystemMessage = SystemMessage
+  { systemMessageBase :: BaseMessage
+  -- ^ The common message fields.
+  }
+  deriving stock (Eq, Show)
+
+-- | Build a system message from its content.
+systemMessage :: Content -> SystemMessage
+systemMessage content = SystemMessage (emptyBaseMessage content)
+
 -- | An assistant message.
 data AIMessage = AIMessage
   { aiMessageBase :: !BaseMessage
@@ -177,6 +193,8 @@ data Message
   -- ^ An assistant message.
   | Human !HumanMessage
   -- ^ A human message.
+  | System !SystemMessage
+  -- ^ A system message.
   deriving stock (Eq, Show)
 
 -- | A message chunk of any type.
@@ -350,6 +368,7 @@ emptyBaseMessage content =
 messageBase :: Message -> BaseMessage
 messageBase (AI message) = aiMessageBase message
 messageBase (Human message) = humanMessageBase message
+messageBase (System message) = systemMessageBase message
 
 -- | Read the content of a message.
 messageContent :: Message -> Content
@@ -362,6 +381,75 @@ messageContent = baseMessageContent . messageBase
 -- the standard block reading of the Python @BaseMessage.text@.
 messageText :: Message -> Text
 messageText = standardContentText . messageContent
+
+-- | The output format of a buffered message list.
+data BufferFormat
+  = PrefixFormat
+  -- ^ Write each message as @Role: content@.
+  | XmlFormat
+  -- ^ Write each message as an XML element.
+  deriving stock (Eq, Show)
+
+-- | The role prefixes and separator of a buffered message list.
+--
+-- The defaults are the Python ones: @Human@, @AI@, @System@, @Function@ and
+-- @Tool@ prefixes, a newline separator and the prefix format.
+data BufferOptions = BufferOptions
+  { bufferHumanPrefix :: !Text
+  -- ^ The prefix of a human message.
+  , bufferAiPrefix :: !Text
+  -- ^ The prefix of an assistant message.
+  , bufferSystemPrefix :: !Text
+  -- ^ The prefix of a system message.
+  , bufferFunctionPrefix :: !Text
+  -- ^ The prefix of a function message.
+  , bufferToolPrefix :: !Text
+  -- ^ The prefix of a tool message.
+  , bufferSeparator :: !Text
+  -- ^ The text placed between two buffered messages.
+  , bufferFormat :: !BufferFormat
+  -- ^ The output format.
+  }
+  deriving stock (Eq, Show)
+
+-- | Write a message list as one text.
+--
+-- The prefix format writes @Role: content@ for every message and joins the
+-- messages with the separator; the XML format writes one
+-- @\<message type="role"\>content\</message\>@ element per message. Only the
+-- text of a message is buffered, so non-text blocks contribute nothing.
+getBufferString :: BufferOptions -> [Message] -> Either MessageError Text
+getBufferString options messages =
+  Right
+    ( Text.intercalate
+        (bufferSeparator options)
+        (map (bufferMessage options) messages)
+    )
+
+-- | Write one message in the chosen buffer format.
+bufferMessage :: BufferOptions -> Message -> Text
+bufferMessage options message =
+  case bufferFormat options of
+    PrefixFormat -> messagePrefix options message <> ": " <> messageText message
+    XmlFormat ->
+      "<message type=\""
+        <> Text.toLower (messagePrefix options message)
+        <> "\">"
+        <> escapeXml (messageText message)
+        <> "</message>"
+
+-- | The configured prefix of a message.
+messagePrefix :: BufferOptions -> Message -> Text
+messagePrefix options (Human _) = bufferHumanPrefix options
+messagePrefix options (System _) = bufferSystemPrefix options
+messagePrefix options (AI _) = bufferAiPrefix options
+
+-- | Escape the three XML text characters.
+escapeXml :: Text -> Text
+escapeXml =
+  Text.replace ">" "&gt;"
+    . Text.replace "<" "&lt;"
+    . Text.replace "&" "&amp;"
 
 -- | The standard text of a content.
 standardContentText :: Content -> Text
