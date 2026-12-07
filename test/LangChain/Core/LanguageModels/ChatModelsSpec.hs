@@ -1,7 +1,8 @@
 module LangChain.Core.LanguageModels.ChatModelsSpec (spec) where
 
 import Control.Exception (SomeException, displayException, finally)
-import Data.Aeson (Value, object, toJSON, (.=))
+import Data.Aeson (Value (..), object, toJSON, (.=))
+import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.ByteString as ByteString
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.List (nub)
@@ -514,6 +515,67 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     length failures `shouldBe` 0
     llmResultGenerations result
       `shouldBe` [[ChatGenerationValue (chatGeneration message Nothing)]]
+
+  it "reports llmEnd with one candidate, the provider output and the raw result JSON" $ do
+    eventsRef <- newIORef []
+    let providerOutput = object ["model_name" .= ("test" :: Text)]
+        message = AI (aiMessage (TextContent "hello"))
+        model =
+          defaultChatModel "test" $ \_ ->
+            pure
+              ChatResult
+                { chatResultGenerations = [chatGeneration message Nothing]
+                , chatResultOutput = Just providerOutput
+                }
+        config =
+          defaultRunnableConfig
+            { rcCallbacks = HandlerList [recordingHandler eventsRef]
+            }
+        options = defaultCallOptions {callConfig = config}
+    _ <-
+      generateChatModel
+        model
+        [[Human (humanMessage (TextContent "hi"))]]
+        options
+    events <- reverse <$> readIORef eventsRef
+    case [response | EvLlmEnd _ response <- events] of
+      [response] -> do
+        llmResponseGenerations response `shouldBe` [[message]]
+        llmResponseLlmOutput response `shouldBe` Just providerOutput
+        llmResponseRaw response `shouldSatisfy` hasRawResultKeys
+      _ -> expectationFailure "expected exactly one end event"
+
+  it "passes the partial response to llmError when a later prompt fails" $ do
+    eventsRef <- newIORef []
+    callsRef <- newIORef (0 :: Int)
+    let model =
+          simpleChatModel "test" $ \_ -> do
+            call <-
+              atomicModifyIORef' callsRef (\current -> (current + 1, current))
+            if call == 0
+              then pure (AI (aiMessage (TextContent "first")))
+              else ioError (userError "provider failure")
+        config =
+          defaultRunnableConfig
+            { rcCallbacks = HandlerList [recordingHandler eventsRef]
+            }
+        options = defaultCallOptions {callConfig = config}
+    generateChatModel
+      model
+      [ [Human (humanMessage (TextContent "one"))]
+      , [Human (humanMessage (TextContent "two"))]
+      ]
+      options
+      `shouldThrow` \failure ->
+        "provider failure"
+          `Text.isInfixOf` Text.pack (displayException (failure :: SomeException))
+    events <- reverse <$> readIORef eventsRef
+    case [response | EvLlmError _ _ response <- events] of
+      [Just response] -> do
+        map (map messageContent) (llmResponseGenerations response)
+          `shouldBe` [[TextContent "first"]]
+        llmResponseRaw response `shouldSatisfy` hasRawResultKeys
+      _ -> expectationFailure "expected one llmError with the partial response"
 
   it "carries the run id, parent id, tags and metadata of the configuration on the run" $ do
     eventsRef <- newIORef []
@@ -1030,6 +1092,13 @@ candidateContent (ChatGenerationValue generation) =
     TextContent text -> Just text
     BlockContent _ -> Nothing
 candidateContent (PlainGeneration _) = Nothing
+
+-- | Whether a raw result value holds the generations and the provider output.
+hasRawResultKeys :: Value -> Bool
+hasRawResultKeys (Object raw) =
+  KeyMap.member "generations" raw
+    && KeyMap.member "llm_output" raw
+hasRawResultKeys _ = False
 
 -- | The usage metadata value carried by a message, when it has one.
 usageOf :: Message -> Maybe Value

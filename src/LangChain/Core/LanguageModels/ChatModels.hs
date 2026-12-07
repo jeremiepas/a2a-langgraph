@@ -892,18 +892,26 @@ messageChunkText (HumanChunk chunk) = messageText (Human (humanChunkMessage chun
 -- | The end response of a streamed call.
 --
 -- The streamed chunks merge into one generation, which is the single candidate
--- of the single prompt.
+-- of the single prompt of an 'LLMResult'. The response is built from that
+-- result with 'llmResponseOfLLMResult'.
 streamLlmResponse :: [ChatGenerationChunk] -> LlmResponse
 streamLlmResponse chunks =
-  LlmResponse
-    { llmResponseGenerations =
-        case mergeChatGenerationChunks chunks of
-          Right (Just merged) ->
-            [[messageOfChunk (chatGenerationChunkMessage merged)]]
-          _ -> []
-    , llmResponseLlmOutput = Nothing
-    , llmResponseRaw = Null
-    }
+  llmResponseOfLLMResult $
+    case mergeChatGenerationChunks chunks of
+      Right (Just merged) ->
+        LLMResult
+          { llmResultGenerations =
+              [ [ ChatGenerationValue
+                    ( chatGeneration
+                        (messageOfChunk (chatGenerationChunkMessage merged))
+                        (chatGenerationChunkInfo merged)
+                    )
+                ]
+              ]
+          , llmResultOutput = Nothing
+          , llmResultRun = Nothing
+          }
+      _ -> LLMResult [] Nothing Nothing
 
 -- | Convert one message chunk to the message of the same type.
 messageOfChunk :: MessageChunk -> Message
@@ -1157,7 +1165,7 @@ generateChatModel model messageLists options = do
       (map (\messages -> [bufferedPrompt messages]) formattedMessageLists)
   results <- generateResults model options runManagers messageLists
   forM_ (zip runManagers results) $ \(runManager, result) ->
-    llmEnd runManager (resultResponse result)
+    llmEnd runManager (llmResponseOfLLMResult (chatResultLLMResult result))
   pure
     LLMResult
       { llmResultGenerations =
@@ -1263,33 +1271,95 @@ bufferedPrompt :: [Message] -> Text
 bufferedPrompt messages =
   either (const "") id (getBufferString defaultBufferOptions messages)
 
--- | The response reported at the end of one prompt.
-resultResponse :: ChatResult -> LlmResponse
-resultResponse result =
+-- | Build the callback response of one model result.
+--
+-- The generation dimension of the result becomes one message list per prompt,
+-- the provider output is kept as is and the raw member is the JSON form of the
+-- result. This is the Python @LLMResult@ that @on_llm_end@ receives.
+llmResponseOfLLMResult :: LLMResult -> LlmResponse
+llmResponseOfLLMResult result =
   LlmResponse
     { llmResponseGenerations =
-        [map chatGenerationMessage (chatResultGenerations result)]
-    , llmResponseLlmOutput = chatResultOutput result
-    , llmResponseRaw =
-        Object
-          ( KeyMap.insert
-              "llm_output"
-              (maybe Null id (chatResultOutput result))
-              KeyMap.empty
-          )
+        map (map candidateMessage) (llmResultGenerations result)
+    , llmResponseLlmOutput = llmResultOutput result
+    , llmResponseRaw = llmResultJson result
     }
 
+-- | The one-prompt result of a chat result.
+--
+-- The generations keep their kind, the provider output is carried over and the
+-- result holds no run information, following the Python @flattened_outputs@
+-- that a chat model reports at the end of a prompt.
+chatResultLLMResult :: ChatResult -> LLMResult
+chatResultLLMResult result =
+  LLMResult
+    { llmResultGenerations =
+        [map ChatGenerationValue (chatResultGenerations result)]
+    , llmResultOutput = chatResultOutput result
+    , llmResultRun = Nothing
+    }
+
+-- | The JSON form of a result.
+--
+-- The value holds the generation lists, the provider output and the run
+-- identifiers when the result carries them, which is the information the
+-- Python @LLMResult@ exposes to a callback handler.
+llmResultJson :: LLMResult -> Value
+llmResultJson result =
+  Object
+    ( KeyMap.fromList
+        ( [ ( "generations"
+            , toJSON
+                ( map
+                    (map generationValueJson)
+                    (llmResultGenerations result)
+                )
+            )
+          , ("llm_output", maybe Null id (llmResultOutput result))
+          ]
+            <> runMember
+        )
+    )
+  where
+    runMember = case llmResultRun result of
+      Nothing -> []
+      Just runs ->
+        [("run", toJSON (map (unRunId . runInfoRunId) runs))]
+
+-- | The JSON form of one candidate generation.
+generationValueJson :: GenerationValue -> Value
+generationValueJson (PlainGeneration generation) =
+  Object
+    ( KeyMap.fromList
+        [ ("text", String (generationText generation))
+        , ("generation_info", maybe Null toJSON (generationInfo generation))
+        , ("type", String "Generation")
+        ]
+    )
+generationValueJson (ChatGenerationValue generation) =
+  Object
+    ( KeyMap.fromList
+        [ ("message", messageCacheJson (chatGenerationMessage generation))
+        , ("generation_info", maybe Null toJSON (chatGenerationInfo generation))
+        , ("text", String (chatGenerationText generation))
+        , ("type", String "ChatGeneration")
+        ]
+    )
+
 -- | The partial response reported when a prompt fails.
+--
+-- The completed prompts keep their generations and the result carries no
+-- provider output, following the partial result the Python model reports on
+-- @on_llm_error@. The failed prompt itself produced no candidate.
 partialResponse :: [ChatResult] -> LlmResponse
 partialResponse results =
-  LlmResponse
-    { llmResponseGenerations =
-        map
-          (map chatGenerationMessage . chatResultGenerations)
-          results
-    , llmResponseLlmOutput = Nothing
-    , llmResponseRaw = Object KeyMap.empty
-    }
+  llmResponseOfLLMResult
+    LLMResult
+      { llmResultGenerations =
+          map (map ChatGenerationValue . chatResultGenerations) results
+      , llmResultOutput = Nothing
+      , llmResultRun = Nothing
+      }
 
 -- | Format a message list for tracing.
 --
