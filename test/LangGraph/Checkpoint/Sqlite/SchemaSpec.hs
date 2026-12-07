@@ -1,6 +1,6 @@
 module LangGraph.Checkpoint.Sqlite.SchemaSpec (spec) where
 
-import Control.Concurrent.MVar (isEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.MVar (isEmptyMVar)
 import Control.Exception (SomeException, evaluate, try)
 import Data.Either (isLeft)
 import Data.Int (Int64)
@@ -18,7 +18,7 @@ import Test.Hspec
   , shouldBe
   )
 
-import Database.SQLite.Simple (Query (..), close, open, query_)
+import Database.SQLite.Simple (Only (..), Query (..), close, execute_, open, query_)
 import LangGraph.Checkpoint.Base (checkpointSerdeConfig)
 import LangGraph.Checkpoint.Sqlite
   ( SqliteSaver (sqliteConnection, sqliteSerde)
@@ -31,6 +31,51 @@ import LangGraph.Checkpoint.Sqlite
 
 -- | The sqlite-simple column layout of a single row from @PRAGMA table_info@.
 type PragmaRow = (Int64, Text, Text, Int, Maybe Text, Int64)
+
+-- | A column of a table: its name, declared type, not-null flag, default and
+-- position in the primary key (@0@ when it is not part of it).
+type ColumnDefinition = (Text, Text, Int, Maybe Text, Int64)
+
+-- | The statement that creates the @checkpoints@ table in the missing-table
+-- test, matching the schema of the saver.
+checkpointsCreateTable :: Query
+checkpointsCreateTable =
+  "CREATE TABLE IF NOT EXISTS checkpoints ("
+    <> "  thread_id TEXT NOT NULL,"
+    <> "  checkpoint_ns TEXT NOT NULL DEFAULT '',"
+    <> "  checkpoint_id TEXT NOT NULL,"
+    <> "  parent_checkpoint_id TEXT,"
+    <> "  type TEXT,"
+    <> "  checkpoint BLOB,"
+    <> "  metadata BLOB,"
+    <> "  PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)"
+    <> ")"
+
+-- | The complete definition of the @checkpoints@ table.
+expectedCheckpointDefinition :: [ColumnDefinition]
+expectedCheckpointDefinition =
+  [ ("thread_id", "TEXT", 1, Nothing, 1)
+  , ("checkpoint_ns", "TEXT", 1, Just "''", 2)
+  , ("checkpoint_id", "TEXT", 1, Nothing, 3)
+  , ("parent_checkpoint_id", "TEXT", 0, Nothing, 0)
+  , ("type", "TEXT", 0, Nothing, 0)
+  , ("checkpoint", "BLOB", 0, Nothing, 0)
+  , ("metadata", "BLOB", 0, Nothing, 0)
+  ]
+
+-- | The complete definition of the @writes@ table.
+expectedWritesDefinition :: [ColumnDefinition]
+expectedWritesDefinition =
+  [ ("thread_id", "TEXT", 1, Nothing, 1)
+  , ("checkpoint_ns", "TEXT", 1, Just "''", 2)
+  , ("checkpoint_id", "TEXT", 1, Nothing, 3)
+  , ("task_id", "TEXT", 1, Nothing, 4)
+  , ("task_path", "TEXT", 1, Just "''", 0)
+  , ("idx", "INTEGER", 1, Nothing, 5)
+  , ("channel", "TEXT", 1, Nothing, 0)
+  , ("type", "TEXT", 0, Nothing, 0)
+  , ("value", "BLOB", 0, Nothing, 0)
+  ]
 
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Sqlite" $ do
@@ -73,18 +118,48 @@ spec = describe "LangGraph.Checkpoint.Sqlite" $ do
     emptyAfter <- isEmptyMVar (sqliteConnection saver)
     emptyAfter `shouldSatisfy` id
 
-  it "runs sqliteSetup twice on one connection without error" $ do
+  it "creates the two tables with the specified columns and keys and runs set-up twice" $ do
     path <- tempDbPath
-    saver <- newSqliteSaver checkpointSerdeConfig path
-    connection <- takeMVar (sqliteConnection saver)
+    first <- open path
+    sqliteSetup first
+    close first
+    second <- open path
+    sqliteSetup second
+    close second
+    checkpoints <- tableDefinition path "checkpoints"
+    writes <- tableDefinition path "writes"
+    checkpoints `shouldBe` expectedCheckpointDefinition
+    writes `shouldBe` expectedWritesDefinition
+    removeDb path
+
+  it "enables WAL and creates only the missing tables" $ do
+    path <- tempDbPath
+    connection <- open path
+    execute_ connection checkpointsCreateTable
+    execute_
+      connection
+      "INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id) VALUES ('t', '', 'c')"
     sqliteSetup connection
+    journalMode <- query_ connection "PRAGMA journal_mode" :: IO [Only Text]
+    journalMode `shouldBe` [Only "wal"]
+    close connection
+    writes <- tableDefinition path "writes"
+    writes `shouldBe` expectedWritesDefinition
+    connection' <- open path
+    rows <- query_ connection' "SELECT thread_id FROM checkpoints" :: IO [Only Text]
+    rows `shouldBe` [Only "t"]
+    close connection'
+    removeDb path
+
+  it "leaves a second set-up with no schema change" $ do
+    path <- tempDbPath
+    connection <- open path
     sqliteSetup connection
-    putMVar (sqliteConnection saver) connection
-    checkpoints <- tableColumns path "checkpoints"
-    writes <- tableColumns path "writes"
-    checkpoints `shouldSatisfy` hasCheckpointColumns
-    writes `shouldSatisfy` hasWritesColumns
-    closeSqliteSaver saver
+    before <- query_ connection "PRAGMA schema_version" :: IO [Only Int64]
+    sqliteSetup connection
+    after <- query_ connection "PRAGMA schema_version" :: IO [Only Int64]
+    after `shouldBe` before
+    close connection
     removeDb path
 
   it "withSqliteSaver closes the connection when the action raises" $ do
@@ -104,10 +179,27 @@ spec = describe "LangGraph.Checkpoint.Sqlite" $ do
 -- table does not exist.
 tableColumns :: FilePath -> Text -> IO [Text]
 tableColumns path table = do
+  rows <- tableInfo path table
+  pure [ name | (_cid, name, _type, _notNull, _default, _pk) <- rows ]
+
+-- | The full definition of a table, from @PRAGMA table_info@; the empty list
+-- when the table does not exist.
+tableDefinition :: FilePath -> Text -> IO [ColumnDefinition]
+tableDefinition path table = do
+  rows <- tableInfo path table
+  pure
+    [ (name, columnType, notNull, defaultValue, primaryKey)
+    | (_cid, name, columnType, notNull, defaultValue, primaryKey) <- rows
+    ]
+
+-- | The rows of @PRAGMA table_info@ for a table: cid, name, type, not-null
+-- flag, default value and primary-key position.
+tableInfo :: FilePath -> Text -> IO [PragmaRow]
+tableInfo path table = do
   conn <- open path
   rows <- query_ conn (Query ("PRAGMA table_info(" <> table <> ")")) :: IO [PragmaRow]
   close conn
-  pure [ name | (_cid, name, _type, _notnull, _default, _pk) <- rows ]
+  pure rows
 
 -- | The checkpoints table exists and has every required column.
 hasCheckpointColumns :: [Text] -> Bool

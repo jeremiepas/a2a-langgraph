@@ -19,7 +19,10 @@ module LangGraph.Checkpoint.Sqlite
 
 import Control.Concurrent.MVar (MVar, newMVar, takeMVar)
 import Control.Exception (bracket)
-import Database.SQLite.Simple (Connection, Query, close, execute_, open)
+import Data.Int (Int64)
+import Data.Text (Text)
+import qualified Data.Text as T
+import Database.SQLite.Simple (Connection, Only (..), Query, close, execute_, open, query_)
 import LangGraph.Checkpoint.Serde.Base (SerdeConfig)
 
 -- | The state of the SQLite checkpoint saver: its serializer configuration and
@@ -62,18 +65,66 @@ writesCreateTable =
     <> "  PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)"
     <> ")"
 
--- | Set up the checkpoint schema on the connection: enable write-ahead logging
--- and create the 'checkpoints' and 'writes' tables.
+-- | What set-up observes of a database before it decides what to create: the
+-- journal mode, the names of the tables that already exist and the columns of
+-- the @writes@ table.
+data SchemaState = SchemaState
+  { -- | The current journal mode, lowercased.
+    schemaJournalMode :: !Text
+  , -- | The names of the tables in @sqlite_master@.
+    schemaTables :: ![Text]
+  , -- | The column names of the @writes@ table, for the @task_path@ migration.
+    schemaWritesColumns :: ![Text]
+  }
+
+-- | Read the journal mode, the existing table names and the @writes@ columns.
+observeSchema :: Connection -> IO SchemaState
+observeSchema connection = do
+  journalModes <- query_ connection "PRAGMA journal_mode" :: IO [Only Text]
+  tables <- query_ connection "SELECT name FROM sqlite_master WHERE type = 'table'" :: IO [Only Text]
+  writesColumns <-
+    query_ connection "PRAGMA table_info(writes)" ::
+      IO [(Int64, Text, Text, Int, Maybe Text, Int64)]
+  pure
+    SchemaState
+      { schemaJournalMode = case journalModes of
+          Only mode : _ -> T.toLower mode
+          [] -> ""
+      , schemaTables = [name | Only name <- tables]
+      , schemaWritesColumns = [name | (_cid, name, _type, _notNull, _default, _pk) <- writesColumns]
+      }
+
+-- | The statements that bring an observed database to the checkpoint schema.
 --
--- The tables are created with @CREATE TABLE IF NOT EXISTS@, so running this more
--- than once on the same database is safe and writes nothing on the second call.
--- The two tables store, in a persistent file, exactly what the in-memory saver
--- keeps in memory.
+-- Write-ahead logging is enabled only when it is not already active, and each
+-- table is created only when it is absent, so a second set-up emits no
+-- statement and writes nothing.
+schemaPlan :: SchemaState -> [Query]
+schemaPlan schema =
+  concat
+    [ [ "PRAGMA journal_mode = WAL"
+      | schemaJournalMode schema /= "wal"
+      ]
+    , [ checkpointsCreateTable
+      | "checkpoints" `notElem` schemaTables schema
+      ]
+    , [ writesCreateTable
+      | "writes" `notElem` schemaTables schema
+      ]
+    ]
+
+-- | Set up the checkpoint schema on the connection: enable write-ahead logging
+-- when it is not already active and create only the 'checkpoints' and 'writes'
+-- tables that are missing.
+--
+-- Set-up inspects the journal mode, @sqlite_master@ and the @writes@ columns
+-- before it executes anything, so running it again on the same database writes
+-- nothing. The two tables store, in a persistent file, exactly what the
+-- in-memory saver keeps in memory.
 sqliteSetup :: Connection -> IO ()
 sqliteSetup connection = do
-  execute_ connection "PRAGMA journal_mode = WAL"
-  execute_ connection checkpointsCreateTable
-  execute_ connection writesCreateTable
+  schema <- observeSchema connection
+  mapM_ (execute_ connection) (schemaPlan schema)
 
 -- | Create the SQLite saver over a database file, setting up its schema before
 -- the handle is returned.
