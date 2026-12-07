@@ -26,8 +26,32 @@ module LangChain.Core.Outputs
   , flattenLLMResult
   , mergeChatGenerationChunks
   , mergeGenerationInfo
+  , LCId
+  , LCSerializable (..)
+  , lcNamespace
+  , AIMessage (..)
+  , AIMessageChunk (..)
+  , BaseMessage (..)
+  , ChunkPosition (..)
+  , Content (..)
+  , HumanMessage (..)
+  , HumanMessageChunk (..)
+  , Message (..)
+  , MessageChunk (..)
+  , SystemMessage (..)
+  , ToolCallChunk (..)
+  , aiMessage
+  , aiMessageChunk
+  , humanMessage
+  , humanMessageChunk
+  , messageBase
+  , messageContent
+  , messageText
+  , systemMessage
   ) where
 
+import LangChain.Core.Load.Serializable (LCId, LCSerializable (..), lcNamespace)
+import LangChain.Core.Messages
 import LangChain.Core.Outputs.ChatGeneration
   ( ChatGeneration (..)
   , ChatGenerationChunk (..)

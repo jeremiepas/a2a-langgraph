@@ -6,16 +6,22 @@ import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
-import LangChain.Core.Callbacks.Config (defaultRunnableConfig)
 import LangChain.Core.LanguageModels.ChatModels
-  ( ChatModel (..)
+  ( AIMessage (..)
+  , BaseMessage (..)
+  , ChatModel (..)
   , ChatModelError (..)
+  , Content (..)
   , GenerateRequest (..)
+  , Message (..)
   , ModelInput (..)
   , StructuredStrategy (..)
   , ToolChoice (..)
   , ToolDefinition (..)
+  , aiMessage
   , chatModelRunnable
+  , defaultRunnableConfig
+  , humanMessage
   , invoke
   , simpleChatModel
   )
@@ -27,14 +33,6 @@ import LangChain.Core.LanguageModels.Structured
   , defaultStructuredOptions
   , resolveSchemaName
   , withStructuredOutput
-  )
-import LangChain.Core.Messages
-  ( AIMessage (..)
-  , BaseMessage (..)
-  , Content (..)
-  , Message (..)
-  , aiMessage
-  , humanMessage
   )
 import Test.Hspec
   ( Expectation

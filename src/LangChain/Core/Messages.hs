@@ -3,14 +3,17 @@
 -- Licensed under the MIT License; see LICENSE.
 --
 
--- | The message surface the output types need.
+-- | The internal message surface the output and chat-model types need.
 --
--- This is the small part of @LangChain.Core.Messages@ that
--- @LangChain.Core.Outputs.ChatGeneration@ reads: a message content, the common
--- message record fields, an assistant message and the two text readings. The
--- full message layer is ported by @a2a-langgraph-core-messages@; this module
--- keeps the output types compilable until that change is merged and matches
--- the names that change exposes.
+-- This is the part of @LangChain.Core.Messages@ that
+-- @LangChain.Core.Outputs.ChatGeneration@ and
+-- @LangChain.Core.LanguageModels.ChatModels@ read: the content, the common
+-- message record fields, the message types and chunks, message-like input,
+-- usage metadata and the text readings. The full message layer is ported by
+-- @a2a-langgraph-core-messages@; this module keeps the output and chat-model
+-- types compilable until that change is merged and matches the names that
+-- change exposes. It is internal to this package and is re-exported through
+-- the public output and chat-model modules.
 module LangChain.Core.Messages
   ( Content (..)
   , contentToValue
@@ -31,22 +34,39 @@ module LangChain.Core.Messages
   , Message (..)
   , MessageChunk (..)
   , MessageError (..)
+  , MessageLike (..)
+  , toMessages
+  , messageFromValue
+  , messageToValue
+  , messageTypeName
+  , UsageMetadata (..)
+  , usageMetadataFromValue
+  , usageMetadataToValue
+  , messageUsageMetadata
+  , mergeDicts
   , addMessageChunk
   , BufferFormat (..)
   , BufferOptions (..)
   , getBufferString
+  , messageAdditionalKwargs
   , messageBase
   , messageContent
+  , messageId
+  , messageName
+  , messageResponseMetadata
   , messageText
   ) where
 
+import Control.Exception (Exception, displayException)
 import Control.Monad (foldM)
-import Data.Aeson (Value (..), toJSON)
+import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), toJSON)
 import Data.Aeson.Key (Key)
+import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Foldable (toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
 
@@ -79,10 +99,33 @@ contentFromValue (String text) = TextContent text
 contentFromValue (Array values) = BlockContent (toList values)
 contentFromValue value = TextContent (valueText value)
 
+-- | The usage metadata of an assistant message.
+--
+-- The record follows the Python @UsageMetadata@: the three required token
+-- counts, the optional input and output detail objects and the optional total
+-- cost. The chat-model cache zeroes the total cost on a hit while keeping the
+-- token counts.
+data UsageMetadata = UsageMetadata
+  { usageInputTokens :: !Int
+  -- ^ The input token count.
+  , usageOutputTokens :: !Int
+  -- ^ The output token count.
+  , usageTotalTokens :: !Int
+  -- ^ The total token count.
+  , usageInputTokenDetails :: !(Maybe (Map Text Int))
+  -- ^ The optional input detail counts.
+  , usageOutputTokenDetails :: !(Maybe (Map Text Int))
+  -- ^ The optional output detail counts.
+  , usageTotalCost :: !(Maybe Double)
+  -- ^ The optional total cost, when the provider reports one.
+  }
+  deriving stock (Eq, Show)
+
 -- | The fields every message carries.
 --
 -- The additional data and the response metadata default to an empty object and
--- the name and identifier are optional, following the Python @BaseMessage@.
+-- the name, identifier and usage metadata are optional, following the Python
+-- @BaseMessage@.
 data BaseMessage = BaseMessage
   { baseMessageContent :: !Content
   -- ^ The content of the message.
@@ -94,6 +137,8 @@ data BaseMessage = BaseMessage
   -- ^ The optional name of the message.
   , baseMessageId :: !(Maybe Text)
   -- ^ The optional identifier of the message.
+  , baseMessageUsageMetadata :: !(Maybe UsageMetadata)
+  -- ^ The optional usage metadata of an assistant message.
   }
   deriving stock (Eq, Show)
 
@@ -212,6 +257,103 @@ newtype MessageError = MessageError
   }
   deriving stock (Eq, Show)
 
+-- | A message failure can abort a call.
+instance Exception MessageError where
+  displayException = Text.unpack . messageErrorText
+
+-- | One value accepted where a message is expected.
+--
+-- This follows the Python message-like input: a message is used as is, a text
+-- becomes a human message, a role/content pair becomes the message of that
+-- role, and a raw JSON value is read as one of those forms.
+data MessageLike
+  = MessageLikeMessage !Message
+  -- ^ A message used as is.
+  | MessageLikeText !Text
+  -- ^ A text that becomes one human message.
+  | MessageLikeTuple !Text !Text
+  -- ^ A role and a content that become the message of that role.
+  | MessageLikeValue !Value
+  -- ^ A raw JSON message-like value.
+  deriving stock (Eq, Show)
+
+-- | Convert message-like values into messages.
+--
+-- A message is kept, a text becomes a human message, a role/content pair
+-- becomes the message of that role, and a raw value is read as a message or a
+-- role/content pair. Values that are neither fail with a 'MessageError'.
+toMessages :: [MessageLike] -> Either MessageError [Message]
+toMessages = traverse toMessage
+  where
+    toMessage (MessageLikeMessage message) = Right message
+    toMessage (MessageLikeText text) =
+      Right (Human (humanMessage (TextContent text)))
+    toMessage (MessageLikeTuple role content) = tupleMessage role content
+    toMessage (MessageLikeValue value) =
+      maybe
+        ( Left
+            ( MessageError
+                { messageErrorText =
+                    "a message-like value is not a message or a role/content pair"
+                }
+            )
+        )
+        Right
+        (messageLikeValue value)
+
+-- | Write a message-like value in its Python JSON form.
+instance ToJSON MessageLike where
+  toJSON (MessageLikeMessage message) = messageToValue message
+  toJSON (MessageLikeText text) = String text
+  toJSON (MessageLikeTuple role content) = toJSON [String role, String content]
+  toJSON (MessageLikeValue value) = value
+
+-- | Read a message-like value from its Python JSON form.
+instance FromJSON MessageLike where
+  parseJSON (String text) = pure (MessageLikeText text)
+  parseJSON (Array values) =
+    case toList values of
+      [String role, String content] -> pure (MessageLikeTuple role content)
+      _ -> pure (MessageLikeValue (Array values))
+  parseJSON (Object object) =
+    case messageFromValue (Object object) of
+      Just message -> pure (MessageLikeMessage message)
+      Nothing -> pure (MessageLikeValue (Object object))
+  parseJSON value = pure (MessageLikeValue value)
+
+-- | Read one raw value as a message-like value.
+messageLikeValue :: Value -> Maybe Message
+messageLikeValue (Object object) =
+  case messageFromValue (Object object) of
+    Just message -> Just message
+    Nothing -> do
+      role <- lookupString "role" object
+      content <- lookupString "content" object
+      either (const Nothing) Just (tupleMessage role content)
+messageLikeValue (String text) = Just (Human (humanMessage (TextContent text)))
+messageLikeValue (Array values) =
+  case toList values of
+    [String role, String content] -> either (const Nothing) Just (tupleMessage role content)
+    _ -> Nothing
+messageLikeValue _ = Nothing
+
+-- | Turn a role/content pair into the message of that role.
+tupleMessage :: Text -> Text -> Either MessageError Message
+tupleMessage role content =
+  case Text.toLower role of
+    "human" -> Right (Human (humanMessage (TextContent content)))
+    "user" -> Right (Human (humanMessage (TextContent content)))
+    "ai" -> Right (AI (aiMessage (TextContent content)))
+    "assistant" -> Right (AI (aiMessage (TextContent content)))
+    "system" -> Right (System (systemMessage (TextContent content)))
+    _ ->
+      Left
+        ( MessageError
+            { messageErrorText =
+                "a message-like role must be human, user, ai, assistant or system"
+            }
+        )
+
 -- | Concatenate a message chunk with more chunks of the same type.
 --
 -- The content concatenates, the additional data and response metadata merge
@@ -279,6 +421,8 @@ addBaseMessage left right =
         firstPresent (baseMessageName left) (baseMessageName right)
     , baseMessageId =
         preferId (baseMessageId left) (baseMessageId right)
+    , baseMessageUsageMetadata =
+        mergeUsage (baseMessageUsageMetadata left) (baseMessageUsageMetadata right)
     }
 
 -- | Concatenate two message contents.
@@ -322,6 +466,40 @@ firstPresent :: Maybe Text -> Maybe Text -> Maybe Text
 firstPresent Nothing right = right
 firstPresent left _ = left
 
+-- | Merge the usage metadata of two message chunks.
+--
+-- The token counts add, the detail maps add key by key and the total costs
+-- add, following the Python @UsageMetadata@ addition.
+mergeUsage :: Maybe UsageMetadata -> Maybe UsageMetadata -> Maybe UsageMetadata
+mergeUsage Nothing right = right
+mergeUsage left Nothing = left
+mergeUsage (Just left) (Just right) = Just (addUsageMetadata left right)
+
+-- | Add two usage metadata records.
+addUsageMetadata :: UsageMetadata -> UsageMetadata -> UsageMetadata
+addUsageMetadata left right =
+  UsageMetadata
+    { usageInputTokens = usageInputTokens left + usageInputTokens right
+    , usageOutputTokens = usageOutputTokens left + usageOutputTokens right
+    , usageTotalTokens = usageTotalTokens left + usageTotalTokens right
+    , usageInputTokenDetails =
+        addDetails (usageInputTokenDetails left) (usageInputTokenDetails right)
+    , usageOutputTokenDetails =
+        addDetails (usageOutputTokenDetails left) (usageOutputTokenDetails right)
+    , usageTotalCost = addMaybe (+) (usageTotalCost left) (usageTotalCost right)
+    }
+  where
+    addDetails Nothing rightDetails = rightDetails
+    addDetails leftDetails Nothing = leftDetails
+    addDetails (Just leftDetails) (Just rightDetails) =
+      Just (Map.unionWith (+) leftDetails rightDetails)
+
+-- | Add two optional values with a combining function.
+addMaybe :: (a -> a -> a) -> Maybe a -> Maybe a -> Maybe a
+addMaybe _ Nothing right = right
+addMaybe _ left Nothing = left
+addMaybe combine (Just left) (Just right) = Just (combine left right)
+
 -- | Choose the better of two message identifiers.
 --
 -- The provider identifier wins over an @lc_run-@ identifier, which wins over
@@ -362,6 +540,7 @@ emptyBaseMessage content =
     , baseMessageResponseMetadata = Map.empty
     , baseMessageName = Nothing
     , baseMessageId = Nothing
+    , baseMessageUsageMetadata = Nothing
     }
 
 -- | Read the common fields of a message.
@@ -381,6 +560,26 @@ messageContent = baseMessageContent . messageBase
 -- the standard block reading of the Python @BaseMessage.text@.
 messageText :: Message -> Text
 messageText = standardContentText . messageContent
+
+-- | Read the additional provider data of a message.
+messageAdditionalKwargs :: Message -> Map Text Value
+messageAdditionalKwargs = baseMessageAdditionalKwargs . messageBase
+
+-- | Read the response metadata of a message.
+messageResponseMetadata :: Message -> Map Text Value
+messageResponseMetadata = baseMessageResponseMetadata . messageBase
+
+-- | Read the optional name of a message.
+messageName :: Message -> Maybe Text
+messageName = baseMessageName . messageBase
+
+-- | Read the optional identifier of a message.
+messageId :: Message -> Maybe Text
+messageId = baseMessageId . messageBase
+
+-- | Read the optional usage metadata of a message.
+messageUsageMetadata :: Message -> Maybe UsageMetadata
+messageUsageMetadata = baseMessageUsageMetadata . messageBase
 
 -- | The output format of a buffered message list.
 data BufferFormat
@@ -450,6 +649,133 @@ escapeXml =
   Text.replace ">" "&gt;"
     . Text.replace "<" "&lt;"
     . Text.replace "&" "&amp;"
+
+-- | The JSON form of one message at the runnable boundary.
+--
+-- The shape is the Python message JSON: a type, the content, the additional
+-- data, the response metadata, the name, the identifier and the optional usage
+-- metadata. It is the inverse of 'messageFromValue' for every message the port
+-- can build.
+messageToValue :: Message -> Value
+messageToValue message =
+  Object
+    ( KeyMap.fromList
+        ( [ ("type", String (messageTypeName message))
+          , ("content", contentToValue (messageContent message))
+          , ("additional_kwargs", toJSON (baseMessageAdditionalKwargs base))
+          , ("response_metadata", toJSON (baseMessageResponseMetadata base))
+          , ("name", toJSON (baseMessageName base))
+          , ("id", toJSON (baseMessageId base))
+          ]
+            <> maybe [] (\usage -> [("usage_metadata", usageMetadataToValue usage)]) (baseMessageUsageMetadata base)
+        )
+    )
+  where
+    base = messageBase message
+
+-- | Read one message from the runnable-boundary JSON form.
+--
+-- An object whose @type@ is @ai@, @human@ or @system@ becomes that message;
+-- any other value is not a message.
+messageFromValue :: Value -> Maybe Message
+messageFromValue (Object object) = do
+  messageType <- lookupString "type" object
+  let base =
+        BaseMessage
+          { baseMessageContent =
+              contentFromValue
+                (fromMaybe (String "") (KeyMap.lookup "content" object))
+          , baseMessageAdditionalKwargs =
+              objectMap
+                (fromMaybe (Object KeyMap.empty) (KeyMap.lookup "additional_kwargs" object))
+          , baseMessageResponseMetadata =
+              objectMap
+                (fromMaybe (Object KeyMap.empty) (KeyMap.lookup "response_metadata" object))
+          , baseMessageName = lookupString "name" object
+          , baseMessageId = lookupString "id" object
+          , baseMessageUsageMetadata =
+              KeyMap.lookup "usage_metadata" object >>= usageMetadataFromValue
+          }
+  case messageType of
+    "ai" -> Just (AI (AIMessage base))
+    "human" -> Just (Human (HumanMessage base))
+    "system" -> Just (System (SystemMessage base))
+    _ -> Nothing
+messageFromValue _ = Nothing
+
+-- | The Python type name of a message, used in a cache key.
+messageTypeName :: Message -> Text
+messageTypeName (AI _) = "ai"
+messageTypeName (Human _) = "human"
+messageTypeName (System _) = "system"
+
+-- | Read usage metadata from its Python JSON form.
+usageMetadataFromValue :: Value -> Maybe UsageMetadata
+usageMetadataFromValue (Object object) = do
+  input <- lookupInt "input_tokens" object
+  output <- lookupInt "output_tokens" object
+  total <- lookupInt "total_tokens" object
+  let details key = case KeyMap.lookup key object of
+        Just (Object values) ->
+          Just
+            ( Map.fromList
+                [ (Key.toText name, truncate value)
+                | (name, Number value) <- KeyMap.toList values
+                ]
+            )
+        _ -> Nothing
+      cost = case KeyMap.lookup "total_cost" object of
+        Just (Number value) -> Just (realToFrac value)
+        _ -> Nothing
+  pure
+    UsageMetadata
+      { usageInputTokens = input
+      , usageOutputTokens = output
+      , usageTotalTokens = total
+      , usageInputTokenDetails = details "input_token_details"
+      , usageOutputTokenDetails = details "output_token_details"
+      , usageTotalCost = cost
+      }
+usageMetadataFromValue _ = Nothing
+
+-- | Write usage metadata in its Python JSON form.
+usageMetadataToValue :: UsageMetadata -> Value
+usageMetadataToValue usage =
+  Object
+    ( KeyMap.fromList
+        ( [ ("input_tokens", toJSON (usageInputTokens usage))
+          , ("output_tokens", toJSON (usageOutputTokens usage))
+          , ("total_tokens", toJSON (usageTotalTokens usage))
+          ]
+            <> maybe [] (\details -> [("input_token_details", toJSON details)]) (usageInputTokenDetails usage)
+            <> maybe [] (\details -> [("output_token_details", toJSON details)]) (usageOutputTokenDetails usage)
+            <> maybe [] (\cost -> [("total_cost", toJSON cost)]) (usageTotalCost usage)
+        )
+    )
+
+-- | Merge message dictionaries recursively.
+--
+-- A later object wins at a leaf and nested objects merge, which is the
+-- @mergeDicts@ behaviour the message layer exposes to the output types.
+mergeDicts :: [Map Text Value] -> Map Text Value
+mergeDicts = foldl (Map.unionWith mergeValue) Map.empty
+  where
+    mergeValue (Object left) (Object right) =
+      Object (KeyMap.unionWith mergeValue left right)
+    mergeValue _ right = right
+
+-- | Read a JSON object as a text-keyed map.
+objectMap :: Value -> Map Text Value
+objectMap (Object object) =
+  Map.fromList
+    [(Key.toText key, value) | (key, value) <- KeyMap.toList object]
+objectMap _ = Map.empty
+
+-- | Read an integer member from a JSON object.
+lookupInt :: Key -> KeyMap.KeyMap Value -> Maybe Int
+lookupInt key object = case KeyMap.lookup key object of
+  Just (Number value) -> Just (truncate value)
+  _ -> Nothing
 
 -- | The standard text of a content.
 standardContentText :: Content -> Text

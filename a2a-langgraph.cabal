@@ -37,10 +37,6 @@ library
   import:           shared
   hs-source-dirs:   src
   exposed-modules:  LangChain.Core.Caches
-                  , LangChain.Core.Callbacks.Base
-                  , LangChain.Core.Callbacks.Config
-                  , LangChain.Core.Callbacks.FakeModels
-                  , LangChain.Core.Callbacks.Manager
                   , LangChain.Core.Embeddings
                   , LangChain.Core.Embeddings.Fake
                   , LangChain.Core.Embeddings.VectorStore
@@ -54,8 +50,6 @@ library
                   , LangChain.Core.LanguageModels.Fake
                   , LangChain.Core.LanguageModels.ModelProfile
                   , LangChain.Core.LanguageModels.Structured
-                  , LangChain.Core.Load.Serializable
-                  , LangChain.Core.Messages
                   , LangChain.Core.Outputs
                   , LangChain.Core.Outputs.ChatGeneration
                   , LangChain.Core.Outputs.ChatResult
@@ -98,7 +92,13 @@ library
                   , Network.A2A.Server
                   , Network.A2A.TaskStore
                   , Network.A2A.Types
-  other-modules:    LangChain.Core.Load
+  other-modules:    LangChain.Core.Callbacks.Base
+                  , LangChain.Core.Callbacks.Config
+                  , LangChain.Core.Callbacks.FakeModels
+                  , LangChain.Core.Callbacks.Manager
+                  , LangChain.Core.Load
+                  , LangChain.Core.Load.Serializable
+                  , LangChain.Core.Messages
                   , LangGraph.Checkpoint.Conformance.Check
                   , LangGraph.Checkpoint.Conformance.Spec.CopyThread
                   , LangGraph.Checkpoint.Conformance.Spec.DeleteForRuns

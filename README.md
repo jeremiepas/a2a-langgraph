@@ -869,8 +869,7 @@ port of the chat-model layer of `langchain-core`, following `langchain_core.lang
   and the tool-call strategy.
 - `LangChain.Core.LanguageModels.ModelProfile`: the `ModelProfile` map, its declared keys, the
   typed accessors and the unknown-key warning.
-- `LangChain.Core.LanguageModels.Fake`: the fake chat models for tests, re-exported from
-  `LangChain.Core.Callbacks.FakeModels`.
+- `LangChain.Core.LanguageModels.Fake`: the fake chat models for tests.
 - `LangChain.Core.LanguageModels`: the umbrella that re-exports `Base`, `ChatModels`, `Structured`,
   `ModelProfile` and `Fake`.
 - `LangChain.Core.Caches`: the `Cache` record, `CacheSetting`, `CacheError` and the in-memory cache.
@@ -889,9 +888,9 @@ without a stream operation stays usable: streaming reports that it is unavailabl
 one chunk built from the generated result.
 
 `ModelInput` is a text, a list of messages or a list of message-like values; a text becomes one
-human message. `CallOptions` carries the stop words, the optional run manager, the invocation
-parameters and the bound tools and tool choice, and `GenerateRequest` is the request the generation
-operation receives.
+human message. `CallOptions` carries the run configuration, the stop words, the call parameters and
+the call tools and tool choice, and `GenerateRequest` is the request the generation operation
+receives.
 
 ### Invoking and batching
 
@@ -919,9 +918,9 @@ during streaming reports the chunks received so far through `llmError` and is ra
 ### Streaming switch
 
 `StreamingSwitch` has three settings: always use the stream operation when the model has one, never
-use it, and use it only when the call passes no tools. `shouldStream` applies the switch. A disabled
-streaming call is served by the generation operation, and an invocation uses the stream operation
-only when the call asks for streaming and the switch allows it.
+use it, and use it only when neither the call nor the model carries tools. `shouldStream` applies
+the switch. A disabled streaming call is served by the generation operation, and an invocation uses
+the stream operation only when the call asks for streaming and the switch allows it.
 
 ### Output version
 
@@ -948,8 +947,10 @@ type gains a `type` key.
 ### Binding tools
 
 `bindTools` binds a list of tool definitions and a tool choice to a model and returns a model of
-the same interface that passes both to the provider on every call. A tool definition is a tool, a
-JSON schema or a declared function in the sense of `a2a-langgraph-core-tools`. The `ToolChoice` is
+the same interface that passes both to the provider on every call. The bound tools and choice are
+also part of the cache key, so calls bound to different tools never share a cached answer. A tool
+definition is a tool, a JSON schema or a declared function in the sense of
+`a2a-langgraph-core-tools`. The `ToolChoice` is
 one of let the model choose, require any tool, require no tool, or require one named tool. Binding
 changes neither the messages nor the result types. A model that does not implement binding raises
 `BindToolsNotImplemented` and stays usable for calls without tools; asked for structured output,
@@ -1051,11 +1052,11 @@ typed fields.
 
 ### Fake models
 
-`LangChain.Core.LanguageModels.Fake` re-exports the fake chat models of
-`LangChain.Core.Callbacks.FakeModels`. A fake model consumes a list of responses in order and wraps
-back to the first after the last. It accepts an optional delay before each streamed piece and an
-optional index of a streamed piece at which the call fails; the failure is raised after the pieces
-before that index were delivered. The streaming fake splits a response into pieces and marks the
+`LangChain.Core.LanguageModels.Fake` provides the fake chat models. A fake model consumes a list of
+responses in order and wraps back to the first after the last. It accepts an optional delay before
+each streamed piece and an optional index of a streamed piece at which the call fails; the failure
+is raised after the pieces before that index were delivered. The streaming fake splits a response
+into pieces and marks the
 last piece as the last chunk. The fake models need no network, provider client or tokenizer.
 
 ## Build and test

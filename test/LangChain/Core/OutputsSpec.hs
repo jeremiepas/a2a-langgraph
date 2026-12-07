@@ -6,13 +6,14 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
-import LangChain.Core.Load.Serializable (LCSerializable (..), lcNamespace)
-import LangChain.Core.Messages
+import LangChain.Core.Outputs
   ( Content (..)
+  , LCSerializable (..)
   , Message (..)
   , MessageChunk (..)
   , aiMessage
   , humanMessageChunk
+  , lcNamespace
   )
 import LangChain.Core.Outputs qualified as Outputs
 import LangChain.Core.Outputs.ChatGeneration

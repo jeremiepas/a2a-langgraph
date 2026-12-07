@@ -7,11 +7,19 @@ import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import GHC.Clock (getMonotonicTime)
 import LangChain.Core.LanguageModels.ChatModels
-  ( ChatModel (..)
+  ( AIMessageChunk (..)
+  , ChatModel (..)
+  , ChunkPosition (..)
+  , Content (..)
+  , Message (..)
+  , MessageChunk (..)
   , ModelInput (..)
+  , aiMessage
   , defaultCallOptions
   , defaultGenerateRequest
   , invokeChatModel
+  , messageContent
+  , messageText
   )
 import LangChain.Core.LanguageModels.Fake
   ( FakeChatModel
@@ -28,16 +36,6 @@ import LangChain.Core.LanguageModels.Fake
   , newFakeListModelWith
   , newFakeMessagesListModel
   , parrotFakeChatModel
-  )
-import LangChain.Core.Messages
-  ( AIMessageChunk (..)
-  , ChunkPosition (..)
-  , Content (..)
-  , Message (..)
-  , MessageChunk (..)
-  , aiMessage
-  , messageContent
-  , messageText
   )
 import LangChain.Core.Outputs.ChatGeneration (ChatGenerationChunk (..))
 import Test.Hspec

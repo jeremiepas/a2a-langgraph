@@ -2,7 +2,11 @@ module LangChain.Core.LanguageModelsSpec (spec) where
 
 import Data.Proxy (Proxy (..))
 import LangChain.Core.LanguageModels qualified as LanguageModels
-import LangChain.Core.Messages (Content (..), Message (..), aiMessage)
+import LangChain.Core.LanguageModels.ChatModels
+  ( Content (..)
+  , Message (..)
+  , aiMessage
+  )
 import LangChain.Core.Outputs qualified as Outputs
 import Test.Hspec (Spec, describe, it, shouldBe)
 
