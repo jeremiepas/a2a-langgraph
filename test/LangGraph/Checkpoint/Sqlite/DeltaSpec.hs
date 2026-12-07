@@ -130,6 +130,77 @@ spec = describe "LangGraph.Checkpoint.Sqlite.Delta" $ do
       map pendingValue (deltaHistoryWrites history)
         `shouldBe` ["write-cp0", "write-cp1", "write-cp2"]
 
+  it "takes the nearest stored value as seed and returns the later write" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver = sqliteCheckpointSaver saver
+      root <-
+        storeCheckpoint
+          checkpointSaver
+          (rootConfig (ThreadId "nearest-seed"))
+          (CheckpointId "cp0")
+          (Map.singleton "ch" "0")
+      firstStep <-
+        storeCheckpoint checkpointSaver root (CheckpointId "cp1") Map.empty
+      storeWrite checkpointSaver firstStep "1"
+      secondStep <-
+        storeCheckpoint checkpointSaver firstStep (CheckpointId "cp2") Map.empty
+      storeWrite checkpointSaver secondStep "2"
+      thirdStep <-
+        storeCheckpoint
+          checkpointSaver
+          secondStep
+          (CheckpointId "cp3")
+          (Map.singleton "ch" "3")
+      fourthStep <-
+        storeCheckpoint checkpointSaver thirdStep (CheckpointId "cp4") Map.empty
+      storeWrite checkpointSaver fourthStep "4"
+      target <-
+        storeCheckpoint checkpointSaver fourthStep (CheckpointId "cp5") Map.empty
+      storeWrite checkpointSaver target "target-write"
+      history <- historyAt checkpointSaver target "ch"
+      deltaHistorySeed history `shouldBe` Just "3"
+      map pendingValue (deltaHistoryWrites history) `shouldBe` ["4"]
+
+  it "returns no seed and no writes at the root" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver = sqliteCheckpointSaver saver
+      target <-
+        storeCheckpoint
+          checkpointSaver
+          (rootConfig (ThreadId "no-seed"))
+          (CheckpointId "root")
+          Map.empty
+      storeWrite checkpointSaver target "target-write"
+      history <- historyAt checkpointSaver target "ch"
+      deltaHistorySeed history `shouldBe` Nothing
+      deltaHistoryWrites history `shouldBe` []
+
+  it "uses a plain pre-delta value [10,20,30] as the seed" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver = sqliteCheckpointSaver saver
+      root <-
+        storeCheckpoint
+          checkpointSaver
+          (rootConfig (ThreadId "pre-delta-seed"))
+          (CheckpointId "cp0")
+          Map.empty
+      storeWrite checkpointSaver root "older-than-seed"
+      seedStep <-
+        storeCheckpoint
+          checkpointSaver
+          root
+          (CheckpointId "cp1")
+          (Map.singleton "ch" "[10,20,30]")
+      laterStep <-
+        storeCheckpoint checkpointSaver seedStep (CheckpointId "cp2") Map.empty
+      storeWrite checkpointSaver laterStep "2"
+      target <-
+        storeCheckpoint checkpointSaver laterStep (CheckpointId "cp3") Map.empty
+      storeWrite checkpointSaver target "target-write"
+      history <- historyAt checkpointSaver target "ch"
+      deltaHistorySeed history `shouldBe` Just "[10,20,30]"
+      map pendingValue (deltaHistoryWrites history) `shouldBe` ["2"]
+
   it "orders parallel writes inside one checkpoint by task path, then task identifier" $
     withTempSaver $ \saver -> do
       let checkpointSaver = sqliteCheckpointSaver saver
