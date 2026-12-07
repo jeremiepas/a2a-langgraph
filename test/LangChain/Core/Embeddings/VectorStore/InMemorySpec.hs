@@ -2,6 +2,7 @@ module LangChain.Core.Embeddings.VectorStore.InMemorySpec (spec) where
 
 import Data.IORef (readIORef)
 import Data.Map.Strict qualified as Map
+import Data.Text qualified as Text
 import LangChain.Core.Embeddings (Embeddings (..))
 import LangChain.Core.Embeddings.Fake
   ( DeterministicFakeEmbedding (..)
@@ -41,7 +42,63 @@ spec = do
       expectedVector <- embedQuery model "hello"
       exposedVector `shouldBe` expectedVector
   describe "Adding documents, texts and metadata" $ do
-    pure ()
+    it "returns the given identifiers 1, 2, 3 in document order and stores exactly them" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+      store <- newInMemoryVectorStore model
+      let documents =
+            [ Document Nothing "foo" Map.empty
+            , Document Nothing "bar" Map.empty
+            , Document Nothing "baz" Map.empty
+            ]
+      identifiers <- addDocuments store documents (Just ["1", "2", "3"])
+      identifiers `shouldBe` ["1", "2", "3"]
+      entries <- readIORef (storeEntries store)
+      Map.keys entries `shouldBe` ["1", "2", "3"]
+      map (fmap entryText . (`Map.lookup` entries)) identifiers
+        `shouldBe` map (Just . documentContent) documents
+
+    it "uses the document identifiers 1, 2, 3 when no identifier list is given" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+      store <- newInMemoryVectorStore model
+      let documents =
+            [ Document (Just "1") "foo" Map.empty
+            , Document (Just "2") "bar" Map.empty
+            , Document (Just "3") "baz" Map.empty
+            ]
+      identifiers <- addDocuments store documents Nothing
+      identifiers `shouldBe` ["1", "2", "3"]
+      entries <- readIORef (storeEntries store)
+      Map.keys entries `shouldBe` ["1", "2", "3"]
+
+    it "lets identifier 6 override the document identifier 7 and leaves the document unchanged" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+      store <- newInMemoryVectorStore model
+      let document = Document (Just "7") "foo" Map.empty
+      identifiers <- addDocuments store [document] (Just ["6"])
+      identifiers `shouldBe` ["6"]
+      documentId document `shouldBe` Just "7"
+      entries <- readIORef (storeEntries store)
+      Map.member "7" entries `shouldBe` False
+      fmap entryId (Map.lookup "6" entries) `shouldBe` Just "6"
+      fmap entryText (Map.lookup "6" entries) `shouldBe` Just "foo"
+
+    it "generates one non-empty identifier for a document without one and reads it back" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+      store <- newInMemoryVectorStore model
+      identifiers <- addDocuments store [Document Nothing "foo" Map.empty] Nothing
+      entries <- readIORef (storeEntries store)
+      case identifiers of
+        [identifier] -> do
+          Text.null identifier `shouldBe` False
+          fmap entryText (Map.lookup identifier entries) `shouldBe` Just "foo"
+        _ -> expectationFailure "expected exactly one generated identifier"
+
+    it "treats an empty identifier list as no list" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+      store <- newInMemoryVectorStore model
+      identifiers <-
+        addDocuments store [Document (Just "1") "foo" Map.empty] (Just [])
+      identifiers `shouldBe` ["1"]
   describe "Delete by identifier" $ do
     pure ()
   describe "Get documents by identifier" $ do
