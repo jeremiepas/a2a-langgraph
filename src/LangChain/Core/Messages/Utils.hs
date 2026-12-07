@@ -6,7 +6,8 @@
 -- buffer string, the OpenAI format and the approximate token counter.
 --
 -- This module currently ports the accepted message-like input forms, their
--- conversion to messages, the buffer string and message filtering. The other
+-- conversion to messages, the buffer string, message filtering, message
+-- trimming, the OpenAI format and the approximate token counter. The remaining
 -- utilities are added by later tasks.
 module LangChain.Core.Messages.Utils
   ( MessageLike (..)
@@ -25,6 +26,14 @@ module LangChain.Core.Messages.Utils
   , FilterOptions (..)
   , defaultFilterOptions
   , filterMessages
+  , TrimStrategy (..)
+  , trimStrategyFromText
+  , TokenCounter (..)
+  , tokenCounterFromText
+  , TrimOptions (..)
+  , defaultTrimOptions
+  , defaultTextSplitter
+  , trimMessages
   , TextFormat (..)
   , textFormatFromText
   , OpenAIOptions (..)
@@ -1341,6 +1350,398 @@ isExcludedToolUseBlock excluded block =
       case objectValue >>= KeyMap.lookup "id" of
         Just (String text) -> Just text
         _ -> nonStandardBlockId block
+
+-- | The trimming strategy of 'trimMessages'.
+data TrimStrategy
+  = TrimFirst
+  -- ^ Keep the first messages that fit within the budget.
+  | TrimLast
+  -- ^ Keep the last messages that fit within the budget.
+  deriving stock (Eq, Show)
+
+-- | Read a trimming strategy from its Python text.
+--
+-- The two supported names are @first@ and @last@; any other name is a
+-- 'MessageError' naming both, following the Python @ValueError@.
+trimStrategyFromText :: Text -> Either MessageError TrimStrategy
+trimStrategyFromText "first" = Right TrimFirst
+trimStrategyFromText "last" = Right TrimLast
+trimStrategyFromText other =
+  Left
+    ( MessageError
+        ( "Unrecognized strategy="
+            <> bufferPythonRepr (String other)
+            <> ". Supported strategies are 'last' and 'first'."
+        )
+    )
+
+-- | How 'trimMessages' counts the tokens of a conversation.
+--
+-- The list and message counters are the two Python function forms. The
+-- approximate shortcut uses 'countTokensApproximately' with the default
+-- options. A caller that has a model counter wraps it as a list counter; the
+-- chat-model module is built after this one.
+data TokenCounter
+  = CounterList ([Message] -> Int)
+  -- ^ Count the tokens of a whole list of messages.
+  | CounterMessage (Message -> Int)
+  -- ^ Count the tokens of one message; the per-message counts are summed.
+  | CounterApproximate
+  -- ^ Count with 'countTokensApproximately' and the default options.
+
+-- | Read a token-counter shortcut from its Python text.
+--
+-- The only supported shortcut is @approximate@; any other name is a
+-- 'MessageError' naming it, following the Python @ValueError@.
+tokenCounterFromText :: Text -> Either MessageError TokenCounter
+tokenCounterFromText "approximate" = Right CounterApproximate
+tokenCounterFromText other =
+  Left
+    ( MessageError
+        ( "Invalid token_counter shortcut "
+            <> bufferPythonRepr (String other)
+            <> ". Available shortcuts: 'approximate'."
+        )
+    )
+
+-- | The options of 'trimMessages'.
+--
+-- The maximum token count and the token counter are required. The strategy
+-- defaults to @last@, a partial message is not allowed, no start or end type
+-- is imposed, a system message at index 0 is not kept and the text splitter is
+-- 'defaultTextSplitter'.
+data TrimOptions = TrimOptions
+  { trimMaxTokens :: !Int
+  -- ^ The maximum number of tokens the result may hold.
+  , trimCounter :: !TokenCounter
+  -- ^ How to count the tokens of a message list.
+  , trimStrategy :: !TrimStrategy
+  -- ^ Whether to keep the first or the last messages.
+  , trimAllowPartial :: !Bool
+  -- ^ Whether to split the first message that does not fit.
+  , trimStartOn :: ![MessageType]
+  -- ^ The message types to start on under the @last@ strategy.
+  , trimEndOn :: ![MessageType]
+  -- ^ The message types to end on.
+  , trimIncludeSystem :: !Bool
+  -- ^ Whether to keep a system message at index 0 under the @last@ strategy.
+  , trimTextSplitter :: !(Text -> [Text])
+  -- ^ How to split the text of a partial message.
+  }
+
+-- | The default trimming options.
+--
+-- The budget is empty and the counter is the approximate shortcut; a caller
+-- overrides both. The strategy is @last@ and no optional rule is enabled,
+-- following the shape of the other option records of this module.
+defaultTrimOptions :: TrimOptions
+defaultTrimOptions =
+  TrimOptions
+    { trimMaxTokens = 0
+    , trimCounter = CounterApproximate
+    , trimStrategy = TrimLast
+    , trimAllowPartial = False
+    , trimStartOn = []
+    , trimEndOn = []
+    , trimIncludeSystem = False
+    , trimTextSplitter = defaultTextSplitter
+    }
+
+-- | Split a text on newlines, keeping the newline on every piece but the last.
+--
+-- The splitter mirrors the Python @_default_text_splitter@, so concatenating
+-- the pieces gives back the original text.
+defaultTextSplitter :: Text -> [Text]
+defaultTextSplitter text =
+  case Text.splitOn "\n" text of
+    [] -> [text]
+    splits -> map (<> "\n") (init splits) <> [last splits]
+
+-- | Trim a conversation to a maximum token count.
+--
+-- The @first@ strategy keeps the first messages within the budget and the
+-- @last@ strategy keeps the last ones. The @endOn@ types drop every message
+-- after the last occurrence of one of them, the @startOn@ types drop every
+-- message before the first occurrence under @last@, and @includeSystem@ keeps a
+-- system message at index 0 under @last@. When @allowPartial@ is set, the first
+-- message that does not fit is split with the configured text splitter, keeping
+-- its first part under @first@ and its last part under @last@. The @startOn@ and
+-- @includeSystem@ rules are refused with @first@. A caller that needs the
+-- Python shortcut reads it with 'tokenCounterFromText' and the strategy with
+-- 'trimStrategyFromText'.
+trimMessages :: TrimOptions -> [Message] -> Either MessageError [Message]
+trimMessages options messages
+  | trimStrategy options == TrimFirst
+  , not (null (trimStartOn options)) =
+      Left
+        ( MessageError
+            "start_on parameter is only valid with strategy='last'"
+        )
+  | trimStrategy options == TrimFirst
+  , trimIncludeSystem options =
+      Left
+        ( MessageError
+            "include_system parameter is only valid with strategy='last'"
+        )
+  | otherwise =
+      Right
+        ( case trimStrategy options of
+            TrimFirst -> firstMaxTokens options messages
+            TrimLast -> lastMaxTokens options messages
+        )
+
+-- | Count a message list with a token counter.
+trimTokenCounter :: TrimOptions -> [Message] -> Int
+trimTokenCounter options = countWith (trimCounter options)
+  where
+    countWith :: TokenCounter -> [Message] -> Int
+    countWith (CounterList counter) = counter
+    countWith (CounterMessage counter) = sum . map counter
+    countWith CounterApproximate =
+      countTokensApproximately defaultTokenCountOptions . map LikeMessage
+
+-- | The @first@ strategy of 'trimMessages'.
+--
+-- Messages are kept from the front while they fit. A partial message is tried
+-- when it would otherwise be the first one that does not fit, and the @endOn@
+-- types then drop a trailing run that does not end on one of them.
+firstMaxTokens :: TrimOptions -> [Message] -> [Message]
+firstMaxTokens options messages
+  | null messages = []
+  | trimTokenCounter options messages <= trimMaxTokens options =
+      trimAfterEndOn (trimEndOn options) messages
+  | otherwise =
+      let completeCount =
+            maxTokenPrefix
+              (trimTokenCounter options)
+              (trimMaxTokens options)
+              messages
+          (partialMessages, count) = applyPartial options completeCount messages
+       in trimAfterEndOn (trimEndOn options) (take count partialMessages)
+
+-- | The @last@ strategy of 'trimMessages'.
+--
+-- The @endOn@ types drop a trailing run first, a system message at index 0 is
+-- kept aside, and the remaining messages are reversed so that the @first@
+-- strategy keeps the newest ones. The @startOn@ types drop the oldest messages
+-- that do not end on one of them, and the system message is put back in front.
+lastMaxTokens :: TrimOptions -> [Message] -> [Message]
+lastMaxTokens options messages =
+  case trimAfterEndOn (trimEndOn options) messages of
+    [] -> []
+    filtered ->
+      let (systemMessage, rest) =
+            case filtered of
+              system@(MessageSystem _) : more
+                | trimIncludeSystem options -> (Just system, more)
+              _ -> (Nothing, filtered)
+          reversedMessages = reverse rest
+          remainingTokens =
+            case systemMessage of
+              Nothing -> trimMaxTokens options
+              Just system ->
+                max
+                  0
+                  ( trimMaxTokens options
+                      - trimTokenCounter options [system]
+                  )
+          firstOptions =
+            options
+              { trimMaxTokens = remainingTokens
+              , trimEndOn = trimStartOn options
+              }
+          reversedResult = firstMaxTokens firstOptions reversedMessages
+       in case systemMessage of
+            Nothing -> reverse reversedResult
+            Just system -> system : reverse reversedResult
+
+-- | The largest prefix of a message list whose token count fits the budget.
+--
+-- The search mirrors the Python binary search: a prefix that fits moves the
+-- lower bound up, a prefix that does not fit moves the upper bound down.
+maxTokenPrefix :: ([Message] -> Int) -> Int -> [Message] -> Int
+maxTokenPrefix counter limit messages = go 0 (length messages)
+  where
+    go left right
+      | left >= right = left
+      | otherwise =
+          let mid = (left + right + 1) `div` 2
+           in if counter (take mid messages) <= limit
+                then go mid right
+                else go left (mid - 1)
+
+-- | The largest count of text pieces whose joined content fits the budget.
+--
+-- This is the same binary search as 'maxTokenPrefix', over the number of pieces
+-- a text splitter returned.
+maxSplitPrefix :: (Int -> Bool) -> Int -> Int
+maxSplitPrefix fits upper = go 0 upper
+  where
+    go left right
+      | left >= right = left
+      | otherwise =
+          let mid = (left + right + 1) `div` 2
+           in if fits mid then go mid right else go left (mid - 1)
+
+-- | Drop trailing messages until the last one has one of the given types.
+--
+-- An empty type list means no filtering. When no message has one of the types,
+-- every message is dropped.
+trimAfterEndOn :: [MessageType] -> [Message] -> [Message]
+trimAfterEndOn [] messages = messages
+trimAfterEndOn types messages = go (reverse messages)
+  where
+    go [] = []
+    go (message : rest)
+      | any (`messageMatchesType` message) types = reverse (message : rest)
+      | otherwise = go rest
+
+-- | Try to keep a partial message when the complete messages do not fill the
+-- budget.
+--
+-- The block-content rule is tried first, then the text-splitter rule. A
+-- message that cannot be split is left out, and the returned count is the
+-- number of messages the caller may take.
+applyPartial :: TrimOptions -> Int -> [Message] -> ([Message], Int)
+applyPartial options index messages
+  | not (trimAllowPartial options) = (messages, index)
+  | index >= length messages = (messages, index)
+  | otherwise =
+      case messageAt index messages of
+        Nothing -> (messages, index)
+        Just candidate ->
+          case tryPartialBlocks options index messages candidate of
+            Just result -> result
+            Nothing ->
+              case tryPartialText options index messages candidate of
+                Just result -> result
+                Nothing -> (messages, index)
+
+-- | Split a block content by dropping blocks from the end.
+--
+-- The block list is reversed under the @last@ strategy, so dropping from its
+-- end removes the earliest blocks of the original list and the kept blocks are
+-- reversed back before they are stored. The first attempt removes one block
+-- and the last attempt leaves one block, following the Python loop.
+tryPartialBlocks ::
+  TrimOptions ->
+  Int ->
+  [Message] ->
+  Message ->
+  Maybe ([Message], Int)
+tryPartialBlocks options index messages candidate =
+  case messageContentOf candidate of
+    BlockContent blocks
+      | not (null blocks) -> try blocks 1 (orient blocks)
+    _ -> Nothing
+  where
+    orient blocks =
+      case trimStrategy options of
+        TrimFirst -> blocks
+        TrimLast -> reverse blocks
+
+    keep kept =
+      case trimStrategy options of
+        TrimFirst -> kept
+        TrimLast -> reverse kept
+
+    try blocks attempt current
+      | attempt >= length blocks = Nothing
+      | otherwise =
+          let shrunk = dropLastBlock current
+              partialMessage =
+                setMessageContent (BlockContent (keep shrunk)) candidate
+              prefix = take index messages
+           in if trimTokenCounter options (prefix <> [partialMessage])
+                <= trimMaxTokens options
+                then Just (prefix <> [partialMessage], index + 1)
+                else try blocks (attempt + 1) shrunk
+
+-- | Split a text content with the configured text splitter.
+--
+-- The text is the content itself or the first text block of a block content.
+-- The pieces are reversed under the @last@ strategy so that the kept part is
+-- the end of the original text. A non-empty count of pieces becomes one partial
+-- message.
+tryPartialText ::
+  TrimOptions ->
+  Int ->
+  [Message] ->
+  Message ->
+  Maybe ([Message], Int)
+tryPartialText options index messages candidate =
+  case firstTextContent (messageContentOf candidate) of
+    Just text
+      | not (Text.null text) ->
+          let pieces =
+                case trimStrategy options of
+                  TrimFirst -> trimTextSplitter options text
+                  TrimLast -> reverse (trimTextSplitter options text)
+              baseCount = trimTokenCounter options (take index messages)
+              fits count =
+                baseCount
+                  + trimTokenCounter options
+                    [ setMessageContent
+                        (TextContent (Text.concat (take count pieces)))
+                        candidate
+                    ]
+                  <= trimMaxTokens options
+              keptCount = maxSplitPrefix fits (length pieces)
+           in if keptCount > 0
+                then
+                  let kept =
+                        case trimStrategy options of
+                          TrimFirst -> take keptCount pieces
+                          TrimLast -> reverse (take keptCount pieces)
+                      partialMessage =
+                        setMessageContent
+                          (TextContent (Text.concat kept))
+                          candidate
+                      prefix = take index messages
+                   in Just (prefix <> [partialMessage], index + 1)
+                else Nothing
+    _ -> Nothing
+
+-- | Read the first text of a content, as the partial text splitter does.
+firstTextContent :: Content -> Maybe Text
+firstTextContent (TextContent text) = Just text
+firstTextContent (BlockContent blocks) =
+  case [textBlockText block | TextBlock block <- blocks] of
+    text : _ -> Just text
+    [] -> Nothing
+
+-- | Replace the content of a message, keeping every other field.
+setMessageContent :: Content -> Message -> Message
+setMessageContent content message =
+  case message of
+    MessageHuman message' ->
+      MessageHuman message'{Human.humanMessageBase = withContent (Human.humanMessageBase message')}
+    MessageSystem message' ->
+      MessageSystem message'{System.systemMessageBase = withContent (System.systemMessageBase message')}
+    MessageAI message' ->
+      MessageAI message'{AI.aiMessageBase = withContent (AI.aiMessageBase message')}
+    MessageTool message' ->
+      MessageTool message'{Tool.toolMessageBase = withContent (Tool.toolMessageBase message')}
+    MessageChat message' ->
+      MessageChat message'{Chat.chatMessageBase = withContent (Chat.chatMessageBase message')}
+    MessageFunction message' ->
+      MessageFunction message'{Function.functionMessageBase = withContent (Function.functionMessageBase message')}
+    MessageRemove message' -> MessageRemove message'
+  where
+    withContent base = base{messageContent = content}
+
+-- | Read a message at an index, returning 'Nothing' when the index is absent.
+messageAt :: Int -> [Message] -> Maybe Message
+messageAt index messages =
+  case drop index messages of
+    message : _ -> Just message
+    [] -> Nothing
+
+-- | Drop the last element of a list, returning the empty list for the empty
+-- list.
+dropLastBlock :: [a] -> [a]
+dropLastBlock [] = []
+dropLastBlock values = take (length values - 1) values
 
 -- | The format of a text content in the OpenAI projection.
 --

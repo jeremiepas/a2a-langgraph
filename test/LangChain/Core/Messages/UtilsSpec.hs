@@ -38,7 +38,10 @@ import LangChain.Core.Messages.Utils
   , OpenAIOptions (..)
   , TextFormat (..)
   , TokenCountOptions (..)
+  , TokenCounter (..)
   , ToolCallFilter (..)
+  , TrimOptions (..)
+  , TrimStrategy (..)
   , bufferFormatFromText
   , convertToOpenAIMessages
   , convertToOpenAIMessagesList
@@ -46,12 +49,15 @@ import LangChain.Core.Messages.Utils
   , defaultBufferOptions
   , defaultFilterOptions
   , defaultOpenAIOptions
+  , defaultTextSplitter
   , defaultTokenCountOptions
   , filterMessages
   , getBufferString
   , messagesFromJson
   , textFormatFromText
   , toMessages
+  , tokenCounterFromText
+  , trimMessages
   )
 import Test.Hspec
   ( Spec
@@ -378,6 +384,96 @@ spec = describe "LangChain.Core.Messages.Utils" $ do
       filterMessages defaultFilterOptions original `shouldBe` original
       filterMessages options original `shouldBe` []
       original `shouldBe` snapshot
+
+  describe "trimMessages" $ do
+    it "keeps the system and the first human at 30 with strategy first" $ do
+      trimMessages
+        (trimOptions TrimFirst 30 dummyTrimCounter)
+        trimConversation
+        `shouldBe` Right [trimSystem, trimHuman "first"]
+
+    it "keeps the system, the second human and the second AI at 30 with include system" $ do
+      trimMessages
+        ( (trimOptions TrimLast 30 dummyTrimCounter)
+            { trimIncludeSystem = True
+            }
+        )
+        trimConversation
+        `shouldBe` Right [trimSystem, trimHuman "third", trimAiText "fourth"]
+
+    it "keeps the system, the AI second text block, the second human and the second AI at 40" $ do
+      trimMessages
+        ( (trimOptions TrimLast 40 dummyTrimCounter)
+            { trimIncludeSystem = True
+            , trimAllowPartial = True
+            }
+        )
+        trimConversation
+        `shouldBe` Right
+          [ trimSystem
+          , trimAiBlocks
+              "second"
+              [plainTextBlock "This is the SECOND 4 token block."]
+          , trimHuman "third"
+          , trimAiText "fourth"
+          ]
+
+    it "splits a partial text with the configured splitter" $ do
+      let messages =
+            [humanMessageNamed (Base.TextContent "This is a long message") Nothing Nothing]
+          options =
+            (trimOptions TrimFirst 10 countCharacters)
+              { trimAllowPartial = True
+              , trimTextSplitter = Text.chunksOf 1
+              }
+      trimMessages options messages
+        `shouldBe` Right
+          [humanMessageNamed (Base.TextContent "This is a ") Nothing Nothing]
+
+    it "splits the default text on newlines and keeps them" $ do
+      defaultTextSplitter "one\ntwo\nthree"
+        `shouldBe` ["one\n", "two\n", "three"]
+
+    it "reads the approximate shortcut and refuses an unknown one" $ do
+      case tokenCounterFromText "approximate" of
+        Right CounterApproximate -> pure ()
+        _ -> expectationFailure "expected the approximate shortcut"
+      case tokenCounterFromText "invalid" of
+        Left err ->
+          Base.messageErrorText err
+            `shouldSatisfy` Text.isInfixOf "Invalid token_counter shortcut"
+        Right _ ->
+          expectationFailure "expected the unknown shortcut to fail"
+
+    it "refuses start_on with first" $ do
+      let result =
+            trimMessages
+              ( (trimOptions TrimFirst 30 dummyTrimCounter)
+                  { trimStartOn = [NamedMessageType "human"]
+                  }
+              )
+              trimConversation
+      case result of
+        Left err ->
+          Base.messageErrorText err
+            `shouldSatisfy` Text.isInfixOf "start_on"
+        Right _ ->
+          expectationFailure "expected start_on with first to fail"
+
+    it "refuses include_system with first" $ do
+      let result =
+            trimMessages
+              ( (trimOptions TrimFirst 30 dummyTrimCounter)
+                  { trimIncludeSystem = True
+                  }
+              )
+              trimConversation
+      case result of
+        Left err ->
+          Base.messageErrorText err
+            `shouldSatisfy` Text.isInfixOf "include_system"
+        Right _ ->
+          expectationFailure "expected include_system with first to fail"
 
   describe "convertToOpenAIMessages" $ do
     it "converts Hello to role user content Hello" $ do
@@ -732,6 +828,87 @@ aiMessageWithUsage content provider total =
               }
         )
     )
+
+-- | The five messages the trimming tests share.
+--
+-- The system message, both humans and the two AI messages cost ten tokens each
+-- with 'dummyTrimCounter'; the first AI message has two text blocks and costs
+-- fourteen.
+trimConversation :: [Message]
+trimConversation =
+  [ trimSystem
+  , trimHuman "first"
+  , trimAiBlocks
+      "second"
+      [ plainTextBlock "This is the FIRST 4 token block."
+      , plainTextBlock "This is the SECOND 4 token block."
+      ]
+  , trimHuman "third"
+  , trimAiText "fourth"
+  ]
+
+-- | The system message of the trimming tests.
+trimSystem :: Message
+trimSystem =
+  systemMessageNamed (Base.TextContent "This is a 4 token text.") Nothing Nothing
+
+-- | A human message of the trimming tests with the given identifier.
+trimHuman :: Text -> Message
+trimHuman identifier =
+  humanMessageNamed
+    (Base.TextContent "This is a 4 token text.")
+    Nothing
+    (Just identifier)
+
+-- | A text AI message of the trimming tests with the given identifier.
+trimAiText :: Text -> Message
+trimAiText identifier =
+  aiMessageWithId (Base.TextContent "This is a 4 token text.") (Just identifier)
+
+-- | A block AI message of the trimming tests with the given identifier.
+trimAiBlocks :: Text -> [ContentBlock] -> Message
+trimAiBlocks identifier blocks =
+  aiMessageWithId (Base.BlockContent blocks) (Just identifier)
+
+-- | Build an AI message with the given content and identifier.
+aiMessageWithId :: Base.Content -> Maybe Text -> Message
+aiMessageWithId content identifier =
+  MessageAI
+    ( AI.newAIMessage
+        ((baseMessage content) {Base.messageId = identifier})
+        []
+        []
+        Nothing
+    )
+
+-- | Count ten tokens for a text message and four tokens per block plus six for
+-- a block message, following the Python @dummy_token_counter@.
+dummyTrimCounter :: [Message] -> Int
+dummyTrimCounter = sum . map messageCost
+  where
+    messageCost message =
+      case messageContent message of
+        Base.TextContent _ -> 10
+        Base.BlockContent blocks -> 3 + 4 * length blocks + 3
+
+-- | Count the characters of every message content.
+countCharacters :: [Message] -> Int
+countCharacters =
+  sum . map (Text.length . Base.messageText . messageContent)
+
+-- | Build trimming options with the given strategy, budget and list counter.
+trimOptions :: TrimStrategy -> Int -> ([Message] -> Int) -> TrimOptions
+trimOptions strategy maxTokens counter =
+  TrimOptions
+    { trimMaxTokens = maxTokens
+    , trimCounter = CounterList counter
+    , trimStrategy = strategy
+    , trimAllowPartial = False
+    , trimStartOn = []
+    , trimEndOn = []
+    , trimIncludeSystem = False
+    , trimTextSplitter = defaultTextSplitter
+    }
 
 -- | Build a message's common fields with no additional data.
 baseMessage :: Base.Content -> Base.BaseMessage
