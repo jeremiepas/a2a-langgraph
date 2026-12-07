@@ -77,7 +77,8 @@ library
                   , Network.A2A.Server
                   , Network.A2A.TaskStore
                   , Network.A2A.Types
-  other-modules:    LangGraph.Checkpoint.Conformance.Check
+  other-modules:    LangChain.Core.Load
+                  , LangGraph.Checkpoint.Conformance.Check
                   , LangGraph.Checkpoint.Conformance.Spec.CopyThread
                   , LangGraph.Checkpoint.Conformance.Spec.DeleteForRuns
                   , LangGraph.Checkpoint.Conformance.Spec.DeleteThread

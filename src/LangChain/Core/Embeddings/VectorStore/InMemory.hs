@@ -21,16 +21,20 @@ module LangChain.Core.Embeddings.VectorStore.InMemory
   , similaritySearch
   , maxMarginalRelevanceSearchByVector
   , maxMarginalRelevanceSearch
+  , dumpStore
   ) where
 
 import Control.Exception (Exception, throwIO)
-import Data.Aeson (Value)
+import Data.Aeson (Value, object, (.=))
+import Data.Aeson.Key qualified as Key
+import Data.ByteString qualified as ByteString
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (sortBy)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as Text
+import Data.Text.Encoding qualified as Text.Encoding
 import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUID
 import LangChain.Core.Embeddings (Embeddings (..))
@@ -40,6 +44,9 @@ import LangChain.Core.Embeddings.VectorStore.Utils
   , cosineSimilarity
   , maximalMarginalRelevance
   )
+import LangChain.Core.Load (DumpsOptions (..), dumps)
+import System.Directory (createDirectoryIfMissing)
+import System.FilePath (takeDirectory)
 
 -- | A failure of an in-memory vector store operation.
 data StoreError
@@ -55,6 +62,8 @@ data StoreError
   | -- | A cosine similarity helper failed during a search, as when the query
     -- vector is the zero vector.
     StoreCosineError !CosineError
+  | -- | The store could not be turned into JSON and written to its file.
+    StoreJsonError !Text
   deriving stock (Eq, Show)
 
 -- | A store failure can be thrown and caught as an exception.
@@ -298,6 +307,42 @@ maxMarginalRelevanceSearch
 maxMarginalRelevanceSearch store query k fetchK lambdaMult maybeFilter = do
   queryVector <- embedQuery (storeEmbeddingModel store) query
   maxMarginalRelevanceSearchByVector store queryVector k fetchK lambdaMult maybeFilter
+
+-- | Save the store to a JSON file.
+--
+-- The file is one object keyed by identifier, and each value holds the fields
+-- @id@, @vector@, @text@ and @metadata@ of the entry. The parent directories
+-- are created when they are missing, and the text is written with the JSON
+-- writer of "LangChain.Core.Load" using its two-space pretty printing.
+dumpStore :: FilePath -> InMemoryVectorStore -> IO ()
+dumpStore path store = do
+  entries <- readIORef (storeEntries store)
+  let contents =
+        object
+          [ Key.fromText identifier .= entryObject entry
+          | (identifier, entry) <- Map.toList entries
+          ]
+      options =
+        DumpsOptions
+          { dumpsPretty = True
+          , dumpsIndent = 2
+          , dumpsSortKeys = True
+          }
+  case dumps options contents of
+    Left err -> throwIO (StoreJsonError (Text.pack (show err)))
+    Right text -> do
+      createDirectoryIfMissing True (takeDirectory path)
+      ByteString.writeFile path (Text.Encoding.encodeUtf8 text)
+
+-- | The JSON object a stored entry becomes when the store is saved.
+entryObject :: VectorEntry -> Value
+entryObject entry =
+  object
+    [ "id" .= entryId entry
+    , "vector" .= entryVector entry
+    , "text" .= entryText entry
+    , "metadata" .= entryMetadata entry
+    ]
 
 -- | Take the best @fetchK@ matching documents by similarity search, together
 -- with the vector of each candidate in the same order, so that maximal marginal

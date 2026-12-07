@@ -1,6 +1,7 @@
 module LangChain.Core.Embeddings.VectorStore.InMemorySpec (spec) where
 
-import Control.Exception (throwIO)
+import Control.Exception (bracket, throwIO)
+import Data.Aeson ((.=), object)
 import Data.Aeson qualified as Aeson
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
@@ -15,6 +16,7 @@ import LangChain.Core.Embeddings.VectorStore.InMemory
   , addDocuments
   , addTexts
   , deleteByIds
+  , dumpStore
   , fromTexts
   , getByIds
   , maxMarginalRelevanceSearch
@@ -28,6 +30,14 @@ import LangChain.Core.Embeddings.VectorStore.InMemory
   , storeEntries
   )
 import LangChain.Core.Embeddings.VectorStore.Types (Document (..), VectorEntry (..))
+import System.Directory
+  ( createDirectory
+  , doesFileExist
+  , getTemporaryDirectory
+  , removeDirectoryRecursive
+  , removeFile
+  )
+import System.IO (hClose, openTempFile)
 import Test.Hspec
   ( Spec
   , describe
@@ -38,6 +48,18 @@ import Test.Hspec
   , shouldSatisfy
   , shouldThrow
   )
+
+-- | Run the action with a new empty directory that is removed afterwards.
+withTempDirectory :: (FilePath -> IO a) -> IO a
+withTempDirectory action = bracket create removeDirectoryRecursive action
+  where
+    create = do
+      base <- getTemporaryDirectory
+      (path, handle) <- openTempFile base "a2a-langgraph-embeddings-dump"
+      hClose handle
+      removeFile path
+      createDirectory path
+      pure path
 
 -- | The tests of the in-memory vector store.
 spec :: Spec
@@ -511,4 +533,40 @@ spec = do
       results <- maxMarginalRelevanceSearch store "foo" 0 20 0.1 Nothing
       results `shouldBe` []
   describe "Saving and loading the store" $ do
-    pure ()
+    it "writes a JSON object keyed by identifier with id, vector, text and metadata" $
+      withTempDirectory $ \directory -> do
+        let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+            metadata = Map.fromList [("metadata", Aeson.String "value")]
+            path = directory <> "/store.json"
+        store <- newInMemoryVectorStore model
+        _ <- addDocuments store [Document (Just "1") "hello" metadata] Nothing
+        dumpStore path store
+        entries <- readIORef (storeEntries store)
+        case Map.lookup "1" entries of
+          Nothing -> expectationFailure "the store lost the entry at identifier 1"
+          Just entry -> do
+            let expectedEntry =
+                  object
+                    [ "id" .= entryId entry
+                    , "vector" .= entryVector entry
+                    , "text" .= entryText entry
+                    , "metadata" .= entryMetadata entry
+                    ]
+                expectedStore = object ["1" .= expectedEntry]
+            parsed <- Aeson.eitherDecodeFileStrict path
+            parsed `shouldBe` Right expectedStore
+
+    it "creates a missing parent directory for the dump" $
+      withTempDirectory $ \directory -> do
+        let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+            path = directory <> "/missing/parent/store.json"
+        store <- newInMemoryVectorStore model
+        _ <- addDocuments store [Document (Just "1") "hello" Map.empty] Nothing
+        dumpStore path store
+        exists <- doesFileExist path
+        exists `shouldBe` True
+        parsed <- Aeson.eitherDecodeFileStrict path
+        case parsed :: Either String Aeson.Value of
+          Right (Aeson.Object _) -> pure ()
+          Right _ -> expectationFailure "the dump is not a JSON object"
+          Left err -> expectationFailure ("the dump is not valid JSON: " <> err)
