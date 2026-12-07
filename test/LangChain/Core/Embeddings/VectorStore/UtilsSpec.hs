@@ -5,7 +5,7 @@ import LangChain.Core.Embeddings.VectorStore.Utils
   , cosineSimilarity
   , cosineSimilarityMatrix
   )
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Expectation, Spec, describe, expectationFailure, it, shouldBe)
 
 -- | The tests of the vector helpers.
 spec :: Spec
@@ -45,5 +45,37 @@ spec = do
       cosineSimilarityMatrix [[0, 0], [1, 0]] [[1, 0]]
         `shouldBe` Right [[0], [1]]
 
+    it "returns [[1,0]] at both the 1e6 and the 1e-10 scale within 1e-12" $ do
+      let candidateMatrix = [[1000000, 1000000], [1000000, -1000000]]
+          largeQuery = [[1000000, 1000000]]
+          smallQuery = [[0.0000000001, 0.0000000001]]
+          expected = [[1, 0]]
+      scoresApproximately expected (cosineSimilarityMatrix largeQuery candidateMatrix)
+      scoresApproximately expected (cosineSimilarityMatrix smallQuery candidateMatrix)
+
     it "returns Right [] for cosineSimilarity with no candidate rows" $ do
       cosineSimilarity [1, 2, 3] [] `shouldBe` Right []
+
+-- | Assert that a matrix of cosine scores matches the expected matrix to
+-- within an absolute tolerance of @1e-12@.
+scoresApproximately :: [[Double]] -> Either CosineError [[Double]] -> Expectation
+scoresApproximately expected actual =
+  case actual of
+    Left err -> expectationFailure ("unexpected cosine error: " ++ show err)
+    Right rows
+      | aligned expected rows -> pure ()
+      | otherwise ->
+          expectationFailure $
+            "expected " ++ show expected ++ " within 1e-12, but got " ++ show rows
+  where
+    aligned expectedRows actualRows =
+      length expectedRows == length actualRows
+        && and
+          ( zipWith
+              ( \expectedRow actualRow ->
+                  length expectedRow == length actualRow
+                    && and (zipWith (\want got -> abs (want - got) <= 1e-12) expectedRow actualRow)
+              )
+              expectedRows
+              actualRows
+          )
