@@ -1,6 +1,11 @@
 module Main (main) where
 
 import LangChain.Core.CachesSpec qualified as CachesSpec
+import LangChain.Core.Embeddings.FakeSpec qualified as EmbeddingsFakeSpec
+import LangChain.Core.Embeddings.LicenseSpec qualified as EmbeddingsLicenseSpec
+import LangChain.Core.Embeddings.VectorStore.InMemorySpec qualified as EmbeddingsInMemorySpec
+import LangChain.Core.Embeddings.VectorStore.UtilsSpec qualified as EmbeddingsUtilsSpec
+import LangChain.Core.EmbeddingsSpec qualified as EmbeddingsSpec
 import LangChain.Core.GlobalsSpec qualified as GlobalsSpec
 import LangChain.Core.LanguageModels.BaseSpec qualified as LanguageModelsBaseSpec
 import LangChain.Core.LanguageModels.ChatModelsSpec qualified as LanguageModelsChatModelsSpec
@@ -61,6 +66,11 @@ import Test.Hspec (hspec)
 main :: IO ()
 main = hspec $ do
   CachesSpec.spec
+  EmbeddingsLicenseSpec.spec
+  EmbeddingsSpec.spec
+  EmbeddingsFakeSpec.spec
+  EmbeddingsUtilsSpec.spec
+  EmbeddingsInMemorySpec.spec
   GlobalsSpec.spec
   LanguageModelsBaseSpec.spec
   LanguageModelsChatModelsSpec.spec

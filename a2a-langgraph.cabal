@@ -41,6 +41,12 @@ library
                   , LangChain.Core.Callbacks.Config
                   , LangChain.Core.Callbacks.FakeModels
                   , LangChain.Core.Callbacks.Manager
+                  , LangChain.Core.Embeddings
+                  , LangChain.Core.Embeddings.Fake
+                  , LangChain.Core.Embeddings.VectorStore
+                  , LangChain.Core.Embeddings.VectorStore.InMemory
+                  , LangChain.Core.Embeddings.VectorStore.Types
+                  , LangChain.Core.Embeddings.VectorStore.Utils
                   , LangChain.Core.Globals
                   , LangChain.Core.LanguageModels
                   , LangChain.Core.LanguageModels.Base
@@ -92,7 +98,8 @@ library
                   , Network.A2A.Server
                   , Network.A2A.TaskStore
                   , Network.A2A.Types
-  other-modules:    LangGraph.Checkpoint.Conformance.Check
+  other-modules:    LangChain.Core.Load
+                  , LangGraph.Checkpoint.Conformance.Check
                   , LangGraph.Checkpoint.Conformance.Spec.CopyThread
                   , LangGraph.Checkpoint.Conformance.Spec.DeleteForRuns
                   , LangGraph.Checkpoint.Conformance.Spec.DeleteThread
@@ -110,8 +117,11 @@ library
                   , bytestring >=0.11 && <0.13
                   , cborg >=0.2 && <0.3
                   , containers >=0.6 && <0.8
+                  , cryptohash-sha256 >=0.11 && <0.12
                   , cryptonite >=0.30 && <0.31
                   , Decimal >=0.5 && <0.6
+                  , directory >=1.3 && <1.4
+                  , filepath >=1.4 && <1.6
                   , hspec >=2.10 && <3
                   , http-client >=0.7 && <0.8
                   , http-types >=0.12 && <0.13
@@ -130,6 +140,11 @@ test-suite spec
   hs-source-dirs:   test
   main-is:          Spec.hs
   other-modules:    LangChain.Core.CachesSpec
+                  , LangChain.Core.Embeddings.FakeSpec
+                  , LangChain.Core.Embeddings.LicenseSpec
+                  , LangChain.Core.Embeddings.VectorStore.InMemorySpec
+                  , LangChain.Core.Embeddings.VectorStore.UtilsSpec
+                  , LangChain.Core.EmbeddingsSpec
                   , LangChain.Core.GlobalsSpec
                   , LangChain.Core.LanguageModels.BaseSpec
                   , LangChain.Core.LanguageModels.ChatModelsSpec
