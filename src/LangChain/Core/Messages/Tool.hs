@@ -19,6 +19,8 @@ module LangChain.Core.Messages.Tool
   , toolCall
   , toolCallChunk
   , invalidToolCall
+  , defaultToolParser
+  , defaultToolChunkParser
   , toolCallToJson
   , toolCallFromJson
   , toolCallChunkToJson
@@ -27,13 +29,15 @@ module LangChain.Core.Messages.Tool
   , invalidToolCallFromJson
   ) where
 
-import Data.Aeson (Value (..), fromJSON, object, (.=))
+import Data.Aeson (Value (..), eitherDecodeStrict', fromJSON, object, (.=))
 import Data.Aeson.Key (Key)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Aeson.Types (Pair, Result (..))
+import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
+import Data.Text.Encoding (encodeUtf8)
 import LangChain.Core.Messages.Base (MessageError (..))
 
 -- | The Python type marker of a tool call.
@@ -123,6 +127,111 @@ toolCallChunk = ToolCallChunk
 -- record keeps the raw arguments and the optional error.
 invalidToolCall :: Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> InvalidToolCall
 invalidToolCall = InvalidToolCall
+
+-- | Parse raw provider tool calls in the OpenAI @function@ shape.
+--
+-- A raw call that carries a @function@ object is read: the tool name, the raw
+-- @arguments@ text and the top-level identifier. When the argument text reads
+-- as JSON it becomes a 'ToolCall' whose arguments are the parsed value (an
+-- absent or empty value becomes an empty object); when it does not read, the
+-- call becomes an 'InvalidToolCall' that keeps the raw text and no error. A raw
+-- call without a @function@ object is skipped, matching the Python parser.
+defaultToolParser :: [Value] -> ([ToolCall], [InvalidToolCall])
+defaultToolParser rawCalls = (toolCalls, invalidCalls)
+  where
+    parsed = mapMaybe parseRawToolCall rawCalls
+    toolCalls = [call | Left call <- parsed]
+    invalidCalls = [call | Right call <- parsed]
+
+-- | Parse one raw provider call in the OpenAI @function@ shape.
+--
+-- The result is a 'Left' for a valid call and a 'Right' for an invalid one, so
+-- the caller can gather both lists in one pass. A raw value that is not an
+-- object, or that has no @function@ object, is skipped.
+parseRawToolCall :: Value -> Maybe (Either ToolCall InvalidToolCall)
+parseRawToolCall (Object rawCall) =
+  case KeyMap.lookup "function" rawCall of
+    Just (Object functionObject) ->
+      Just $ case parseToolArguments (KeyMap.lookup "arguments" functionObject) of
+        Right args ->
+          Left
+            ToolCall
+              { toolCallId = optionalText "id" rawCall
+              , toolCallName = maybe "" id (optionalText "name" functionObject)
+              , toolCallArgs = args
+              , toolCallType = Just toolCallTypeName
+              }
+        Left rawArguments ->
+          Right
+            InvalidToolCall
+              { invalidToolCallId = optionalText "id" rawCall
+              , invalidToolCallName = optionalText "name" functionObject
+              , invalidToolCallArgs = rawArguments
+              , invalidToolCallError = Nothing
+              }
+    _ -> Nothing
+parseRawToolCall _ = Nothing
+
+-- | Parse the raw @arguments@ text of a tool call as JSON.
+--
+-- Text that reads as JSON is returned as the parsed value with the Python
+-- @or {}@ default applied. Text that does not read, and any absent or non-text
+-- argument, is a 'Left' carrying the raw text when there is one.
+parseToolArguments :: Maybe Value -> Either (Maybe Text) Value
+parseToolArguments (Just (String rawArguments)) =
+  case eitherDecodeStrict' (encodeUtf8 rawArguments) :: Either String Value of
+    Right value -> Right (argumentsOrDefault value)
+    Left _ -> Left (Just rawArguments)
+parseToolArguments _ = Left Nothing
+
+-- | Replace a falsy parsed argument value with an empty object.
+--
+-- The Python parser writes @args=function_args or {}@, so a JSON @null@, an
+-- empty string, an empty list or another falsy value becomes @{}@.
+argumentsOrDefault :: Value -> Value
+argumentsOrDefault value
+  | isFalsy value = Object mempty
+  | otherwise = value
+
+-- | Test whether a JSON value is falsy in the Python sense.
+isFalsy :: Value -> Bool
+isFalsy Null = True
+isFalsy (Bool False) = True
+isFalsy (Bool True) = False
+isFalsy (Number number) = number == 0
+isFalsy (String text) = Text.null text
+isFalsy (Array values) = null values
+isFalsy (Object values) = KeyMap.null values
+
+-- | Parse raw provider tool calls in the OpenAI @function@ shape into chunks.
+--
+-- Every raw call that is an object becomes a 'ToolCallChunk'. A call that
+-- carries a @function@ object takes that object's name and raw argument text;
+-- a call without one leaves both absent. The top-level identifier and index are
+-- read when present, matching the Python chunk parser.
+defaultToolChunkParser :: [Value] -> [ToolCallChunk]
+defaultToolChunkParser = mapMaybe parseRawToolCallChunk
+
+-- | Parse one raw provider call in the OpenAI @function@ shape into a chunk.
+--
+-- A raw value that is not an object is skipped. The @function@ object is
+-- optional: when it is absent the name and the arguments are absent too.
+parseRawToolCallChunk :: Value -> Maybe ToolCallChunk
+parseRawToolCallChunk (Object rawCall) =
+  Just
+    ToolCallChunk
+      { toolCallChunkId = optionalText "id" rawCall
+      , toolCallChunkName = functionField "name"
+      , toolCallChunkArgs = functionField "arguments"
+      , toolCallChunkIndex = optionalInt "index" rawCall
+      }
+  where
+    functionField :: Key -> Maybe Text
+    functionField key =
+      case KeyMap.lookup "function" rawCall of
+        Just (Object functionObject) -> optionalText key functionObject
+        _ -> Nothing
+parseRawToolCallChunk _ = Nothing
 
 -- | Write a tool call in the Python JSON form.
 --

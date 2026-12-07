@@ -5,6 +5,8 @@ import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Text (Text)
 import LangChain.Core.Messages.Tool
   ( ToolCall (..)
+  , defaultToolChunkParser
+  , defaultToolParser
   , invalidToolCall
   , invalidToolCallFromJson
   , invalidToolCallToJson
@@ -38,6 +40,60 @@ spec = describe "LangChain.Core.Messages.Tool" $ do
       marker (invalidToolCallToJson call)
         `shouldBe` Just invalidToolCallTypeName
       invalidToolCallTypeName `shouldBe` "invalid_tool_call"
+
+  describe "defaultToolParser" $ do
+    it "parses a valid call from valid arguments" $ do
+      let rawCalls =
+            [ object
+                [ "id" .= ("call_1" :: Text)
+                , "function"
+                    .= object
+                      [ "name" .= ("foo" :: Text)
+                      , "arguments" .= ("{\"a\": 1}" :: Text)
+                      ]
+                ]
+            ]
+      defaultToolParser rawCalls
+        `shouldBe` ( [toolCall (Just "call_1") "foo" (object ["a" .= (1 :: Int)])]
+                   , []
+                   )
+
+    it "keeps the raw text of a broken call with no error" $ do
+      let rawCalls =
+            [ object
+                [ "id" .= ("call_2" :: Text)
+                , "function"
+                    .= object
+                      [ "name" .= ("bar" :: Text)
+                      , "arguments" .= ("{" :: Text)
+                      ]
+                ]
+            ]
+      defaultToolParser rawCalls
+        `shouldBe` ( []
+                   , [invalidToolCall (Just "call_2") (Just "bar") (Just "{") Nothing]
+                   )
+
+  describe "defaultToolChunkParser" $ do
+    it "reads the function shape into one chunk" $ do
+      let rawCalls =
+            [ object
+                [ "id" .= ("1" :: Text)
+                , "index" .= (0 :: Int)
+                , "function"
+                    .= object
+                      [ "name" .= ("foo" :: Text)
+                      , "arguments" .= ("{\"a\":" :: Text)
+                      ]
+                ]
+            ]
+      defaultToolChunkParser rawCalls
+        `shouldBe` [toolCallChunk (Just "1") (Just "foo") (Just "{\"a\":") (Just 0)]
+
+    it "leaves the name and arguments absent without a function object" $ do
+      let rawCalls = [object ["id" .= ("1" :: Text), "index" .= (0 :: Int)]]
+      defaultToolChunkParser rawCalls
+        `shouldBe` [toolCallChunk (Just "1") Nothing Nothing (Just 0)]
 
   describe "ToolCall JSON" $ do
     it "round-trips a call with an identifier" $ do
