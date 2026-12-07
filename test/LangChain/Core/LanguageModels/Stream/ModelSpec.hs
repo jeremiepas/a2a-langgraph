@@ -12,6 +12,9 @@ import LangChain.Core.LanguageModels.Stream.Model
   , Message (..)
   , Stream (..)
   , TextProjection (..)
+  , ToolCall (..)
+  , ToolCallChunk (..)
+  , ToolCallProjection (..)
   , newChatModelStream
   )
 import LangChain.Core.LanguageModels.Stream.Types
@@ -160,6 +163,76 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Model" $ do
     output <- modelStreamOutput stream
     messageText output `shouldBe` ""
 
+  it "yields three tool call chunks for the slices and carries id call_1 and name write_file on every item" $ do
+    pulls <- newIORef 0
+    source <- sourceOf pulls threeSliceToolCallEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    first <- toolCallProjectionNext (modelStreamToolCalls stream)
+    second <- toolCallProjectionNext (modelStreamToolCalls stream)
+    third <- toolCallProjectionNext (modelStreamToolCalls stream)
+    fourth <- toolCallProjectionNext (modelStreamToolCalls stream)
+    first
+      `shouldBe` Just
+        ToolCallChunk
+          { toolCallChunkId = Just "call_1"
+          , toolCallChunkName = Just "write_file"
+          , toolCallChunkArgs = Just "{\"path\": "
+          , toolCallChunkIndex = Nothing
+          }
+    second
+      `shouldBe` Just
+        ToolCallChunk
+          { toolCallChunkId = Just "call_1"
+          , toolCallChunkName = Just "write_file"
+          , toolCallChunkArgs = Just "\"a.py\""
+          , toolCallChunkIndex = Nothing
+          }
+    third
+      `shouldBe` Just
+        ToolCallChunk
+          { toolCallChunkId = Just "call_1"
+          , toolCallChunkName = Just "write_file"
+          , toolCallChunkArgs = Just "}"
+          , toolCallChunkIndex = Nothing
+          }
+    fourth `shouldBe` Nothing
+    calls <- toolCallProjectionFinal (modelStreamToolCalls stream)
+    calls
+      `shouldBe` [ ToolCall
+                     { toolCallId = "call_1"
+                     , toolCallName = "write_file"
+                     , toolCallArgs = object ["path" .= ("a.py" :: Text)]
+                     }
+                 ]
+
+  it "yields only the first slice and still assembles args {path: a.py, content: hi} at the finish" $ do
+    pulls <- newIORef 0
+    source <- sourceOf pulls quietToolCallEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    first <- toolCallProjectionNext (modelStreamToolCalls stream)
+    second <- toolCallProjectionNext (modelStreamToolCalls stream)
+    first
+      `shouldBe` Just
+        ToolCallChunk
+          { toolCallChunkId = Just "call_1"
+          , toolCallChunkName = Just "write_file"
+          , toolCallChunkArgs = Just "{\"path\": "
+          , toolCallChunkIndex = Nothing
+          }
+    second `shouldBe` Nothing
+    calls <- toolCallProjectionFinal (modelStreamToolCalls stream)
+    calls
+      `shouldBe` [ ToolCall
+                     { toolCallId = "call_1"
+                     , toolCallName = "write_file"
+                     , toolCallArgs =
+                         object
+                           [ "path" .= ("a.py" :: Text)
+                           , "content" .= ("hi" :: Text)
+                           ]
+                     }
+                 ]
+
   it "finishes two reasoning blocks one and two with onetwo" $ do
     pulls <- newIORef 0
     source <- sourceOf pulls twoReasoningBlockEvents
@@ -287,6 +360,43 @@ dataOnlyEvents =
   , ContentBlockStart (BlockIndexInt 1) (dataBlock (toJSON ("payload" :: Text)))
   , ContentBlockDelta (BlockIndexInt 1) (DataDelta (toJSON ("payload" :: Text)))
   , ContentBlockFinish (BlockIndexInt 1) (dataBlock (toJSON ("payload" :: Text)))
+  , messageFinish
+  ]
+
+-- | A client tool call streamed as three argument slices.
+threeSliceToolCallEvents :: [StreamEvent]
+threeSliceToolCallEvents =
+  [ messageStart
+  , ContentBlockStart (BlockIndexInt 0) (toolCallChunkBlock "call_1" "write_file" "")
+  , ContentBlockDelta (BlockIndexInt 0) (ToolCallArgsDelta "{\"path\": ")
+  , ContentBlockDelta (BlockIndexInt 0) (ToolCallArgsDelta "\"a.py\"")
+  , ContentBlockDelta (BlockIndexInt 0) (ToolCallArgsDelta "}")
+  , ContentBlockFinish
+      (BlockIndexInt 0)
+      (toolCallBlock "call_1" "write_file" (object ["path" .= ("a.py" :: Text)]))
+  , messageFinish
+  ]
+
+-- | A client tool call whose snapshots stop extending after the first slice.
+quietToolCallEvents :: [StreamEvent]
+quietToolCallEvents =
+  [ messageStart
+  , ContentBlockStart (BlockIndexInt 0) (toolCallChunkBlock "call_1" "write_file" "")
+  , ContentBlockDelta (BlockIndexInt 0) (toolCallSnapshot "{\"path\": ")
+  , ContentBlockDelta (BlockIndexInt 0) (toolCallSnapshot "{")
+  , ContentBlockDelta (BlockIndexInt 0) (toolCallSnapshot "{\"path\": \"a.py\", ")
+  , ContentBlockDelta (BlockIndexInt 0) (ToolCallArgsDelta "\"content\": \"hi\"}")
+  , ContentBlockFinish
+      (BlockIndexInt 0)
+      ( toolCallBlock
+          "call_1"
+          "write_file"
+          ( object
+              [ "path" .= ("a.py" :: Text)
+              , "content" .= ("hi" :: Text)
+              ]
+          )
+      )
   , messageFinish
   ]
 
@@ -419,6 +529,40 @@ reasoningBlock reasoning =
     ( object
         [ "type" .= ("reasoning" :: Text)
         , "reasoning" .= reasoning
+        ]
+    )
+
+-- | A client tool call start block with its identity and initial arguments.
+toolCallChunkBlock :: Text -> Text -> Text -> ContentBlock
+toolCallChunkBlock identifier name arguments =
+  nonStandardBlock
+    ( object
+        [ "type" .= ("tool_call_chunk" :: Text)
+        , "id" .= identifier
+        , "name" .= name
+        , "args" .= arguments
+        ]
+    )
+
+-- | A finished client tool call block with its parsed arguments.
+toolCallBlock :: Text -> Text -> Value -> ContentBlock
+toolCallBlock identifier name arguments =
+  nonStandardBlock
+    ( object
+        [ "type" .= ("tool_call" :: Text)
+        , "id" .= identifier
+        , "name" .= name
+        , "args" .= arguments
+        ]
+    )
+
+-- | A tool call argument snapshot delta.
+toolCallSnapshot :: Text -> Delta
+toolCallSnapshot arguments =
+  BlockSnapshotDelta
+    ( Map.fromList
+        [ ("type", toJSON ("tool_call_chunk" :: Text))
+        , ("args", toJSON arguments)
         ]
     )
 

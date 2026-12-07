@@ -35,8 +35,10 @@ module LangChain.Core.LanguageModels.Stream.Model
 import Control.Applicative ((<|>))
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Control.Exception (Exception, throwIO)
-import Data.Aeson (Value (..))
+import Data.Aeson (Value (..), decodeStrict')
+import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
+import Data.Aeson.Types (Result (..), fromJSON)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -44,6 +46,7 @@ import Data.Sequence (Seq, (|>))
 import qualified Data.Sequence as Seq
 import Data.Text (Text)
 import qualified Data.Text as Text
+import Data.Text.Encoding (encodeUtf8)
 import LangChain.Core.LanguageModels.Stream.Types
   ( BlockIndex
   , ContentBlock (..)
@@ -382,7 +385,51 @@ newTextProjection stateVar source constructorId select selectFinish selectFinal 
     , textProjectionFinal = final
     }
 
+-- | The projection state of one tool call block.
+--
+-- The state keeps the identity last seen on the block start or a snapshot,
+-- the accumulated argument text and whether the call has stopped extending.
+-- A server call keeps its arguments here too but never yields a chunk.
+data ToolCallState = ToolCallState
+  { toolCallStateId :: !(Maybe Text)
+  -- ^ The identifier last seen on a start or a snapshot.
+  , toolCallStateName :: !(Maybe Text)
+  -- ^ The name last seen on a start or a snapshot.
+  , toolCallStateArgs :: !Text
+  -- ^ The accumulated argument text of the call.
+  , toolCallStateQuiet :: !Bool
+  -- ^ Whether the arguments stopped extending the last yielded value.
+  , toolCallStateServer :: !Bool
+  -- ^ Whether the block is a server tool call.
+  , toolCallStateSeenStart :: !Bool
+  -- ^ Whether the block start was seen.
+  , toolCallStateProviderIndex :: !(Maybe Int)
+  -- ^ The provider index last seen on a start or a snapshot.
+  }
+  deriving stock (Eq, Show)
+
+-- | The empty projection state of a tool call block.
+emptyToolCallState :: ToolCallState
+emptyToolCallState =
+  ToolCallState
+    { toolCallStateId = Nothing
+    , toolCallStateName = Nothing
+    , toolCallStateArgs = Text.empty
+    , toolCallStateQuiet = False
+    , toolCallStateServer = False
+    , toolCallStateSeenStart = False
+    , toolCallStateProviderIndex = Nothing
+    }
+
 -- | Build a tool call projection over the shared log.
+--
+-- A client tool call yields one chunk per new argument slice, carrying the id
+-- and name last seen on its start or a snapshot. A slice is yielded only when
+-- the accumulated arguments extend the last yielded value: a snapshot that
+-- does not start with the held arguments marks the call quiet until its
+-- finish. A delta whose block never started yields nothing and is still
+-- assembled at the message finish, and a server tool call appends without
+-- yielding. The final value is the assembled client calls.
 newToolCallProjection ::
   MVar StreamState ->
   EventSource ->
@@ -390,6 +437,7 @@ newToolCallProjection ::
   IO ToolCallProjection
 newToolCallProjection stateVar source constructorId = do
   offsetRef <- newIORef 0
+  statesRef <- newIORef Map.empty
   let next = do
         offset <- readIORef offsetRef
         event <- readEventAt stateVar source constructorId offset
@@ -397,22 +445,266 @@ newToolCallProjection stateVar source constructorId = do
           Nothing -> pure Nothing
           Just appended -> do
             writeIORef offsetRef (offset + 1)
-            case appended of
-              ContentBlockDelta _ (ToolCallArgsDelta arguments) ->
-                pure
-                  ( Just
-                      ToolCallChunk
-                        { toolCallChunkId = Nothing
-                        , toolCallChunkName = Nothing
-                        , toolCallChunkArgs = Just arguments
-                        , toolCallChunkIndex = Nothing
-                        }
-                  )
-              _ -> next
+            stepToolCall statesRef appended next
+      final = do
+        events <- drainEventLog stateVar source constructorId
+        pure (assembleToolCalls events)
   pure ToolCallProjection
     { toolCallProjectionNext = next
-    , toolCallProjectionFinal = pure []
+    , toolCallProjectionFinal = final
     }
+
+-- | Advance the tool call projection by one event.
+stepToolCall ::
+  IORef (Map BlockIndex ToolCallState) ->
+  StreamEvent ->
+  IO (Maybe ToolCallChunk) ->
+  IO (Maybe ToolCallChunk)
+stepToolCall statesRef event next = case event of
+  ContentBlockStart index block ->
+    case toolCallStartFields block of
+      Nothing -> next
+      Just (isServer, fields) -> do
+        let merged = mergeToolCallFields fields emptyToolCallState
+            state =
+              merged
+                { toolCallStateSeenStart = True
+                , toolCallStateServer = isServer
+                }
+            startArguments = mapTextField "args" fields
+        modifyIORef' statesRef (Map.insert index state)
+        case (isServer, startArguments) of
+          (False, Just arguments) | not (Text.null arguments) ->
+            pure (Just (toolCallChunkOf state (Just arguments)))
+          _ -> next
+  ContentBlockDelta index delta -> case delta of
+    ToolCallArgsDelta arguments ->
+      applyToolCallArgsDelta statesRef index arguments next
+    BlockSnapshotDelta fields ->
+      applyToolCallSnapshot statesRef index fields next
+    _ -> next
+  _ -> next
+
+-- | Append an argument delta to its block and yield the slice when it is new.
+applyToolCallArgsDelta ::
+  IORef (Map BlockIndex ToolCallState) ->
+  BlockIndex ->
+  Text ->
+  IO (Maybe ToolCallChunk) ->
+  IO (Maybe ToolCallChunk)
+applyToolCallArgsDelta statesRef index arguments next = do
+  states <- readIORef statesRef
+  case Map.lookup index states of
+    Just state
+      | toolCallStateSeenStart state -> do
+          let updated =
+                state {toolCallStateArgs = toolCallStateArgs state <> arguments}
+          modifyIORef' statesRef (Map.insert index updated)
+          if toolCallStateServer state
+            || toolCallStateQuiet state
+            || Text.null arguments
+            then next
+            else pure (Just (toolCallChunkOf updated (Just arguments)))
+    _ -> next
+
+-- | Merge an argument snapshot into its block and yield its new tail.
+applyToolCallSnapshot ::
+  IORef (Map BlockIndex ToolCallState) ->
+  BlockIndex ->
+  Map Text Value ->
+  IO (Maybe ToolCallChunk) ->
+  IO (Maybe ToolCallChunk)
+applyToolCallSnapshot statesRef index fields next =
+  case mapTextField "type" fields of
+    Just "tool_call_chunk" ->
+      updateToolCallSnapshot statesRef index fields False next
+    Just "server_tool_call_chunk" ->
+      updateToolCallSnapshot statesRef index fields True next
+    _ -> next
+
+-- | Update the state of a snapshot and yield only the part that extends it.
+updateToolCallSnapshot ::
+  IORef (Map BlockIndex ToolCallState) ->
+  BlockIndex ->
+  Map Text Value ->
+  Bool ->
+  IO (Maybe ToolCallChunk) ->
+  IO (Maybe ToolCallChunk)
+updateToolCallSnapshot statesRef index fields isServer next = do
+  states <- readIORef statesRef
+  let existing = Map.findWithDefault emptyToolCallState index states
+      held = toolCallStateArgs existing
+      merged = mergeToolCallFields fields existing
+      updated =
+        merged
+          { toolCallStateServer = isServer || toolCallStateServer existing
+          }
+      snapshotArguments = mapTextField "args" fields
+  case (toolCallStateSeenStart existing, snapshotArguments) of
+    (False, _) -> do
+      modifyIORef' statesRef (Map.insert index updated)
+      next
+    (True, _) | toolCallStateServer updated -> do
+      modifyIORef' statesRef (Map.insert index updated)
+      next
+    (True, Just arguments)
+      | not (Text.isPrefixOf held arguments) -> do
+          modifyIORef'
+            statesRef
+            (Map.insert index updated {toolCallStateQuiet = True})
+          next
+      | Text.length arguments > Text.length held
+          && not (toolCallStateQuiet existing) -> do
+          modifyIORef' statesRef (Map.insert index updated)
+          pure
+            ( Just
+                ( toolCallChunkOf
+                    updated
+                    (Just (Text.drop (Text.length held) arguments))
+                )
+            )
+      | otherwise -> do
+          modifyIORef' statesRef (Map.insert index updated)
+          next
+    (True, Nothing) -> do
+      modifyIORef' statesRef (Map.insert index updated)
+      next
+
+-- | Merge the fields of a start or a snapshot into a tool call state.
+mergeToolCallFields :: Map Text Value -> ToolCallState -> ToolCallState
+mergeToolCallFields fields state =
+  state
+    { toolCallStateId = mapTextField "id" fields <|> toolCallStateId state
+    , toolCallStateName = mapTextField "name" fields <|> toolCallStateName state
+    , toolCallStateArgs =
+        maybe (toolCallStateArgs state) id (mapTextField "args" fields)
+    , toolCallStateProviderIndex =
+        mapIntField "index" fields <|> toolCallStateProviderIndex state
+    }
+
+-- | The chunk yielded by a tool call state.
+toolCallChunkOf :: ToolCallState -> Maybe Text -> ToolCallChunk
+toolCallChunkOf state arguments =
+  ToolCallChunk
+    { toolCallChunkId = toolCallStateId state
+    , toolCallChunkName = toolCallStateName state
+    , toolCallChunkArgs = arguments
+    , toolCallChunkIndex = toolCallStateProviderIndex state
+    }
+
+-- | The type and fields of a tool call start block.
+toolCallStartFields :: ContentBlock -> Maybe (Bool, Map Text Value)
+toolCallStartFields block = do
+  blockType <- mapTextField "type" (contentBlockFields block)
+  case blockType of
+    "tool_call_chunk" -> Just (False, contentBlockFields block)
+    "server_tool_call_chunk" -> Just (True, contentBlockFields block)
+    _ -> Nothing
+
+-- | The argument snapshot of a tool call block delta.
+toolCallSnapshotArguments :: Map Text Value -> Maybe Text
+toolCallSnapshotArguments fields = case mapTextField "type" fields of
+  Just "tool_call_chunk" -> mapTextField "args" fields
+  Just "server_tool_call_chunk" -> mapTextField "args" fields
+  _ -> Nothing
+
+-- | The fields of a content block when it is a non-standard JSON object.
+contentBlockFields :: ContentBlock -> Map Text Value
+contentBlockFields (NonStandardBlock block) =
+  case nonStandardBlockValue block of
+    Object objectValue ->
+      Map.fromList
+        [ (Key.toText key, value)
+        | (key, value) <- KeyMap.toList objectValue
+        ]
+    _ -> Map.empty
+contentBlockFields (TextBlock _) = Map.empty
+
+-- | Read a text field of a JSON object.
+mapTextField :: Text -> Map Text Value -> Maybe Text
+mapTextField key fields = case Map.lookup key fields of
+  Just (String text) -> Just text
+  _ -> Nothing
+
+-- | Read an integer field of a JSON object.
+mapIntField :: Text -> Map Text Value -> Maybe Int
+mapIntField key fields = case Map.lookup key fields of
+  Just value -> case fromJSON value of
+    Success integer -> Just integer
+    Error _ -> Nothing
+  Nothing -> Nothing
+
+-- | Assemble the client tool calls of a finished call.
+--
+-- A finished tool call block carries the parsed arguments. A call that never
+-- finished falls back to the argument slices accumulated in its slot, so an
+-- argument delta whose start was never seen is still assembled.
+assembleToolCalls :: [StreamEvent] -> [ToolCall]
+assembleToolCalls events =
+  [ toolCall
+  | (_, slot) <- Map.toAscList (accumulateBlocks events)
+  , Just toolCall <- [slotToolCall slot]
+  ]
+
+-- | Read one tool call from a block slot.
+slotToolCall :: BlockSlot -> Maybe ToolCall
+slotToolCall slot =
+  case slotFinished slot >>= finishedToolCall of
+    Just toolCall -> Just toolCall
+    Nothing -> unfinishedToolCall slot
+
+-- | Read a client tool call from a finished block.
+finishedToolCall :: ContentBlock -> Maybe ToolCall
+finishedToolCall block = do
+  blockType <- mapTextField "type" (contentBlockFields block)
+  if blockType == "server_tool_call" || blockType == "server_tool_call_chunk"
+    then Nothing
+    else
+      if blockType == "tool_call" || blockType == "tool_call_chunk"
+        then do
+          let fields = contentBlockFields block
+          identifier <- mapTextField "id" fields
+          name <- mapTextField "name" fields
+          arguments <- parseArgumentsValue (Map.lookup "args" fields)
+          pure
+            ToolCall
+              { toolCallId = identifier
+              , toolCallName = name
+              , toolCallArgs = arguments
+              }
+        else Nothing
+
+-- | Read a client tool call from the slices of a block that never finished.
+unfinishedToolCall :: BlockSlot -> Maybe ToolCall
+unfinishedToolCall slot = do
+  (isServer, startFields) <- slotStart slot >>= toolCallStartFields
+  if isServer
+    then Nothing
+    else do
+      let snapshot = slotSnapshot slot
+      identifier <-
+        mapTextField "id" snapshot <|> mapTextField "id" startFields
+      name <-
+        mapTextField "name" snapshot <|> mapTextField "name" startFields
+      arguments <- parseArgumentsValue (Just (String (slotArgs slot)))
+      pure
+        ToolCall
+          { toolCallId = identifier
+          , toolCallName = name
+          , toolCallArgs = arguments
+          }
+
+-- | Parse the arguments of a finished tool call block.
+parseArgumentsValue :: Maybe Value -> Maybe Value
+parseArgumentsValue Nothing = Just (Object KeyMap.empty)
+parseArgumentsValue (Just value@(Object _)) = Just value
+parseArgumentsValue (Just value@(Array _)) = Just value
+parseArgumentsValue (Just (String text)) = parseArgumentsText text
+parseArgumentsValue _ = Nothing
+
+-- | Parse an argument string as JSON.
+parseArgumentsText :: Text -> Maybe Value
+parseArgumentsText = decodeStrict' . encodeUtf8
 
 -- | Read the event at an offset, pulling the source when the log is behind.
 readEventAt ::
@@ -547,7 +839,13 @@ accumulateBlocks = foldl' step Map.empty
 startSlot :: ContentBlock -> Maybe BlockSlot -> BlockSlot
 startSlot block slot =
   let current = maybe emptyBlockSlot id slot
-  in current {slotStart = Just block}
+      startArguments = do
+        (_, fields) <- toolCallStartFields block
+        mapTextField "args" fields
+  in current
+       { slotStart = Just block
+       , slotArgs = maybe (slotArgs current) id startArguments
+       }
 
 -- | Append a delta to the slot of its block.
 deltaSlot :: Delta -> Maybe BlockSlot -> BlockSlot
@@ -561,7 +859,14 @@ deltaSlot delta slot =
          current {slotArgs = slotArgs current <> arguments}
        DataDelta value -> current {slotData = slotData current <> [value]}
        BlockSnapshotDelta fields ->
-         current {slotSnapshot = Map.union fields (slotSnapshot current)}
+         current
+           { slotSnapshot = Map.union fields (slotSnapshot current)
+           , slotArgs =
+               maybe
+                 (slotArgs current)
+                 id
+                 (toolCallSnapshotArguments fields)
+           }
        LegacyBlockDelta block -> current {slotLegacy = Just block}
 
 -- | Store a finished block and replace the authoritative text and reasoning it
