@@ -173,7 +173,8 @@ data ModelInput
 -- | The options of one model call.
 --
 -- The options carry the configuration of the run, the stop words that cut the
--- provider output and the call parameters the provider reads.
+-- provider output, the call parameters the provider reads and the tool
+-- definitions bound to the call.
 data CallOptions = CallOptions
   { callConfig :: !RunnableConfig
   -- ^ The configuration of the call: its run identifier, tags, metadata and
@@ -182,13 +183,15 @@ data CallOptions = CallOptions
   -- ^ The stop words that cut the output at the first occurrence.
   , callParams :: !(Map Text Value)
   -- ^ The call parameters passed to the provider.
+  , callTools :: ![Value]
+  -- ^ The tool definitions bound to the call, as JSON values.
   }
   deriving stock (Eq, Show)
 
--- | The default call options: the default configuration, no stop words and no
--- call parameters.
+-- | The default call options: the default configuration, no stop words, no
+-- call parameters and no tools.
 defaultCallOptions :: CallOptions
-defaultCallOptions = CallOptions defaultRunnableConfig [] Map.empty
+defaultCallOptions = CallOptions defaultRunnableConfig [] Map.empty []
 
 -- | The input one generation operation receives.
 --
@@ -338,18 +341,19 @@ batchChatModel model inputs options =
 
 -- | Whether a streaming call uses the stream operation of a model.
 --
--- Streaming needs a stream operation and a switch that allows it. A disabled
--- switch never uses the operation; a switch that skips it when tools are bound
--- currently allows it, because the call options do not carry tools yet.
+-- Streaming needs a stream operation and a switch that allows it.
+-- 'StreamingAllowed' uses the operation whenever the model has one,
+-- 'StreamingDisabled' never uses it, and 'StreamingDisabledWithTools' uses it
+-- only when the call passes no tools.
 shouldStream :: ChatModel -> CallOptions -> Bool
-shouldStream model _options =
+shouldStream model options =
   case chatModelStream model of
     Nothing -> False
     Just _ ->
       case chatModelDisableStreaming model of
         StreamingAllowed -> True
         StreamingDisabled -> False
-        StreamingDisabledWithTools -> True
+        StreamingDisabledWithTools -> null (callTools options)
 
 -- | Stream one chat model call and yield its message chunks.
 --

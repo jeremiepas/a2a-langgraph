@@ -111,7 +111,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
 
   it "defaults the call and generation requests to empty values" $ do
     defaultCallOptions
-      `shouldBe` CallOptions defaultRunnableConfig [] Map.empty
+      `shouldBe` CallOptions defaultRunnableConfig [] Map.empty []
     defaultGenerateRequest `shouldBe` GenerateRequest [] [] Map.empty
 
   it "returns an assistant message hello when the text hello is invoked" $ do
@@ -405,6 +405,62 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
             }
     chunks <- streamChatModel model (ModelText "hello") defaultCallOptions
     chunks `shouldBe` [AIChunk (aiMessageChunk (TextContent "invoke"))]
+
+  it "gives invoke at never, stream at always, and stream then invoke at skip-only-with-tools" $ do
+    let streamed =
+          ChatGenerationChunk
+            (AIChunk (aiMessageChunk (TextContent "stream")))
+            Nothing
+        model switch =
+          ( simpleChatModel
+              "test"
+              (\_ -> pure (AI (aiMessage (TextContent "invoke"))))
+          )
+            { chatModelStream = Just (\_ -> pure [streamed])
+            , chatModelDisableStreaming = switch
+            }
+        withTool =
+          defaultCallOptions
+            { callTools = [toJSON ("bound-tool" :: Text)]
+            }
+    neverChunks <-
+      streamChatModel (model StreamingDisabled) (ModelText "hello") defaultCallOptions
+    map messageChunkContent neverChunks
+      `shouldBe` [TextContent "invoke"]
+    alwaysChunks <-
+      streamChatModel (model StreamingAllowed) (ModelText "hello") defaultCallOptions
+    map messageChunkContent alwaysChunks
+      `shouldBe` [TextContent "stream", TextContent ""]
+    noToolChunks <-
+      streamChatModel
+        (model StreamingDisabledWithTools)
+        (ModelText "hello")
+        defaultCallOptions
+    map messageChunkContent noToolChunks
+      `shouldBe` [TextContent "stream", TextContent ""]
+    toolChunks <-
+      streamChatModel
+        (model StreamingDisabledWithTools)
+        (ModelText "hello")
+        withTool
+    map messageChunkContent toolChunks
+      `shouldBe` [TextContent "invoke"]
+
+  it "serves an invocation by generate unless the call asks for streaming" $ do
+    let streamed =
+          ChatGenerationChunk
+            (AIChunk (aiMessageChunk (TextContent "stream")))
+            Nothing
+        model =
+          ( simpleChatModel
+              "test"
+              (\_ -> pure (AI (aiMessage (TextContent "invoke"))))
+          )
+            { chatModelStream = Just (\_ -> pure [streamed])
+            , chatModelDisableStreaming = StreamingAllowed
+            }
+    message <- invokeChatModel model (ModelText "hello") defaultCallOptions
+    message `shouldBe` AI (aiMessage (TextContent "invoke"))
 
   it "fails with StreamChunkNotAssistant for a non-assistant generation" $ do
     let model =
