@@ -36,7 +36,9 @@ common shared
 library
   import:           shared
   hs-source-dirs:   src
-  exposed-modules:  LangChain.Core.LanguageModels.Stream
+  exposed-modules:  LangChain.Core.Callbacks.Manager
+                  , LangChain.Core.LanguageModels.ChatModels
+                  , LangChain.Core.LanguageModels.Stream
                   , LangChain.Core.LanguageModels.Stream.Bridge
                   , LangChain.Core.LanguageModels.Stream.Finish
                   , LangChain.Core.LanguageModels.Stream.Gateway

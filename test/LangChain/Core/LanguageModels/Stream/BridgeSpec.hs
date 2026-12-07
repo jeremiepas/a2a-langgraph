@@ -3,10 +3,20 @@ module LangChain.Core.LanguageModels.Stream.BridgeSpec (spec) where
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Control.Exception (try)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as Text
+import LangChain.Core.Callbacks.Manager (RunManager (..))
+import LangChain.Core.LanguageModels.ChatModels
+  ( ChatModel
+  , ChatModelStreamError (..)
+  , ModelInput (..)
+  , defaultCallOptions
+  , mkChatModel
+  , streamChatModel
+  )
 import LangChain.Core.LanguageModels.Stream.Bridge
   ( BridgedEvents (..)
   , MessageChunk (..)
@@ -16,14 +26,19 @@ import LangChain.Core.LanguageModels.Stream.Bridge
   , finalizeBlock
   , messageToEvents
   , startSkeleton
+  , streamChatModelEvents
   )
 import LangChain.Core.LanguageModels.Stream.Finish (FinishFields (..))
 import LangChain.Core.LanguageModels.Stream.Model
-  ( InvalidToolCall (..)
+  ( ChatModelStream (..)
+  , InvalidToolCall (..)
   , Message (..)
   , MessageContent (..)
+  , ModelStreamError (..)
   , Stream (..)
+  , TextProjection (..)
   , ToolCall (..)
+  , closeModelStream
   )
 import LangChain.Core.LanguageModels.Stream.Types
   ( BlockIndex (..)
@@ -34,7 +49,7 @@ import LangChain.Core.LanguageModels.Stream.Types
   , TextContentBlock (..)
   , UsageMetadata (..)
   )
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn)
 
 -- | The tests of the compatibility bridge from chunks to events.
 spec :: Spec
@@ -882,6 +897,153 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
         finishFieldsValue `shouldBe` FinishFields (Just "stop") Nothing Nothing
       other -> fail ("unexpected invalid replay finish: " <> show other)
 
+  it "emits no event and reports one llmError with No generation chunks were returned and no llmEnd for an empty chunk stream" $ do
+    ends <- newIORef 0
+    errors <- newIORef 0
+    let runManager = recordingRunManager ends errors
+    model <- chunkModel []
+    stream <-
+      streamChatModelEvents
+        runManager
+        model
+        (ModelText "test")
+        defaultCallOptions
+    cursor <- newEventCursor stream
+    events <- drainEventStream cursor
+    events `shouldBe` []
+    outcome <-
+      try (modelStreamOutput stream) :: IO (Either ChatModelStreamError Message)
+    case outcome of
+      Left failure ->
+        show failure `shouldBe` "No generation chunks were returned"
+      Right message ->
+        fail ("unexpected empty-stream message: " <> show message)
+    readIORef errors `shouldReturn` 1
+    readIORef ends `shouldReturn` 0
+
+  it "reports one llmEnd and no llmError for a text call" $ do
+    ends <- newIORef 0
+    errors <- newIORef 0
+    let runManager = recordingRunManager ends errors
+    model <-
+      chunkModel
+        [ chunkOf [textBlockAt Nothing "Hello"]
+        , chunkOf [textBlockAt Nothing " world"]
+        ]
+    stream <-
+      streamChatModelEvents
+        runManager
+        model
+        (ModelText "test")
+        defaultCallOptions
+    message <- modelStreamOutput stream
+    messageText message `shouldBe` "Hello world"
+    readIORef ends `shouldReturn` 1
+    readIORef errors `shouldReturn` 0
+
+  it "reports one llmError and no llmEnd when the stream is closed after the first delta" $ do
+    ends <- newIORef 0
+    errors <- newIORef 0
+    let runManager = recordingRunManager ends errors
+    model <-
+      chunkModel
+        [ chunkOf [textBlockAt Nothing "Hi"]
+        , chunkOf [textBlockAt Nothing " there"]
+        ]
+    stream <-
+      streamChatModelEvents
+        runManager
+        model
+        (ModelText "test")
+        defaultCallOptions
+    cursor <- newEventCursor stream
+    _ <- streamNext cursor
+    _ <- streamNext cursor
+    delta <- streamNext cursor
+    case delta of
+      Just (ContentBlockDelta _ (TextDelta text)) ->
+        text `shouldBe` "Hi"
+      other -> fail ("unexpected first delta: " <> show other)
+    closeModelStream stream
+    closeModelStream stream
+    textOutcome <-
+      try (textProjectionFinal (modelStreamText stream)) ::
+        IO (Either ModelStreamError Text)
+    textOutcome `shouldBe` Left ModelStreamClosed
+    messageOutcome <-
+      try (modelStreamOutput stream) ::
+        IO (Either ModelStreamError Message)
+    messageOutcome `shouldBe` Left ModelStreamClosed
+    readIORef errors `shouldReturn` 1
+    readIORef ends `shouldReturn` 0
+
+  it "asks the provider for no more chunk after a close" $ do
+    ends <- newIORef 0
+    errors <- newIORef 0
+    pulls <- newIORef (0 :: Int)
+    chunksRef <-
+      newIORef
+        [ chunkOf [textBlockAt Nothing "Hi"]
+        , chunkOf [textBlockAt Nothing " there"]
+        ]
+    let runManager = recordingRunManager ends errors
+        model =
+          mkChatModel "fake" $ \_ _ _ ->
+            Stream
+              { streamNext = do
+                  modifyIORef' pulls (+ 1)
+                  current <- readIORef chunksRef
+                  case current of
+                    [] -> pure Nothing
+                    (chunk : rest) -> do
+                      writeIORef chunksRef rest
+                      pure (Just chunk)
+              }
+    stream <-
+      streamChatModelEvents
+        runManager
+        model
+        (ModelText "test")
+        defaultCallOptions
+    cursor <- newEventCursor stream
+    _ <- streamNext cursor
+    _ <- streamNext cursor
+    _ <- streamNext cursor
+    readsBeforeClose <- readIORef pulls
+    readsBeforeClose `shouldBe` 1
+    closeModelStream stream
+    readsAfterClose <- readIORef pulls
+    readsAfterClose `shouldBe` readsBeforeClose
+    readIORef errors `shouldReturn` 1
+    readIORef ends `shouldReturn` 0
+
+  it "streams a model through streamChatModel with one run manager" $ do
+    managerIds <- newIORef []
+    chunksRef <- newIORef [chunkOf [textBlockAt Nothing "Hello"]]
+    recorded <- newIORef False
+    let model =
+          mkChatModel "fake" $ \runManager _ _ ->
+            Stream
+              { streamNext = do
+                  seen <- readIORef recorded
+                  if seen
+                    then pure ()
+                    else do
+                      writeIORef recorded True
+                      modifyIORef' managerIds (runManagerId runManager :)
+                  current <- readIORef chunksRef
+                  case current of
+                    [] -> pure Nothing
+                    (chunk : rest) -> do
+                      writeIORef chunksRef rest
+                      pure (Just chunk)
+              }
+    chunks <-
+      drainChunkStream
+        (streamChatModel model (ModelText "test") defaultCallOptions)
+    length chunks `shouldBe` 1
+    readIORef managerIds `shouldReturn` ["lc_run-fake"]
+
 -- | Build the non-standard carrier of a provider block object.
 nonStandardBlock :: Value -> Maybe Text -> ContentBlock
 nonStandardBlock value identifier =
@@ -984,6 +1146,41 @@ chunkStream chunks = do
               writeIORef remaining rest
               pure (Just chunk)
       }
+
+-- | A run manager that counts its end and error callbacks.
+recordingRunManager :: IORef Int -> IORef Int -> RunManager
+recordingRunManager ends errors =
+  RunManager
+    { runManagerId = "lc_run-recorded"
+    , runManagerOnEnd = \_ -> modifyIORef' ends (+ 1)
+    , runManagerOnError = \_ -> modifyIORef' errors (+ 1)
+    }
+
+-- | A chat model over a fixed list of chunks.
+chunkModel :: [MessageChunk] -> IO ChatModel
+chunkModel chunks = do
+  remaining <- newIORef chunks
+  pure $
+    mkChatModel "fake" $ \_ _ _ ->
+      Stream
+        { streamNext = do
+            current <- readIORef remaining
+            case current of
+              [] -> pure Nothing
+              (chunk : rest) -> do
+                writeIORef remaining rest
+                pure (Just chunk)
+        }
+
+-- | Drain a chunk stream into its list.
+drainChunkStream :: Stream MessageChunk -> IO [MessageChunk]
+drainChunkStream stream = go []
+  where
+    go completed = do
+      next <- streamNext stream
+      case next of
+        Nothing -> pure (reverse completed)
+        Just chunk -> go (chunk : completed)
 
 -- | Drain a fixed event stream into its list.
 drainEventStream :: Stream StreamEvent -> IO [StreamEvent]

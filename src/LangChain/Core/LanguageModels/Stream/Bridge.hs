@@ -20,6 +20,10 @@
 -- block in first-seen order at the end of the chunks, and the message finish.
 -- The stream form returns the events with the gateway side channel of the
 -- call, and 'chunksToEventList' is the same bridge over a list of chunks.
+--
+-- 'streamChatModelEvents' is the adapter over the bridge: it pulls the model's
+-- chunks under the caller's run manager, returns the same events, and reports
+-- the end or the error of the call exactly once.
 module LangChain.Core.LanguageModels.Stream.Bridge
   ( MessageChunk (..)
   , BridgedEvents (..)
@@ -29,26 +33,43 @@ module LangChain.Core.LanguageModels.Stream.Bridge
   , chunksToEventList
   , chunksToMessage
   , messageToEvents
+  , streamChatModelEvents
   ) where
 
 import Control.Applicative ((<|>))
+import Control.Exception (SomeException, catch, throwIO, toException, try)
 import Data.Aeson (Value (..), decodeStrict')
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (encodeUtf8)
+import LangChain.Core.Callbacks.Manager
+  ( LlmResponse (..)
+  , RunManager
+  , llmEnd
+  , llmError
+  )
+import LangChain.Core.LanguageModels.ChatModels
+  ( CallOptions
+  , ChatModel
+  , ChatModelStreamError (..)
+  , MessageChunk (..)
+  , ModelInput
+  , streamChatModelWithManager
+  )
 import LangChain.Core.LanguageModels.Stream.Finish (finishFields)
 import LangChain.Core.LanguageModels.Stream.Model
-  ( EventSource (..)
+  ( ChatModelStream (..)
+  , EventSource (..)
   , InvalidToolCall (..)
   , Message (..)
   , MessageContent (..)
+  , ModelStreamError (..)
   , Stream (..)
-  , modelStreamOutput
   , newChatModelStream
   )
 import LangChain.Core.LanguageModels.Stream.Types
@@ -60,27 +81,6 @@ import LangChain.Core.LanguageModels.Stream.Types
   , TextContentBlock (..)
   , UsageMetadata (..)
   )
-
--- | One chunk of a streamed assistant message.
---
--- A chunk carries the content blocks seen in one pull, the identifier the
--- producer set on the message, and the response metadata, usage and additional
--- keyword arguments that accumulate across the chunks of a call. The source
--- index of a block lives on the block itself, so the bridge can group the
--- pieces of a block without a separate side table.
-data MessageChunk = MessageChunk
-  { messageChunkContent :: ![ContentBlock]
-  -- ^ The content blocks of the chunk, in provider order.
-  , messageChunkId :: !(Maybe Text)
-  -- ^ The identifier of the message, when the producer set one.
-  , messageChunkResponseMetadata :: !(Map Text Value)
-  -- ^ The response metadata the provider set on the chunk.
-  , messageChunkUsageMetadata :: !(Maybe UsageMetadata)
-  -- ^ The token usage of the chunk, when the provider reported one.
-  , messageChunkAdditionalKwargs :: !(Map Text Value)
-  -- ^ The additional keyword arguments the provider set on the chunk.
-  }
-  deriving stock (Eq, Show)
 
 -- | The identity of a block across the chunks of a call.
 --
@@ -115,9 +115,7 @@ emptyLedger = BlockKeyLedger 0 Map.empty []
 
 -- | The accumulating state of the chunk stream.
 data BridgeState = BridgeState
-  { bridgeEvents :: ![StreamEvent]
-  -- ^ The block events emitted so far, in reverse order.
-  , bridgeLedger :: !BlockKeyLedger
+  { bridgeLedger :: !BlockKeyLedger
   -- ^ The block ledger of the call.
   , bridgeResponseMetadata :: !(Map Text Value)
   -- ^ The response metadata merged across the chunks.
@@ -129,7 +127,7 @@ data BridgeState = BridgeState
 
 -- | The empty state of the chunk stream.
 emptyBridgeState :: BridgeState
-emptyBridgeState = BridgeState [] emptyLedger Map.empty Nothing Map.empty
+emptyBridgeState = BridgeState emptyLedger Map.empty Nothing Map.empty
 
 -- | The events of a chunk stream and the gateway metadata kept out of band.
 --
@@ -155,17 +153,77 @@ data BridgedEvents = BridgedEvents
 -- with 'finalizeBlock', and the message finishes with the merged response
 -- metadata, the accumulated usage, the finish fields and the additional keyword
 -- arguments. The gateway's @lc_gateway_metadata@ never enters the events;
--- 'bridgedGatewayMetadata' returns it out of band. The chunks are drained when
--- this action runs, so the returned stream replays the same events a list of
--- the same chunks yields with 'chunksToEventList'.
+-- 'bridgedGatewayMetadata' returns it out of band.
+--
+-- The chunks are pulled as the events are consumed: the first pull reads the
+-- first chunk and returns the message start, later pulls read the next chunk,
+-- and the pull after the last chunk finishes the open blocks and the message. A
+-- consumer that closes early leaves the remaining chunks unread, and the same
+-- chunks still yield the same events a list of them yields with
+-- 'chunksToEventList'.
 chunksToEvents :: Maybe Text -> Stream MessageChunk -> IO BridgedEvents
 chunksToEvents messageId chunkStream = do
-  chunks <- drainStream chunkStream
-  events <- streamOfList (chunkEvents messageId chunks)
+  queueRef <- newIORef []
+  stateRef <- newIORef emptyBridgeState
+  chunksRef <- newIORef []
+  startedRef <- newIORef False
+  doneRef <- newIORef False
+  let enqueue events = modifyIORef' queueRef (<> events)
+      remember chunk = modifyIORef' chunksRef (chunk :)
+      startWith chunk = do
+        remember chunk
+        enqueue [messageStartFor messageId chunk]
+        let (events, state) = stepChunkEvents emptyBridgeState chunk
+        writeIORef stateRef state
+        enqueue events
+      continueWith chunk = do
+        remember chunk
+        state <- readIORef stateRef
+        let (events, state') = stepChunkEvents state chunk
+        writeIORef stateRef state'
+        enqueue events
+      finishCall = do
+        state <- readIORef stateRef
+        let ledger = bridgeLedger state
+            accumulatedBlocks = map snd (Map.elems (ledgerEntries ledger))
+        enqueue
+          ( finishedBlocks ledger
+              <> [messageFinishFor state accumulatedBlocks]
+          )
+        writeIORef doneRef True
+      next = do
+        pending <- readIORef queueRef
+        case pending of
+          (event : rest) -> do
+            writeIORef queueRef rest
+            pure (Just event)
+          [] -> do
+            done <- readIORef doneRef
+            if done
+              then pure Nothing
+              else do
+                started <- readIORef startedRef
+                if started
+                  then do
+                    more <- streamNext chunkStream
+                    case more of
+                      Nothing -> finishCall >> next
+                      Just chunk -> continueWith chunk >> next
+                  else do
+                    first <- streamNext chunkStream
+                    case first of
+                      Nothing -> do
+                        writeIORef doneRef True
+                        pure Nothing
+                      Just chunk -> do
+                        writeIORef startedRef True
+                        startWith chunk
+                        next
   pure
     BridgedEvents
-      { bridgedStream = events
-      , bridgedGatewayMetadata = pure (gatewayMetadataOf chunks)
+      { bridgedStream = Stream {streamNext = next}
+      , bridgedGatewayMetadata =
+          gatewayMetadataOf . reverse <$> readIORef chunksRef
       }
 
 -- | Turn a list of chunks into the ordered events of a call.
@@ -180,20 +238,6 @@ chunksToEventList messageId chunks = do
   events <- drainStream (bridgedStream bridged)
   gateway <- bridgedGatewayMetadata bridged
   pure (events, gateway)
-
--- | The event list of a chunk list.
-chunkEvents :: Maybe Text -> [MessageChunk] -> [StreamEvent]
-chunkEvents messageId chunks = case chunks of
-  [] -> []
-  (firstChunk : _) ->
-    let finalState = foldl' stepChunk emptyBridgeState chunks
-        ledger = bridgeLedger finalState
-        accumulatedBlocks = map snd (Map.elems (ledgerEntries ledger))
-    in messageStartFor messageId firstChunk
-         : ( reverse (bridgeEvents finalState)
-               <> finishedBlocks ledger
-               <> [messageFinishFor finalState accumulatedBlocks]
-           )
 
 -- | Drain a pull stream into a list.
 drainStream :: Stream a -> IO [a]
@@ -242,6 +286,162 @@ chunksToMessage messageId chunks = do
   stream <- newChatModelStream messageId source
   message <- modelStreamOutput stream
   pure (message, gateway)
+
+-- | Stream a chat model call as the ordered events of a call.
+--
+-- The chunk stream is obtained from the model under the caller's run manager,
+-- so the adapter opens no second run. The chunks are fed to 'chunksToEvents',
+-- which pulls them as the events are consumed, so a close before the finish
+-- stops the provider instead of draining it. It emits no event for an empty
+-- stream; the returned stream then fails its output with 'NoGenerationChunks'.
+-- A provider failure is reported once with 'llmError' and rethrown. The source
+-- wrapper reports 'llmEnd' once when the message finish reaches a consumer and
+-- 'llmError' once when a failure or a close arrives before that finish. A close
+-- after the message finish is a no-op and keeps the single end report.
+streamChatModelEvents ::
+  RunManager ->
+  ChatModel ->
+  ModelInput ->
+  CallOptions ->
+  IO ChatModelStream
+streamChatModelEvents runManager model input options = do
+  chunksRef <- newIORef []
+  let chunkStream = streamChatModelWithManager runManager model input options
+      countingChunkStream =
+        Stream
+          { streamNext = do
+              next <- streamNext chunkStream
+              case next of
+                Nothing -> pure Nothing
+                Just chunk -> do
+                  modifyIORef' chunksRef (chunk :)
+                  pure (Just chunk)
+          }
+  bridged <-
+    chunksToEvents Nothing countingChunkStream
+      `catch` reportChunkFailure runManager
+  reportedRef <- newIORef False
+  finishSeenRef <- newIORef False
+  let chunkCount = length <$> readIORef chunksRef
+      endResponse = do
+        chunks <- reverse <$> readIORef chunksRef
+        if null chunks
+          then pure (LlmResponse Nothing)
+          else do
+            (message, _) <- chunksToMessage Nothing chunks
+            pure (LlmResponse (Just message))
+  base <-
+    newChatModelStream
+      Nothing
+      ( reportingEventSource
+          runManager
+          reportedRef
+          finishSeenRef
+          endResponse
+          chunkCount
+          (eventSourceFromStream (bridgedStream bridged))
+      )
+  pure
+    base
+      { modelStreamGatewayMetadata = bridgedGatewayMetadata bridged
+      , modelStreamOutput =
+          modelStreamOutput base
+            `catch` \failure -> do
+              chunks <- readIORef chunksRef
+              translateEmptyCall (length chunks) failure
+      }
+
+-- | Report a chunk-stream failure once and rethrow it.
+reportChunkFailure :: RunManager -> SomeException -> IO BridgedEvents
+reportChunkFailure runManager failure = do
+  llmError runManager failure
+  throwIO failure
+
+-- | Build an event source over an event stream with no resource to release.
+eventSourceFromStream :: Stream StreamEvent -> EventSource
+eventSourceFromStream stream =
+  EventSource
+    { eventSourceNext = streamNext stream
+    , eventSourceClose = pure ()
+    }
+
+-- | Wrap an event source with the call callbacks of the adapter.
+--
+-- The end callback fires when the message finish is pulled. The error callback
+-- fires when the source fails, when it ends without a message finish, or when
+-- the stream is closed before the finish. A single flag keeps the two
+-- callbacks exclusive and at most one of them is reported.
+reportingEventSource ::
+  RunManager ->
+  IORef Bool ->
+  IORef Bool ->
+  IO LlmResponse ->
+  IO Int ->
+  EventSource ->
+  EventSource
+reportingEventSource runManager reportedRef finishSeenRef endResponse chunkCount inner =
+  EventSource
+    { eventSourceNext = do
+        outcome <- try (eventSourceNext inner) :: IO (Either SomeException (Maybe StreamEvent))
+        case outcome of
+          Left failure -> do
+            reportOnce reportedRef (llmError runManager failure)
+            throwIO failure
+          Right Nothing -> do
+            finished <- readIORef finishSeenRef
+            if finished
+              then pure Nothing
+              else do
+                count <- chunkCount
+                reportOnce
+                  reportedRef
+                  (llmError runManager (missingFinishError count))
+                pure Nothing
+          Right (Just event) -> do
+            if isMessageFinishEvent event
+              then do
+                writeIORef finishSeenRef True
+                response <- endResponse
+                reportOnce reportedRef (llmEnd runManager response)
+              else pure ()
+            pure (Just event)
+    , eventSourceClose = do
+        eventSourceClose inner
+        finished <- readIORef finishSeenRef
+        if finished
+          then pure ()
+          else
+            reportOnce
+              reportedRef
+              (llmError runManager (toException ModelStreamClosed))
+    }
+
+-- | Report a callback only when it has not been reported yet.
+reportOnce :: IORef Bool -> IO () -> IO ()
+reportOnce reportedRef action = do
+  reported <- readIORef reportedRef
+  if reported
+    then pure ()
+    else do
+      writeIORef reportedRef True
+      action
+
+-- | The failure of a source that ended without a message finish.
+missingFinishError :: Int -> SomeException
+missingFinishError chunkCount
+  | chunkCount == 0 = toException NoGenerationChunks
+  | otherwise = toException ModelStreamFinishedWithoutMessage
+
+-- | Translate the empty-call failure to the model stream error.
+translateEmptyCall :: Int -> ModelStreamError -> IO Message
+translateEmptyCall chunkCount ModelStreamFinishedWithoutMessage
+  | chunkCount == 0 = throwIO NoGenerationChunks
+translateEmptyCall _ failure = throwIO failure
+
+-- | Whether an event is the one message finish of the call.
+isMessageFinishEvent :: StreamEvent -> Bool
+isMessageFinishEvent MessageFinish {} = True
+isMessageFinishEvent _ = False
 
 -- | Replay an existing message as the event stream of a call.
 --
@@ -435,30 +635,31 @@ isToolCallBlock :: ContentBlock -> Bool
 isToolCallBlock block =
   contentBlockType block `elem` ["tool_call", "tool_call_chunk"]
 
--- | Advance the stream state by one chunk.
-stepChunk :: BridgeState -> MessageChunk -> BridgeState
-stepChunk state chunk =
-  let (blockEvents, ledger) =
+-- | Advance the stream state by one chunk and return its block events.
+stepChunkEvents :: BridgeState -> MessageChunk -> ([StreamEvent], BridgeState)
+stepChunkEvents state chunk =
+  let (events, ledger) =
         foldl'
           stepBlock
           ([], bridgeLedger state)
           (zip [0 ..] (messageChunkContent chunk))
-  in BridgeState
-       { bridgeEvents = reverse blockEvents <> bridgeEvents state
-       , bridgeLedger = ledger
-       , bridgeResponseMetadata =
-           Map.union
-             (stripGatewayMetadata (messageChunkResponseMetadata chunk))
-             (bridgeResponseMetadata state)
-       , bridgeUsage =
-           accumulateUsage
-             (bridgeUsage state)
-             (messageChunkUsageMetadata chunk)
-       , bridgeAdditionalKwargs =
-           mergeMetadata
-             (bridgeAdditionalKwargs state)
-             (messageChunkAdditionalKwargs chunk)
-       }
+  in ( events
+     , BridgeState
+         { bridgeLedger = ledger
+         , bridgeResponseMetadata =
+             Map.union
+               (stripGatewayMetadata (messageChunkResponseMetadata chunk))
+               (bridgeResponseMetadata state)
+         , bridgeUsage =
+             accumulateUsage
+               (bridgeUsage state)
+               (messageChunkUsageMetadata chunk)
+         , bridgeAdditionalKwargs =
+             mergeMetadata
+               (bridgeAdditionalKwargs state)
+               (messageChunkAdditionalKwargs chunk)
+         }
+     )
 
 -- | Advance the ledger and the block events by one block of a chunk.
 stepBlock ::
