@@ -124,7 +124,8 @@ test-suite spec
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Spec.hs
-  other-modules:    LangChain.Core.Messages.BaseSpec
+  other-modules:    LangChain.Core.Messages.AISpec
+                  , LangChain.Core.Messages.BaseSpec
                   , LangChain.Core.Messages.ChatSpec
                   , LangChain.Core.Messages.FunctionSpec
                   , LangChain.Core.Messages.HumanSpec

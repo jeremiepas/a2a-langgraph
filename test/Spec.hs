@@ -1,5 +1,6 @@
 module Main (main) where
 
+import LangChain.Core.Messages.AISpec qualified as MessagesAISpec
 import LangChain.Core.Messages.BaseSpec qualified as MessagesBaseSpec
 import LangChain.Core.Messages.ChatSpec qualified as MessagesChatSpec
 import LangChain.Core.Messages.FunctionSpec qualified as MessagesFunctionSpec
@@ -57,6 +58,7 @@ import Test.Hspec (hspec)
 
 main :: IO ()
 main = hspec $ do
+  MessagesAISpec.spec
   MessagesBaseSpec.spec
   MessagesChatSpec.spec
   MessagesFunctionSpec.spec
