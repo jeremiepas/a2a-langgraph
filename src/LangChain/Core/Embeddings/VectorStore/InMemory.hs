@@ -22,11 +22,14 @@ module LangChain.Core.Embeddings.VectorStore.InMemory
   , maxMarginalRelevanceSearchByVector
   , maxMarginalRelevanceSearch
   , dumpStore
+  , loadStore
   ) where
 
 import Control.Exception (Exception, throwIO)
 import Data.Aeson (Value, object, (.=))
+import Data.Aeson qualified as Aeson
 import Data.Aeson.Key qualified as Key
+import Data.Aeson.KeyMap qualified as KeyMap
 import Data.ByteString qualified as ByteString
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (sortBy)
@@ -334,6 +337,23 @@ dumpStore path store = do
       createDirectoryIfMissing True (takeDirectory path)
       ByteString.writeFile path (Text.Encoding.encodeUtf8 text)
 
+-- | Load a store from a JSON file with a supplied embedding model.
+--
+-- The file is parsed as JSON and each entry object is restored from its @id@,
+-- @vector@, @text@ and @metadata@ fields. The stored vectors, texts and
+-- metadata come from the file, so the embedding model is kept for later
+-- searches but is never called. A file that does not parse or does not have
+-- the saved shape fails with 'StoreJsonError'.
+loadStore :: FilePath -> Embeddings -> IO InMemoryVectorStore
+loadStore path model = do
+  decoded <- Aeson.eitherDecodeFileStrict path
+  case decoded of
+    Left err -> throwIO (StoreJsonError (Text.pack err))
+    Right value ->
+      case entriesFromValue value of
+        Left err -> throwIO (StoreJsonError err)
+        Right entries -> InMemoryVectorStore model <$> newIORef entries
+
 -- | The JSON object a stored entry becomes when the store is saved.
 entryObject :: VectorEntry -> Value
 entryObject entry =
@@ -343,6 +363,41 @@ entryObject entry =
     , "text" .= entryText entry
     , "metadata" .= entryMetadata entry
     ]
+
+-- | Rebuild the entry map from the JSON object a saved store becomes.
+entriesFromValue :: Value -> Either Text (Map Text VectorEntry)
+entriesFromValue value =
+  case value of
+    Aeson.Object objectValue ->
+      Map.fromList <$> traverse entryPair (KeyMap.toList objectValue)
+    _ -> Left "the store file is not a JSON object"
+  where
+    entryPair (_, entryValue) = do
+      entry <- entryFromValue entryValue
+      pure (entryId entry, entry)
+
+-- | Rebuild one entry from the JSON object a saved entry becomes.
+entryFromValue :: Value -> Either Text VectorEntry
+entryFromValue value =
+  case value of
+    Aeson.Object objectValue ->
+      VectorEntry
+        <$> requiredField "id" objectValue
+        <*> requiredField "vector" objectValue
+        <*> requiredField "text" objectValue
+        <*> requiredField "metadata" objectValue
+    _ -> Left "a store entry is not a JSON object"
+
+-- | Read one required field of an entry object, naming the field when it is
+-- missing or has the wrong shape.
+requiredField :: Aeson.FromJSON a => Key.Key -> KeyMap.KeyMap Value -> Either Text a
+requiredField key objectValue =
+  case KeyMap.lookup key objectValue of
+    Nothing -> Left ("a store entry has no " <> Key.toText key <> " field")
+    Just fieldValue ->
+      case Aeson.fromJSON fieldValue of
+        Aeson.Error message -> Left (Text.pack message)
+        Aeson.Success result -> Right result
 
 -- | Take the best @fetchK@ matching documents by similarity search, together
 -- with the vector of each candidate in the same order, so that maximal marginal

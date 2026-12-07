@@ -19,6 +19,7 @@ import LangChain.Core.Embeddings.VectorStore.InMemory
   , dumpStore
   , fromTexts
   , getByIds
+  , loadStore
   , maxMarginalRelevanceSearch
   , maxMarginalRelevanceSearchByVector
   , newInMemoryVectorStore
@@ -570,3 +571,15 @@ spec = do
           Right (Aeson.Object _) -> pure ()
           Right _ -> expectationFailure "the dump is not a JSON object"
           Left err -> expectationFailure ("the dump is not valid JSON: " <> err)
+
+    it "round-trips foo, bar, baz and returns the same first search result for foo" $
+      withTempDirectory $ \directory -> do
+        let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 6)
+            path = directory <> "/store.json"
+        store <- fromTexts model ["foo", "bar", "baz"] Nothing (Just ["1", "2", "3"])
+        expected <- similaritySearch store "foo" 1 Nothing
+        dumpStore path store
+        loaded <- loadStore path model
+        actual <- similaritySearch loaded "foo" 1 Nothing
+        actual `shouldBe` expected
+        map documentContent actual `shouldBe` ["foo"]
