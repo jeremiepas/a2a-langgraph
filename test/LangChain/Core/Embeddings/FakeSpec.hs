@@ -14,7 +14,7 @@ import Test.Hspec (Spec, describe, it, shouldBe, shouldNotBe)
 spec :: Spec
 spec = do
   describe "Fake embeddings for tests" $ do
-    it "draws three vectors of size four and a query vector of size four" $ do
+    it "The fake keeps the requested size" $ do
       let model = fakeEmbeddingModel (FakeEmbeddings 4)
       vectors <- embedDocuments model ["a", "b", "c"]
       length vectors `shouldBe` 3
@@ -34,7 +34,7 @@ spec = do
       deterministicSeed "Hello world!" `shouldBe` deterministicSeed "Hello world!"
       deterministicSeed "Hello world!" `shouldNotBe` deterministicSeed "Goodbye world!"
 
-    it "returns the same size-ten vector for Hello world twice and a different one for Goodbye world" $ do
+    it "The same text gives the same vector" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 10)
       first <- embedQuery model "Hello world!"
       second <- embedQuery model "Hello world!"
@@ -43,7 +43,7 @@ spec = do
       second `shouldBe` first
       other `shouldNotBe` first
 
-    it "gives a document vector equal to the query vector for the same text and differs when the second text changes" $ do
+    it "Documents use the same per-text seed as queries" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 10)
       documents <- embedDocuments model ["Hello world!", "Hello world!"]
       query <- embedQuery model "Hello world!"

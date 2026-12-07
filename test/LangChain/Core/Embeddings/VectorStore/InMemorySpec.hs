@@ -73,7 +73,7 @@ isStoreJsonOrLoadError _ = False
 spec :: Spec
 spec = do
   describe "The in-memory store and its entries" $ do
-    it "stores hello with the vector the model gives, the text hello and empty metadata" $ do
+    it "An entry holds the vector of its text" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
       store <- newInMemoryVectorStore model
       identifiers <-
@@ -87,7 +87,7 @@ spec = do
             `shouldBe` Just (VectorEntry "1" expectedVector "hello" Map.empty)
         [] -> expectationFailure "the model returned no vector for hello"
 
-    it "replaces the entry at identifier 1 with baz and its metadata on a second add" $ do
+    it "An existing identifier is replaced" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
           metadata = Map.fromList [("metadata", Aeson.String "value")]
       store <- newInMemoryVectorStore model
@@ -106,7 +106,7 @@ spec = do
       expectedVector <- embedQuery model "hello"
       exposedVector `shouldBe` expectedVector
   describe "Adding documents, texts and metadata" $ do
-    it "returns the given identifiers 1, 2, 3 in document order and stores exactly them" $ do
+    it "Given identifiers are returned in order" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
       store <- newInMemoryVectorStore model
       let documents =
@@ -121,7 +121,7 @@ spec = do
       map (fmap entryText . (`Map.lookup` entries)) identifiers
         `shouldBe` map (Just . documentContent) documents
 
-    it "uses the document identifiers 1, 2, 3 when no identifier list is given" $ do
+    it "A document identifier is used when no list is given" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
       store <- newInMemoryVectorStore model
       let documents =
@@ -134,7 +134,7 @@ spec = do
       entries <- readIORef (storeEntries store)
       Map.keys entries `shouldBe` ["1", "2", "3"]
 
-    it "lets identifier 6 override the document identifier 7 and leaves the document unchanged" $ do
+    it "A given identifier wins over the document identifier" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
       store <- newInMemoryVectorStore model
       let document = Document (Just "7") "foo" Map.empty
@@ -146,7 +146,7 @@ spec = do
       fmap entryId (Map.lookup "6" entries) `shouldBe` Just "6"
       fmap entryText (Map.lookup "6" entries) `shouldBe` Just "foo"
 
-    it "generates one non-empty identifier for a document without one and reads it back" $ do
+    it "A missing identifier is generated" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
       store <- newInMemoryVectorStore model
       identifiers <- addDocuments store [Document Nothing "foo" Map.empty] Nothing
@@ -186,7 +186,7 @@ spec = do
       map (fmap entryMetadata . (`Map.lookup` builtEntries)) ["1", "2", "3"]
         `shouldBe` [Just Map.empty, Just Map.empty, Just Map.empty]
 
-    it "refuses one identifier for two texts and changes nothing" $ do
+    it "A count mismatch is refused" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
       store <- newInMemoryVectorStore model
       _ <- addDocuments store [Document (Just "kept") "kept" Map.empty] Nothing
@@ -221,7 +221,7 @@ spec = do
       after `shouldBe` before
 
   describe "Delete by identifier" $ do
-    it "deletes 3 and leaves 1 and 2, and ignores 999" $ do
+    it "Delete removes only the requested entries" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
       store <- newInMemoryVectorStore model
       _ <- addTexts store ["foo", "bar", "baz"] Nothing (Just ["1", "2", "3"])
@@ -247,7 +247,7 @@ spec = do
       afterEmptyList <- readIORef (storeEntries store)
       afterEmptyList `shouldBe` before
   describe "Get documents by identifier" $ do
-    it "returns foo for 1 and baz for 3 with their metadata and nothing for 5" $ do
+    it "Missing identifiers are skipped in requested order" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
       let metadata = Map.fromList [("metadata", Aeson.String "value")]
       store <- newInMemoryVectorStore model
@@ -292,7 +292,7 @@ spec = do
       _ <- similaritySearchWithScore store "foo" 1 Nothing
       readIORef calls >>= \count -> count `shouldBe` 1
 
-    it "searches by vector and returns foo when the query operation throws" $ do
+    it "Search by vector avoids the query embedding" $ do
       let documentModel = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
           failingModel =
             Embeddings
@@ -305,21 +305,21 @@ spec = do
       results <- similaritySearchByVector store queryVector 1 Nothing
       map documentContent results `shouldBe` ["foo"]
 
-    it "returns foo first for query foo with k 1" $ do
+    it "The closest text comes first" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
       store <-
         fromTexts model ["foo", "bar", "baz"] Nothing (Just ["1", "2", "3"])
       results <- similaritySearch store "foo" 1 Nothing
       map documentContent results `shouldBe` ["foo"]
 
-    it "returns all three documents in descending score order for k 10 with foo first" $ do
+    it "A large k returns the whole corpus" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
       store <-
         fromTexts model ["foo", "bar", "baz"] Nothing (Just ["1", "2", "3"])
       results <- similaritySearch store "foo" 10 Nothing
       map documentContent results `shouldBe` ["foo", "bar", "baz"]
 
-    it "returns nothing from an empty store" $ do
+    it "An empty store returns nothing" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
       store <- newInMemoryVectorStore model
       results <- similaritySearch store "foo" 4 Nothing
@@ -356,7 +356,7 @@ spec = do
                    , (Document (Just "c") "gamma" kept, 0)
                    ]
 
-    it "scores foo 1 and gives a first score greater than the second for bar with k 2" $ do
+    it "The identical text scores one and scores decrease" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
       store <-
         fromTexts model ["foo", "bar", "baz"] Nothing (Just ["1", "2", "3"])
@@ -375,7 +375,7 @@ spec = do
           documentContent secondDocument `shouldBe` "foo"
         _ -> expectationFailure "expected exactly two scored results for bar"
   describe "Filtering a search" $ do
-    it "keeps foo with metadata id 1 for query fee" $ do
+    it "A metadata filter keeps one document" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
           metadata =
             [ Map.fromList [("id", Aeson.Number 1)]
@@ -396,7 +396,7 @@ spec = do
           )
       results `shouldBe` [Document (Just "1") "foo" (metadata !! 0)]
 
-    it "returns nothing for metadata id 3" $ do
+    it "A filter that matches nothing returns nothing" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
           metadata =
             [ Map.fromList [("id", Aeson.Number 1)]
@@ -417,7 +417,7 @@ spec = do
           )
       results `shouldBe` []
 
-    it "returns second document for id doc_2 and doc_1 plus doc_3 for the set" $ do
+    it "A filter sees the document identifier" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
       store <-
         fromTexts
@@ -536,7 +536,7 @@ spec = do
           (Just (\document -> documentId document /= Just "1"))
       map documentContent results `shouldBe` ["beta", "gamma"]
 
-    it "returns four documents with foo first and not foo second for k 10 and lambda 0.1" $ do
+    it "A duplicate is not chosen second" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 6)
       store <- fromTexts model ["foo", "foo", "fou", "foy"] Nothing Nothing
       results <- maxMarginalRelevanceSearch store "foo" 10 20 0.1 Nothing
@@ -547,13 +547,13 @@ spec = do
           secondText `shouldSatisfy` (/= "foo")
         _ -> expectationFailure "expected four documents"
 
-    it "returns nothing for k 0" $ do
+    it "Zero k returns nothing" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 6)
       store <- fromTexts model ["foo", "foo", "fou", "foy"] Nothing Nothing
       results <- maxMarginalRelevanceSearch store "foo" 0 20 0.1 Nothing
       results `shouldBe` []
   describe "Saving and loading the store" $ do
-    it "writes a JSON object keyed by identifier with id, vector, text and metadata" $
+    it "The file holds the entry fields" $
       withTempDirectory $ \directory -> do
         let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
             metadata = Map.fromList [("metadata", Aeson.String "value")]
@@ -591,7 +591,7 @@ spec = do
           Right _ -> expectationFailure "the dump is not a JSON object"
           Left err -> expectationFailure ("the dump is not valid JSON: " <> err)
 
-    it "round-trips foo, bar, baz and returns the same first search result for foo" $
+    it "A saved store loads and searches the same" $
       withTempDirectory $ \directory -> do
         let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 6)
             path = directory <> "/store.json"
@@ -603,7 +603,7 @@ spec = do
         actual `shouldBe` expected
         map documentContent actual `shouldBe` ["foo"]
 
-    it "loads a saved store with a failing document operation and reads a document by identifier" $
+    it "Loading does not embed the documents again" $
       withTempDirectory $ \directory -> do
         let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 6)
             failingModel =

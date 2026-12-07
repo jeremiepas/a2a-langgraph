@@ -8,7 +8,7 @@ import Test.Hspec (Spec, describe, it, shouldBe, shouldNotBe)
 spec :: Spec
 spec =
   describe "Embedding a list of texts and a query" $ do
-    it "embeds two texts as two ordered vectors of dimension three" $ do
+    it "A list of texts gives one vector per text" $ do
       vectors <- embedDocuments stubModel ["alpha", "beta"]
       vectors `shouldBe` [vectorFor "alpha", vectorFor "beta"]
       length vectors `shouldBe` 2
@@ -16,7 +16,7 @@ spec =
       documents <- embeddingFunction stubModel ["alpha", "beta"]
       documents `shouldBe` vectors
 
-    it "embeds a query as one vector, not a list of vectors" $ do
+    it "A query gives one vector" $ do
       vector <- embedQuery stubModel "alpha"
       vector `shouldBe` vectorFor "alpha"
       length vector `shouldBe` 3
