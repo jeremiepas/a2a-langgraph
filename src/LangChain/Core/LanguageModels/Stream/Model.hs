@@ -27,6 +27,8 @@ module LangChain.Core.LanguageModels.Stream.Model
   , ToolCallChunk (..)
   , ToolCall (..)
   , Message (..)
+  , BlockSlot (..)
+  , accumulateBlocks
   , newChatModelStream
   ) where
 
@@ -34,7 +36,7 @@ import Control.Applicative ((<|>))
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Control.Exception (Exception, throwIO)
 import Data.Aeson (Value)
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Sequence (Seq, (|>))
@@ -42,9 +44,12 @@ import qualified Data.Sequence as Seq
 import Data.Text (Text)
 import qualified Data.Text as Text
 import LangChain.Core.LanguageModels.Stream.Types
-  ( ContentBlock
+  ( BlockIndex
+  , ContentBlock (..)
   , Delta (..)
+  , NonStandardContentBlock (..)
   , StreamEvent (..)
+  , TextContentBlock (..)
   , UsageMetadata
   )
 
@@ -168,11 +173,40 @@ data Message = Message
   , messageContent :: ![ContentBlock]
   -- ^ The finished content blocks of the message.
   , messageText :: !Text
-  -- ^ The text accumulated from the text deltas.
+  -- ^ The authoritative text of the text blocks in wire index order.
   , messageResponseMetadata :: !(Map Text Value)
   -- ^ The metadata of the message start and finish.
   , messageUsageMetadata :: !(Maybe UsageMetadata)
   -- ^ The token usage reported on the message finish.
+  }
+  deriving stock (Eq, Show)
+
+-- | The accumulated state of one content block of a call.
+--
+-- The driver keeps one slot per wire index. A start stores the block
+-- skeleton, a delta appends to the text, reasoning or argument slices of the
+-- slot, a data delta appends a data item, a snapshot merges its fields and a
+-- legacy block replaces the current block. A finish stores the authoritative
+-- block and, for a text block, replaces the text seen from the deltas. A
+-- block that streams a delta without a start still gets a slot, so a late
+-- argument delta is assembled at the message finish.
+data BlockSlot = BlockSlot
+  { slotStart :: !(Maybe ContentBlock)
+  -- ^ The most recent start of the block, when one was seen.
+  , slotText :: !Text
+  -- ^ The authoritative text of the block.
+  , slotReasoning :: !Text
+  -- ^ The authoritative reasoning of the block.
+  , slotArgs :: !Text
+  -- ^ The argument slices of a tool call block.
+  , slotData :: ![Value]
+  -- ^ The data items of the block, in arrival order.
+  , slotSnapshot :: !(Map Text Value)
+  -- ^ The merged snapshot fields of the block.
+  , slotLegacy :: !(Maybe ContentBlock)
+  -- ^ The most recent legacy block delta of the block.
+  , slotFinished :: !(Maybe ContentBlock)
+  -- ^ The finished block, when the block finished.
   }
   deriving stock (Eq, Show)
 
@@ -209,9 +243,22 @@ initialState =
 newChatModelStream :: Maybe Text -> EventSource -> IO ChatModelStream
 newChatModelStream constructorId source = do
   stateVar <- newMVar initialState
-  textProjection <- newTextProjection stateVar source constructorId textDelta
+  textProjection <-
+    newTextProjection
+      stateVar
+      source
+      constructorId
+      textDelta
+      finishedText
+      messageTextOf
   reasoningProjection <-
-    newTextProjection stateVar source constructorId reasoningDelta
+    newTextProjection
+      stateVar
+      source
+      constructorId
+      reasoningDelta
+      (const Nothing)
+      reasoningTextOf
   toolCallProjection <- newToolCallProjection stateVar source constructorId
   let cursor = do
         offsetRef <- newIORef 0
@@ -252,15 +299,35 @@ reasoningDelta :: Delta -> Maybe Text
 reasoningDelta (ReasoningDelta reasoning) = Just reasoning
 reasoningDelta _ = Nothing
 
+-- | The authoritative text of a finished block, when the block carries text.
+finishedText :: ContentBlock -> Maybe Text
+finishedText (TextBlock block) = Just (textBlockText block)
+finishedText (NonStandardBlock _) = Nothing
+
+-- | Whether a slot finished with a text block.
+slotFinishedTextBlock :: BlockSlot -> Bool
+slotFinishedTextBlock slot = case slotFinished slot of
+  Just TextBlock {} -> True
+  _ -> False
+
 -- | Build a text projection over the shared log.
+--
+-- Each delta of the kind is yielded as it arrives. A finish that extends the
+-- text already seen for its block yields the new tail as one last delta; a
+-- finish that does not extend it yields nothing and still replaces the
+-- authoritative value of the block. The final value is the per-block text in
+-- ascending wire index order.
 newTextProjection ::
   MVar StreamState ->
   EventSource ->
   Maybe Text ->
   (Delta -> Maybe Text) ->
+  (ContentBlock -> Maybe Text) ->
+  ([StreamEvent] -> Text) ->
   IO TextProjection
-newTextProjection stateVar source constructorId select = do
+newTextProjection stateVar source constructorId select selectFinish selectFinal = do
   offsetRef <- newIORef 0
+  seenRef <- newIORef Map.empty
   let next = do
         offset <- readIORef offsetRef
         event <- readEventAt stateVar source constructorId offset
@@ -269,19 +336,27 @@ newTextProjection stateVar source constructorId select = do
           Just appended -> do
             writeIORef offsetRef (offset + 1)
             case appended of
-              ContentBlockDelta _ delta -> case select delta of
-                Just text -> pure (Just text)
+              ContentBlockDelta index delta -> case select delta of
+                Just text -> do
+                  modifyIORef'
+                    seenRef
+                    (Map.insertWith (\newText oldText -> oldText <> newText) index text)
+                  pure (Just text)
+                Nothing -> next
+              ContentBlockFinish index block -> case selectFinish block of
+                Just authoritative -> do
+                  seen <- readIORef seenRef
+                  let previous = Map.findWithDefault Text.empty index seen
+                      tailText = Text.drop (Text.length previous) authoritative
+                  writeIORef seenRef (Map.insert index authoritative seen)
+                  if Text.isPrefixOf previous authoritative && previous /= authoritative
+                    then pure (Just tailText)
+                    else next
                 Nothing -> next
               _ -> next
       final = do
         events <- drainEventLog stateVar source constructorId
-        pure
-          ( Text.concat
-              [ text
-              | ContentBlockDelta _ delta <- events
-              , Just text <- [select delta]
-              ]
-          )
+        pure (selectFinal events)
   pure TextProjection
     { textProjectionNext = next
     , textProjectionFinal = final
@@ -405,19 +480,21 @@ closeStream stateVar source =
             }
 
 -- | Build the message from the events of a finished call.
+--
+-- The content is the finished blocks in ascending wire index order, each
+-- carrying its index. The text is derived from the per-block slots, not from
+-- the arrival order of the deltas, so a corrected or out-of-order finish lands
+-- on its own block.
 assembleMessage :: Maybe Text -> [StreamEvent] -> Message
 assembleMessage constructorId events =
   Message
     { messageId = messageStartIdOf events <|> constructorId
     , messageContent =
-        [ block
-        | ContentBlockFinish _ block <- events
+        [ withBlockIndex index block
+        | (index, slot) <- Map.toAscList (accumulateBlocks events)
+        , Just block <- [slotFinished slot]
         ]
-    , messageText =
-        Text.concat
-          [ text
-          | ContentBlockDelta _ (TextDelta text) <- events
-          ]
+    , messageText = messageTextOf events
     , messageResponseMetadata =
         Map.unions
           [ messageStartMetadataOf events
@@ -425,6 +502,118 @@ assembleMessage constructorId events =
           ]
     , messageUsageMetadata = messageFinishUsageOf events
     }
+
+-- | Accumulate the block state of a call from its event log.
+--
+-- The map is keyed by wire index. A delta, data item, snapshot or legacy
+-- block creates the slot of its index when the block never started, which is
+-- the rule that an argument delta without a seen start is still assembled at
+-- the message finish. A finish stores the authoritative block and replaces the
+-- text it carries.
+accumulateBlocks :: [StreamEvent] -> Map BlockIndex BlockSlot
+accumulateBlocks = foldl' step Map.empty
+  where
+    step slots event = case event of
+      ContentBlockStart index block ->
+        Map.alter (Just . startSlot block) index slots
+      ContentBlockDelta index delta ->
+        Map.alter (Just . deltaSlot delta) index slots
+      ContentBlockFinish index block ->
+        Map.alter (Just . finishSlot block) index slots
+      MessageStart {} -> slots
+      MessageFinish {} -> slots
+
+-- | Store a block start in its slot.
+startSlot :: ContentBlock -> Maybe BlockSlot -> BlockSlot
+startSlot block slot =
+  let current = maybe emptyBlockSlot id slot
+  in current {slotStart = Just block}
+
+-- | Append a delta to the slot of its block.
+deltaSlot :: Delta -> Maybe BlockSlot -> BlockSlot
+deltaSlot delta slot =
+  let current = maybe emptyBlockSlot id slot
+  in case delta of
+       TextDelta text -> current {slotText = slotText current <> text}
+       ReasoningDelta reasoning ->
+         current {slotReasoning = slotReasoning current <> reasoning}
+       ToolCallArgsDelta arguments ->
+         current {slotArgs = slotArgs current <> arguments}
+       DataDelta value -> current {slotData = slotData current <> [value]}
+       BlockSnapshotDelta fields ->
+         current {slotSnapshot = Map.union fields (slotSnapshot current)}
+       LegacyBlockDelta block -> current {slotLegacy = Just block}
+
+-- | Store a finished block and replace the authoritative text it carries.
+finishSlot :: ContentBlock -> Maybe BlockSlot -> BlockSlot
+finishSlot block slot =
+  let current = maybe emptyBlockSlot id slot
+      authoritative = case block of
+        TextBlock textBlock -> textBlockText textBlock
+        NonStandardBlock _ -> slotText current
+  in current
+       { slotFinished = Just block
+       , slotText = authoritative
+       }
+
+-- | The empty slot of a block that no event named yet.
+emptyBlockSlot :: BlockSlot
+emptyBlockSlot =
+  BlockSlot
+    { slotStart = Nothing
+    , slotText = Text.empty
+    , slotReasoning = Text.empty
+    , slotArgs = Text.empty
+    , slotData = []
+    , slotSnapshot = Map.empty
+    , slotLegacy = Nothing
+    , slotFinished = Nothing
+    }
+
+-- | Put the wire index of a block on its finished content block.
+withBlockIndex :: BlockIndex -> ContentBlock -> ContentBlock
+withBlockIndex index block = case block of
+  TextBlock textBlock ->
+    TextBlock textBlock {textBlockIndex = Just index}
+  NonStandardBlock nonStandard ->
+    NonStandardBlock nonStandard {nonStandardBlockIndex = Just index}
+
+-- | The message-wide text of a call.
+--
+-- The authoritative text of the text blocks is concatenated in ascending wire
+-- index order. When no indexed text block arrived, the text deltas from zero
+-- are summed instead.
+messageTextOf :: [StreamEvent] -> Text
+messageTextOf events =
+  let slots =
+        [ slot
+        | slot <- Map.elems (accumulateBlocks events)
+        , not (Text.null (slotText slot)) || slotFinishedTextBlock slot
+        ]
+  in if null slots
+       then concatDeltas textDelta events
+       else Text.concat (map slotText slots)
+
+-- | The message-wide reasoning of a call, with the same per-block rule.
+reasoningTextOf :: [StreamEvent] -> Text
+reasoningTextOf events =
+  let slots =
+        [ slot
+        | slot <- Map.elems (accumulateBlocks events)
+        , not (Text.null (slotReasoning slot))
+        ]
+  in if null slots
+       then concatDeltas reasoningDelta events
+       else Text.concat (map slotReasoning slots)
+
+-- | Sum the deltas of one kind in arrival order.
+concatDeltas :: (Delta -> Maybe Text) -> [StreamEvent] -> Text
+concatDeltas select events =
+  Text.concat
+    [ text
+    | ContentBlockDelta _ delta <- events
+    , Just text <- [select delta]
+    ]
 
 -- | The identifier of the first message start.
 messageStartIdOf :: [StreamEvent] -> Maybe Text

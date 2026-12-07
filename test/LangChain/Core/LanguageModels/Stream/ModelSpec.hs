@@ -50,7 +50,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Model" $ do
     output <- modelStreamOutput stream
     messageId output `shouldBe` Just "msg-1"
     messageText output `shouldBe` "Hello world"
-    messageContent output `shouldBe` [textBlock "Hello world"]
+    messageContent output `shouldBe` [textBlockAt 0 "Hello world"]
     pulled <- readIORef pulls
     pulled `shouldBe` length textEvents
 
@@ -106,6 +106,48 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Model" $ do
     output <- modelStreamOutput stream
     messageId output `shouldBe` Just "msg-constructor"
 
+  it "assembles text A at index 0 and text B at index 1 and a text projection of AB" $ do
+    pulls <- newIORef 0
+    source <- sourceOf pulls twoTextBlockEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    final <- textProjectionFinal (modelStreamText stream)
+    final `shouldBe` "AB"
+    output <- modelStreamOutput stream
+    messageContent output `shouldBe` [textBlockAt 0 "A", textBlockAt 1 "B"]
+    messageText output `shouldBe` "AB"
+
+  it "yields hel then lo and ends at hello instead of helhello" $ do
+    pulls <- newIORef 0
+    source <- sourceOf pulls correctedFinishEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    first <- textProjectionNext (modelStreamText stream)
+    second <- textProjectionNext (modelStreamText stream)
+    third <- textProjectionNext (modelStreamText stream)
+    first `shouldBe` Just "hel"
+    second `shouldBe` Just "lo"
+    third `shouldBe` Nothing
+    final <- textProjectionFinal (modelStreamText stream)
+    final `shouldBe` "hello"
+    output <- modelStreamOutput stream
+    messageText output `shouldBe` "hello"
+    messageContent output `shouldBe` [textBlockAt 0 "hello"]
+
+  it "ends at XXXbb after block 0 streams aaa, block 1 streams bb, block 0 finishes XXX and block 1 finishes bb" $ do
+    pulls <- newIORef 0
+    source <- sourceOf pulls outOfOrderFinishEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    first <- textProjectionNext (modelStreamText stream)
+    second <- textProjectionNext (modelStreamText stream)
+    third <- textProjectionNext (modelStreamText stream)
+    first `shouldBe` Just "aaa"
+    second `shouldBe` Just "bb"
+    third `shouldBe` Nothing
+    final <- textProjectionFinal (modelStreamText stream)
+    final `shouldBe` "XXXbb"
+    output <- modelStreamOutput stream
+    messageText output `shouldBe` "XXXbb"
+    messageContent output `shouldBe` [textBlockAt 0 "XXX", textBlockAt 1 "bb"]
+
 -- | The three events read by the two raw cursors.
 threeEvents :: [StreamEvent]
 threeEvents =
@@ -137,6 +179,51 @@ textEvents =
 trailingDelta :: StreamEvent
 trailingDelta = ContentBlockDelta (BlockIndexInt 0) (TextDelta "tail")
 
+-- | Two text blocks at wire indices 0 and 1.
+twoTextBlockEvents :: [StreamEvent]
+twoTextBlockEvents =
+  [ messageStart
+  , ContentBlockStart (BlockIndexInt 0) (textBlock "")
+  , ContentBlockDelta (BlockIndexInt 0) (TextDelta "A")
+  , ContentBlockFinish (BlockIndexInt 0) (textBlock "A")
+  , ContentBlockStart (BlockIndexInt 1) (textBlock "")
+  , ContentBlockDelta (BlockIndexInt 1) (TextDelta "B")
+  , ContentBlockFinish (BlockIndexInt 1) (textBlock "B")
+  , messageFinish
+  ]
+
+-- | One text block whose finish corrects the partial text @hel@ to @hello@.
+correctedFinishEvents :: [StreamEvent]
+correctedFinishEvents =
+  [ messageStart
+  , ContentBlockStart (BlockIndexInt 0) (textBlock "")
+  , ContentBlockDelta (BlockIndexInt 0) (TextDelta "hel")
+  , ContentBlockFinish (BlockIndexInt 0) (textBlock "hello")
+  , messageFinish
+  ]
+
+-- | Two text blocks whose finishes arrive out of order.
+outOfOrderFinishEvents :: [StreamEvent]
+outOfOrderFinishEvents =
+  [ messageStart
+  , ContentBlockStart (BlockIndexInt 0) (textBlock "")
+  , ContentBlockDelta (BlockIndexInt 0) (TextDelta "aaa")
+  , ContentBlockStart (BlockIndexInt 1) (textBlock "")
+  , ContentBlockDelta (BlockIndexInt 1) (TextDelta "bb")
+  , ContentBlockFinish (BlockIndexInt 0) (textBlock "XXX")
+  , ContentBlockFinish (BlockIndexInt 1) (textBlock "bb")
+  , messageFinish
+  ]
+
+-- | The message start used by the accumulation scenarios.
+messageStart :: StreamEvent
+messageStart =
+  MessageStart
+    { messageStartId = Just "msg-1"
+    , messageStartRole = Just "assistant"
+    , messageStartMetadata = Map.empty
+    }
+
 -- | The one message finish used by the scenarios.
 messageFinish :: StreamEvent
 messageFinish =
@@ -164,6 +251,18 @@ textBlock text =
       , textBlockAnnotations = []
       , textBlockId = Nothing
       , textBlockIndex = Nothing
+      , textBlockExtras = Map.empty
+      }
+
+-- | A text block that carries the given wire index and text.
+textBlockAt :: Int -> Text -> ContentBlock
+textBlockAt index text =
+  TextBlock
+    TextContentBlock
+      { textBlockText = text
+      , textBlockAnnotations = []
+      , textBlockId = Nothing
+      , textBlockIndex = Just (BlockIndexInt index)
       , textBlockExtras = Map.empty
       }
 
