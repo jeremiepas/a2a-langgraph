@@ -1,6 +1,7 @@
 module LangChain.Core.LanguageModels.Stream.BridgeSpec (spec) where
 
 import Data.Aeson (Value (..), object, (.=))
+import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
@@ -207,6 +208,241 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
         , "index" .= (0 :: Int)
         ]
 
+  it "streams {\"path\": , \"a.py\", } as two argument deltas and finalizes one tool call with args {path: a.py}" $ do
+    let chunks =
+          [ chunkOf [toolCallChunkAt (Just 0) (Just "call_1") (Just "write_file") ""]
+          , chunkOf [toolCallChunkAt (Just 0) Nothing Nothing "{\"path\": "]
+          , chunkOf [toolCallChunkAt (Just 0) Nothing Nothing "\"a.py\"}"]
+          ]
+        events = chunksToEvents (Just "msg-1") chunks
+        deltas =
+          [ arguments
+          | ContentBlockDelta _ (ToolCallArgsDelta arguments) <- events
+          ]
+        finishes =
+          [ (index, block)
+          | ContentBlockFinish index block <- events
+          ]
+    map eventName events
+      `shouldBe` [ "message-start"
+                 , "content-block-start"
+                 , "content-block-delta"
+                 , "content-block-delta"
+                 , "content-block-finish"
+                 , "message-finish"
+                 ]
+    deltas `shouldBe` ["{\"path\": ", "\"a.py\"}"]
+    case finishes of
+      [(BlockIndexInt 0, block)] -> do
+        blockTypeName block `shouldBe` "tool_call"
+        blockJsonText "id" block `shouldBe` Just "call_1"
+        blockJsonText "name" block `shouldBe` Just "write_file"
+        blockJsonField "args" block
+          `shouldBe` Just (object ["path" .= ("a.py" :: Text)])
+        blockJsonField "index" block `shouldBe` Nothing
+      other -> fail ("unexpected tool call finishes: " <> show other)
+
+  it "carries a late c1/search from the second chunk onto the finish" $ do
+    let chunks =
+          [ chunkOf [toolCallChunkAt (Just 0) Nothing Nothing "{\"q\": "]
+          , chunkOf [toolCallChunkAt (Just 0) (Just "c1") (Just "search") "\"x\"}"]
+          ]
+        events = chunksToEvents (Just "msg-1") chunks
+        starts = [block | ContentBlockStart _ block <- events]
+        finishes = [block | ContentBlockFinish _ block <- events]
+        deltas =
+          [ arguments
+          | ContentBlockDelta _ (ToolCallArgsDelta arguments) <- events
+          ]
+    case starts of
+      [block] -> do
+        blockJsonText "id" block `shouldBe` Nothing
+        blockJsonText "name" block `shouldBe` Nothing
+        blockJsonText "args" block `shouldBe` Just ""
+      other -> fail ("unexpected tool call starts: " <> show other)
+    deltas `shouldBe` ["{\"q\": ", "\"x\"}"]
+    case finishes of
+      [block] -> do
+        blockTypeName block `shouldBe` "tool_call"
+        blockJsonText "id" block `shouldBe` Just "c1"
+        blockJsonText "name" block `shouldBe` Just "search"
+        blockJsonField "args" block
+          `shouldBe` Just (object ["q" .= ("x" :: Text)])
+      other -> fail ("unexpected late tool call finishes: " <> show other)
+
+  it "keeps the id and name when a later chunk sends them as null" $ do
+    let first = toolCallChunkAt (Just 0) (Just "c1") (Just "search") "{\"q\": "
+        later =
+          NonStandardBlock
+            NonStandardContentBlock
+              { nonStandardBlockValue =
+                  object
+                    [ "type" .= ("tool_call_chunk" :: Text)
+                    , "id" .= Null
+                    , "name" .= Null
+                    , "index" .= (0 :: Int)
+                    , "args" .= ("\"x\"}" :: Text)
+                    ]
+              , nonStandardBlockId = Nothing
+              , nonStandardBlockIndex = Just (BlockIndexInt 0)
+              }
+        events =
+          chunksToEvents
+            (Just "msg-1")
+            [chunkOf [first], chunkOf [later]]
+        finishes = [block | ContentBlockFinish _ block <- events]
+    case finishes of
+      [block] -> do
+        blockJsonText "id" block `shouldBe` Just "c1"
+        blockJsonText "name" block `shouldBe` Just "search"
+        blockJsonField "args" block
+          `shouldBe` Just (object ["q" .= ("x" :: Text)])
+      other -> fail ("unexpected null-identity finishes: " <> show other)
+
+  it "keeps tool call extras only on the finish and not on the start or the deltas" $ do
+    let value =
+          object
+            [ "type" .= ("tool_call_chunk" :: Text)
+            , "id" .= ("c1" :: Text)
+            , "name" .= ("search" :: Text)
+            , "index" .= (0 :: Int)
+            , "args" .= ("{\"q\": \"x\"}" :: Text)
+            , "extras" .= object ["item_id" .= ("fc_1" :: Text)]
+            ]
+        block =
+          NonStandardBlock
+            NonStandardContentBlock
+              { nonStandardBlockValue = value
+              , nonStandardBlockId = Just "c1"
+              , nonStandardBlockIndex = Just (BlockIndexInt 0)
+              }
+        events = chunksToEvents (Just "msg-1") [chunkOf [block]]
+        starts = [started | ContentBlockStart _ started <- events]
+        finishes = [finished | ContentBlockFinish _ finished <- events]
+        deltas =
+          [ arguments
+          | ContentBlockDelta _ (ToolCallArgsDelta arguments) <- events
+          ]
+    case starts of
+      [started] -> do
+        blockJsonField "extras" started `shouldBe` Nothing
+        blockJsonText "args" started `shouldBe` Just ""
+      other -> fail ("unexpected extras start: " <> show other)
+    deltas `shouldBe` ["{\"q\": \"x\"}"]
+    case finishes of
+      [finished] -> do
+        blockTypeName finished `shouldBe` "tool_call"
+        blockJsonField "extras" finished
+          `shouldBe` Just (object ["item_id" .= ("fc_1" :: Text)])
+        blockJsonField "args" finished
+          `shouldBe` Just (object ["q" .= ("x" :: Text)])
+      other -> fail ("unexpected extras finish: " <> show other)
+
+  it "does not change the finished call when a yielded delta is rewritten" $ do
+    let chunks =
+          [ chunkOf [toolCallChunkAt (Just 0) (Just "call_1") (Just "write_file") ""]
+          , chunkOf [toolCallChunkAt (Just 0) Nothing Nothing "{\"path\": "]
+          , chunkOf [toolCallChunkAt (Just 0) Nothing Nothing "\"a.py\"}"]
+          ]
+        events = chunksToEvents (Just "msg-1") chunks
+        rewritten = map blankToolCallDelta events
+        finishes = [block | ContentBlockFinish _ block <- rewritten]
+    case finishes of
+      [block] ->
+        blockJsonField "args" block
+          `shouldBe` Just (object ["path" .= ("a.py" :: Text)])
+      other -> fail ("unexpected rewritten finishes: " <> show other)
+
+  it "keeps interleaved parallel tool calls on their own wire indices and finishes" $ do
+    let chunks =
+          [ chunkOf
+              [ toolCallChunkAt
+                  (Just 0)
+                  (Just "tc1")
+                  (Just "task")
+                  "{\"subagent_type\": \"haiku\""
+              ]
+          , chunkOf
+              [ toolCallChunkAt
+                  (Just 1)
+                  (Just "tc2")
+                  (Just "task")
+                  "{\"subagent_type\": \"limerick\""
+              ]
+          , chunkOf
+              [ toolCallChunkAt
+                  (Just 0)
+                  Nothing
+                  Nothing
+                  ", \"description\": \"Write a haiku\"}"
+              ]
+          , chunkOf
+              [ toolCallChunkAt
+                  (Just 1)
+                  Nothing
+                  Nothing
+                  ", \"description\": \"Write a limerick\"}"
+              ]
+          ]
+        events = chunksToEvents (Just "msg-1") chunks
+        starts =
+          [ (index, blockJsonText "id" block, blockJsonText "name" block)
+          | ContentBlockStart index block <- events
+          ]
+        finishes =
+          [ (index, blockJsonText "id" block, blockJsonField "args" block)
+          | ContentBlockFinish index block <- events
+          ]
+        lifecycle :: [(Text, BlockIndex)]
+        lifecycle =
+          [ (phase, index)
+          | event <- events
+          , (phase, index) <- case event of
+              ContentBlockStart index _ -> [("start", index)]
+              ContentBlockFinish index _ -> [("finish", index)]
+              _ -> []
+          ]
+        deltas =
+          [ (index, arguments)
+          | ContentBlockDelta index (ToolCallArgsDelta arguments) <- events
+          ]
+    starts
+      `shouldBe` [ (BlockIndexInt 0, Just "tc1", Just "task")
+                 , (BlockIndexInt 1, Just "tc2", Just "task")
+                 ]
+    finishes
+      `shouldBe` [ ( BlockIndexInt 0
+                   , Just "tc1"
+                   , Just
+                       ( object
+                           [ "subagent_type" .= ("haiku" :: Text)
+                           , "description" .= ("Write a haiku" :: Text)
+                           ]
+                       )
+                   )
+                 , ( BlockIndexInt 1
+                   , Just "tc2"
+                   , Just
+                       ( object
+                           [ "subagent_type" .= ("limerick" :: Text)
+                           , "description" .= ("Write a limerick" :: Text)
+                           ]
+                       )
+                   )
+                 ]
+    lifecycle
+      `shouldBe` [ ("start", BlockIndexInt 0)
+                 , ("start", BlockIndexInt 1)
+                 , ("finish", BlockIndexInt 0)
+                 , ("finish", BlockIndexInt 1)
+                 ]
+    deltas
+      `shouldBe` [ (BlockIndexInt 0, "{\"subagent_type\": \"haiku\"")
+                 , (BlockIndexInt 1, "{\"subagent_type\": \"limerick\"")
+                 , (BlockIndexInt 0, ", \"description\": \"Write a haiku\"}")
+                 , (BlockIndexInt 1, ", \"description\": \"Write a limerick\"}")
+                 ]
+
   it "emits message start, block start, two deltas, block finish and message finish with no finish_reason" $ do
     let chunks =
           [ chunkOf [textBlockAt Nothing "Hello"]
@@ -349,6 +585,49 @@ nonStandardBlock value identifier =
       , nonStandardBlockId = identifier
       , nonStandardBlockIndex = Nothing
       }
+
+-- | A tool call chunk block at a provider index.
+--
+-- The identifier, the name and the provider index are optional, because a
+-- provider can put them on the opener chunk and omit them on the later slices.
+toolCallChunkAt :: Maybe Int -> Maybe Text -> Maybe Text -> Text -> ContentBlock
+toolCallChunkAt index identifier name arguments =
+  NonStandardBlock
+    NonStandardContentBlock
+      { nonStandardBlockValue =
+          object $
+            [ "type" .= ("tool_call_chunk" :: Text)
+            , "args" .= arguments
+            ]
+              <> optionalPair "id" identifier
+              <> optionalPair "name" name
+              <> optionalPair "index" index
+      , nonStandardBlockId = identifier
+      , nonStandardBlockIndex = BlockIndexInt <$> index
+      }
+  where
+    optionalPair key value = maybe [] (\fieldValue -> [key .= fieldValue]) value
+
+-- | Blank the arguments of every tool call argument delta, as a stream
+-- transformer that rewrites events in place would.
+blankToolCallDelta :: StreamEvent -> StreamEvent
+blankToolCallDelta (ContentBlockDelta index (ToolCallArgsDelta _)) =
+  ContentBlockDelta index (ToolCallArgsDelta "")
+blankToolCallDelta event = event
+
+-- | Read a JSON field of a non-standard block.
+blockJsonField :: Text -> ContentBlock -> Maybe Value
+blockJsonField key (NonStandardBlock block) =
+  case nonStandardBlockValue block of
+    Object objectValue -> KeyMap.lookup (Key.fromText key) objectValue
+    _ -> Nothing
+blockJsonField _ (TextBlock _) = Nothing
+
+-- | Read a text JSON field of a non-standard block.
+blockJsonText :: Text -> ContentBlock -> Maybe Text
+blockJsonText key block = case blockJsonField key block of
+  Just (String value) -> Just value
+  _ -> Nothing
 
 -- | The JSON object carried by a started non-standard block.
 startedValue :: ContentBlock -> Value

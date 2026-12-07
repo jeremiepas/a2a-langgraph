@@ -376,18 +376,42 @@ accumulateNonStandardValue (Object left) (Object right) =
 accumulateNonStandardValue _ right = right
 
 -- | Append the argument slices of two same-type tool call chunks.
+--
+-- Only the argument slices accumulate. The identifier and the name are taken
+-- from the newer chunk when it carries one, and keep the older value when the
+-- newer chunk omits them or sends a JSON null. Every other provider field,
+-- such as the extras of a call, keeps its newest non-null value, so it rides
+-- on the finish without leaking onto the start or the deltas.
 appendToolCallArguments ::
   KeyMap.KeyMap Value ->
   KeyMap.KeyMap Value ->
   KeyMap.KeyMap Value
 appendToolCallArguments left right =
-  KeyMap.insert
-    "args"
-    (String arguments)
-    (KeyMap.union right left)
+  KeyMap.insert "args" (String arguments) merged
   where
     arguments =
       textFieldOrEmpty "args" left <> textFieldOrEmpty "args" right
+    merged =
+      KeyMap.union
+        identity
+        ( KeyMap.union
+            ( KeyMap.filter
+                (/= Null)
+                (foldr KeyMap.delete right identityKeys)
+            )
+            left
+        )
+    identity =
+      KeyMap.fromList
+        [ (key, value)
+        | key <- identityKeys
+        , Just value <- [newestIdentity key]
+        , value /= Null
+        ]
+    identityKeys = [Key.fromText "id", Key.fromText "name"]
+    newestIdentity key = case KeyMap.lookup key right of
+      Just value | value /= Null -> Just value
+      _ -> KeyMap.lookup key left
 
 -- | Read a text field, using the empty text when it is absent.
 textFieldOrEmpty :: Text -> KeyMap.KeyMap Value -> Text
