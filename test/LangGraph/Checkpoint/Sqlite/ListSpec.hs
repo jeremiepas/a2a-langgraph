@@ -27,6 +27,7 @@ import LangGraph.Checkpoint.Base
   , CheckpointSource (..)
   , CheckpointTuple (..)
   , MetadataValue (..)
+  , PendingWrite (..)
   , SaverError (..)
   , ThreadId (..)
   , checkpointSerdeConfig
@@ -298,6 +299,44 @@ spec = describe "LangGraph.Checkpoint.Sqlite list" $ do
                    , Just (CheckpointId "cp0")
                    ]
 
+  it "attaches to every listed tuple the same pending writes as get in task-path order" $
+    withTempSaver $ \saver -> do
+      let thread = ThreadId "list-pending-writes"
+          base = rootConfig thread
+          checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = sqliteCheckpointSaver saver
+          rootCheckpoint = CheckpointId "cp0"
+          headCheckpoint = CheckpointId "cp1"
+          rootConfig' = base {configCheckpoint = Just rootCheckpoint}
+          headConfig = base {configCheckpoint = Just headCheckpoint}
+      store saver base (testCheckpoint "cp0")
+      storeWrite saver rootConfig' "root-task" "" "ch" "root"
+      store saver rootConfig' (testCheckpoint "cp1")
+      storeWrite saver headConfig "z-task" "~pull, 01" "ch" "first"
+      storeWrite saver headConfig "a-task" "~pull, 02" "ch" "second"
+      storeWrite saver headConfig "m-task" "" "ch" "pathless"
+      listed <- listTuples saver (Just base)
+      map (configCheckpoint . tupleConfig) listed
+        `shouldBe` [Just headCheckpoint, Just rootCheckpoint]
+      map tuplePendingWrites listed
+        `shouldBe` [ Just
+                       [ PendingWrite "m-task" "ch" "pathless"
+                       , PendingWrite "z-task" "ch" "first"
+                       , PendingWrite "a-task" "ch" "second"
+                       ]
+                   , Just [PendingWrite "root-task" "ch" "root"]
+                   ]
+      mapM_
+        ( \tuple -> do
+            got <-
+              expectTuple
+                =<< saverGetTuple
+                  checkpointSaver
+                  (base {configCheckpoint = configCheckpoint (tupleConfig tuple)})
+            tuplePendingWrites tuple `shouldBe` tuplePendingWrites got
+        )
+        listed
+
 -- | List checkpoint tuples through the saver, failing the test on an error.
 listTuples ::
   SqliteSaver ->
@@ -359,6 +398,26 @@ storeWith saver config checkpoint metadata = do
         checkpoint
         metadata
         (Map.singleton "msg" (VersionInt 1))
+  pure ()
+
+-- | Store one pending write of a checkpoint and ignore its result.
+storeWrite ::
+  SqliteSaver ->
+  CheckpointConfig ->
+  Text ->
+  Text ->
+  Text ->
+  Text ->
+  IO ()
+storeWrite saver config taskId taskPath channel value = do
+  _ <-
+    expectRight
+      =<< saverPutWrites
+        (sqliteCheckpointSaver saver)
+        config
+        [(channel, value)]
+        taskId
+        taskPath
   pure ()
 
 -- | A loop metadata record at step one.
@@ -424,4 +483,16 @@ expectRight result =
     Right value -> pure value
     Left failure ->
       expectationFailure ("expected a successful result, got " <> show failure)
+        >> fail "unreachable after expectationFailure"
+
+-- | Unwrap a checkpoint tuple or fail the test when the saver returned none.
+expectTuple ::
+  Either SaverError (Maybe (CheckpointTuple v)) ->
+  IO (CheckpointTuple v)
+expectTuple result = do
+  maybeTuple <- expectRight result
+  case maybeTuple of
+    Just tuple -> pure tuple
+    Nothing ->
+      expectationFailure "expected a checkpoint tuple, got no tuple"
         >> fail "unreachable after expectationFailure"
