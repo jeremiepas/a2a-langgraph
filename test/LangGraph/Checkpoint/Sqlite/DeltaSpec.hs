@@ -1,10 +1,50 @@
+-- Copyright (c) 2024 LangChain, Inc.
+-- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
+-- Licensed under the MIT License; see LICENSE.
+--
+-- | The tests of the SQLite delta-channel-history ancestor walk.
 module LangGraph.Checkpoint.Sqlite.DeltaSpec (spec) where
 
+import Control.Exception (finally)
+import Control.Monad (foldM)
+import qualified Data.Map.Strict as Map
+import Data.Text (Text)
 import qualified Data.Text as T
-import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
+import Data.Time.Calendar (fromGregorian)
+import Data.Time.Clock (UTCTime (..), getCurrentTime)
+import System.Directory (doesFileExist, getTemporaryDirectory, removeFile)
+import System.FilePath ((</>))
+import Test.Hspec
+  ( Spec
+  , describe
+  , expectationFailure
+  , it
+  , shouldBe
+  , shouldSatisfy
+  )
 
-import LangGraph.Checkpoint.Sqlite.Delta (stage2Sql)
+import LangGraph.Checkpoint.Base
+  ( ChannelVersion (VersionInt)
+  , Checkpoint (..)
+  , CheckpointConfig
+  , CheckpointId (..)
+  , CheckpointMetadata (..)
+  , CheckpointSaver (..)
+  , DeltaChannelHistory (..)
+  , PendingWrite (..)
+  , ThreadId (..)
+  , checkpointSerdeConfig
+  , defaultDeltaChannelHistory
+  , rootConfig
+  )
+import LangGraph.Checkpoint.Sqlite
+  ( SqliteSaver
+  , sqliteCheckpointSaver
+  , withSqliteSaver
+  )
+import LangGraph.Checkpoint.Sqlite.Delta (stage1Sql, stage2Sql)
 
+-- | The tests of the SQLite saver's delta channel history.
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Sqlite.Delta" $ do
   it "selects task_path when the writes table has the column" $ do
@@ -22,3 +62,225 @@ spec = describe "LangGraph.Checkpoint.Sqlite.Delta" $ do
     length (T.splitOn "UNION ALL" sql) `shouldBe` 2
     stage2Sql [] True `shouldBe` ""
     stage2Sql [0] True `shouldBe` ""
+
+  it "follows parent_checkpoint_id by primary key instead of an identifier range" $ do
+    stage1Sql `shouldSatisfy` T.isInfixOf "WITH RECURSIVE ancestors"
+    stage1Sql
+      `shouldSatisfy` T.isInfixOf "CROSS JOIN checkpoints c ON c.checkpoint_id = a.parent_checkpoint_id"
+    stage1Sql `shouldSatisfy` (not . T.isInfixOf "checkpoint_id <")
+
+  it "reaches a parent whose identifier sorts above its child and matches the generic walk" $
+    withTempSaver $ \saver ->
+      assertParentChild saver "z-older" "a-newer"
+
+  it "reaches a parent whose identifier sorts below its child and matches the generic walk" $
+    withTempSaver $ \saver ->
+      assertParentChild saver "a-older" "z-newer"
+
+  it "skips the target's own writes and seed" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver = sqliteCheckpointSaver saver
+      root <-
+        storeCheckpoint
+          checkpointSaver
+          (rootConfig (ThreadId "target-skip"))
+          (CheckpointId "root")
+          (Map.singleton "ch" "seed")
+      storeWrite checkpointSaver root "write-root"
+      target <-
+        storeCheckpoint
+          checkpointSaver
+          root
+          (CheckpointId "target")
+          (Map.singleton "ch" "target-seed")
+      expectRight
+        =<< saverPutWrites
+          checkpointSaver
+          target
+          [("ch", "target-write")]
+          "target-task"
+          ""
+      history <- historyAt checkpointSaver target "ch"
+      deltaHistorySeed history `shouldBe` Just "seed"
+      map pendingValue (deltaHistoryWrites history) `shouldBe` ["write-root"]
+
+  it "reaches the root of a forty-checkpoint descending chain" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver = sqliteCheckpointSaver saver
+      root <-
+        storeCheckpoint
+          checkpointSaver
+          (rootConfig (ThreadId "descending-chain"))
+          (CheckpointId "id-040")
+          (Map.singleton "ch" "seed")
+      storeWrite checkpointSaver root "write-root"
+      target <-
+        foldM
+          ( \parent step ->
+              storeCheckpoint
+                checkpointSaver
+                parent
+                (CheckpointId (checkpointName step))
+                Map.empty
+          )
+          root
+          [39, 38 .. 1]
+      history <- historyAt checkpointSaver target "ch"
+      deltaHistorySeed history `shouldBe` Just "seed"
+      map pendingValue (deltaHistoryWrites history) `shouldBe` ["write-root"]
+
+  it "terminates when a re-put makes the parent chain a loop" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver = sqliteCheckpointSaver saver
+      firstCheckpoint <-
+        storeCheckpoint
+          checkpointSaver
+          (rootConfig (ThreadId "loop"))
+          (CheckpointId "cid-a")
+          Map.empty
+      secondCheckpoint <-
+        storeCheckpoint
+          checkpointSaver
+          firstCheckpoint
+          (CheckpointId "cid-b")
+          Map.empty
+      _ <-
+        storeCheckpoint
+          checkpointSaver
+          secondCheckpoint
+          (CheckpointId "cid-a")
+          Map.empty
+      history <- historyAt checkpointSaver secondCheckpoint "ch"
+      history `shouldBe` DeltaChannelHistory [] Nothing
+
+-- | Store a parent holding @seed@ and @write-root@ for channel @ch@, then a
+-- child whose parent identifier sorts either above or below the child, and
+-- check that both the fast walk and the generic walk return the same history.
+assertParentChild :: SqliteSaver -> Text -> Text -> IO ()
+assertParentChild saver rootId childId = do
+  let checkpointSaver = sqliteCheckpointSaver saver
+      channel = "ch"
+  root <-
+    storeCheckpoint
+      checkpointSaver
+      (rootConfig (ThreadId "parent-order"))
+      (CheckpointId rootId)
+      (Map.singleton channel "seed")
+  storeWrite checkpointSaver root "write-root"
+  child <-
+    storeCheckpoint
+      checkpointSaver
+      root
+      (CheckpointId childId)
+      Map.empty
+  history <- historyAt checkpointSaver child channel
+  deltaHistorySeed history `shouldBe` Just "seed"
+  map pendingValue (deltaHistoryWrites history) `shouldBe` ["write-root"]
+  reference <-
+    expectRight
+      =<< defaultDeltaChannelHistory checkpointSaver child [channel]
+  Map.lookup channel reference `shouldBe` Just history
+
+-- | Store one checkpoint with the given text values, using the configuration
+-- as its parent link.
+storeCheckpoint ::
+  CheckpointSaver Text ->
+  CheckpointConfig ->
+  CheckpointId ->
+  Map.Map Text Text ->
+  IO CheckpointConfig
+storeCheckpoint checkpointSaver config identifier values =
+  expectRight
+    =<< saverPut
+      checkpointSaver
+      config
+      (testCheckpoint identifier values)
+      emptyMetadata
+      (Map.map (const (VersionInt 1)) values)
+
+-- | Store one pathless write of a text value on channel @ch@.
+storeWrite :: CheckpointSaver Text -> CheckpointConfig -> Text -> IO ()
+storeWrite checkpointSaver config value =
+  expectRight
+    =<< saverPutWrites checkpointSaver config [("ch", value)] "task" ""
+
+-- | Read the history of one channel or fail the test when it is missing.
+historyAt ::
+  CheckpointSaver Text ->
+  CheckpointConfig ->
+  Text ->
+  IO (DeltaChannelHistory Text)
+historyAt checkpointSaver config channel = do
+  histories <-
+    expectRight =<< saverDeltaHistory checkpointSaver config [channel]
+  case Map.lookup channel histories of
+    Just history -> pure history
+    Nothing ->
+      expectationFailure ("expected a history for channel " <> show channel)
+        >> fail "unreachable after expectationFailure"
+
+-- | A checkpoint holding the given values in the @ch@-named channels.
+testCheckpoint :: CheckpointId -> Map.Map Text Text -> Checkpoint Text
+testCheckpoint identifier values =
+  Checkpoint
+    { checkpointVersion = 1
+    , checkpointId = identifier
+    , checkpointTimestamp = testTime
+    , checkpointValues = values
+    , checkpointChannelVersions = Map.map (const (VersionInt 1)) values
+    , checkpointVersionsSeen = Map.empty
+    , checkpointUpdatedChannels = Nothing
+    }
+
+-- | The empty metadata record.
+emptyMetadata :: CheckpointMetadata
+emptyMetadata =
+  CheckpointMetadata
+    { metadataSource = Nothing
+    , metadataStep = Nothing
+    , metadataParents = Map.empty
+    , metadataRunId = Nothing
+    , metadataCountersSinceDeltaSnapshot = Map.empty
+    , metadataExtra = Map.empty
+    }
+
+-- | A checkpoint identifier of the descending-chain fixture, zero-padded so
+-- @id-001@ sorts above @id-040@.
+checkpointName :: Int -> Text
+checkpointName step = "id-" <> T.justifyRight 3 '0' (T.pack (show step))
+
+-- | The timestamp every test checkpoint carries.
+testTime :: UTCTime
+testTime = UTCTime (fromGregorian 2024 1 1) 0
+
+-- | Open a temporary SQLite saver around one action and remove its file after.
+withTempSaver :: (SqliteSaver -> IO a) -> IO a
+withTempSaver action = do
+  path <- tempDbPath
+  withSqliteSaver checkpointSerdeConfig path action `finally` removeDb path
+
+-- | A unique database file path in the temporary directory, so tests never
+-- collide on the same file.
+tempDbPath :: IO FilePath
+tempDbPath = do
+  now <- getCurrentTime
+  dir <- getTemporaryDirectory
+  pure $ dir </> ("a2a-langgraph-checkpoint-sqlite-delta-" <> show now <> ".db")
+
+-- | Remove the database and its write-ahead-logging siblings.
+removeDb :: FilePath -> IO ()
+removeDb path =
+  mapM_ removeIfExists [path, path <> "-wal", path <> "-shm"]
+  where
+    removeIfExists file = do
+      exists <- doesFileExist file
+      if exists then removeFile file else pure ()
+
+-- | Unwrap a successful saver result or fail the test.
+expectRight :: Show e => Either e a -> IO a
+expectRight result =
+  case result of
+    Right value -> pure value
+    Left failure ->
+      expectationFailure ("expected a successful result, got " <> show failure)
+        >> fail "unreachable after expectationFailure"

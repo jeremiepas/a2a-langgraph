@@ -38,14 +38,18 @@ import Database.SQLite.Simple
   ( Connection
   , Error (ErrorReadOnly)
   , Only (..)
-  , Query
+  , Query (..)
+  , SQLData (..)
   , SQLError (sqlError)
+  , bind
   , close
   , execute
   , execute_
+  , nextRow
   , open
   , query
   , query_
+  , withStatement
   , withTransaction
   )
 import LangGraph.Checkpoint.Base
@@ -57,6 +61,7 @@ import LangGraph.Checkpoint.Base
   , CheckpointSaver (..)
   , CheckpointSource (..)
   , CheckpointTuple (..)
+  , DeltaChannelHistory (..)
   , MetadataValue (..)
   , PruneStrategy
   , SaverError (..)
@@ -74,6 +79,15 @@ import LangGraph.Checkpoint.Serde.Base
   , dumpsTyped
   , loadsTyped
   , withAllowedTags
+  )
+import LangGraph.Checkpoint.Sqlite.Delta
+  ( DeltaWalkState (..)
+  , DeltaWriteRow
+  , assembleDeltaHistories
+  , initialDeltaWalk
+  , stage1Sql
+  , stage2Sql
+  , stepWalkWithRow
   )
 import LangGraph.Checkpoint.Sqlite.Utils
   ( loadPendingWrites
@@ -353,10 +367,11 @@ withSqliteSaver serdeConfig path action =
 -- the 'MVar' around it, so two operations from different threads never
 -- interleave. A write is committed by SQLite before the operation returns.
 --
--- Only 'saverPut', 'saverGetTuple', 'saverPutWrites', 'saverList' and
--- 'saverDeleteThread' are implemented so far; the other operations return a
--- 'SaverUnsupported' result until they are added. The three operations the
--- Python saver inherits from its base class stay unsupported for good.
+-- Only 'saverPut', 'saverGetTuple', 'saverPutWrites', 'saverList',
+-- 'saverDeleteThread' and 'saverDeltaHistory' are implemented so far; the
+-- other operations return a 'SaverUnsupported' result until they are added.
+-- The three operations the Python saver inherits from its base class stay
+-- unsupported for good.
 sqliteCheckpointSaver :: forall v. SerdeType v => SqliteSaver -> CheckpointSaver v
 sqliteCheckpointSaver saver =
   CheckpointSaver
@@ -377,7 +392,7 @@ sqliteCheckpointSaver saver =
     , saverCopyThread = copyThread
     , saverPrune = prune
     , saverNextVersion = \_ -> pure (notYetImplemented "next_version")
-    , saverDeltaHistory = \_ _ -> pure (notYetImplemented "delta_channel_history")
+    , saverDeltaHistory = deltaChannelHistory saver
     }
 
 -- | The error an operation that is not implemented yet returns.
@@ -585,6 +600,163 @@ listCheckpoints saver baseConfig metadataFilter before limit =
               pure (sequence built)
           )
           (pure . Left . backendFailure)
+
+-- | Return the delta history of each requested channel for the target
+-- checkpoint.
+--
+-- The walk starts at the target, skips its own seed and writes, and follows
+-- @parent_checkpoint_id@ through the stage-1 recursive query, so a parent
+-- whose identifier sorts above its child is still reached. Each visited
+-- ancestor is added to the chain of every channel that has not found its seed
+-- yet and is deserialized once; the walk stops when every channel is seeded or
+-- when it meets an identifier it has already visited, which terminates a parent
+-- chain made into a loop by a re-put. The stage-2 query then reads the writes
+-- of the visited ancestors, and each history carries the nearest stored value
+-- as its seed and the writes oldest first. An empty channel list returns an
+-- empty map before any query, a configuration without a checkpoint identifier
+-- starts from the latest checkpoint, and a missing target returns one empty
+-- history per channel. A SQLite failure becomes a 'SaverBackend' result rather
+-- than an exception.
+deltaChannelHistory ::
+  forall v.
+  SerdeType v =>
+  SqliteSaver ->
+  CheckpointConfig ->
+  [Text] ->
+  IO (Either SaverError (Map Text (DeltaChannelHistory v)))
+deltaChannelHistory saver config channels
+  | null channels = pure (Right Map.empty)
+  | otherwise =
+      withMVar (sqliteConnection saver) $ \connection ->
+        catch
+          ( do
+              target <- resolveDeltaTarget connection config
+              case target of
+                Nothing -> pure (Right (emptyDeltaHistories channels))
+                Just (thread, namespace, targetId) -> do
+                  walked <-
+                    streamDeltaWalk
+                      saver
+                      connection
+                      thread
+                      namespace
+                      targetId
+                      channels
+                  case walked of
+                    Left failure -> pure (Left failure)
+                    Right state -> do
+                      hasTaskPath <- readIORef (sqliteHasTaskPath saver)
+                      let channelsWithChains =
+                            [ (channel, chain)
+                            | channel <- channels
+                            , let chain =
+                                    Map.findWithDefault
+                                      []
+                                      channel
+                                      (deltaWalkChains state)
+                            , not (List.null chain)
+                            ]
+                          statement =
+                            Query
+                              ( stage2Sql
+                                  (map (length . snd) channelsWithChains)
+                                  hasTaskPath
+                              )
+                          parameters =
+                            concat
+                              [ SQLText thread
+                                  : SQLText namespace
+                                  : SQLText channel
+                                  : map SQLText chain
+                              | (channel, chain) <- channelsWithChains
+                              ]
+                      rows <-
+                        ( if List.null channelsWithChains
+                            then pure []
+                            else query connection statement parameters
+                        ) :: IO [DeltaWriteRow]
+                      pure $
+                        assembleDeltaHistories
+                          (sqliteSerde saver)
+                          channels
+                          (deltaWalkChains state)
+                          (deltaWalkSeeds state)
+                          rows
+          )
+          (pure . Left . backendFailure)
+
+-- | Resolve the checkpoint a delta-history request targets: its exact
+-- identifier when the configuration names one, or the greatest identifier in
+-- the thread and namespace otherwise.
+resolveDeltaTarget ::
+  Connection ->
+  CheckpointConfig ->
+  IO (Maybe (Text, Text, Text))
+resolveDeltaTarget connection config =
+  case configCheckpoint config >>= nonEmptyCheckpoint of
+    Just checkpoint ->
+      pure (Just (thread, namespace, unCheckpointId checkpoint))
+    Nothing -> do
+      rows <-
+        query connection checkpointSelectLatest (thread, namespace) ::
+          IO [CheckpointRow]
+      pure $ case rows of
+        (_, _, checkpointText, _, _, _, _) : _ ->
+          Just (thread, namespace, checkpointText)
+        [] -> Nothing
+  where
+    thread = unThreadId (configThreadId config)
+    namespace = unCheckpointNamespace (checkpointNamespace config)
+    nonEmptyCheckpoint (CheckpointId text)
+      | T.null text = Nothing
+      | otherwise = Just (CheckpointId text)
+
+-- | Stream the stage-1 rows through the merged ancestor walk, stopping as soon
+-- as the walk reports that every channel is seeded or that the chain revisits
+-- an identifier.
+streamDeltaWalk ::
+  forall v.
+  SerdeType v =>
+  SqliteSaver ->
+  Connection ->
+  Text ->
+  Text ->
+  Text ->
+  [Text] ->
+  IO (Either SaverError (DeltaWalkState v))
+streamDeltaWalk saver connection thread namespace targetId channels =
+  withStatement connection (Query stage1Sql) $ \statement -> do
+    bind statement (thread, namespace, targetId, thread, namespace)
+    let go state = do
+          row <-
+            nextRow statement ::
+              IO (Maybe (Text, Maybe Text, Maybe ByteString))
+          case row of
+            Nothing -> pure (Right state)
+            Just (checkpointText, storedType, storedCheckpoint) ->
+              case
+                  stepWalkWithRow
+                    (sqliteSerde saver)
+                    targetId
+                    checkpointText
+                    storedType
+                    storedCheckpoint
+                    state
+                of
+                  Left failure -> pure (Left failure)
+                  Right (advanced, stop)
+                    | stop -> pure (Right advanced)
+                    | otherwise -> go advanced
+    go (initialDeltaWalk channels)
+
+-- | One empty history per requested channel, for a configuration whose target
+-- checkpoint does not exist.
+emptyDeltaHistories :: [Text] -> Map Text (DeltaChannelHistory v)
+emptyDeltaHistories channels =
+  Map.fromList
+    [ (channel, DeltaChannelHistory [] Nothing)
+    | channel <- channels
+    ]
 
 -- | Decode one checkpoint row and attach the configuration it names, its
 -- pending writes and, when the row carries one, its parent configuration.
