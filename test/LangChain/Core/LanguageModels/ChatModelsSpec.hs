@@ -45,6 +45,7 @@ import LangChain.Core.LanguageModels.ChatModels
   , ModelInput (..)
   , OutputVersion (..)
   , StreamingSwitch (..)
+  , StructuredStrategy (..)
   , ToolChoice (..)
   , ToolDefinition (..)
   , cacheModelKey
@@ -61,10 +62,14 @@ import LangChain.Core.LanguageModels.ChatModels
   , modelInputMessages
   , newChatModel
   , outputVersionOf
+  , requireStructuredStrategy
   , simpleChatModel
   , streamChatModel
   )
-import LangChain.Core.LanguageModels.ModelProfile (ModelProfile (..))
+import LangChain.Core.LanguageModels.ModelProfile
+  ( ModelProfile (..)
+  , modelProfileWarning
+  )
 import LangChain.Core.Messages
   ( AIMessage (..)
   , AIMessageChunk (..)
@@ -1100,9 +1105,15 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
           (defaultChatModel "test" emptyGeneration)
             { chatModelProfile = Just extraProfile
             }
+        expected =
+          case modelProfileWarning extraProfile of
+            Just warning -> warning <> "\n"
+            Nothing -> ""
     (_, warning) <- captureStderr (newChatModel model)
-    warning `shouldSatisfy` Text.isInfixOf "another"
-    warning `shouldSatisfy` Text.isInfixOf "future_field"
+    length (Text.lines warning) `shouldBe` 1
+    warning `shouldBe` expected
+    warning
+      `shouldSatisfy` Text.isInfixOf "['another', 'future_field']"
     warning
       `shouldSatisfy` Text.isInfixOf "Consider upgrading langchain-core"
 
@@ -1113,6 +1124,27 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
             }
     (_, warning) <- captureStderr (newChatModel model)
     warning `shouldBe` ""
+
+  it "refuses the JSON strategies when a model lists no strategies" $ do
+    let model =
+          (defaultChatModel "test" emptyGeneration)
+            { chatModelSupportsTools = True
+            }
+    requireStructuredStrategy model StructuredJsonMode
+      `shouldBe` Left (UnsupportedStructuredStrategy StructuredJsonMode)
+    requireStructuredStrategy model StructuredJsonSchema
+      `shouldBe` Left (UnsupportedStructuredStrategy StructuredJsonSchema)
+    requireStructuredStrategy model StructuredToolCall
+      `shouldBe` Right StructuredToolCall
+    let listed =
+          model
+            { chatModelStructuredStrategies =
+                [StructuredJsonMode, StructuredJsonSchema]
+            }
+    requireStructuredStrategy listed StructuredJsonMode
+      `shouldBe` Right StructuredJsonMode
+    requireStructuredStrategy listed StructuredJsonSchema
+      `shouldBe` Right StructuredJsonSchema
 
 -- | The messages used by the unchanged-list example.
 testMessages :: [Message]
@@ -1210,7 +1242,12 @@ recordingHandler eventsRef =
 -- | A profile with only declared keys.
 declaredProfile :: ModelProfile
 declaredProfile =
-  ModelProfile (Map.fromList [("max_input_tokens", toJSON (100 :: Int))])
+  ModelProfile
+    ( Map.fromList
+        [ ("max_input_tokens", toJSON (100 :: Int))
+        , ("tool_calling", toJSON True)
+        ]
+    )
 
 -- | A profile with two undeclared keys.
 extraProfile :: ModelProfile

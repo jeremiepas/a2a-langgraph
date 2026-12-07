@@ -29,6 +29,7 @@ module LangChain.Core.LanguageModels.ChatModels
   , StreamingSwitch (..)
   , ToolDefinition (..)
   , ToolChoice (..)
+  , StructuredStrategy (..)
   , ChatModelStreamError (..)
   , ChatModelCacheError (..)
   , ChatModelError (..)
@@ -47,6 +48,7 @@ module LangChain.Core.LanguageModels.ChatModels
   , shouldStream
   , streamChatModel
   , bindTools
+  , requireStructuredStrategy
   , formatForTracing
   ) where
 
@@ -182,6 +184,20 @@ data ToolChoice
   -- ^ Require a call to the tool with the given name.
   deriving stock (Eq, Show)
 
+-- | The strategy a structured-output request asks a model to use.
+--
+-- The tool-call strategy binds the schema as one tool and requires a tool
+-- call. The JSON-mode and JSON-schema strategies ask the provider to produce
+-- JSON directly, so a model offers them only when it lists them.
+data StructuredStrategy
+  = StructuredToolCall
+  -- ^ Ask the model for a tool call whose arguments match the schema.
+  | StructuredJsonMode
+  -- ^ Ask the model for JSON without an explicit schema.
+  | StructuredJsonSchema
+  -- ^ Ask the model for JSON that follows the schema.
+  deriving stock (Eq, Ord, Show)
+
 -- | A failure of a streaming chat model call.
 --
 -- The stream operation may yield no chunk, and the fallback of a model without
@@ -220,20 +236,29 @@ instance Show ChatModelCacheError where
 -- | A cache failure can abort a model call.
 instance Exception ChatModelCacheError
 
--- | A failure of the tool binding of a chat model.
+-- | A failure of tool binding or structured output of a chat model.
 --
--- The only failure is a model whose provider does not implement tool binding.
+-- A provider may not implement tool binding, and a model may not offer a
+-- structured-output strategy that the caller asks for.
 data ChatModelError
   = -- | The model does not implement binding tools.
     BindToolsNotImplemented
+  | -- | The model does not implement structured output.
+    StructuredOutputNotImplemented
+  | -- | The model does not offer the structured-output strategy.
+    UnsupportedStructuredStrategy !StructuredStrategy
   deriving stock (Eq)
 
--- | Show the Python message of a tool binding failure.
+-- | Show the Python message of a chat model failure.
 instance Show ChatModelError where
   show BindToolsNotImplemented =
     "bind_tools is not implemented for this model."
+  show StructuredOutputNotImplemented =
+    "with_structured_output is not implemented for this model."
+  show (UnsupportedStructuredStrategy strategy) =
+    "Unsupported structured output strategy: " <> show strategy
 
--- | A tool binding failure can abort a call.
+-- | A chat model failure can abort a call.
 instance Exception ChatModelError
 
 -- | The input of a model call.
@@ -324,6 +349,9 @@ data ChatModel = ChatModel
   -- ^ The optional capability profile of the model.
   , chatModelSupportsTools :: !Bool
   -- ^ Whether the provider implements tool binding.
+  , chatModelStructuredStrategies :: ![StructuredStrategy]
+  -- ^ The structured-output strategies the provider offers beyond the
+  -- tool-call strategy; the tool-call strategy needs only tool support.
   , chatModelCombineOutputs :: [Maybe Value] -> Value
   -- ^ The combination of the provider outputs of a batch.
   }
@@ -332,9 +360,9 @@ data ChatModel = ChatModel
 --
 -- The cache setting is 'CacheDefault', the streaming switch is
 -- 'StreamingAllowed', there is no stream operation, no rate limiter, no
--- profile and no identifying parameter. The output version stays 'Nothing'
--- until 'newChatModel' resolves it, and the provider outputs of a batch
--- combine to the empty object.
+-- profile, no structured-output strategy and no identifying parameter. The
+-- output version stays 'Nothing' until 'newChatModel' resolves it, and the
+-- provider outputs of a batch combine to the empty object.
 defaultChatModel :: Text -> (GenerateRequest -> IO ChatResult) -> ChatModel
 defaultChatModel modelType generateOperation =
   ChatModel
@@ -348,6 +376,7 @@ defaultChatModel modelType generateOperation =
     , chatModelOutputVersion = Nothing
     , chatModelProfile = Nothing
     , chatModelSupportsTools = False
+    , chatModelStructuredStrategies = []
     , chatModelCombineOutputs = const (Object KeyMap.empty)
     }
 
@@ -502,6 +531,32 @@ bindTools model tools choice
             , generateToolChoice = Just choice
             }
       | otherwise = request
+
+-- | Check that a model offers a structured-output strategy.
+--
+-- The tool-call strategy needs tool support. The JSON-mode and JSON-schema
+-- strategies need tool support and must be listed in
+-- 'chatModelStructuredStrategies'. A model that does not offer the strategy
+-- is refused with 'UnsupportedStructuredStrategy', which names it.
+requireStructuredStrategy ::
+  ChatModel ->
+  StructuredStrategy ->
+  Either ChatModelError StructuredStrategy
+requireStructuredStrategy model strategy
+  | supportsStructuredStrategy model strategy = Right strategy
+  | otherwise = Left (UnsupportedStructuredStrategy strategy)
+
+-- | Whether a model offers a structured-output strategy.
+supportsStructuredStrategy :: ChatModel -> StructuredStrategy -> Bool
+supportsStructuredStrategy model strategy =
+  case strategy of
+    StructuredToolCall -> chatModelSupportsTools model
+    StructuredJsonMode -> listed
+    StructuredJsonSchema -> listed
+  where
+    listed =
+      chatModelSupportsTools model
+        && strategy `elem` chatModelStructuredStrategies model
 
 -- | Run the native stream loop of a model.
 --
