@@ -12,11 +12,13 @@ import LangChain.Core.LanguageModels.Stream.Model
   , InvalidToolCall (..)
   , Message (..)
   , MessageContent (..)
+  , ModelStreamError (..)
   , Stream (..)
   , TextProjection (..)
   , ToolCall (..)
   , ToolCallChunk (..)
   , ToolCallProjection (..)
+  , closeModelStream
   , newChatModelStream
   )
 import LangChain.Core.LanguageModels.Stream.Types
@@ -28,7 +30,7 @@ import LangChain.Core.LanguageModels.Stream.Types
   , TextContentBlock (..)
   , UsageMetadata (..)
   )
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldThrow)
 
 -- | The tests of the buffered event stream of a chat model call.
 spec :: Spec
@@ -374,6 +376,48 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Model" $ do
     output <- modelStreamOutput stream
     messageContent output `shouldBe` MessageText "partial"
     messageText output `shouldBe` "partial"
+
+  it "asks the source for no more chunk after a close and makes the second close a no-op" $ do
+    pulls <- newIORef 0
+    closes <- newIORef 0
+    source <- sourceOfWithClose pulls closes hiThereEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    first <- textProjectionNext (modelStreamText stream)
+    first `shouldBe` Just "Hi"
+    pullsBeforeClose <- readIORef pulls
+    closeModelStream stream
+    closeModelStream stream
+    closeCount <- readIORef closes
+    closeCount `shouldBe` 1
+    pullsAfterClose <- readIORef pulls
+    pullsAfterClose `shouldBe` pullsBeforeClose
+    finished <- modelStreamFinished stream
+    finished `shouldBe` False
+    cursor <- newEventCursor stream
+    streamNext cursor `shouldThrow` (== ModelStreamClosed)
+    modelStreamOutput stream `shouldThrow` (== ModelStreamClosed)
+    textProjectionFinal (modelStreamText stream)
+      `shouldThrow` (== ModelStreamClosed)
+
+  it "keeps the assembled message and the end after a close that follows the message finish" $ do
+    pulls <- newIORef 0
+    closes <- newIORef 0
+    source <- sourceOfWithClose pulls closes textEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    output <- modelStreamOutput stream
+    messageText output `shouldBe` "Hello world"
+    finishedBeforeClose <- modelStreamFinished stream
+    finishedBeforeClose `shouldBe` True
+    closeModelStream stream
+    closeModelStream stream
+    closeCount <- readIORef closes
+    closeCount `shouldBe` 1
+    finishedAfterClose <- modelStreamFinished stream
+    finishedAfterClose `shouldBe` True
+    outputAfterClose <- modelStreamOutput stream
+    outputAfterClose `shouldBe` output
+    finalText <- textProjectionFinal (modelStreamText stream)
+    finalText `shouldBe` "Hello world"
 
 -- | The three events read by the two raw cursors.
 threeEvents :: [StreamEvent]
@@ -776,6 +820,12 @@ toolCallSnapshot arguments =
 -- | Build a source that yields the events in order and counts its pulls.
 sourceOf :: IORef Int -> [StreamEvent] -> IO EventSource
 sourceOf pulls events = do
+  closes <- newIORef 0
+  sourceOfWithClose pulls closes events
+
+-- | Build a source that also counts its close calls.
+sourceOfWithClose :: IORef Int -> IORef Int -> [StreamEvent] -> IO EventSource
+sourceOfWithClose pulls closes events = do
   remaining <- newIORef events
   pure
     EventSource
@@ -787,7 +837,7 @@ sourceOf pulls events = do
             (event : rest) -> do
               writeIORef remaining rest
               pure (Just event)
-      , eventSourceClose = pure ()
+      , eventSourceClose = modifyIORef' closes (+ 1)
       }
 
 -- | Drain a raw cursor to the end of its log.

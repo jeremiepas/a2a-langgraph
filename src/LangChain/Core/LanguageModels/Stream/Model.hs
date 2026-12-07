@@ -32,6 +32,7 @@ module LangChain.Core.LanguageModels.Stream.Model
   , BlockSlot (..)
   , accumulateBlocks
   , newChatModelStream
+  , closeModelStream
   ) where
 
 import Control.Applicative ((<|>))
@@ -343,6 +344,17 @@ newChatModelStream constructorId source = do
       , modelStreamClose = close
       , modelStreamFinished = finished
       }
+
+-- | Close a call stream, calling the source close action once.
+--
+-- The close is idempotent: the first call marks the stream closed and releases
+-- the source, and every later call does nothing. A closed stream never pulls
+-- the source again and emits no message finish. Reading a projection or the
+-- assembled message after a close that arrived before the message finish fails
+-- with 'ModelStreamClosed'; a close after the message finish keeps the
+-- assembled message and the end of the call.
+closeModelStream :: ChatModelStream -> IO ()
+closeModelStream = modelStreamClose
 
 -- | The selector of a text delta.
 textDelta :: Delta -> Maybe Text
@@ -798,25 +810,26 @@ readEventAt ::
   IO (Maybe StreamEvent)
 readEventAt stateVar source constructorId offset =
   modifyMVar stateVar $ \state ->
-    if offset < Seq.length (streamEvents state)
-      then pure (state, Just (Seq.index (streamEvents state) offset))
+    if streamClosed state && not (streamMessageDone state)
+      then throwIO ModelStreamClosed
       else
-        if streamSourceDone state
-          || streamMessageDone state
-          || streamClosed state
-          then pure (state, Nothing)
-          else do
-            next <- eventSourceNext source
-            case next of
-              Nothing -> pure (state {streamSourceDone = True}, Nothing)
-              Just event -> do
-                let resolved = resolveStartId constructorId event
-                    appended =
-                      state
-                        { streamEvents = streamEvents state |> resolved
-                        , streamMessageDone = isMessageFinish resolved
-                        }
-                pure (appended, Just resolved)
+        if offset < Seq.length (streamEvents state)
+          then pure (state, Just (Seq.index (streamEvents state) offset))
+          else
+            if streamSourceDone state || streamMessageDone state
+              then pure (state, Nothing)
+              else do
+                next <- eventSourceNext source
+                case next of
+                  Nothing -> pure (state {streamSourceDone = True}, Nothing)
+                  Just event -> do
+                    let resolved = resolveStartId constructorId event
+                        appended =
+                          state
+                            { streamEvents = streamEvents state |> resolved
+                            , streamMessageDone = isMessageFinish resolved
+                            }
+                    pure (appended, Just resolved)
 
 -- | Make the message start identifier the producer's, or the constructor's.
 resolveStartId :: Maybe Text -> StreamEvent -> StreamEvent
@@ -864,7 +877,7 @@ nextEvent stateVar source constructorId offsetRef = do
 closeStream :: MVar StreamState -> EventSource -> IO ()
 closeStream stateVar source =
   modifyMVar_ stateVar $ \state ->
-    if streamSourceClosed state
+    if streamClosed state
       then pure state
       else do
         eventSourceClose source
