@@ -23,18 +23,26 @@ module LangChain.Core.LanguageModels.Stream.Bridge
   , startSkeleton
   , finalizeBlock
   , chunksToEvents
+  , chunksToMessage
   ) where
 
 import Control.Applicative ((<|>))
 import Data.Aeson (Value (..), decodeStrict')
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (encodeUtf8)
 import LangChain.Core.LanguageModels.Stream.Finish (finishFields)
+import LangChain.Core.LanguageModels.Stream.Model
+  ( EventSource (..)
+  , Message
+  , modelStreamOutput
+  , newChatModelStream
+  )
 import LangChain.Core.LanguageModels.Stream.Types
   ( BlockIndex (..)
   , ContentBlock (..)
@@ -126,7 +134,8 @@ emptyBridgeState = BridgeState [] emptyLedger Map.empty Nothing Map.empty
 -- index. At the end of the chunks every open block finishes in first-seen order
 -- with 'finalizeBlock', and the message finishes with the merged response
 -- metadata, the accumulated usage, the finish fields and the additional keyword
--- arguments.
+-- arguments. The gateway's @lc_gateway_metadata@ never enters the events;
+-- 'chunksToMessage' returns it out of band.
 chunksToEvents :: Maybe Text -> [MessageChunk] -> [StreamEvent]
 chunksToEvents messageId chunks = case chunks of
   [] -> []
@@ -139,6 +148,76 @@ chunksToEvents messageId chunks = case chunks of
                <> finishedBlocks ledger
                <> [messageFinishFor finalState accumulatedBlocks]
            )
+
+-- | Assemble the message of a chunk stream and return its gateway metadata.
+--
+-- The message is the one the events of 'chunksToEvents' assemble, so its
+-- content, usage, identifier, tool calls and response metadata follow the
+-- same rules as a native call. In particular the response metadata is the
+-- start hints, then the finish metadata, then the finish fields, then the
+-- pinned @output_version@ @v1@ last.
+--
+-- The gateway side channel is kept out of band: the provider's
+-- @lc_gateway_metadata@ is removed from every chunk before the events are
+-- built, so neither the events nor the message carry it, and the last object
+-- value seen across the chunks is returned here for the caller to promote on
+-- its run. A stream that yields no chunk fails the assembled output with
+-- 'ModelStreamFinishedWithoutMessage', which is the empty-call rule of the
+-- chat-model adapter.
+chunksToMessage :: Maybe Text -> [MessageChunk] -> IO (Message, Maybe Value)
+chunksToMessage messageId chunks = do
+  source <- eventSourceOf (chunksToEvents messageId chunks)
+  stream <- newChatModelStream messageId source
+  message <- modelStreamOutput stream
+  pure (message, gatewayMetadataOf chunks)
+
+-- | Build a source that yields a fixed list of events.
+--
+-- The bridge is pure, so the assembled-message helper supplies a source that
+-- has no resource to release; the close action is a no-op.
+eventSourceOf :: [StreamEvent] -> IO EventSource
+eventSourceOf events = do
+  remaining <- newIORef events
+  pure
+    EventSource
+      { eventSourceNext = do
+          current <- readIORef remaining
+          case current of
+            [] -> pure Nothing
+            (event : rest) -> do
+              writeIORef remaining rest
+              pure (Just event)
+      , eventSourceClose = pure ()
+      }
+
+-- | The response key the gateway uses for its tracing-only metadata.
+gatewayMetadataKey :: Text
+gatewayMetadataKey = "lc_gateway_metadata"
+
+-- | Remove the gateway metadata from a response metadata map.
+stripGatewayMetadata :: Map Text Value -> Map Text Value
+stripGatewayMetadata = Map.delete gatewayMetadataKey
+
+-- | The gateway metadata kept out of band by a chunk stream.
+--
+-- Only an object value can be promoted, so a non-object value is dropped the
+-- way the Python bridge drops it. A later chunk replaces an earlier one, so
+-- the last object value across the chunks wins.
+gatewayMetadataOf :: [MessageChunk] -> Maybe Value
+gatewayMetadataOf chunks =
+  case [value | chunk <- chunks, Just value <- [gatewayValueOf chunk], isObject value] of
+    [] -> Nothing
+    values -> Just (last values)
+
+-- | The raw @lc_gateway_metadata@ value of one chunk, when it carries one.
+gatewayValueOf :: MessageChunk -> Maybe Value
+gatewayValueOf chunk =
+  Map.lookup gatewayMetadataKey (messageChunkResponseMetadata chunk)
+
+-- | Whether a JSON value is an object.
+isObject :: Value -> Bool
+isObject Object {} = True
+isObject _ = False
 
 -- | The message start of a chunk stream.
 messageStartFor :: Maybe Text -> MessageChunk -> StreamEvent
@@ -201,16 +280,16 @@ stepChunk state chunk =
        , bridgeLedger = ledger
        , bridgeResponseMetadata =
            Map.union
-             (messageChunkResponseMetadata chunk)
+             (stripGatewayMetadata (messageChunkResponseMetadata chunk))
              (bridgeResponseMetadata state)
        , bridgeUsage =
            accumulateUsage
              (bridgeUsage state)
              (messageChunkUsageMetadata chunk)
        , bridgeAdditionalKwargs =
-           Map.union
-             (messageChunkAdditionalKwargs chunk)
+           mergeMetadata
              (bridgeAdditionalKwargs state)
+             (messageChunkAdditionalKwargs chunk)
        }
 
 -- | Advance the ledger and the block events by one block of a chunk.
@@ -417,6 +496,21 @@ appendToolCallArguments left right =
 textFieldOrEmpty :: Text -> KeyMap.KeyMap Value -> Text
 textFieldOrEmpty key objectValue =
   maybe Text.empty id (mapTextField key objectValue)
+
+-- | Merge the additional keyword arguments of two chunks.
+--
+-- A key that appears in both chunks keeps its accumulated value and a nested
+-- object is merged field by field, so a provider field that arrives in pieces
+-- across chunks survives the assembly. Any other value takes the newer chunk,
+-- as a later chunk carries the latest provider state.
+mergeMetadata :: Map Text Value -> Map Text Value -> Map Text Value
+mergeMetadata = Map.unionWith mergeMetadataValue
+
+-- | Merge two values that share a key in an additional keyword map.
+mergeMetadataValue :: Value -> Value -> Value
+mergeMetadataValue (Object left) (Object right) =
+  Object (KeyMap.unionWith mergeMetadataValue left right)
+mergeMetadataValue _ right = right
 
 -- | Sum the usage of two chunks.
 accumulateUsage ::

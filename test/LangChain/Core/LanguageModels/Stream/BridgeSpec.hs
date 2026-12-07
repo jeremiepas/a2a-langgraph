@@ -9,10 +9,16 @@ import Data.Text qualified as Text
 import LangChain.Core.LanguageModels.Stream.Bridge
   ( MessageChunk (..)
   , chunksToEvents
+  , chunksToMessage
   , finalizeBlock
   , startSkeleton
   )
 import LangChain.Core.LanguageModels.Stream.Finish (FinishFields (..))
+import LangChain.Core.LanguageModels.Stream.Model
+  ( Message (..)
+  , MessageContent (..)
+  , ToolCall (..)
+  )
 import LangChain.Core.LanguageModels.Stream.Types
   ( BlockIndex (..)
   , ContentBlock (..)
@@ -20,6 +26,7 @@ import LangChain.Core.LanguageModels.Stream.Types
   , NonStandardContentBlock (..)
   , StreamEvent (..)
   , TextContentBlock (..)
+  , UsageMetadata (..)
   )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -539,6 +546,109 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
         metadata `shouldBe` responseMetadata
         finishFieldsValue `shouldBe` FinishFields (Just "length") Nothing Nothing
       other -> fail ("unexpected finish events: " <> show other)
+
+  it "replaces responses/v1 with v1 in the assembled response metadata and keeps the finish metadata, usage and id" $ do
+    let usage =
+          UsageMetadata
+            { usageInputTokens = 10
+            , usageOutputTokens = 5
+            , usageTotalTokens = 15
+            , usageInputTokenDetails = Map.empty
+            , usageOutputTokenDetails = Map.empty
+            }
+        chunk =
+          (chunkOf [textBlockAt Nothing "Hello"])
+            { messageChunkId = Just "msg-4"
+            , messageChunkResponseMetadata =
+                Map.fromList
+                  [ ("finish_reason", String "length")
+                  , ("model_name", String "test-model")
+                  , ("stop_sequence", String "</end>")
+                  , ("output_version", String "responses/v1")
+                  ]
+            , messageChunkUsageMetadata = Just usage
+            }
+    (message, gateway) <- chunksToMessage Nothing [chunk]
+    gateway `shouldBe` Nothing
+    messageId message `shouldBe` Just "msg-4"
+    messageContent message
+      `shouldBe` MessageBlocks [textBlockAt (Just (BlockIndexInt 0)) "Hello"]
+    messageUsageMetadata message `shouldBe` Just usage
+    messageResponseMetadata message
+      `shouldBe` Map.fromList
+        [ ("finish_reason", String "length")
+        , ("model_name", String "test-model")
+        , ("stop_sequence", String "</end>")
+        , ("output_version", String "v1")
+        ]
+
+  it "keeps the minimal {id, name, args, type} tool call shape on the assembled bridge message" $ do
+    let toolCallValue =
+          object
+            [ "type" .= ("tool_call" :: Text)
+            , "id" .= ("tc1" :: Text)
+            , "name" .= ("search" :: Text)
+            , "args" .= object ["q" .= ("hi" :: Text)]
+            ]
+        chunk = chunkOf [nonStandardBlock toolCallValue (Just "tc1")]
+    (message, _) <- chunksToMessage (Just "msg-1") [chunk]
+    messageToolCalls message
+      `shouldBe` [ ToolCall
+                     { toolCallId = "tc1"
+                     , toolCallName = "search"
+                     , toolCallArgs = object ["q" .= ("hi" :: Text)]
+                     , toolCallType = "tool_call"
+                     }
+                 ]
+
+  it "strips lc_gateway_metadata from the events and the message and returns it out of band" $ do
+    let gatewayValue =
+          object
+            [ "provider" .= ("openai" :: Text)
+            , "model" .= ("resolved" :: Text)
+            ]
+        chunk =
+          (chunkOf [textBlockAt Nothing "OK"])
+            { messageChunkResponseMetadata =
+                Map.fromList
+                  [ ("lc_gateway_metadata", gatewayValue)
+                  , ("finish_reason", String "stop")
+                  ]
+            }
+        events = chunksToEvents (Just "msg-1") [chunk]
+        eventMetadata =
+          [metadata | MessageStart _ _ metadata <- events]
+            <> [metadata | MessageFinish metadata _ _ _ <- events]
+    any (Map.member "lc_gateway_metadata") eventMetadata `shouldBe` False
+    (message, gateway) <- chunksToMessage (Just "msg-1") [chunk]
+    gateway `shouldBe` Just gatewayValue
+    Map.lookup "lc_gateway_metadata" (messageResponseMetadata message)
+      `shouldBe` Nothing
+    Map.lookup "finish_reason" (messageResponseMetadata message)
+      `shouldBe` Just (String "stop")
+    Map.lookup "output_version" (messageResponseMetadata message)
+      `shouldBe` Just (String "v1")
+
+  it "merges additional keyword arguments across the chunks onto the assembled message" $ do
+    let first =
+          (chunkOf [textBlockAt Nothing "A"])
+            { messageChunkAdditionalKwargs =
+                Map.singleton
+                  "signature"
+                  (object ["tc-1" .= ("sig" :: Text)])
+            }
+        second =
+          (chunkOf [])
+            { messageChunkAdditionalKwargs =
+                Map.singleton
+                  "signature"
+                  (object ["tc-2" .= ("sig2" :: Text)])
+            }
+    (message, _) <- chunksToMessage (Just "msg-1") [first, second]
+    messageAdditionalKwargs message
+      `shouldBe` Map.singleton
+        "signature"
+        (object ["tc-1" .= ("sig" :: Text), "tc-2" .= ("sig2" :: Text)])
 
   it "produces zero events for an empty chunk stream" $
     chunksToEvents Nothing [] `shouldBe` []
