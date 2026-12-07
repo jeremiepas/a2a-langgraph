@@ -46,6 +46,7 @@ import Database.SQLite.Simple
   , open
   , query
   , query_
+  , withTransaction
   )
 import LangGraph.Checkpoint.Base
   ( Checkpoint (..)
@@ -167,6 +168,18 @@ writesInsertStatement replace =
   )
     <> "(thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel, type, value) "
     <> "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+
+-- | The statement that deletes every checkpoint of one thread, across all its
+-- namespaces.
+deleteCheckpointsByThread :: Query
+deleteCheckpointsByThread =
+  "DELETE FROM checkpoints WHERE thread_id = ?"
+
+-- | The statement that deletes every pending write of one thread, across all
+-- its namespaces.
+deleteWritesByThread :: Query
+deleteWritesByThread =
+  "DELETE FROM writes WHERE thread_id = ?"
 
 -- | The columns of one checkpoint row: its thread, namespace, identifier,
 -- optional parent, optional type tag, optional checkpoint payload and optional
@@ -338,10 +351,10 @@ withSqliteSaver serdeConfig path action =
 -- the 'MVar' around it, so two operations from different threads never
 -- interleave. A write is committed by SQLite before the operation returns.
 --
--- Only 'saverPut', 'saverGetTuple' and 'saverPutWrites' are implemented so
--- far; the other operations return a 'SaverUnsupported' result until they are
--- added. The three operations the Python saver inherits from its base class
--- stay unsupported for good.
+-- Only 'saverPut', 'saverGetTuple', 'saverPutWrites' and 'saverDeleteThread'
+-- are implemented so far; the other operations return a 'SaverUnsupported'
+-- result until they are added. The three operations the Python saver inherits
+-- from its base class stay unsupported for good.
 sqliteCheckpointSaver :: forall v. SerdeType v => SqliteSaver -> CheckpointSaver v
 sqliteCheckpointSaver saver =
   CheckpointSaver
@@ -356,7 +369,7 @@ sqliteCheckpointSaver saver =
         pure (storedConfig config checkpoint <$ result)
     , saverPutWrites = \config writes taskId taskPath ->
         putWrites saver config writes taskId taskPath
-    , saverDeleteThread = \_ -> pure (notYetImplemented "delete_thread")
+    , saverDeleteThread = deleteThread saver
     , saverDeleteForRuns = \_ -> pure (notYetImplemented "delete_for_runs")
     , saverCopyThread = \_ _ -> pure (notYetImplemented "copy_thread")
     , saverPrune = \_ _ -> pure (notYetImplemented "prune")
@@ -460,6 +473,24 @@ putWrites saver config writes taskId taskPath =
           , unTypeTag (typedTag typed)
           , typedPayload typed
           )
+
+-- | Delete every checkpoint and pending write of a thread across all its
+-- namespaces in one transaction.
+--
+-- Other threads keep their checkpoints and writes, and deleting a thread that
+-- does not exist is a no-operation that succeeds. A SQLite failure becomes a
+-- 'SaverBackend' result rather than an exception.
+deleteThread :: SqliteSaver -> ThreadId -> IO (Either SaverError ())
+deleteThread saver thread =
+  withMVar (sqliteConnection saver) $ \connection ->
+    catch
+      ( do
+          withTransaction connection $ do
+            execute connection deleteCheckpointsByThread (Only (unThreadId thread))
+            execute connection deleteWritesByThread (Only (unThreadId thread))
+          pure (Right ())
+      )
+      (pure . Left . backendFailure)
 
 -- | Read the checkpoint tuple addressed by a configuration.
 --

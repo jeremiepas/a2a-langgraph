@@ -294,6 +294,56 @@ spec = describe "LangGraph.Checkpoint.Sqlite operations" $ do
                    , PendingWrite "b-task" "ch" "b0"
                    ]
 
+  it "deletes the root and child:1 checkpoints of t1 and keeps t2" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = sqliteCheckpointSaver saver
+          t1Config = rootConfig (ThreadId "t1")
+          t1ChildConfig =
+            t1Config {configNamespace = Just (CheckpointNamespace "child:1")}
+          t2Config = rootConfig (ThreadId "t2")
+      store checkpointSaver t1Config (testCheckpoint (CheckpointId "cp-root") "root")
+      _ <-
+        expectRight
+          =<< saverPutWrites
+            checkpointSaver
+            (t1Config {configCheckpoint = Just (CheckpointId "cp-root")})
+            [("ch", "write-root")]
+            "task-1"
+            ""
+      store checkpointSaver t1ChildConfig (testCheckpoint (CheckpointId "cp-child") "child")
+      store checkpointSaver t2Config (testCheckpoint (CheckpointId "cp-other") "other")
+
+      expectRight =<< saverDeleteThread checkpointSaver (ThreadId "t1")
+
+      rootResult <- expectRight =<< saverGetTuple checkpointSaver t1Config
+      childResult <-
+        expectRight
+          =<< saverGetTuple
+            checkpointSaver
+            (t1ChildConfig {configCheckpoint = Just (CheckpointId "cp-child")})
+      t2Tuple <- expectTuple =<< saverGetTuple checkpointSaver t2Config
+      rootResult `shouldBe` Nothing
+      childResult `shouldBe` Nothing
+      configThreadId (tupleConfig t2Tuple) `shouldBe` ThreadId "t2"
+      Map.lookup "msg" (checkpointValues (tupleCheckpoint t2Tuple))
+        `shouldBe` Just "other"
+      remainingWrites <-
+        withMVar (sqliteConnection saver) $ \connection ->
+          query
+            connection
+            "SELECT COUNT(*) FROM writes WHERE thread_id = ?"
+            (Only ("t1" :: Text)) ::
+            IO [Only Int64]
+      remainingWrites `shouldBe` [Only 0]
+
+  it "succeeds without error when the thread does not exist" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = sqliteCheckpointSaver saver
+      result <- saverDeleteThread checkpointSaver (ThreadId "unknown-thread")
+      result `shouldBe` Right ()
+
 -- | One row in the shape 'loadPendingWrites' reads: task identifier, channel,
 -- type tag, payload, task path and index.
 pendingWriteRow ::
