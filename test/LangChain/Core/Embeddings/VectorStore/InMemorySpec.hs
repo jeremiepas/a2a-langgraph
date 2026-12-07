@@ -1,5 +1,6 @@
 module LangChain.Core.Embeddings.VectorStore.InMemorySpec (spec) where
 
+import Data.Aeson qualified as Aeson
 import Data.IORef (readIORef)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
@@ -10,6 +11,8 @@ import LangChain.Core.Embeddings.Fake
   )
 import LangChain.Core.Embeddings.VectorStore.InMemory
   ( addDocuments
+  , addTexts
+  , fromTexts
   , newInMemoryVectorStore
   , storeEmbeddingModel
   , storeEntries
@@ -99,6 +102,28 @@ spec = do
       identifiers <-
         addDocuments store [Document (Just "1") "foo" Map.empty] (Just [])
       identifiers `shouldBe` ["1"]
+
+    it "adds texts with metadata [{id:1},{id:2}] and builds a store from foo, bar, baz" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+      let metadata =
+            [ Map.fromList [("id", Aeson.Number 1)]
+            , Map.fromList [("id", Aeson.Number 2)]
+            ]
+      store <- newInMemoryVectorStore model
+      identifiers <- addTexts store ["foo", "bar"] (Just metadata) (Just ["1", "2"])
+      identifiers `shouldBe` ["1", "2"]
+      entries <- readIORef (storeEntries store)
+      fmap entryText (Map.lookup "1" entries) `shouldBe` Just "foo"
+      fmap entryMetadata (Map.lookup "1" entries) `shouldBe` Just (metadata !! 0)
+      fmap entryText (Map.lookup "2" entries) `shouldBe` Just "bar"
+      fmap entryMetadata (Map.lookup "2" entries) `shouldBe` Just (metadata !! 1)
+      built <- fromTexts model ["foo", "bar", "baz"] Nothing (Just ["1", "2", "3"])
+      builtEntries <- readIORef (storeEntries built)
+      Map.keys builtEntries `shouldBe` ["1", "2", "3"]
+      map (fmap entryText . (`Map.lookup` builtEntries)) ["1", "2", "3"]
+        `shouldBe` [Just "foo", Just "bar", Just "baz"]
+      map (fmap entryMetadata . (`Map.lookup` builtEntries)) ["1", "2", "3"]
+        `shouldBe` [Just Map.empty, Just Map.empty, Just Map.empty]
   describe "Delete by identifier" $ do
     pure ()
   describe "Get documents by identifier" $ do

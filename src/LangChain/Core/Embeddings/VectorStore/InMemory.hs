@@ -10,9 +10,12 @@ module LangChain.Core.Embeddings.VectorStore.InMemory
   , newInMemoryVectorStore
   , StoreError (..)
   , addDocuments
+  , addTexts
+  , fromTexts
   ) where
 
 import Control.Exception (Exception, throwIO)
+import Data.Aeson (Value)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -28,6 +31,9 @@ data StoreError
   = -- | A non-empty identifier list does not hold one identifier per document,
     -- given as the number of identifiers and the number of documents.
     StoreIdCountMismatch !Int !Int
+  | -- | A non-empty metadata list does not hold one object per text, given as
+    -- the number of metadata objects and the number of texts.
+    StoreMetadataCountMismatch !Int !Int
   deriving stock (Eq, Show)
 
 -- | A store failure can be thrown and caught as an exception.
@@ -75,6 +81,36 @@ addDocuments store documents maybeIdentifiers = do
     (foldr (\entry -> Map.insert (entryId entry) entry) current entries, ())
   pure identifiers
 
+-- | Add bare texts to the store and return their identifiers in document order.
+--
+-- The texts are embedded in one call, exactly as 'addDocuments' does. A
+-- non-empty metadata list must hold one object per text, otherwise the
+-- operation fails with 'StoreMetadataCountMismatch' before changing the store.
+-- A text without metadata gets the empty object. The optional identifier list
+-- follows the rules of 'addDocuments': it wins over the document identifier in
+-- document order, and an absent or empty list leaves the generated identifier
+-- to the document.
+addTexts :: InMemoryVectorStore -> [Text] -> Maybe [Map Text Value] -> Maybe [Text] -> IO [Text]
+addTexts store texts maybeMetadata maybeIdentifiers = do
+  checkMetadataCount texts maybeMetadata
+  let documents =
+        zipWith
+          (\text metadata -> Document Nothing text metadata)
+          texts
+          (resolveMetadata (length texts) maybeMetadata)
+  addDocuments store documents maybeIdentifiers
+
+-- | Create a store from texts with the given embedding model, optional metadata
+-- list and optional identifier list.
+--
+-- This is 'newInMemoryVectorStore' followed by 'addTexts', so the rules and
+-- failures of the add are those of 'addTexts'.
+fromTexts :: Embeddings -> [Text] -> Maybe [Map Text Value] -> Maybe [Text] -> IO InMemoryVectorStore
+fromTexts model texts maybeMetadata maybeIdentifiers = do
+  store <- newInMemoryVectorStore model
+  _ <- addTexts store texts maybeMetadata maybeIdentifiers
+  pure store
+
 -- | Refuse a non-empty identifier list that does not hold one identifier per
 -- document. An absent or empty list is accepted, as the document identifiers
 -- are used in that case.
@@ -86,6 +122,25 @@ checkIdentifierCount documents maybeIdentifiers =
       , length identifiers /= length documents ->
           throwIO (StoreIdCountMismatch (length identifiers) (length documents))
     _ -> pure ()
+
+-- | Refuse a non-empty metadata list that does not hold one object per text.
+-- An absent or empty list is accepted, as every text then gets empty metadata.
+checkMetadataCount :: [Text] -> Maybe [Map Text Value] -> IO ()
+checkMetadataCount texts maybeMetadata =
+  case maybeMetadata of
+    Just metadata
+      | not (null metadata)
+      , length metadata /= length texts ->
+          throwIO (StoreMetadataCountMismatch (length metadata) (length texts))
+    _ -> pure ()
+
+-- | Resolve the metadata of every text: the given list when it is non-empty,
+-- otherwise one empty object per text.
+resolveMetadata :: Int -> Maybe [Map Text Value] -> [Map Text Value]
+resolveMetadata count maybeMetadata =
+  case maybeMetadata of
+    Just metadata | not (null metadata) -> metadata
+    _ -> replicate count Map.empty
 
 -- | Resolve the identifier of every document: the given list when it is
 -- non-empty, otherwise the identifier of the document, with a fresh version 4
