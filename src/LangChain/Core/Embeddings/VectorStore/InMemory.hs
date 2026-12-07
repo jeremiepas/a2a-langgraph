@@ -14,11 +14,14 @@ module LangChain.Core.Embeddings.VectorStore.InMemory
   , fromTexts
   , getByIds
   , deleteByIds
+  , DocumentFilter
+  , similaritySearchWithScoreByVector
   ) where
 
 import Control.Exception (Exception, throwIO)
 import Data.Aeson (Value)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.List (sortBy)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
@@ -27,6 +30,7 @@ import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUID
 import LangChain.Core.Embeddings (Embeddings (..))
 import LangChain.Core.Embeddings.VectorStore.Types (Document (..), VectorEntry (..))
+import LangChain.Core.Embeddings.VectorStore.Utils (CosineError, cosineSimilarity)
 
 -- | A failure of an in-memory vector store operation.
 data StoreError
@@ -39,10 +43,17 @@ data StoreError
   | -- | The embedding model returned another number of vectors than it was
     -- given texts, given as the number of vectors and the number of texts.
     StoreVectorCountMismatch !Int !Int
+  | -- | A cosine similarity helper failed during a search, as when the query
+    -- vector is the zero vector.
+    StoreCosineError !CosineError
   deriving stock (Eq, Show)
 
 -- | A store failure can be thrown and caught as an exception.
 instance Exception StoreError
+
+-- | A predicate over a document as a search returns it: its identifier, text
+-- and metadata.
+type DocumentFilter = Document -> Bool
 
 -- | An in-memory vector store: the embedding model it was created with and one
 -- entry per identifier.
@@ -150,6 +161,62 @@ deleteByIds store maybeIdentifiers =
       atomicModifyIORef' (storeEntries store) $ \current ->
         (foldr Map.delete current identifiers, ())
     _ -> pure ()
+
+-- | Search by a query vector and return each matching document with its score.
+--
+-- The optional filter is applied to every stored document before any score is
+-- computed, so a document that does not satisfy it is neither scored nor
+-- returned, and when no document satisfies it the result is empty without a
+-- call to the cosine helper. The surviving documents are scored by the cosine
+-- similarity between the query vector and the vector of the document, sorted by
+-- descending score and then by ascending identifier, and the first @k@ pairs
+-- are returned. A @k@ of zero or less returns nothing, and a @k@ larger than
+-- the number of matches returns every match. The store is not changed.
+similaritySearchWithScoreByVector
+  :: InMemoryVectorStore
+  -> [Double]
+  -> Int
+  -> Maybe DocumentFilter
+  -> IO [(Document, Double)]
+similaritySearchWithScoreByVector store query k maybeFilter = do
+  entries <- Map.elems <$> readIORef (storeEntries store)
+  let matching =
+        [ (entryVector entry, entryDocument entry)
+        | entry <- entries
+        , satisfiesFilter maybeFilter (entryDocument entry)
+        ]
+  case matching of
+    [] -> pure []
+    _ -> do
+      scores <-
+        case cosineSimilarity query (map fst matching) of
+          Left err -> throwIO (StoreCosineError err)
+          Right values -> pure values
+      let scored =
+            [ (document, score)
+            | ((_, document), score) <- zip matching scores
+            ]
+      pure (take (max 0 k) (sortBy descendingScoreThenIdentifier scored))
+
+-- | Whether a document satisfies an optional search filter.
+satisfiesFilter :: Maybe DocumentFilter -> Document -> Bool
+satisfiesFilter Nothing _ = True
+satisfiesFilter (Just predicate) document = predicate document
+
+-- | Order search results by descending score and then by ascending identifier.
+descendingScoreThenIdentifier :: (Document, Double) -> (Document, Double) -> Ordering
+descendingScoreThenIdentifier (documentA, scoreA) (documentB, scoreB) =
+  compare scoreB scoreA <> compare (documentId documentA) (documentId documentB)
+
+-- | The document a store entry answers with, carrying its stored identifier,
+-- text and metadata.
+entryDocument :: VectorEntry -> Document
+entryDocument entry =
+  Document
+    { documentId = Just (entryId entry)
+    , documentContent = entryText entry
+    , documentMetadata = entryMetadata entry
+    }
 
 -- | Refuse a model result that does not hold one vector per document, which
 -- would otherwise silently drop documents when zipping the vectors with the

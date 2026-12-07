@@ -1,7 +1,7 @@
 module LangChain.Core.Embeddings.VectorStore.InMemorySpec (spec) where
 
 import Data.Aeson qualified as Aeson
-import Data.IORef (readIORef)
+import Data.IORef (readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
 import LangChain.Core.Embeddings (Embeddings (..))
@@ -17,6 +17,7 @@ import LangChain.Core.Embeddings.VectorStore.InMemory
   , fromTexts
   , getByIds
   , newInMemoryVectorStore
+  , similaritySearchWithScoreByVector
   , storeEmbeddingModel
   , storeEntries
   )
@@ -219,7 +220,36 @@ spec = do
   describe "Similarity search" $ do
     pure ()
   describe "Similarity search with scores" $ do
-    pure ()
+    it "filters before scoring, sorts by descending score and breaks a tie by ascending identifier" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 2)
+          kept = Map.fromList [("keep", Aeson.Bool True)]
+          filteredOut = Map.fromList [("keep", Aeson.Bool False)]
+          entries =
+            Map.fromList
+              [ ("a", VectorEntry "a" [1, 0] "alpha" kept)
+              , ("b", VectorEntry "b" [1, 0] "beta" kept)
+              , ("c", VectorEntry "c" [0, 1] "gamma" kept)
+              , ("d", VectorEntry "d" [-1, 0] "delta" kept)
+              , ("e", VectorEntry "e" [1, 0] "excluded" filteredOut)
+              ]
+      store <- newInMemoryVectorStore model
+      writeIORef (storeEntries store) entries
+      results <-
+        similaritySearchWithScoreByVector
+          store
+          [1, 0]
+          3
+          ( Just
+              ( \document ->
+                  Map.lookup "keep" (documentMetadata document)
+                    == Just (Aeson.Bool True)
+              )
+          )
+      results
+        `shouldBe` [ (Document (Just "a") "alpha" kept, 1)
+                   , (Document (Just "b") "beta" kept, 1)
+                   , (Document (Just "c") "gamma" kept, 0)
+                   ]
   describe "Filtering a search" $ do
     pure ()
   describe "Maximal marginal relevance search" $ do
