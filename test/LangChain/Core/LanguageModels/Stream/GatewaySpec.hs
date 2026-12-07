@@ -4,14 +4,18 @@ import Control.Monad (forM_)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
+import qualified Data.Text as Text
 import LangChain.Core.LanguageModels.Stream.Gateway
   ( GatewayConfig (..)
   , GatewayContext (..)
   , GatewayOptions (..)
+  , GatewayOverride (..)
+  , mkGatewayOverride
   , resolveGatewayConfig
   , sameOrigin
+  , withGatewayOverride
   )
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldThrow)
 
 -- | The tests of the gateway base URL resolution.
 spec :: Spec
@@ -170,6 +174,120 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Gateway" $ do
     gatewayApiKey (resolve environment explicitOptions)
       `shouldBe` Nothing
 
+  describe "mkGatewayOverride" $ do
+    it "rejects an empty key with A gateway API key is required." $ do
+      mkGatewayOverride Nothing "" Map.empty
+        `shouldBe` Left "A gateway API key is required."
+      mkGatewayOverride (Just "https://eu.gateway.example.com") "" Map.empty
+        `shouldBe` Left "A gateway API key is required."
+
+    it "rejects gateway.example.com, ftp://gw.example.com, https:// and the empty string as a base URL" $ do
+      forM_ ["gateway.example.com", "ftp://gw.example.com", "https://", ""] $ \baseUrl ->
+        mkGatewayOverride (Just baseUrl) "ctx-key" Map.empty
+          `shouldBe` Left ("Invalid gateway base URL: '" <> baseUrl <> "'")
+
+    it "accepts a valid base URL, strips its trailing slash and keeps the headers" $ do
+      mkGatewayOverride
+        (Just "https://eu.gateway.example.com/")
+        "ctx-key"
+        (Map.singleton "X-Service-Key" "service-key")
+        `shouldBe` Right
+          ( GatewayOverride
+              (Just "https://eu.gateway.example.com")
+              "ctx-key"
+              (Map.singleton "X-Service-Key" "service-key")
+          )
+
+    it "accepts a missing base URL with a non-empty key" $ do
+      mkGatewayOverride Nothing "ctx-key" Map.empty
+        `shouldBe` Right (GatewayOverride Nothing "ctx-key" Map.empty)
+
+  describe "withGatewayOverride" $ do
+    it "uses the override base URL and ctx-key inside the callback and restores the previous values outside" $ do
+      let environment =
+            gatewayEnvironment
+              [ ("LANGSMITH_GATEWAY", "https://eu.gateway.example.com")
+              , ("LANGSMITH_GATEWAY_API_KEY", "env-gateway-key")
+              , ("LANGSMITH_API_KEY", "env-langsmith-key")
+              , ("OPENAI_API_KEY", "env-provider-key")
+              ]
+          modelOptions =
+            options
+              { gatewayExplicitBaseUrl = Just "https://model.example.com"
+              , gatewayExplicitApiKey = Just "model-key"
+              }
+          outerContext = GatewayContext Nothing
+      withGatewayOverride
+        (override (Just "https://ctx.example.com/") "ctx-key")
+        outerContext
+        $ \context -> do
+          let config = resolveGatewayConfig context environment modelOptions
+          gatewayBaseUrl config `shouldBe` Just "https://ctx.example.com/openai/v1"
+          gatewayApiKey config `shouldBe` Just "ctx-key"
+          gatewayBaseUrlFromGateway config `shouldBe` True
+      let restored = resolveGatewayConfig outerContext environment modelOptions
+      gatewayBaseUrl restored `shouldBe` Just "https://model.example.com"
+      gatewayApiKey restored `shouldBe` Just "model-key"
+
+    it "keeps an explicit base URL that already lies under the override host" $ do
+      let modelOptions =
+            options {gatewayExplicitBaseUrl = Just "https://ctx.example.com/v1"}
+      withGatewayOverride
+        (override (Just "https://ctx.example.com") "ctx-key")
+        (GatewayContext Nothing)
+        $ \context -> do
+          let config = resolveGatewayConfig context Map.empty modelOptions
+          gatewayBaseUrl config `shouldBe` Just "https://ctx.example.com/v1"
+          gatewayApiKey config `shouldBe` Just "ctx-key"
+
+    it "restores the outer override when a nested callback returns" $ do
+      let environment = Map.empty
+          outerContext = GatewayContext Nothing
+          outerOverride = override (Just "https://outer.example.com") "outer-key"
+          innerOverride = override (Just "https://inner.example.com") "inner-key"
+      withGatewayOverride outerOverride outerContext $ \outer -> do
+        let outerConfig = resolveGatewayConfig outer environment options
+        gatewayBaseUrl outerConfig `shouldBe` Just "https://outer.example.com/openai/v1"
+        gatewayApiKey outerConfig `shouldBe` Just "outer-key"
+        withGatewayOverride innerOverride outer $ \inner -> do
+          let innerConfig = resolveGatewayConfig inner environment options
+          gatewayBaseUrl innerConfig `shouldBe` Just "https://inner.example.com/openai/v1"
+          gatewayApiKey innerConfig `shouldBe` Just "inner-key"
+          gatewayBaseUrlFromGateway innerConfig `shouldBe` True
+        let restoredOuter = resolveGatewayConfig outer environment options
+        gatewayBaseUrl restoredOuter `shouldBe` Just "https://outer.example.com/openai/v1"
+        gatewayApiKey restoredOuter `shouldBe` Just "outer-key"
+      let restoredBase = resolveGatewayConfig outerContext environment options
+      gatewayBaseUrl restoredBase `shouldBe` Nothing
+      gatewayApiKey restoredBase `shouldBe` Nothing
+
+    it "keeps the outer values after an error inside the callback" $ do
+      let environment =
+            gatewayEnvironment
+              [ ("LANGSMITH_GATEWAY", "https://eu.gateway.example.com")
+              , ("LANGSMITH_GATEWAY_API_KEY", "env-gateway-key")
+              , ("OPENAI_API_KEY", "env-provider-key")
+              ]
+          modelOptions =
+            options
+              { gatewayExplicitBaseUrl = Just "https://model.example.com"
+              , gatewayExplicitApiKey = Just "model-key"
+              }
+          outerContext = GatewayContext Nothing
+      ( withGatewayOverride
+          (override (Just "https://ctx.example.com") "ctx-key")
+          outerContext
+          $ \context -> do
+            gatewayApiKey
+              (resolveGatewayConfig context environment modelOptions)
+              `shouldBe` Just "ctx-key"
+            ioError (userError "gateway callback failed")
+        )
+        `shouldThrow` (== userError "gateway callback failed")
+      let restored = resolveGatewayConfig outerContext environment modelOptions
+      gatewayBaseUrl restored `shouldBe` Just "https://model.example.com"
+      gatewayApiKey restored `shouldBe` Just "model-key"
+
   describe "sameOrigin" $ do
     it "compares the scheme, host and effective port" $ do
       sameOrigin
@@ -219,6 +337,13 @@ withSwitch value = Map.singleton "LANGSMITH_GATEWAY" value
 -- | An environment snapshot assembled from the given variables.
 gatewayEnvironment :: [(Text, Text)] -> Map Text Text
 gatewayEnvironment = Map.fromList
+
+-- | Build a valid gateway override, failing the test on a validation error.
+override :: Maybe Text -> Text -> GatewayOverride
+override maybeBaseUrl apiKey =
+  case mkGatewayOverride maybeBaseUrl apiKey Map.empty of
+    Right gatewayOverride -> gatewayOverride
+    Left message -> error (Text.unpack message)
 
 -- | The provider options shared by the scenarios, with no explicit values and
 -- no provider default, so only the gateway can supply a base URL.

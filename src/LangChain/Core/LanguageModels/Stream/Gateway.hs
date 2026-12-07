@@ -25,6 +25,8 @@ module LangChain.Core.LanguageModels.Stream.Gateway
   , GatewayConfig (..)
   , GatewayOverride (..)
   , GatewayContext (..)
+  , mkGatewayOverride
+  , withGatewayOverride
   , resolveGatewayConfig
   , sameOrigin
   ) where
@@ -96,6 +98,51 @@ newtype GatewayContext = GatewayContext
   }
   deriving stock (Eq, Show)
 
+-- | Build a request-scoped gateway override from a base URL, a key and its
+-- headers.
+--
+-- An empty key fails before the base URL is examined with
+-- @A gateway API key is required.@. A base URL that is not an absolute @http@
+-- or @https@ URL fails with @Invalid gateway base URL: '<url>'@. A valid base
+-- URL keeps its path and loses a trailing slash. A 'Nothing' base URL leaves
+-- the base URL to the surrounding resolution while the key and the headers
+-- still apply.
+mkGatewayOverride ::
+  Maybe Text ->
+  Text ->
+  Map Text Text ->
+  Either Text GatewayOverride
+mkGatewayOverride maybeBaseUrl apiKey headers
+  | Text.null apiKey = Left "A gateway API key is required."
+  | otherwise =
+      case maybeBaseUrl of
+        Nothing -> Right (GatewayOverride Nothing apiKey headers)
+        Just baseUrl ->
+          case parseOrigin baseUrl of
+            Nothing ->
+              Left ("Invalid gateway base URL: '" <> baseUrl <> "'")
+            Just _ ->
+              Right
+                ( GatewayOverride
+                    (Just (Text.dropWhileEnd (== '/') baseUrl))
+                    apiKey
+                    headers
+                )
+
+-- | Run a callback with a request-scoped gateway override in force.
+--
+-- The callback receives a context whose override extends the outer one. The
+-- outer context is an immutable value, so it is visible again when the callback
+-- returns or throws, and a nested call restores the enclosing override rather
+-- than the process default.
+withGatewayOverride ::
+  GatewayOverride ->
+  GatewayContext ->
+  (GatewayContext -> IO a) ->
+  IO a
+withGatewayOverride override outerContext action =
+  action (outerContext {gatewayContextOverride = Just override})
+
 -- | The default LangSmith gateway host selected by a truthy switch.
 defaultGatewayBaseUrl :: Text
 defaultGatewayBaseUrl = "https://gateway.smith.langchain.com"
@@ -136,16 +183,33 @@ data GatewaySwitch
 -- base URL on the gateway's origin falls back to the gateway key only after the
 -- provider key. The gateway key is never read when the gateway is off.
 --
--- This step resolves the base URL, the API key and the headers of the call.
--- The request-scoped override in the context takes precedence over the
--- environment and the options once an override is active; the override key and
--- header replacement are resolved by the surrounding gateway layer.
+-- When a request-scoped override is active, its base URL, key and headers take
+-- precedence over the environment and the options. An explicit base URL that
+-- already lies under the override's host keeps its own path.
 resolveGatewayConfig ::
   GatewayContext ->
   Map Text Text ->
   GatewayOptions ->
   GatewayConfig
-resolveGatewayConfig _context environment options =
+resolveGatewayConfig context environment options =
+  case gatewayContextOverride context of
+    Nothing -> resolveGatewayConfigWithoutOverride environment options
+    Just override ->
+      let GatewayBaseResolution resolvedBaseUrl baseUrlFromGateway _ =
+            resolveOverrideBaseUrl override environment options
+       in GatewayConfig
+            { gatewayBaseUrl = resolvedBaseUrl
+            , gatewayApiKey = Just (gatewayOverrideApiKey override)
+            , gatewayBaseUrlFromGateway = baseUrlFromGateway
+            , gatewayHeaders = gatewayOverrideHeaders override
+            }
+
+-- | Resolve a call when no request-scoped override is in force.
+resolveGatewayConfigWithoutOverride ::
+  Map Text Text ->
+  GatewayOptions ->
+  GatewayConfig
+resolveGatewayConfigWithoutOverride environment options =
   GatewayConfig
     { gatewayBaseUrl = resolvedBaseUrl
     , gatewayApiKey =
@@ -161,6 +225,35 @@ resolveGatewayConfig _context environment options =
   where
     GatewayBaseResolution resolvedBaseUrl baseUrlFromGateway gatewayOrigin =
       resolveGatewayBaseUrl environment options
+
+-- | Resolve the base URL of a call while a request-scoped override is active.
+--
+-- A 'Just' base URL on the override beats the explicit base URL and the
+-- environment. An explicit base URL that already lies under the override's
+-- host keeps its own path, so a provider-specific gateway path is not lost; any
+-- other URL is replaced by the provider path on the override's host. A
+-- 'Nothing' base URL leaves the normal resolution in place while the override
+-- still supplies the key and the headers.
+resolveOverrideBaseUrl ::
+  GatewayOverride ->
+  Map Text Text ->
+  GatewayOptions ->
+  GatewayBaseResolution
+resolveOverrideBaseUrl override environment options =
+  case gatewayOverrideBaseUrl override of
+    Nothing -> resolveGatewayBaseUrl environment options
+    Just gatewayBase ->
+      let resolvedBaseUrl =
+            case gatewayExplicitBaseUrl options of
+              Just explicitBaseUrl
+                | underGatewayBase gatewayBase explicitBaseUrl -> explicitBaseUrl
+              _ -> appendPath gatewayBase (gatewayProviderPath options)
+       in GatewayBaseResolution (Just resolvedBaseUrl) True (Just gatewayBase)
+
+-- | Whether an explicit base URL already lies under a gateway base URL.
+underGatewayBase :: Text -> Text -> Bool
+underGatewayBase gatewayBase explicitBaseUrl =
+  (gatewayBase <> "/") `Text.isPrefixOf` explicitBaseUrl
 
 -- | The result of resolving the base URL of a call: the resolved base URL,
 -- whether the gateway switch supplied it, and the gateway's own base URL when
