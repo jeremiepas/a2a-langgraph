@@ -26,7 +26,7 @@ import LangChain.Core.Embeddings.VectorStore.InMemory
   , storeEntries
   )
 import LangChain.Core.Embeddings.VectorStore.Types (Document (..), VectorEntry (..))
-import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldThrow)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy, shouldThrow)
 
 -- | The tests of the in-memory vector store.
 spec :: Spec
@@ -251,6 +251,26 @@ spec = do
       queryVector <- embedQuery documentModel "foo"
       results <- similaritySearchByVector store queryVector 1 Nothing
       map documentContent results `shouldBe` ["foo"]
+
+    it "returns foo first for query foo with k 1" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+      store <-
+        fromTexts model ["foo", "bar", "baz"] Nothing (Just ["1", "2", "3"])
+      results <- similaritySearch store "foo" 1 Nothing
+      map documentContent results `shouldBe` ["foo"]
+
+    it "returns all three documents in descending score order for k 10 with foo first" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+      store <-
+        fromTexts model ["foo", "bar", "baz"] Nothing (Just ["1", "2", "3"])
+      results <- similaritySearch store "foo" 10 Nothing
+      map documentContent results `shouldBe` ["foo", "bar", "baz"]
+
+    it "returns nothing from an empty store" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+      store <- newInMemoryVectorStore model
+      results <- similaritySearch store "foo" 4 Nothing
+      results `shouldBe` []
   describe "Similarity search with scores" $ do
     it "filters before scoring, sorts by descending score and breaks a tie by ascending identifier" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 2)
@@ -282,6 +302,25 @@ spec = do
                    , (Document (Just "b") "beta" kept, 1)
                    , (Document (Just "c") "gamma" kept, 0)
                    ]
+
+    it "scores foo 1 and gives a first score greater than the second for bar with k 2" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+      store <-
+        fromTexts model ["foo", "bar", "baz"] Nothing (Just ["1", "2", "3"])
+      fooResults <- similaritySearchWithScore store "foo" 1 Nothing
+      case fooResults of
+        [(fooDocument, fooScore)] -> do
+          documentContent fooDocument `shouldBe` "foo"
+          fooScore `shouldBe` 1
+        _ -> expectationFailure "expected exactly one scored result for foo"
+      barResults <- similaritySearchWithScore store "bar" 2 Nothing
+      case barResults of
+        [(firstDocument, firstScore), (secondDocument, secondScore)] -> do
+          documentContent firstDocument `shouldBe` "bar"
+          firstScore `shouldBe` 1
+          firstScore `shouldSatisfy` (> secondScore)
+          documentContent secondDocument `shouldBe` "foo"
+        _ -> expectationFailure "expected exactly two scored results for bar"
   describe "Filtering a search" $ do
     pure ()
   describe "Maximal marginal relevance search" $ do
