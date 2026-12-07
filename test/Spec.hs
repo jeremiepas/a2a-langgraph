@@ -1,6 +1,7 @@
 module Main (main) where
 
 import LangChain.Core.LanguageModels.Stream.FinishSpec qualified as FinishSpec
+import LangChain.Core.LanguageModels.Stream.TypesSpec qualified as StreamTypesSpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
 import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
@@ -52,6 +53,7 @@ import Test.Hspec (hspec)
 main :: IO ()
 main = hspec $ do
   FinishSpec.spec
+  StreamTypesSpec.spec
   MemoryCacheSpec.spec
   SqliteCacheSpec.spec
   BaseSpec.spec

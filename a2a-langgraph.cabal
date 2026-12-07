@@ -37,6 +37,7 @@ library
   import:           shared
   hs-source-dirs:   src
   exposed-modules:  LangChain.Core.LanguageModels.Stream.Finish
+                  , LangChain.Core.LanguageModels.Stream.Types
                   , LangGraph
                   , LangGraph.Cache.Base
                   , LangGraph.Cache.Memory
@@ -110,6 +111,7 @@ test-suite spec
   hs-source-dirs:   test
   main-is:          Spec.hs
   other-modules:    LangChain.Core.LanguageModels.Stream.FinishSpec
+                  , LangChain.Core.LanguageModels.Stream.TypesSpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
                   , LangGraph.Checkpoint.BaseSpec
