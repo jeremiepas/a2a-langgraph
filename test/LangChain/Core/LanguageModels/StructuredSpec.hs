@@ -1,6 +1,6 @@
 module LangChain.Core.LanguageModels.StructuredSpec (spec) where
 
-import Control.Exception (fromException)
+import Control.Exception (SomeException, fromException)
 import Data.Aeson (Value (..), object, toJSON, (.=))
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Map.Strict qualified as Map
@@ -85,10 +85,8 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
 
   it "raises a model refusal error when the model refuses without the raw message" $ do
     callStructured (structuredModel refusalMessage) defaultStructuredOptions
-      `shouldThrow` \failure ->
-        case fromException failure :: Maybe ModelRefusalError of
-          Just _ -> True
-          Nothing -> False
+      `shouldThrow` refusalWithMessage
+        "Model refused to produce the requested output (category='safety'): I cannot help"
 
   it "returns a model refusal error as the parsing failure with the raw message" $ do
     let message =
@@ -118,6 +116,48 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
               Just refusal -> refusalRawMessage refusal `shouldBe` Just message
               Nothing -> expectationFailure "expected a model refusal error"
           Nothing -> expectationFailure "expected a parsing failure"
+      _ -> expectationFailure "expected a raw structured result"
+
+  it "raises a model refusal error for a stop_reason refusal without the raw message" $ do
+    callStructured (structuredModel stopRefusalMessage) defaultStructuredOptions
+      `shouldThrow` refusalWithMessage
+        "Model refused to produce the requested output (category='cyber'): cannot comply"
+
+  it "returns a stop_reason refusal as the parsing failure with no parsed value with raw" $ do
+    output <-
+      callStructured
+        (structuredModel stopRefusalMessage)
+        defaultStructuredOptions {structuredIncludeRaw = True}
+    case output of
+      StructuredRaw raw parsed failure -> do
+        raw `shouldBe` stopRefusalMessage
+        parsed `shouldBe` Nothing
+        case refusalErrorOf failure of
+          Just refusal -> do
+            refusalRawMessage refusal `shouldBe` Just stopRefusalMessage
+            refusalErrorMessage refusal
+              `shouldBe` "Model refused to produce the requested output (category='cyber'): cannot comply"
+          Nothing -> expectationFailure "expected a model refusal error"
+      _ -> expectationFailure "expected a raw structured result"
+
+  it "checks a stop_reason refusal before a present tool call without the raw message" $ do
+    callStructured (structuredModel stopRefusalWithToolCall) defaultStructuredOptions
+      `shouldThrow` refusalWithMessage
+        "Model refused to produce the requested output (category='cyber'): cannot comply"
+
+  it "reports a stop_reason refusal before a present tool call with the raw message" $ do
+    output <-
+      callStructured
+        (structuredModel stopRefusalWithToolCall)
+        defaultStructuredOptions {structuredIncludeRaw = True}
+    case output of
+      StructuredRaw raw parsed failure -> do
+        raw `shouldBe` stopRefusalWithToolCall
+        parsed `shouldBe` Nothing
+        case refusalErrorOf failure of
+          Just refusal ->
+            refusalRawMessage refusal `shouldBe` Just stopRefusalWithToolCall
+          Nothing -> expectationFailure "expected a model refusal error"
       _ -> expectationFailure "expected a raw structured result"
 
   it "fails with StructuredArgumentsNotJson when the matching arguments are not JSON" $ do
@@ -286,3 +326,54 @@ refusalMessage =
             ]
         )
     )
+
+-- | An assistant message that refuses through its stop reason.
+stopRefusalMessage :: Message
+stopRefusalMessage =
+  withResponseMetadata
+    (aiMessage (BlockContent []))
+    (stopRefusalMetadata "cyber" "cannot comply")
+
+-- | A refusing assistant message that also carries a tool call.
+stopRefusalWithToolCall :: Message
+stopRefusalWithToolCall =
+  withResponseMetadata
+    (aiMessage (BlockContent [toolCall "Answer" (object ["answer" .= ("yes" :: Text)])]))
+    (stopRefusalMetadata "cyber" "cannot comply")
+
+-- | Add response metadata to an assistant message.
+withResponseMetadata :: AIMessage -> Map.Map Text Value -> Message
+withResponseMetadata assistant metadata =
+  AI
+    assistant
+      { aiMessageBase =
+          (aiMessageBase assistant)
+            { baseMessageResponseMetadata = metadata
+            }
+      }
+
+-- | The Anthropic refusal metadata of a stopped response.
+stopRefusalMetadata :: Text -> Text -> Map.Map Text Value
+stopRefusalMetadata category explanation =
+  Map.fromList
+    [ ("stop_reason", String "refusal")
+    , ( "stop_details"
+      , object
+          [ "type" .= ("refusal" :: Text)
+          , "category" .= category
+          , "explanation" .= explanation
+          ]
+      )
+    ]
+
+-- | Match a raised refusal against its Python message.
+refusalWithMessage :: Text -> SomeException -> Bool
+refusalWithMessage expected failure =
+  case fromException failure :: Maybe ModelRefusalError of
+    Just refusal -> refusalErrorMessage refusal == expected
+    Nothing -> False
+
+-- | Read a refusal error out of a parsing failure.
+refusalErrorOf :: Maybe SomeException -> Maybe ModelRefusalError
+refusalErrorOf (Just failure) = fromException failure
+refusalErrorOf Nothing = Nothing

@@ -199,7 +199,8 @@ resolveSchemaName options schema =
 -- A standard @refusal@ content block wins; otherwise response metadata (or
 -- additional data) with @stop_reason = "refusal"@ is a refusal. The category is
 -- the block category, the @stop_details.category@ value, or @refusal@, and the
--- text is the block text or the standard message text.
+-- text is the block text, the @stop_details.explanation@ value, or the standard
+-- message text.
 refusalFromMessage :: Message -> Maybe ModelRefusalError
 refusalFromMessage message =
   case refusalBlock (messageContent message) of
@@ -210,10 +211,10 @@ refusalFromMessage message =
         [ stopRefusal (baseMessageResponseMetadata (messageBase message))
         , stopRefusal (baseMessageAdditionalKwargs (messageBase message))
         ] of
-        Just category ->
+        Just (category, detailsText) ->
           Just
             ( ModelRefusalError
-                (refusalMessage category (messageText message))
+                (refusalMessage category (fromMaybe (messageText message) detailsText))
                 (Just message)
             )
         Nothing -> Nothing
@@ -353,6 +354,10 @@ refusalBlock (TextContent _) = Nothing
 refusalBlock (BlockContent blocks) = firstJust (map blockRefusal blocks)
 
 -- | Read one content block as a refusal carrying its category and text.
+--
+-- The standard block carries the text under @refusal@ and the category under
+-- @extras.category@; the port also accepts the flat @text@ and @category@
+-- spellings used by its tests and by older provider data.
 blockRefusal :: Value -> Maybe (Text, Text)
 blockRefusal (Object object)
   | lookupString "type" object == Just "refusal" =
@@ -362,6 +367,7 @@ blockRefusal (Object object)
             ( firstJust
                 [ lookupString "category" object
                 , lookupString "refusal_category" object
+                , nestedString "extras" "category" object
                 ]
             )
         , fromMaybe
@@ -374,20 +380,27 @@ blockRefusal (Object object)
         )
 blockRefusal _ = Nothing
 
--- | The category of a @stop_reason = "refusal"@ marker.
-stopRefusal :: Map Text Value -> Maybe Text
+-- | The category and optional text of a @stop_reason = "refusal"@ marker.
+stopRefusal :: Map Text Value -> Maybe (Text, Maybe Text)
 stopRefusal values
   | Map.lookup "stop_reason" values == Just (String "refusal") =
-      Just (stopDetailsCategory values)
+      Just (stopDetailsCategory values, stopDetailsText values)
   | otherwise = Nothing
 
 -- | The category carried by @stop_details@, or @refusal@.
 stopDetailsCategory :: Map Text Value -> Text
 stopDetailsCategory values =
+  fromMaybe "refusal" $
+    case Map.lookup "stop_details" values of
+      Just (Object details) -> lookupString "category" details
+      _ -> Nothing
+
+-- | The explanation carried by @stop_details@, when present.
+stopDetailsText :: Map Text Value -> Maybe Text
+stopDetailsText values =
   case Map.lookup "stop_details" values of
-    Just (Object details) ->
-      fromMaybe "refusal" (lookupString "category" details)
-    _ -> "refusal"
+    Just (Object details) -> lookupString "explanation" details
+    _ -> Nothing
 
 -- | The Python refusal message.
 refusalMessage :: Text -> Text -> Text
@@ -409,3 +422,10 @@ lookupString :: Key -> KeyMap.KeyMap Value -> Maybe Text
 lookupString key object = case KeyMap.lookup key object of
   Just (String value) -> Just value
   _ -> Nothing
+
+-- | Look a string member up inside a nested JSON object.
+nestedString :: Key -> Key -> KeyMap.KeyMap Value -> Maybe Text
+nestedString outer inner object =
+  case KeyMap.lookup outer object of
+    Just (Object nested) -> lookupString inner nested
+    _ -> Nothing
