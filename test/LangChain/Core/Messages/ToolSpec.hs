@@ -1,10 +1,24 @@
 module LangChain.Core.Messages.ToolSpec (spec) where
 
-import Data.Aeson (Value (..), object, (.=))
+import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Text (Text)
+import LangChain.Core.Messages.Base
+  ( BaseMessage (..)
+  , Content (..)
+  , messageText
+  )
+import LangChain.Core.Messages.Content
+  ( ContentBlock (..)
+  , TextContentBlock (..)
+  )
 import LangChain.Core.Messages.Tool
-  ( ToolCall (..)
+  ( MessageStatus (..)
+  , ToolCall (..)
+  , ToolMessage (..)
+  , ToolMessageChunk (..)
+  , coerceToolMessageCallId
+  , coerceToolMessageContent
   , defaultToolChunkParser
   , defaultToolParser
   , invalidToolCall
@@ -19,6 +33,12 @@ import LangChain.Core.Messages.Tool
   , toolCallFromJson
   , toolCallToJson
   , toolCallTypeName
+  , toolMessageChunkFromJson
+  , toolMessageChunkToJson
+  , toolMessageChunkType
+  , toolMessageFromJson
+  , toolMessageToJson
+  , toolMessageType
   )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -181,6 +201,155 @@ spec = describe "LangChain.Core.Messages.Tool" $ do
               ]
       invalidToolCallToJson call `shouldBe` expected
       invalidToolCallFromJson expected `shouldBe` Right call
+
+  describe "ToolMessage" $ do
+    it "reports tool and ToolMessageChunk" $ do
+      toolMessageType `shouldBe` "tool"
+      toolMessageChunkType `shouldBe` "ToolMessageChunk"
+
+    it "turns the element 7 into the text 7" $ do
+      let content =
+            coerceToolMessageContent
+              (toJSON ([String "ok", toJSON (7 :: Int)] :: [Value]))
+          message =
+            ToolMessage
+              { toolMessageBase = baseMessage content Nothing Nothing
+              , toolMessageCallId = "call_1"
+              , toolMessageArtifact = Nothing
+              , toolMessageStatus = MessageSuccess
+              }
+      blockTexts (messageContent (toolMessageBase message))
+        `shouldBe` ["ok", "7"]
+
+    it "converts a non-text non-list content to text" $ do
+      coerceToolMessageContent (toJSON (42 :: Int))
+        `shouldBe` TextContent "42"
+      coerceToolMessageContent (object ["foo" .= ("bar" :: Text)])
+        `shouldBe` TextContent "{'foo': 'bar'}"
+
+    it "keeps content 42, call_1, status error and the stdout artifact" $ do
+      let artifact = object ["stdout" .= ("ok" :: Text)]
+          message =
+            ToolMessage
+              { toolMessageBase =
+                  baseMessage
+                    (coerceToolMessageContent (toJSON (42 :: Int)))
+                    Nothing
+                    Nothing
+              , toolMessageCallId = "call_1"
+              , toolMessageArtifact = Just artifact
+              , toolMessageStatus = MessageError
+              }
+      messageText (messageContent (toolMessageBase message))
+        `shouldBe` "42"
+      toolMessageCallId message `shouldBe` "call_1"
+      toolMessageStatus message `shouldBe` MessageError
+      toolMessageArtifact message `shouldBe` Just artifact
+
+    it "defaults the status to success" $ do
+      let value =
+            object
+              [ "type" .= ("tool" :: Text)
+              , "data"
+                  .= object
+                    [ "content" .= ("foo" :: Text)
+                    , "additional_kwargs" .= object []
+                    , "response_metadata" .= object []
+                    , "type" .= ("tool" :: Text)
+                    , "name" .= (Nothing :: Maybe Text)
+                    , "id" .= (Nothing :: Maybe Text)
+                    , "tool_call_id" .= ("call_1" :: Text)
+                    , "artifact" .= (Nothing :: Maybe Value)
+                    ]
+              ]
+      toolMessageStatus <$> toolMessageFromJson value
+        `shouldBe` Right MessageSuccess
+
+    it "stores a numeric or UUID call identifier as text" $ do
+      coerceToolMessageCallId (toJSON (7 :: Int)) `shouldBe` "7"
+      coerceToolMessageCallId
+        (String "123e4567-e89b-12d3-a456-426614174000")
+        `shouldBe` "123e4567-e89b-12d3-a456-426614174000"
+
+    it "writes and reads back a tool message" $ do
+      let artifact = object ["stdout" .= ("ok" :: Text)]
+          message =
+            ToolMessage
+              { toolMessageBase = baseMessage (TextContent "foo") Nothing (Just "1")
+              , toolMessageCallId = "call_1"
+              , toolMessageArtifact = Just artifact
+              , toolMessageStatus = MessageError
+              }
+          dataObject =
+            object
+              [ "content" .= ("foo" :: Text)
+              , "additional_kwargs" .= object []
+              , "response_metadata" .= object []
+              , "type" .= ("tool" :: Text)
+              , "name" .= (Nothing :: Maybe Text)
+              , "id" .= ("1" :: Text)
+              , "tool_call_id" .= ("call_1" :: Text)
+              , "artifact" .= artifact
+              , "status" .= ("error" :: Text)
+              ]
+          expected =
+            object
+              [ "type" .= ("tool" :: Text)
+              , "data" .= dataObject
+              ]
+      toolMessageToJson message `shouldBe` expected
+      toolMessageFromJson expected `shouldBe` Right message
+
+    it "writes and reads back a tool message chunk" $ do
+      let message =
+            ToolMessageChunk
+              ( ToolMessage
+                  { toolMessageBase = baseMessage (TextContent "foo") Nothing Nothing
+                  , toolMessageCallId = "call_1"
+                  , toolMessageArtifact = Nothing
+                  , toolMessageStatus = MessageSuccess
+                  }
+              )
+          dataObject =
+            object
+              [ "content" .= ("foo" :: Text)
+              , "additional_kwargs" .= object []
+              , "response_metadata" .= object []
+              , "type" .= ("ToolMessageChunk" :: Text)
+              , "name" .= (Nothing :: Maybe Text)
+              , "id" .= (Nothing :: Maybe Text)
+              , "tool_call_id" .= ("call_1" :: Text)
+              , "artifact" .= (Nothing :: Maybe Value)
+              , "status" .= ("success" :: Text)
+              ]
+          expected =
+            object
+              [ "type" .= ("ToolMessageChunk" :: Text)
+              , "data" .= dataObject
+              ]
+      toolMessageChunkToJson message `shouldBe` expected
+      toolMessageChunkFromJson expected `shouldBe` Right message
+
+-- | Build a tool message with the common fields the tests use.
+baseMessage :: Content -> Maybe Text -> Maybe Text -> BaseMessage
+baseMessage content name identifier =
+  BaseMessage
+    { messageContent = content
+    , messageAdditionalKwargs = mempty
+    , messageResponseMetadata = mempty
+    , messageName = name
+    , messageId = identifier
+    }
+
+-- | Read the text of every block of a content.
+blockTexts :: Content -> [Text]
+blockTexts (TextContent text) = [text]
+blockTexts (BlockContent blocks) = map blockText blocks
+
+-- | Read the text of one content block.
+blockText :: ContentBlock -> Text
+blockText (TextBlock block) = textBlockText block
+blockText (NonStandardBlock _) = "<non-standard>"
 
 -- | Read the type marker of a JSON object.
 marker :: Value -> Maybe Text

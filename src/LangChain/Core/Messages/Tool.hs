@@ -2,31 +2,45 @@
 -- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
 --
--- | The tool call, tool-call chunk and invalid tool call records.
+-- | The tool call, tool-call chunk, invalid tool call and tool message records.
 --
 -- An AI message asks a model to call a tool with a 'ToolCall', a streaming
 -- model yields fragments of one with a 'ToolCallChunk', and a call whose raw
--- arguments could not be read as an object becomes an 'InvalidToolCall'. The
--- factories set the Python @type@ marker and the writers emit the JSON keys of
--- @messages/tool.py@ and @messages/content.py@.
+-- arguments could not be read as an object becomes an 'InvalidToolCall'. A
+-- 'ToolMessage' answers a call with its result. The factories set the Python
+-- @type@ marker and the writers emit the JSON keys of @messages/tool.py@ and
+-- @messages/content.py@.
 module LangChain.Core.Messages.Tool
   ( ToolCall (..)
   , ToolCallChunk (..)
   , InvalidToolCall (..)
+  , ToolMessage (..)
+  , ToolMessageChunk (..)
+  , MessageStatus (..)
   , toolCallTypeName
   , toolCallChunkTypeName
   , invalidToolCallTypeName
+  , toolMessageType
+  , toolMessageChunkType
   , toolCall
   , toolCallChunk
   , invalidToolCall
   , defaultToolParser
   , defaultToolChunkParser
+  , messageStatusText
+  , messageStatusFromText
+  , coerceToolMessageContent
+  , coerceToolMessageCallId
   , toolCallToJson
   , toolCallFromJson
   , toolCallChunkToJson
   , toolCallChunkFromJson
   , invalidToolCallToJson
   , invalidToolCallFromJson
+  , toolMessageToJson
+  , toolMessageFromJson
+  , toolMessageChunkToJson
+  , toolMessageChunkFromJson
   ) where
 
 import Data.Aeson (Value (..), eitherDecodeStrict', fromJSON, object, (.=))
@@ -34,11 +48,20 @@ import Data.Aeson.Key (Key)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Aeson.Types (Pair, Result (..))
+import Data.Foldable (toList)
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (encodeUtf8)
-import LangChain.Core.Messages.Base (MessageError (..))
+import LangChain.Core.Messages.Base
+  ( BaseMessage (..)
+  , Content (..)
+  , MessageError
+  , messageFromJson
+  , messageToObject
+  )
+import qualified LangChain.Core.Messages.Base as Base
+import LangChain.Core.Messages.Content (contentBlockFromValue)
 
 -- | The Python type marker of a tool call.
 toolCallTypeName :: Text
@@ -51,6 +74,61 @@ toolCallChunkTypeName = "tool_call_chunk"
 -- | The Python type marker of an invalid tool call.
 invalidToolCallTypeName :: Text
 invalidToolCallTypeName = "invalid_tool_call"
+
+-- | The Python type name of a tool message.
+toolMessageType :: Text
+toolMessageType = "tool"
+
+-- | The Python type name of a tool message chunk.
+toolMessageChunkType :: Text
+toolMessageChunkType = "ToolMessageChunk"
+
+-- | The status of a tool invocation.
+--
+-- A tool message reports either a successful result or an error; the status
+-- defaults to 'MessageSuccess' and an error wins when two chunks merge.
+data MessageStatus
+  = MessageSuccess
+  -- ^ The tool invocation succeeded.
+  | MessageError
+  -- ^ The tool invocation failed.
+  deriving stock (Eq, Ord, Show)
+
+-- | Write a message status as the Python string.
+messageStatusText :: MessageStatus -> Text
+messageStatusText MessageSuccess = "success"
+messageStatusText MessageError = "error"
+
+-- | Read a message status from its Python string.
+messageStatusFromText :: Text -> Maybe MessageStatus
+messageStatusFromText "success" = Just MessageSuccess
+messageStatusFromText "error" = Just MessageError
+messageStatusFromText _ = Nothing
+
+-- | A message that answers a tool call.
+--
+-- The call identifier associates the answer with the call it answers, the
+-- content is the result the model receives, the artifact is data kept beside
+-- the result and not sent to the model, and the status reports whether the
+-- invocation succeeded.
+data ToolMessage = ToolMessage
+  { toolMessageBase :: !BaseMessage
+  -- ^ The common fields of the message.
+  , toolMessageCallId :: !Text
+  -- ^ The identifier of the call this message answers.
+  , toolMessageArtifact :: !(Maybe Value)
+  -- ^ The optional artifact that is not sent to the model.
+  , toolMessageStatus :: !MessageStatus
+  -- ^ Whether the tool invocation succeeded or failed.
+  }
+  deriving stock (Eq, Show)
+
+-- | A streamed fragment of a tool message.
+newtype ToolMessageChunk = ToolMessageChunk
+  { toolChunkMessage :: ToolMessage
+  -- ^ The tool message the chunk continues.
+  }
+  deriving stock (Eq, Show)
 
 -- | A request from an AI message to call a tool.
 --
@@ -263,10 +341,7 @@ toolCallFromJson (Object objectValue) = do
       , toolCallType = optionalText "type" objectValue
       }
 toolCallFromJson _ =
-  Left
-    MessageError
-      { messageErrorText = "toolCallFromJson: expected a JSON object"
-      }
+  Left (Base.MessageError "toolCallFromJson: expected a JSON object")
 
 -- | Write a tool-call chunk in the Python JSON form.
 --
@@ -296,10 +371,7 @@ toolCallChunkFromJson (Object objectValue) =
       , toolCallChunkIndex = optionalInt "index" objectValue
       }
 toolCallChunkFromJson _ =
-  Left
-    MessageError
-      { messageErrorText = "toolCallChunkFromJson: expected a JSON object"
-      }
+  Left (Base.MessageError "toolCallChunkFromJson: expected a JSON object")
 
 -- | Write an invalid tool call in the Python JSON form.
 --
@@ -329,10 +401,167 @@ invalidToolCallFromJson (Object objectValue) =
       , invalidToolCallError = optionalText "error" objectValue
       }
 invalidToolCallFromJson _ =
-  Left
-    MessageError
-      { messageErrorText = "invalidToolCallFromJson: expected a JSON object"
+  Left (Base.MessageError "invalidToolCallFromJson: expected a JSON object")
+
+-- | Coerce a Python content value into a 'Content'.
+--
+-- A text is kept as a text. A tuple or list becomes a block list: a string or
+-- object element is kept as a block and every other element is converted to
+-- text. A content that is neither text nor a list is converted to text.
+coerceToolMessageContent :: Value -> Content
+coerceToolMessageContent (Array values) =
+  BlockContent (map coerceElement (toList values))
+  where
+    coerceElement value@(String _) = contentBlockFromValue value
+    coerceElement value@(Object _) = contentBlockFromValue value
+    coerceElement value = contentBlockFromValue (String (valueText value))
+coerceToolMessageContent (String text) = TextContent text
+coerceToolMessageContent value = TextContent (valueText value)
+
+-- | Coerce a call identifier to text.
+--
+-- A number or a UUID is stored as its text; a UUID arrives as a JSON string.
+coerceToolMessageCallId :: Value -> Text
+coerceToolMessageCallId = valueText
+
+-- | Render a JSON value as the text Python's @str@ gives for it.
+valueText :: Value -> Text
+valueText (String text) = text
+valueText value = pythonRepr value
+
+-- | Render a JSON value as Python's @repr@ would.
+pythonRepr :: Value -> Text
+pythonRepr (String text) =
+  "'" <> Text.replace "'" "\\'" (Text.replace "\\" "\\\\" text) <> "'"
+pythonRepr Null = "None"
+pythonRepr (Bool True) = "True"
+pythonRepr (Bool False) = "False"
+pythonRepr value@(Number _) =
+  maybe (Text.pack (show value)) id (numberText value)
+pythonRepr (Array values) =
+  "[" <> Text.intercalate ", " (map pythonRepr (toList values)) <> "]"
+pythonRepr (Object values) =
+  "{"
+    <> Text.intercalate
+      ", "
+      [ pythonRepr (String (Key.toText key)) <> ": " <> pythonRepr value
+      | (key, value) <- KeyMap.toList values
+      ]
+    <> "}"
+
+-- | Write a tool message as the Python @{type, data}@ envelope.
+toolMessageToJson :: ToolMessage -> Value
+toolMessageToJson = toolMessageEnvelope toolMessageType
+
+-- | Read a tool message from its Python @{type, data}@ envelope.
+--
+-- The content and the call identifier are coerced with
+-- 'coerceToolMessageContent' and 'coerceToolMessageCallId', the artifact is
+-- absent when the field is absent or null, and the status defaults to
+-- 'MessageSuccess'.
+toolMessageFromJson :: Value -> Either MessageError ToolMessage
+toolMessageFromJson value = do
+  base <- messageFromJson value
+  callId <- toolCallIdField value
+  status <- toolStatusField value
+  let content =
+        maybe
+          (messageContent base)
+          coerceToolMessageContent
+          (dataField "content" value)
+  pure
+    ToolMessage
+      { toolMessageBase = base {messageContent = content}
+      , toolMessageCallId = callId
+      , toolMessageArtifact = toolArtifactField value
+      , toolMessageStatus = status
       }
+
+-- | Write a tool message chunk as the Python @{type, data}@ envelope.
+toolMessageChunkToJson :: ToolMessageChunk -> Value
+toolMessageChunkToJson (ToolMessageChunk message) =
+  toolMessageEnvelope toolMessageChunkType message
+
+-- | Read a tool message chunk from its Python @{type, data}@ envelope.
+toolMessageChunkFromJson :: Value -> Either MessageError ToolMessageChunk
+toolMessageChunkFromJson =
+  fmap ToolMessageChunk . toolMessageFromJson
+
+-- | Write a tool message under the given type name as its Python envelope.
+toolMessageEnvelope :: Text -> ToolMessage -> Value
+toolMessageEnvelope messageType message =
+  object
+    [ "type" .= messageType
+    , "data" .= toolMessageDataObject messageType message
+    ]
+
+-- | Write the data object of a tool message.
+toolMessageDataObject :: Text -> ToolMessage -> Value
+toolMessageDataObject messageType message =
+  insertFields
+    [ ("tool_call_id", String (toolMessageCallId message))
+    , ("artifact", maybe Null id (toolMessageArtifact message))
+    , ("status", String (messageStatusText (toolMessageStatus message)))
+    ]
+    (messageToObject (toolMessageBase message) messageType)
+
+-- | Insert fields into the data object of an envelope.
+insertFields :: [(Key, Value)] -> Value -> Value
+insertFields fields (Object objectValue) =
+  Object
+    ( foldr
+        (\(key, fieldValue) accumulated -> KeyMap.insert key fieldValue accumulated)
+        objectValue
+        fields
+    )
+insertFields _ value = value
+
+-- | Read a field from the data object of an envelope or from a bare data object.
+dataField :: Key -> Value -> Maybe Value
+dataField key (Object envelope) =
+  case KeyMap.lookup "data" envelope of
+    Just (Object dataObject) -> KeyMap.lookup key dataObject
+    _ -> KeyMap.lookup key envelope
+dataField _ _ = Nothing
+
+-- | Read the required call identifier of a tool message.
+toolCallIdField :: Value -> Either MessageError Text
+toolCallIdField value =
+  case dataField "tool_call_id" value of
+    Just fieldValue@(String _) -> Right (coerceToolMessageCallId fieldValue)
+    Just fieldValue@(Number _) -> Right (coerceToolMessageCallId fieldValue)
+    _ ->
+      Left
+        ( Base.MessageError
+            "toolMessageFromJson: the tool_call_id field is missing or not text"
+        )
+
+-- | Read the status of a tool message, defaulting to success.
+toolStatusField :: Value -> Either MessageError MessageStatus
+toolStatusField value =
+  case dataField "status" value of
+    Nothing -> Right MessageSuccess
+    Just (String text) ->
+      case messageStatusFromText text of
+        Just status -> Right status
+        Nothing ->
+          Left
+            ( Base.MessageError
+                "toolMessageFromJson: the status field is not success or error"
+            )
+    Just _ ->
+      Left
+        ( Base.MessageError
+            "toolMessageFromJson: the status field is not success or error"
+        )
+
+-- | Read the optional artifact of a tool message.
+toolArtifactField :: Value -> Maybe Value
+toolArtifactField value =
+  case dataField "artifact" value of
+    Nothing -> Nothing
+    Just Null -> Nothing
+    Just artifact -> Just artifact
 
 -- | Write the optional type marker of a tool call.
 optionalType :: Maybe Text -> [Pair]
@@ -346,10 +575,13 @@ requiredText context key objectValue =
     Just (String text) -> Right text
     _ ->
       Left
-        MessageError
-          { messageErrorText =
-              context <> ": the " <> Key.toText key <> " field is missing or not text"
-          }
+        ( Base.MessageError
+            ( context
+                <> ": the "
+                <> Key.toText key
+                <> " field is missing or not text"
+            )
+        )
 
 -- | Read an optional text field, accepting a number as its text.
 optionalText :: Key -> KeyMap.KeyMap Value -> Maybe Text

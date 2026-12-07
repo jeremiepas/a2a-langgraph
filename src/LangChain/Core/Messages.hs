@@ -26,7 +26,9 @@ module LangChain.Core.Messages
   ) where
 
 import LangChain.Core.Messages.AI
-import LangChain.Core.Messages.Base
+-- The tool status constructor is also named MessageError; keep it and hide the
+-- base error type from the umbrella to avoid two exports of the same name.
+import LangChain.Core.Messages.Base hiding (MessageError)
 import LangChain.Core.Messages.Chat
 import LangChain.Core.Messages.Function
 import LangChain.Core.Messages.Human
