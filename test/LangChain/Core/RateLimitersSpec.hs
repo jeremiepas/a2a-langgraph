@@ -53,24 +53,33 @@ spec = describe "LangChain.Core.RateLimiters" $ do
 
   it "sleeps the check interval in a blocking acquire and succeeds when the bucket refills" $ do
     now <- newIORef 0
-    sleeps <- newIORef (0 :: Int)
+    sleeps <- newIORef []
     let clock =
           MonotonicClock
             { monotonicNow = readIORef now
             , monotonicSleep =
                 \seconds -> do
                   modifyIORef' now (+ seconds)
-                  modifyIORef' sleeps (+ 1)
+                  modifyIORef' sleeps (++ [seconds])
             }
     limiter <- newInMemoryRateLimiterWith clock bucketOfTwo
     rateLimiterAcquire limiter True `shouldReturn` True
-    readIORef sleeps `shouldReturn` 5
+    readIORef sleeps
+      `shouldReturn` replicate 5 (rateCheckEveryNSeconds bucketOfTwo)
+    nonBlockingAcquire limiter `shouldReturn` False
 
   it "fails with max_bucket_size must be at least 1 below one token" $ do
     now <- newIORef 0
     newInMemoryRateLimiterWith
       (testClock now)
       bucketOfTwo {rateMaxBucketSize = 0}
+      `shouldThrow` ( \failure ->
+                        displayException (failure :: RateLimiterError)
+                          == "max_bucket_size must be at least 1"
+                    )
+    newInMemoryRateLimiterWith
+      (testClock now)
+      bucketOfTwo {rateMaxBucketSize = 0.5}
       `shouldThrow` ( \failure ->
                         displayException (failure :: RateLimiterError)
                           == "max_bucket_size must be at least 1"

@@ -132,12 +132,13 @@ acquireToken clock options state blocking
   | not blocking = consumeToken clock options state
   | otherwise = retry
   where
+    checkEvery = rateCheckEveryNSeconds options
     retry = do
       taken <- consumeToken clock options state
       if taken
         then pure True
         else do
-          monotonicSleep clock (rateCheckEveryNSeconds options)
+          monotonicSleep clock checkEvery
           retry
 
 -- | Attempt to consume one token from the bucket.
