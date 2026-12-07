@@ -12,6 +12,10 @@
 module LangChain.Core.Callbacks.FakeModels
   ( FakeListChatModelError
     -- ^ The failure raised by a fake list model at a chosen streamed piece.
+  , FakeListModelOptions (..)
+    -- ^ The delay and the failure piece of a fake list model stream.
+  , defaultFakeListModelOptions
+    -- ^ The stream options with no delay and no failure.
   , FakeMessagesListModel
     -- ^ A fake model holding a list of messages.
   , newFakeMessagesListModel
@@ -20,6 +24,8 @@ module LangChain.Core.Callbacks.FakeModels
     -- ^ A fake model holding a list of texts.
   , newFakeListModel
     -- ^ Build a fake model that cycles through a text list and can stream it.
+  , newFakeListModelWith
+    -- ^ Build a fake list model with a configured stream delay and failure.
   , FakeChatModel
     -- ^ The fake model that always answers @fake response@.
   , fakeChatModel
@@ -34,6 +40,7 @@ module LangChain.Core.Callbacks.FakeModels
     -- ^ The constant parrot fake chat model.
   ) where
 
+import Control.Concurrent (threadDelay)
 import Control.Exception (Exception, throwIO)
 import Data.Char (isSpace)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
@@ -61,6 +68,7 @@ import LangChain.Core.Outputs.ChatGeneration
   , chatGeneration
   )
 import LangChain.Core.Outputs.ChatResult (ChatResult (..))
+import System.IO.Unsafe (unsafeInterleaveIO)
 
 -- | The failure of a fake list model.
 --
@@ -71,6 +79,24 @@ data FakeListChatModelError = FakeListChatModelError
 
 -- | A fake stream failure can abort a call.
 instance Exception FakeListChatModelError
+
+-- | The options of a fake list model stream.
+--
+-- A delay runs before each piece, following the Python @sleep@ field. The
+-- failure index is zero-based: when it names a piece, the delay of that piece
+-- runs and then 'FakeListChatModelError' is raised before the piece is
+-- delivered, so the pieces before it were already delivered.
+data FakeListModelOptions = FakeListModelOptions
+  { fakeListSleep :: !(Maybe Double)
+  -- ^ The delay before every streamed piece, in seconds.
+  , fakeListErrorOnChunkNumber :: !(Maybe Int)
+  -- ^ The zero-based index of the streamed piece that fails the call.
+  }
+  deriving stock (Eq, Show)
+
+-- | The stream options with no delay and no failure.
+defaultFakeListModelOptions :: FakeListModelOptions
+defaultFakeListModelOptions = FakeListModelOptions Nothing Nothing
 
 -- | A fake model holding a list of messages.
 type FakeMessagesListModel = ChatModel
@@ -93,9 +119,20 @@ type FakeListModel = ChatModel
 --
 -- The generation operation returns the current response as one assistant
 -- message. The stream operation splits the response into its characters and
--- marks the last character as 'ChunkPositionLast'.
+-- marks the last character as 'ChunkPositionLast'. It uses
+-- 'defaultFakeListModelOptions': no delay and no failure.
 newFakeListModel :: [Text] -> IO FakeListModel
-newFakeListModel responses = do
+newFakeListModel = newFakeListModelWith defaultFakeListModelOptions
+
+-- | Build a fake list model with a configured stream delay and failure.
+--
+-- The model cycles through its responses in order and wraps back to the first.
+-- The stream operation splits the current response into its characters, runs
+-- the delay of 'fakeListSleep' before every piece, marks the last piece as
+-- 'ChunkPositionLast' and raises 'FakeListChatModelError' at the piece named by
+-- 'fakeListErrorOnChunkNumber', after the pieces before it were delivered.
+newFakeListModelWith :: FakeListModelOptions -> [Text] -> IO FakeListModel
+newFakeListModelWith options responses = do
   position <- newIORef 0
   let nextText = nextResponse position responses
       model =
@@ -106,7 +143,7 @@ newFakeListModel responses = do
           { chatModelStream =
               Just $ \_ -> do
                 text <- nextText
-                pure (streamText text)
+                streamTextWithOptions options text
           }
   pure model
 
@@ -176,6 +213,26 @@ streamText text =
    in [ chunkAt index total (Text.singleton character)
       | (index, character) <- zip [0 ..] characters
       ]
+
+-- | Split one response into its character chunks with the stream options.
+--
+-- The returned list is lazy: the delay of a piece runs when that piece is
+-- forced, so a consumer that stops early only waits for the pieces it
+-- consumed. The delay runs before the failure check, following the Python
+-- loop, and the failure piece is not delivered.
+streamTextWithOptions :: FakeListModelOptions -> Text -> IO [ChatGenerationChunk]
+streamTextWithOptions options text = go 0 (streamText text)
+  where
+    go _ [] = pure []
+    go index (chunk : rest) = do
+      case fakeListSleep options of
+        Nothing -> pure ()
+        Just seconds -> threadDelay (max 0 (round (seconds * 1.0e6)))
+      if fakeListErrorOnChunkNumber options == Just index
+        then throwIO FakeListChatModelError
+        else do
+          remaining <- unsafeInterleaveIO (go (index + 1) rest)
+          pure (chunk : remaining)
 
 -- | Split one assistant message on whitespace and keep the separators.
 streamMessage :: AIMessage -> IO [ChatGenerationChunk]

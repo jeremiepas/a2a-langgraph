@@ -13,6 +13,10 @@
 module LangChain.Core.LanguageModels.Fake
   ( FakeListChatModelError
     -- ^ The failure raised by a fake list model at a chosen streamed piece.
+  , FakeListModelOptions (..)
+    -- ^ The delay and the failure piece of a fake list model stream.
+  , defaultFakeListModelOptions
+    -- ^ The stream options with no delay and no failure.
   , FakeMessagesListModel
     -- ^ A fake model holding a list of messages.
   , newFakeMessagesListModel
@@ -21,6 +25,8 @@ module LangChain.Core.LanguageModels.Fake
     -- ^ A fake model holding a list of texts.
   , newFakeListModel
     -- ^ Build a fake model that cycles through a text list and can stream it.
+  , newFakeListModelWith
+    -- ^ Build a fake list model with a configured stream delay and failure.
   , FakeChatModel
     -- ^ The fake model that always answers @fake response@.
   , fakeChatModel
@@ -39,12 +45,15 @@ import LangChain.Core.Callbacks.FakeModels
   ( FakeChatModel
   , FakeListChatModelError
   , FakeListModel
+  , FakeListModelOptions (..)
   , FakeMessagesListModel
   , GenericFakeChatModel
   , ParrotFakeChatModel
+  , defaultFakeListModelOptions
   , fakeChatModel
   , genericFakeChatModel
   , newFakeListModel
+  , newFakeListModelWith
   , newFakeMessagesListModel
   , parrotFakeChatModel
   )
