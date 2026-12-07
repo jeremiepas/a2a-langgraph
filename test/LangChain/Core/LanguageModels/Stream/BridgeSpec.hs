@@ -4,7 +4,7 @@ import Data.Aeson (Value (..), object, (.=))
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as Text
-import LangChain.Core.LanguageModels.Stream.Bridge (startSkeleton)
+import LangChain.Core.LanguageModels.Stream.Bridge (finalizeBlock, startSkeleton)
 import LangChain.Core.LanguageModels.Stream.Types
   ( BlockIndex (..)
   , ContentBlock (..)
@@ -126,6 +126,78 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
         , "id" .= ("rs_1" :: Text)
         ]
 
+  it "emits one tool_call finish with args {query: test} and no index for a client call" $ do
+    let block =
+          object
+            [ "type" .= ("tool_call_chunk" :: Text)
+            , "id" .= ("tc1" :: Text)
+            , "name" .= ("search" :: Text)
+            , "index" .= (0 :: Int)
+            , "args" .= ("{\"query\": \"test\"}" :: Text)
+            ]
+    finalizedValue (finalizeBlock (nonStandardBlock block (Just "tc1")))
+      `shouldBe` object
+        [ "type" .= ("tool_call" :: Text)
+        , "id" .= ("tc1" :: Text)
+        , "name" .= ("search" :: Text)
+        , "args" .= object ["query" .= ("test" :: Text)]
+        ]
+
+  it "emits an invalid_tool_call with error Failed to parse tool call arguments as JSON and the raw arguments not json" $ do
+    let block =
+          object
+            [ "type" .= ("tool_call_chunk" :: Text)
+            , "id" .= ("tc1" :: Text)
+            , "name" .= ("search" :: Text)
+            , "args" .= ("not json" :: Text)
+            ]
+    finalizedValue (finalizeBlock (nonStandardBlock block (Just "tc1")))
+      `shouldBe` object
+        [ "type" .= ("invalid_tool_call" :: Text)
+        , "id" .= ("tc1" :: Text)
+        , "name" .= ("search" :: Text)
+        , "args" .= ("not json" :: Text)
+        , "error" .= ("Failed to parse tool call arguments as JSON" :: Text)
+        ]
+
+  it "emits a server_tool_call with id srv_1, name web_search, args {query: weather}, index 0 and its extras" $ do
+    let block =
+          object
+            [ "type" .= ("server_tool_call_chunk" :: Text)
+            , "id" .= ("srv_1" :: Text)
+            , "name" .= ("web_search" :: Text)
+            , "index" .= (0 :: Int)
+            , "args" .= ("{\"query\": \"weather\"}" :: Text)
+            , "provider" .= ("anthropic" :: Text)
+            ]
+    finalizedValue (finalizeBlock (nonStandardBlock block (Just "srv_1")))
+      `shouldBe` object
+        [ "type" .= ("server_tool_call" :: Text)
+        , "id" .= ("srv_1" :: Text)
+        , "name" .= ("web_search" :: Text)
+        , "args" .= object ["query" .= ("weather" :: Text)]
+        , "index" .= (0 :: Int)
+        , "provider" .= ("anthropic" :: Text)
+        ]
+
+  it "keeps the server index for the q weather arguments" $ do
+    let block =
+          object
+            [ "type" .= ("server_tool_call_chunk" :: Text)
+            , "id" .= ("srv_1" :: Text)
+            , "name" .= ("web_search" :: Text)
+            , "index" .= (0 :: Int)
+            , "args" .= ("{\"q\": \"weather\"}" :: Text)
+            ]
+    finalizedValue (finalizeBlock (nonStandardBlock block (Just "srv_1")))
+      `shouldBe` object
+        [ "type" .= ("server_tool_call" :: Text)
+        , "id" .= ("srv_1" :: Text)
+        , "name" .= ("web_search" :: Text)
+        , "args" .= object ["q" .= ("weather" :: Text)]
+        , "index" .= (0 :: Int)
+        ]
+
 -- | Build the non-standard carrier of a provider block object.
 nonStandardBlock :: Value -> Maybe Text -> ContentBlock
 nonStandardBlock value identifier =
@@ -140,3 +212,8 @@ nonStandardBlock value identifier =
 startedValue :: ContentBlock -> Value
 startedValue (NonStandardBlock block) = nonStandardBlockValue block
 startedValue other = error ("expected a non-standard start, got " <> show other)
+
+-- | The JSON object carried by a finalized non-standard block.
+finalizedValue :: ContentBlock -> Value
+finalizedValue (NonStandardBlock block) = nonStandardBlockValue block
+finalizedValue other = error ("expected a non-standard block, got " <> show other)
