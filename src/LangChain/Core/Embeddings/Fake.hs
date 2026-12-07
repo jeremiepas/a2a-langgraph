@@ -8,8 +8,13 @@
 module LangChain.Core.Embeddings.Fake
   ( FakeEmbeddings (..)
   , fakeEmbeddingModel
+  , deterministicSeed
   ) where
 
+import Crypto.Hash.SHA256 qualified as SHA256
+import Data.ByteString qualified as ByteString
+import Data.Text (Text)
+import Data.Text.Encoding (encodeUtf8)
 import LangChain.Core.Embeddings (Embeddings (..))
 import System.Random (StdGen, newStdGen, randomRs)
 
@@ -31,6 +36,22 @@ fakeEmbeddingModel fake =
     { embedDocuments = \texts -> mapM (const (drawVector (fakeEmbeddingsSize fake))) texts
     , embedQuery = \_ -> drawVector (fakeEmbeddingsSize fake)
     }
+
+-- | Derive the seed of a text from its SHA-256 digest.
+--
+-- The digest is the UTF-8 encoding of the text read as an unsigned
+-- big-endian integer, reduced modulo 100,000,000. The fold multiplies by 256
+-- and reduces at every byte, which gives the same residue as reading the whole
+-- digest and reducing once.
+deterministicSeed :: Text -> Int
+deterministicSeed text =
+  ByteString.foldl' step 0 (SHA256.hash (encodeUtf8 text))
+  where
+    step seed byte = (seed * 256 + fromIntegral byte) `mod` seedModulus
+
+-- | The modulus applied to the SHA-256 digest at every seed fold step.
+seedModulus :: Int
+seedModulus = 100000000
 
 -- | Draw a vector of the given size of standard-normal coordinates.
 drawVector :: Int -> IO [Double]

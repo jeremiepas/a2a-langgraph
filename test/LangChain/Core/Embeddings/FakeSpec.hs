@@ -1,7 +1,11 @@
 module LangChain.Core.Embeddings.FakeSpec (spec) where
 
 import LangChain.Core.Embeddings (Embeddings (..))
-import LangChain.Core.Embeddings.Fake (FakeEmbeddings (..), fakeEmbeddingModel)
+import LangChain.Core.Embeddings.Fake
+  ( FakeEmbeddings (..)
+  , deterministicSeed
+  , fakeEmbeddingModel
+  )
 import Test.Hspec (Spec, describe, it, shouldBe, shouldNotBe)
 
 -- | The tests of the fake embedding models.
@@ -24,4 +28,6 @@ spec = do
       map length second `shouldBe` [4]
       first `shouldNotBe` second
   describe "Deterministic fake embeddings" $ do
-    pure ()
+    it "has equal seeds for equal texts and different seeds for different texts" $ do
+      deterministicSeed "Hello world!" `shouldBe` deterministicSeed "Hello world!"
+      deterministicSeed "Hello world!" `shouldNotBe` deterministicSeed "Goodbye world!"
