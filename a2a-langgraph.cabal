@@ -39,10 +39,12 @@ library
   exposed-modules:  LangChain.Core.Caches
                   , LangChain.Core.Callbacks.Base
                   , LangChain.Core.Callbacks.Config
+                  , LangChain.Core.Callbacks.FakeModels
                   , LangChain.Core.Callbacks.Manager
                   , LangChain.Core.Globals
                   , LangChain.Core.LanguageModels.Base
                   , LangChain.Core.LanguageModels.ChatModels
+                  , LangChain.Core.LanguageModels.Fake
                   , LangChain.Core.LanguageModels.ModelProfile
                   , LangChain.Core.LanguageModels.Structured
                   , LangChain.Core.Load.Serializable
@@ -130,6 +132,7 @@ test-suite spec
                   , LangChain.Core.GlobalsSpec
                   , LangChain.Core.LanguageModels.BaseSpec
                   , LangChain.Core.LanguageModels.ChatModelsSpec
+                  , LangChain.Core.LanguageModels.FakeSpec
                   , LangChain.Core.LanguageModels.ModelProfileSpec
                   , LangChain.Core.LanguageModels.StructuredSpec
                   , LangChain.Core.OutputsSpec
