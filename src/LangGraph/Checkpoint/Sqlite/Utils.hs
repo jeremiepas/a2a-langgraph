@@ -8,6 +8,7 @@ module LangGraph.Checkpoint.Sqlite.Utils
   , metadataPredicate
   , validFilterKey
   , pendingWritesSql
+  , writeRowSortKey
   , loadPendingWrites
   ) where
 
@@ -217,16 +218,24 @@ pendingWritesSql hasTaskPath =
 -- tag, optional payload, task path and index.
 type PendingWriteRow = (Text, Text, Maybe Text, Maybe ByteString, Text, Int64)
 
+-- | The sort key of a stored write row: task path, then task identifier, then
+-- index.
+--
+-- A write stored without a task path has the empty path and therefore sorts
+-- before every write with one, and the task path is compared before the task
+-- identifier, so two parallel writes replay in task-path order even when their
+-- task identifiers sort the other way.
+writeRowSortKey :: Text -> Text -> Int64 -> (Text, Text, Int)
+writeRowSortKey taskPath taskId idx =
+  writesSortKey taskPath taskId (fromIntegral idx)
+
 -- | Sort pending-write rows by task path, then task identifier, then index.
 --
--- This is the order a superstep replays them. A write stored without a task
--- path has the empty path and therefore sorts before every write with one, and
--- the task path is compared before the task identifier, so two parallel writes
--- replay in task-path order even when their task identifiers sort the other way.
+-- This is the order a superstep replays them.
 orderPendingWrites :: [PendingWriteRow] -> [PendingWriteRow]
 orderPendingWrites =
   List.sortOn $ \(taskId, _channel, _tag, _value, taskPath, idx) ->
-    writesSortKey taskPath taskId (fromIntegral idx)
+    writeRowSortKey taskPath taskId idx
 
 -- | Decode the rows of 'pendingWritesSql' in the order a superstep replays
 -- them: by task path, then task identifier, then index.

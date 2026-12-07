@@ -57,9 +57,11 @@ spec = describe "LangGraph.Checkpoint.Sqlite.Delta" $ do
     sql `shouldSatisfy` T.isInfixOf "type, value, '' FROM writes"
     sql `shouldSatisfy` (not . T.isInfixOf "task_path")
 
-  it "emits one branch per non-empty chain and no statement without one" $ do
+  it "emits one branch per non-empty chain with its own IN list and no statement without one" $ do
     let sql = stage2Sql [1, 3] True
     length (T.splitOn "UNION ALL" sql) `shouldBe` 2
+    sql `shouldSatisfy` T.isInfixOf "checkpoint_id IN (?)"
+    sql `shouldSatisfy` T.isInfixOf "checkpoint_id IN (?,?,?)"
     stage2Sql [] True `shouldBe` ""
     stage2Sql [0] True `shouldBe` ""
 
@@ -103,6 +105,52 @@ spec = describe "LangGraph.Checkpoint.Sqlite.Delta" $ do
       history <- historyAt checkpointSaver target "ch"
       deltaHistorySeed history `shouldBe` Just "seed"
       map pendingValue (deltaHistoryWrites history) `shouldBe` ["write-root"]
+
+  it "collects the chain's writes oldest first" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver = sqliteCheckpointSaver saver
+      root <-
+        storeCheckpoint
+          checkpointSaver
+          (rootConfig (ThreadId "oldest-first"))
+          (CheckpointId "cp0")
+          (Map.singleton "ch" "seed")
+      storeWrite checkpointSaver root "write-cp0"
+      firstStep <-
+        storeCheckpoint checkpointSaver root (CheckpointId "cp1") Map.empty
+      storeWrite checkpointSaver firstStep "write-cp1"
+      secondStep <-
+        storeCheckpoint checkpointSaver firstStep (CheckpointId "cp2") Map.empty
+      storeWrite checkpointSaver secondStep "write-cp2"
+      target <-
+        storeCheckpoint checkpointSaver secondStep (CheckpointId "cp3") Map.empty
+      storeWrite checkpointSaver target "write-target"
+      history <- historyAt checkpointSaver target "ch"
+      deltaHistorySeed history `shouldBe` Just "seed"
+      map pendingValue (deltaHistoryWrites history)
+        `shouldBe` ["write-cp0", "write-cp1", "write-cp2"]
+
+  it "orders parallel writes inside one checkpoint by task path, then task identifier" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver = sqliteCheckpointSaver saver
+      root <-
+        storeCheckpoint
+          checkpointSaver
+          (rootConfig (ThreadId "parallel-paths"))
+          (CheckpointId "cp0")
+          (Map.singleton "ch" "seed")
+      step <-
+        storeCheckpoint checkpointSaver root (CheckpointId "cp1") Map.empty
+      storeWriteAs checkpointSaver step "1" "task-pathless" ""
+      storeWriteAs checkpointSaver step "second" "task-a" "~pull, 02"
+      storeWriteAs checkpointSaver step "first" "task-z" "~pull, 01"
+      storeWriteAs checkpointSaver step "y-task" "task-y" "~pull, 03"
+      storeWriteAs checkpointSaver step "b-task" "task-b" "~pull, 03"
+      target <-
+        storeCheckpoint checkpointSaver step (CheckpointId "cp2") Map.empty
+      history <- historyAt checkpointSaver target "ch"
+      map pendingValue (deltaHistoryWrites history)
+        `shouldBe` ["1", "first", "second", "b-task", "y-task"]
 
   it "reaches the root of a forty-checkpoint descending chain" $
     withTempSaver $ \saver -> do
@@ -201,8 +249,25 @@ storeCheckpoint checkpointSaver config identifier values =
 -- | Store one pathless write of a text value on channel @ch@.
 storeWrite :: CheckpointSaver Text -> CheckpointConfig -> Text -> IO ()
 storeWrite checkpointSaver config value =
+  storeWriteAs checkpointSaver config value "task" ""
+
+-- | Store one write of a text value on channel @ch@ with the given task
+-- identifier and task path.
+storeWriteAs ::
+  CheckpointSaver Text ->
+  CheckpointConfig ->
+  Text ->
+  Text ->
+  Text ->
+  IO ()
+storeWriteAs checkpointSaver config value taskId taskPath =
   expectRight
-    =<< saverPutWrites checkpointSaver config [("ch", value)] "task" ""
+    =<< saverPutWrites
+      checkpointSaver
+      config
+      [("ch", value)]
+      taskId
+      taskPath
 
 -- | Read the history of one channel or fail the test when it is missing.
 historyAt ::

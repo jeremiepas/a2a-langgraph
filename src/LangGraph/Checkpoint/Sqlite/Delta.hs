@@ -29,7 +29,6 @@ import LangGraph.Checkpoint.Base
   , DeltaChannelHistory (..)
   , PendingWrite (..)
   , SaverError (..)
-  , writesSortKey
   )
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeConfig
@@ -39,6 +38,7 @@ import LangGraph.Checkpoint.Serde.Base
   , TypedValue (..)
   , loadsTyped
   )
+import LangGraph.Checkpoint.Sqlite.Utils (writeRowSortKey)
 
 -- | The stage-1 statement: a recursive common table expression that starts at
 -- the target checkpoint and follows @parent_checkpoint_id@ through a
@@ -199,9 +199,9 @@ type DeltaWriteRow =
 -- | Demux stage-2 rows into one history per requested channel.
 --
 -- The chain is newest-first, so it is reversed to collect the writes oldest
--- first. Inside one checkpoint the writes follow 'writesSortKey' (task path,
--- then task identifier, then index). A channel that never found a seed has no
--- seed, and a channel with an empty chain has an empty write list.
+-- first. Inside one checkpoint the writes follow the write-row sort key: task
+-- path, then task identifier, then index. A channel that never found a seed has
+-- no seed, and a channel with an empty chain has an empty write list.
 assembleDeltaHistories ::
   SerdeType v =>
   SerdeConfig ->
@@ -248,7 +248,7 @@ assembleDeltaHistories serde channels chains seeds rows =
         )
 
     writeSortKey (taskId, idx, _storedType, _storedValue, taskPath) =
-      writesSortKey taskPath taskId (fromIntegral idx)
+      writeRowSortKey taskPath taskId idx
 
     decodeWrite channel (taskId, _idx, storedType, storedValue, _taskPath) =
       case (storedType, storedValue) of
