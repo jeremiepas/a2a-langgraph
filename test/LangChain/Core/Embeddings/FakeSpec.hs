@@ -2,7 +2,9 @@ module LangChain.Core.Embeddings.FakeSpec (spec) where
 
 import LangChain.Core.Embeddings (Embeddings (..))
 import LangChain.Core.Embeddings.Fake
-  ( FakeEmbeddings (..)
+  ( DeterministicFakeEmbedding (..)
+  , FakeEmbeddings (..)
+  , deterministicEmbeddingModel
   , deterministicSeed
   , fakeEmbeddingModel
   )
@@ -31,3 +33,22 @@ spec = do
     it "has equal seeds for equal texts and different seeds for different texts" $ do
       deterministicSeed "Hello world!" `shouldBe` deterministicSeed "Hello world!"
       deterministicSeed "Hello world!" `shouldNotBe` deterministicSeed "Goodbye world!"
+
+    it "returns the same size-ten vector for Hello world twice and a different one for Goodbye world" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 10)
+      first <- embedQuery model "Hello world!"
+      second <- embedQuery model "Hello world!"
+      other <- embedQuery model "Goodbye world!"
+      length first `shouldBe` 10
+      second `shouldBe` first
+      other `shouldNotBe` first
+
+    it "gives a document vector equal to the query vector for the same text and differs when the second text changes" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 10)
+      documents <- embedDocuments model ["Hello world!", "Hello world!"]
+      query <- embedQuery model "Hello world!"
+      length documents `shouldBe` 2
+      map length documents `shouldBe` [10, 10]
+      documents `shouldBe` [query, query]
+      changed <- embedDocuments model ["Hello world!", "Goodbye world!"]
+      changed `shouldNotBe` documents

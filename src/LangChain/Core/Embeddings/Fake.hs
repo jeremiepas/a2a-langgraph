@@ -8,6 +8,8 @@
 module LangChain.Core.Embeddings.Fake
   ( FakeEmbeddings (..)
   , fakeEmbeddingModel
+  , DeterministicFakeEmbedding (..)
+  , deterministicEmbeddingModel
   , deterministicSeed
   ) where
 
@@ -16,7 +18,7 @@ import Data.ByteString qualified as ByteString
 import Data.Text (Text)
 import Data.Text.Encoding (encodeUtf8)
 import LangChain.Core.Embeddings (Embeddings (..))
-import System.Random (StdGen, newStdGen, randomRs)
+import System.Random (StdGen, mkStdGen, newStdGen, randomRs)
 
 -- | A fake embedding model of a fixed vector size that draws new pseudo-random
 -- coordinates on every call.
@@ -36,6 +38,28 @@ fakeEmbeddingModel fake =
     { embedDocuments = \texts -> mapM (const (drawVector (fakeEmbeddingsSize fake))) texts
     , embedQuery = \_ -> drawVector (fakeEmbeddingsSize fake)
     }
+
+-- | A deterministic fake embedding model of a fixed vector size whose vectors
+-- are a pure function of the text.
+data DeterministicFakeEmbedding = DeterministicFakeEmbedding
+  { -- | The number of coordinates of each vector the model returns.
+    deterministicFakeSize :: !Int
+  }
+
+-- | Build the embedding model of a 'DeterministicFakeEmbedding'.
+--
+-- The document and query operations both derive a seed from the text with
+-- 'deterministicSeed' and draw @deterministicFakeSize@ standard-normal
+-- coordinates from a generator seeded by it. The same text therefore gives the
+-- same vector on every call, and a document and a query of the same text agree.
+deterministicEmbeddingModel :: DeterministicFakeEmbedding -> Embeddings
+deterministicEmbeddingModel fake =
+  Embeddings
+    { embedDocuments = \texts -> pure (map seededVector texts)
+    , embedQuery = \text -> pure (seededVector text)
+    }
+  where
+    seededVector = drawSeededVector (deterministicFakeSize fake)
 
 -- | Derive the seed of a text from its SHA-256 digest.
 --
@@ -58,6 +82,12 @@ drawVector :: Int -> IO [Double]
 drawVector size = do
   generator <- newStdGen
   pure (take size (normalStream generator))
+
+-- | Draw a vector of the given size of standard-normal coordinates from the
+-- generator seeded by the text, so the vector is a pure function of the text.
+drawSeededVector :: Int -> Text -> [Double]
+drawSeededVector size text =
+  take size (normalStream (mkStdGen (deterministicSeed text)))
 
 -- | An endless stream of standard-normal values from a generator, using the
 -- Box-Muller transform over pairs of uniform values.
