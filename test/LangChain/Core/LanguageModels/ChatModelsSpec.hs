@@ -40,6 +40,7 @@ import LangChain.Core.LanguageModels.ChatModels
   , defaultChatModel
   , batchChatModel
   , defaultGenerateRequest
+  , formatForTracing
   , generateChatModel
   , generatePromptChatModel
   , invokeChatModel
@@ -540,6 +541,71 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         Map.lookup "model-key" (eventMetadata meta)
           `shouldBe` Just (toJSON False)
       _ -> expectationFailure "expected exactly one chat model start"
+
+  it "turns an image data block into the OpenAI image form and a file data block into data plus base64" $ do
+    let imageBlock =
+          object
+            [ "type" .= ("image" :: Text)
+            , "source_type" .= ("base64" :: Text)
+            , "mime_type" .= ("image/png" :: Text)
+            , "data" .= ("aGk=" :: Text)
+            ]
+        fileBlock =
+          object
+            [ "type" .= ("file" :: Text)
+            , "mime_type" .= ("application/pdf" :: Text)
+            , "base64" .= ("JVBERi0=" :: Text)
+            ]
+        singleKeyBlock = object ["text" .= ("hello" :: Text)]
+        message =
+          Human
+            (humanMessage (BlockContent [imageBlock, fileBlock, singleKeyBlock]))
+        expectedImage =
+          object
+            [ "type" .= ("image_url" :: Text)
+            , "image_url"
+                .= object
+                  ["url" .= ("data:image/png;base64,aGk=" :: Text)]
+            ]
+        expectedFile =
+          object
+            [ "type" .= ("file" :: Text)
+            , "mime_type" .= ("application/pdf" :: Text)
+            , "data" .= ("JVBERi0=" :: Text)
+            , "source_type" .= ("base64" :: Text)
+            ]
+        expectedSingleKey =
+          object
+            [ "type" .= ("text" :: Text)
+            , "text" .= ("hello" :: Text)
+            ]
+    case formatForTracing [message] of
+      [Human formatted] ->
+        messageContent (Human formatted)
+          `shouldBe` BlockContent
+            [expectedImage, expectedFile, expectedSingleKey]
+      _ -> expectationFailure "expected one human message"
+
+  it "gives a single-key block without type its type key and leaves a file_id image unchanged" $ do
+    let singleKeyBlock = object ["foo" .= ("bar" :: Text)]
+        fileIdImage =
+          object
+            [ "type" .= ("image" :: Text)
+            , "file_id" .= ("file-1" :: Text)
+            ]
+        message =
+          Human (humanMessage (BlockContent [singleKeyBlock, fileIdImage]))
+    case formatForTracing [message] of
+      [Human formatted] ->
+        messageContent (Human formatted)
+          `shouldBe` BlockContent
+            [ object
+                [ "type" .= ("foo" :: Text)
+                , "foo" .= ("bar" :: Text)
+                ]
+            , fileIdImage
+            ]
+      _ -> expectationFailure "expected one human message"
 
   it "reads LC_OUTPUT_VERSION v1 on a fresh model" $
     withEnvironment "LC_OUTPUT_VERSION" (Just "v1") $ do
