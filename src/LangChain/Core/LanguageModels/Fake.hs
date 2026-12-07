@@ -5,11 +5,11 @@
 
 -- | The fake chat models for tests.
 --
--- This module is the re-export path of
--- @libs/core/langchain_core/language_models/fake_chat_models.py@ used by
--- @libs/core/langchain_core/language_models/__init__.py@. The models are
--- defined by 'LangChain.Core.Callbacks.FakeModels'; this module only exposes
--- them under the language-model namespace.
+-- This module ports the re-export surface of
+-- @libs/core/langchain_core/language_models/fake_chat_models.py@ as exposed by
+-- @libs/core/langchain_core/language_models/__init__.py@. The models themselves
+-- are defined by 'LangChain.Core.Callbacks.FakeModels'; this module only
+-- exposes them under the language-model namespace.
 module LangChain.Core.LanguageModels.Fake
   ( FakeListChatModelError
     -- ^ The failure raised by a fake list model at a chosen streamed piece.

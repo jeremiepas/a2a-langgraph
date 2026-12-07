@@ -12,3 +12,4 @@ breaks, `C` when something is added and `D` for a fix.
 - Add the A2A 1.0 protocol over JSON-RPC: the data model, the client, the WAI server and the in-memory task store.
 - Add a checkpoint saver conformance suite.
 - Add the typed serializer (`LangGraph.Checkpoint.Serde.*`) and the task cache (`LangGraph.Cache.*`).
+- Add the chat model interface (`LangChain.Core.LanguageModels.*`): its result types, the response cache, the global settings, the rate limiter, the model profile and the scripted fake models.
