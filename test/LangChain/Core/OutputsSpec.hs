@@ -5,10 +5,19 @@ import Data.Aeson.Key (fromText)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
-import LangChain.Core.Messages (Content (..), Message (..), aiMessage)
+import LangChain.Core.Messages
+  ( Content (..)
+  , Message (..)
+  , MessageChunk (..)
+  , aiMessage
+  , humanMessageChunk
+  )
 import LangChain.Core.Outputs.ChatGeneration
   ( ChatGeneration (..)
+  , ChatGenerationChunk (..)
+  , addChatGenerationChunk
   , chatGeneration
+  , mergeChatGenerationChunks
   )
 import LangChain.Core.Outputs.Generation
   ( GenerationChunk (..)
@@ -106,6 +115,28 @@ spec = do
           generation = chatGeneration (assistant (TextContent "foo")) (Just generationInfo)
       chatGenerationInfo generation `shouldBe` Just generationInfo
 
+  describe "LangChain.Core.Outputs.ChatGenerationChunk" $ do
+    it "concatenates the messages and the generation info of two chat chunks" $ do
+      let left = chunk "Hel" [("a", toJSON (1 :: Int))]
+          right = chunk "lo" [("b", toJSON (2 :: Int))]
+          expected =
+            chunk
+              "Hello"
+              [("a", toJSON (1 :: Int)), ("b", toJSON (2 :: Int))]
+      addChatGenerationChunk left right `shouldBe` Right expected
+
+    it "returns Nothing for an empty chat chunk list" $ do
+      mergeChatGenerationChunks [] `shouldBe` Right Nothing
+
+    it "returns the single chunk for a one-element list and folds three chunks left to right" $ do
+      let first = chunk "a" [("k", toJSON ("a" :: Text))]
+          second = chunk "b" [("k", toJSON ("b" :: Text))]
+          third = chunk "c" [("k", toJSON ("c" :: Text))]
+          expected = chunk "abc" [("k", toJSON ("abc" :: Text))]
+      mergeChatGenerationChunks [first] `shouldBe` Right (Just first)
+      mergeChatGenerationChunks [first, second, third]
+        `shouldBe` Right (Just expected)
+
 -- | Build a generation information map from key and value pairs.
 info :: [(Text, Value)] -> Map Text Value
 info = Map.fromList
@@ -117,6 +148,15 @@ assistant = AI . aiMessage
 -- | The text a chat generation derives from the given content.
 textOf :: Content -> Text
 textOf content = chatGenerationText (chatGeneration (assistant content) Nothing)
+
+-- | Build a human chat generation chunk with the given text and info.
+chunk :: Text -> [(Text, Value)] -> ChatGenerationChunk
+chunk text pairs =
+  ChatGenerationChunk
+    { chatGenerationChunkMessage =
+        HumanChunk (humanMessageChunk (TextContent text))
+    , chatGenerationChunkInfo = Just (info pairs)
+    }
 
 -- | Build one JSON block from key and value pairs.
 block :: [(Text, Text)] -> Value
