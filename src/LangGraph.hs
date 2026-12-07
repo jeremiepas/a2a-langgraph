@@ -23,6 +23,11 @@
 -- * @LangGraph.Store.Sqlite@ is the SQLite store and @LangGraph.Store.Sqlite.Schema@ holds its
 --   migrations, namespace predicates and SQL filter translation.
 --
+-- The message layer lives under @LangChain.Core.Messages@. Its umbrella re-exports the common
+-- message record and the human, system, AI, tool, chat, function, modifier, notification, types,
+-- merge and usage modules, and @LangChain.Core.Messages.Utils@ holds the conversion, filtering,
+-- merging and trimming utilities.
+--
 -- The checkpoint saver conformance suite is provided by the
 -- @LangGraph.Checkpoint.Conformance@ modules. A saver is described by a registration, which builds
 -- an hspec suite and a validation report from the same checks.
