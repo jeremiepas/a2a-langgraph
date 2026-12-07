@@ -4,6 +4,7 @@ import LangChain.Core.Embeddings.VectorStore.Utils
   ( CosineError (..)
   , cosineSimilarity
   , cosineSimilarityMatrix
+  , maximalMarginalRelevance
   )
 import Test.Hspec (Expectation, Spec, describe, expectationFailure, it, shouldBe)
 
@@ -11,7 +12,23 @@ import Test.Hspec (Expectation, Spec, describe, expectationFailure, it, shouldBe
 spec :: Spec
 spec = do
   describe "Maximal marginal relevance selection" $ do
-    pure ()
+    it "selects indices 0, 2, 1 for candidate vectors [[1,0],[1,0],[0,1]]" $ do
+      maximalMarginalRelevance [1, 0] [[1, 0], [1, 0], [0, 1]] 0.1 3
+        `shouldBe` Right [0, 2, 1]
+
+    it "returns [] for k 0 and all three indices [0,2,1] for k 5" $ do
+      maximalMarginalRelevance [1, 0] [[1, 0], [1, 0], [0, 1]] 0.1 0
+        `shouldBe` Right []
+      maximalMarginalRelevance [1, 0] [[1, 0], [1, 0], [0, 1]] 0.1 5
+        `shouldBe` Right [0, 2, 1]
+
+    it "breaks an equal score by the lowest index" $ do
+      maximalMarginalRelevance [1, 0] [[1, 0], [0, 1], [0, -1]] 0.5 2
+        `shouldBe` Right [0, 1]
+
+    it "propagates a CosineError from the similarity calls" $ do
+      maximalMarginalRelevance [0, 0] [[1, 0], [0, 1]] 0.5 2
+        `shouldBe` Left CosineAllNaN
   describe "Cosine similarity of matrices" $ do
     it "returns [[1,0],[0,1]] for the identity matrix and [[-1]] for opposite rows" $ do
       cosineSimilarityMatrix [[1, 0], [0, 1]] [[1, 0], [0, 1]]

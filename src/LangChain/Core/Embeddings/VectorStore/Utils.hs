@@ -9,6 +9,7 @@ module LangChain.Core.Embeddings.VectorStore.Utils
   ( CosineError (..)
   , cosineSimilarityMatrix
   , cosineSimilarity
+  , maximalMarginalRelevance
   ) where
 
 -- | A failure of a cosine helper.
@@ -71,6 +72,68 @@ cosineSimilarity query candidates =
     Left err -> Left err
     Right (scores : _) -> Right scores
     Right [] -> Right []
+
+-- | Select the indices of a list of candidate vectors by maximal marginal
+-- relevance.
+--
+-- The first index is the candidate with the highest cosine similarity to the
+-- query. Each next index maximizes
+-- @lambda_mult * similarity(query, candidate) - (1 - lambda_mult) * max
+-- similarity(candidate, already selected)@, and equal scores choose the lowest
+-- index. The selection stops at @min k (length candidates)@, so a large @k@
+-- returns every candidate and a @k@ of zero or less returns nothing. A failure
+-- of either cosine call, such as a zero query vector, is propagated.
+maximalMarginalRelevance :: [Double] -> [[Double]] -> Double -> Int -> Either CosineError [Int]
+maximalMarginalRelevance query candidates lambdaMult k
+  | k <= 0 || null candidates = Right []
+  | otherwise = do
+      queryScores <- cosineSimilarity query candidates
+      case firstMaximumIndex queryScores of
+        Nothing -> Right []
+        Just firstIndex -> do
+          rest <- selectNext queryScores [firstIndex] (min k (length candidates) - 1)
+          Right (firstIndex : rest)
+  where
+    indices = [0 .. length candidates - 1]
+
+    selectNext _ _ 0 = Right []
+    selectNext queryScores selected remaining = do
+      scored <-
+        traverse
+          (scoreCandidate queryScores selected)
+          (filter (`notElem` selected) indices)
+      case firstMaximumIndex (map snd scored) of
+        Nothing -> Right []
+        Just position -> do
+          let nextIndex = fst (scored !! position)
+          rest <- selectNext queryScores (selected ++ [nextIndex]) (remaining - 1)
+          Right (nextIndex : rest)
+
+    scoreCandidate queryScores selected index = do
+      redundancy <- redundancyOf index selected
+      Right
+        ( index
+        , lambdaMult * (queryScores !! index) - (1 - lambdaMult) * redundancy
+        )
+
+    redundancyOf _ [] = Right 0
+    redundancyOf index selected = do
+      similarities <-
+        cosineSimilarity (candidates !! index) [candidates !! j | j <- selected]
+      case similarities of
+        [] -> Right 0
+        _ -> Right (maximum similarities)
+
+-- | The first index whose score is maximal, or 'Nothing' for an empty list.
+-- The comparison is strict, so an equal score keeps the lowest index.
+firstMaximumIndex :: [Double] -> Maybe Int
+firstMaximumIndex [] = Nothing
+firstMaximumIndex (firstScore : restScores) =
+  Just (snd (foldl keepFirstMaximum (firstScore, 0) (zip restScores [1 ..])))
+  where
+    keepFirstMaximum best@(bestScore, _) (score, index)
+      | score > bestScore = (score, index)
+      | otherwise = best
 
 -- | The width of a matrix, taken from its first row, or @0@ without rows.
 rowWidth :: [[Double]] -> Int
