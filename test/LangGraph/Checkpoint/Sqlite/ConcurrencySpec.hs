@@ -9,6 +9,7 @@ import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Exception (SomeException, finally, try)
 import Control.Monad (forM_, replicateM)
+import Data.IORef (readIORef)
 import qualified Data.List as List
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -40,7 +41,9 @@ import LangGraph.Checkpoint.Base
   , rootConfig
   )
 import LangGraph.Checkpoint.Sqlite
-  ( SqliteSaver
+  ( SqliteSaver (sqliteSetupDone)
+  , closeSqliteSaver
+  , newSqliteSaver
   , sqliteCheckpointSaver
   , withSqliteSaver
   )
@@ -80,6 +83,44 @@ spec = describe "LangGraph.Checkpoint.Sqlite concurrency" $ do
       List.sort (map (configThreadId . tupleConfig) listed) `shouldBe` threads
       List.sort (map (configCheckpoint . tupleConfig) listed)
         `shouldBe` map (Just . checkpointIdFor) threads
+
+  it "runs set-up once when eight threads first use a new file" $ do
+    path <- tempDbPath
+    saver <- newSqliteSaver checkpointSerdeConfig path
+    let cleanup = closeSqliteSaver saver >> removeDb path
+    (`finally` cleanup) $ do
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = sqliteCheckpointSaver saver
+          threads = [ThreadId ("thread-" <> T.pack (show number)) | number <- [1 .. 8 :: Int]]
+      setupBefore <- readIORef (sqliteSetupDone saver)
+      setupBefore `shouldBe` False
+      gate <- newEmptyMVar
+      done <- newEmptyMVar
+      forM_ threads $ \thread -> do
+        _ <- forkIO $ do
+          readMVar gate
+          outcome <-
+            try
+              ( saverPut
+                  checkpointSaver
+                  (rootConfig thread)
+                  (testCheckpoint (checkpointIdFor thread) (unThreadId thread))
+                  (testMetadata 1)
+                  (Map.singleton "msg" (VersionInt 1))
+              ) ::
+              IO (Either SomeException (Either SaverError CheckpointConfig))
+          putMVar done outcome
+        pure ()
+      putMVar gate ()
+      outcomes <- replicateM (length threads) (takeMVar done)
+      mapM_ expectPut outcomes
+      setupAfter <- readIORef (sqliteSetupDone saver)
+      setupAfter `shouldBe` True
+      listed <-
+        expectRight
+          =<< saverList checkpointSaver Nothing Map.empty Nothing Nothing
+      length listed `shouldBe` length threads
+      List.sort (map (configThreadId . tupleConfig) listed) `shouldBe` threads
 
 -- | The checkpoint identifier a thread stores.
 checkpointIdFor :: ThreadId -> CheckpointId

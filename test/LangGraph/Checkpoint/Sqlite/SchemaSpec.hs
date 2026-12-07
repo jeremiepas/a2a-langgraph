@@ -15,6 +15,7 @@ import System.FilePath ((</>))
 import Test.Hspec
   ( Spec
   , describe
+  , expectationFailure
   , it
   , shouldSatisfy
   , shouldBe
@@ -31,12 +32,23 @@ import Database.SQLite.Simple
   )
 import Database.SQLite.Simple.Internal (Connection (Connection))
 import Database.SQLite3 (SQLOpenFlag (SQLOpenReadOnly), SQLVFS (SQLVFSDefault), open2)
-import LangGraph.Checkpoint.Base (checkpointSerdeConfig)
+import LangGraph.Checkpoint.Base
+  ( CheckpointSaver (saverGetTuple)
+  , ThreadId (..)
+  , checkpointSerdeConfig
+  , rootConfig
+  )
 import LangGraph.Checkpoint.Sqlite
-  ( SqliteSaver (sqliteConnection, sqliteHasTaskPath, sqliteSerde)
+  ( SqliteSaver
+      ( sqliteConnection
+      , sqliteHasTaskPath
+      , sqliteSerde
+      , sqliteSetupDone
+      )
   , closeSqliteSaver
   , newSqliteSaver
   , newSqliteSaverFromConnection
+  , sqliteCheckpointSaver
   , sqliteSetup
   , withSqliteSaver
   )
@@ -109,18 +121,23 @@ expectedWritesDefinition =
 
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Sqlite" $ do
-  it "withSqliteSaver opens a file, sets up the schema and leaves a readable database" $ do
+  it "withSqliteSaver opens a file, sets up the schema on first use and leaves a readable database" $ do
     path <- tempDbPath
-    _ <- withSqliteSaver checkpointSerdeConfig path $ \_saver -> pure ()
+    _ <- withSqliteSaver checkpointSerdeConfig path $ \saver -> runSetupProbe saver
     checkpoints <- tableColumns path "checkpoints"
     writes <- tableColumns path "writes"
     checkpoints `shouldSatisfy` hasCheckpointColumns
     writes `shouldSatisfy` hasWritesColumns
 
-  it "newSqliteSaver sets up the schema and exposes its configuration" $ do
+  it "newSqliteSaver sets up the schema on first use and exposes its configuration" $ do
     path <- tempDbPath
     saver <- newSqliteSaver checkpointSerdeConfig path
     sqliteSerde saver `shouldBe` checkpointSerdeConfig
+    setupDoneBefore <- readIORef (sqliteSetupDone saver)
+    setupDoneBefore `shouldBe` False
+    runSetupProbe saver
+    setupDoneAfter <- readIORef (sqliteSetupDone saver)
+    setupDoneAfter `shouldBe` True
     hasTaskPath <- readIORef (sqliteHasTaskPath saver)
     hasTaskPath `shouldBe` True
     checkpoints <- tableColumns path "checkpoints"
@@ -134,6 +151,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite" $ do
     path <- tempDbPath
     conn <- open path
     saver <- newSqliteSaverFromConnection checkpointSerdeConfig conn
+    runSetupProbe saver
     checkpoints <- tableColumns path "checkpoints"
     writes <- tableColumns path "writes"
     checkpoints `shouldSatisfy` hasCheckpointColumns
@@ -228,6 +246,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite" $ do
 
     readOnly <- openReadOnly path
     saver <- newSqliteSaverFromConnection checkpointSerdeConfig readOnly
+    runSetupProbe saver
     hasTaskPath <- readIORef (sqliteHasTaskPath saver)
     hasTaskPath `shouldBe` False
 
@@ -252,7 +271,10 @@ spec = describe "LangGraph.Checkpoint.Sqlite" $ do
   it "withSqliteSaver closes the connection when the action raises" $ do
     path <- tempDbPath
     result <-
-      try (withSqliteSaver checkpointSerdeConfig path $ \_saver -> evaluate (error "boom")) ::
+      try
+        ( withSqliteSaver checkpointSerdeConfig path $ \saver ->
+            runSetupProbe saver >> evaluate (error "boom")
+        ) ::
         IO (Either SomeException ())
     result `shouldSatisfy` isLeft
     checkpoints <- tableColumns path "checkpoints"
@@ -261,6 +283,19 @@ spec = describe "LangGraph.Checkpoint.Sqlite" $ do
     writes `shouldSatisfy` hasWritesColumns
     wal <- Directory.doesFileExist (path <> "-wal")
     wal `shouldBe` False
+
+-- | Trigger the lazy schema set-up by reading a checkpoint that does not exist.
+runSetupProbe :: SqliteSaver -> IO ()
+runSetupProbe saver = do
+  result <-
+    saverGetTuple
+      (sqliteCheckpointSaver saver :: CheckpointSaver Text)
+      (rootConfig (ThreadId "schema-setup-probe"))
+  case result of
+    Right _ -> pure ()
+    Left failure ->
+      expectationFailure ("schema set-up probe failed: " <> show failure)
+        >> fail "unreachable after expectationFailure"
 
 -- | The column names of a table, from @PRAGMA table_info@; empty when the
 -- table does not exist.

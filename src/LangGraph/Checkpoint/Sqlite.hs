@@ -5,9 +5,10 @@
 -- | A LangGraph checkpoint saver backed by a SQLite database.
 --
 -- This module provides the saver state ('SqliteSaver'), the builders that open a
--- connection and set up the schema ('newSqliteSaver', 'newSqliteSaverFromConnection',
--- 'withSqliteSaver') and the operation that closes the connection
--- ('closeSqliteSaver').
+-- connection ('newSqliteSaver', 'newSqliteSaverFromConnection',
+-- 'withSqliteSaver'), the set-up that runs on the connection
+-- ('sqliteSetup'), and the operation that closes the connection
+-- ('closeSqliteSaver'). The schema is created once on first use of a saver.
 module LangGraph.Checkpoint.Sqlite
   ( SqliteSaver (..)
   , newSqliteSaver
@@ -28,7 +29,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy as ByteStringLazy
 import Data.Foldable (toList)
 import Data.Int (Int64)
-import Data.IORef (IORef, newIORef, readIORef)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import qualified Data.List as List
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -97,13 +98,17 @@ import LangGraph.Checkpoint.Sqlite.Utils
 
 -- | The state of the SQLite checkpoint saver: its serializer configuration, the
 -- single connection, held behind an 'MVar' so that every operation shares one
--- handle, and the record of whether the @writes@ table carries the
--- @task_path@ column.
+-- handle, the flag recording whether set-up has run, and the record of whether
+-- the @writes@ table carries the @task_path@ column.
 data SqliteSaver = SqliteSaver
   { -- | The serializer configuration the stored checkpoints and writes use.
     sqliteSerde :: !SerdeConfig
   , -- | The single database connection, so all operations serialize on it.
     sqliteConnection :: !(MVar Connection)
+  , -- | Whether the schema set-up has run. The flag is read and set while the
+    -- connection lock is held, so several threads that first use a new saver
+    -- run set-up exactly once.
+    sqliteSetupDone :: !(IORef Bool)
   , -- | Whether the @writes@ table had a @task_path@ column when set-up ran.
     -- This is 'False' for a legacy database opened read-only, whose
     -- migration cannot run; reads then select the empty string in its place.
@@ -301,6 +306,39 @@ isReadOnlyError err = case sqlError err of
 setupSchema :: Connection -> IO Bool
 setupSchema connection = observeSchema connection >>= applySchemaPlan connection
 
+-- | Run set-up for a saver once, while its connection lock is held.
+--
+-- The done flag is read and set under the same 'MVar' that guards the
+-- connection, so several threads that first use a new saver at the same time
+-- cannot run set-up concurrently: the first thread runs it and records the
+-- result, and every later thread sees the flag and does nothing. The flag is
+-- set only after set-up succeeds, so a failed attempt is retried by the next
+-- operation.
+ensureSetup :: SqliteSaver -> Connection -> IO ()
+ensureSetup saver connection = do
+  done <- readIORef (sqliteSetupDone saver)
+  if done
+    then pure ()
+    else do
+      hasTaskPath <- setupSchema connection
+      writeIORef (sqliteHasTaskPath saver) hasTaskPath
+      writeIORef (sqliteSetupDone saver) True
+
+-- | Run an operation while holding the connection lock for its whole read or
+-- transaction, after making sure the schema set-up has run.
+--
+-- A SQLite failure, including one raised by set-up, becomes a 'SaverBackend'
+-- result rather than an exception.
+withSaverConnection ::
+  SqliteSaver ->
+  (Connection -> IO (Either SaverError a)) ->
+  IO (Either SaverError a)
+withSaverConnection saver action =
+  withMVar (sqliteConnection saver) $ \connection ->
+    catch
+      (ensureSetup saver connection >> action connection)
+      (pure . Left . backendFailure)
+
 -- | Set up the checkpoint schema on the connection: enable write-ahead logging
 -- when it is not already active, create only the 'checkpoints' and 'writes'
 -- tables that are missing and add the @task_path@ column to a legacy @writes@
@@ -316,46 +354,50 @@ sqliteSetup connection = do
   _ <- setupSchema connection
   pure ()
 
--- | Create the SQLite saver over a database file, setting up its schema before
--- the handle is returned.
+-- | Create the SQLite saver over a database file.
 --
--- The returned saver owns the connection; use 'withSqliteSaver' to open and
--- close it around a single action, or 'closeSqliteSaver' to close a handle
--- created with this function.
+-- The schema is set up once, on the first operation that uses the saver,
+-- while the connection lock is held. The returned saver owns the connection;
+-- use 'withSqliteSaver' to open and close it around a single action, or
+-- 'closeSqliteSaver' to close a handle created with this function.
 newSqliteSaver :: SerdeConfig -> FilePath -> IO SqliteSaver
 newSqliteSaver serdeConfig path = do
   connection <- open path
-  hasTaskPath <- setupSchema connection
   connectionVar <- newMVar connection
-  taskPathVar <- newIORef hasTaskPath
+  setupDoneVar <- newIORef False
+  taskPathVar <- newIORef False
   pure
     SqliteSaver
       { sqliteSerde = serdeConfig
       , sqliteConnection = connectionVar
+      , sqliteSetupDone = setupDoneVar
       , sqliteHasTaskPath = taskPathVar
       }
 
--- | Create the SQLite saver over an existing connection, setting up its schema
--- before the handle is returned.
+-- | Create the SQLite saver over an existing connection.
 --
--- The connection stays owned by the returned saver, which is responsible for
--- closing it with 'closeSqliteSaver'.
+-- The schema is set up once, on the first operation that uses the saver,
+-- while the connection lock is held. The connection stays owned by the
+-- returned saver, which is responsible for closing it with
+-- 'closeSqliteSaver'.
 newSqliteSaverFromConnection :: SerdeConfig -> Connection -> IO SqliteSaver
 newSqliteSaverFromConnection serdeConfig connection = do
-  hasTaskPath <- setupSchema connection
   connectionVar <- newMVar connection
-  taskPathVar <- newIORef hasTaskPath
+  setupDoneVar <- newIORef False
+  taskPathVar <- newIORef False
   pure
     SqliteSaver
       { sqliteSerde = serdeConfig
       , sqliteConnection = connectionVar
+      , sqliteSetupDone = setupDoneVar
       , sqliteHasTaskPath = taskPathVar
       }
 
--- | Open a database file, set up its schema, run an action with the saver and
--- close the connection afterwards, even if the action raises.
+-- | Open a database file, run an action with the saver and close the
+-- connection afterwards, even if the action raises.
 --
--- This is the form for a single use; several threads share one handle with
+-- The schema is set up once, on the first operation the action performs. This
+-- is the form for a single use; several threads share one handle with
 -- 'newSqliteSaver' and 'closeSqliteSaver'.
 withSqliteSaver :: SerdeConfig -> FilePath -> (SqliteSaver -> IO a) -> IO a
 withSqliteSaver serdeConfig path action =
@@ -365,7 +407,8 @@ withSqliteSaver serdeConfig path action =
 --
 -- The returned record shares the saver's one connection: every operation takes
 -- the 'MVar' around it, so two operations from different threads never
--- interleave. A write is committed by SQLite before the operation returns.
+-- interleave, and the first operation also runs the schema set-up under that
+-- lock. A write is committed by SQLite before the operation returns.
 --
 -- Only 'saverPut', 'saverGetTuple', 'saverPutWrites', 'saverList',
 -- 'saverDeleteThread' and 'saverDeltaHistory' are implemented so far; the
@@ -442,26 +485,22 @@ putCheckpoint ::
   CheckpointMetadata ->
   IO (Either SaverError ())
 putCheckpoint saver config checkpoint metadata =
-  withMVar (sqliteConnection saver) $ \connection ->
-    catch
-      ( do
-          let typed = dumpsTyped checkpoint
-              merged = checkpointMetadataJson (getCheckpointMetadata config metadata)
-          withTransaction connection $
-            execute
-              connection
-              checkpointInsert
-              ( unThreadId (configThreadId config)
-              , unCheckpointNamespace (checkpointNamespace config)
-              , unCheckpointId (checkpointId checkpoint)
-              , fmap unCheckpointId (configCheckpoint config)
-              , unTypeTag (typedTag typed)
-              , typedPayload typed
-              , merged
-              )
-          pure (Right ())
-      )
-      (pure . Left . backendFailure)
+  withSaverConnection saver $ \connection -> do
+    let typed = dumpsTyped checkpoint
+        merged = checkpointMetadataJson (getCheckpointMetadata config metadata)
+    withTransaction connection $
+      execute
+        connection
+        checkpointInsert
+        ( unThreadId (configThreadId config)
+        , unCheckpointNamespace (checkpointNamespace config)
+        , unCheckpointId (checkpointId checkpoint)
+        , fmap unCheckpointId (configCheckpoint config)
+        , unTypeTag (typedTag typed)
+        , typedPayload typed
+        , merged
+        )
+    pure (Right ())
 
 -- | Turn a SQLite exception into a saver failure.
 backendFailure :: SQLError -> SaverError
@@ -494,18 +533,14 @@ putWrites saver config writes taskId taskPath =
     Nothing ->
       pure (Left (SaverUnsupported "put_writes requires a checkpoint identifier"))
     Just checkpoint ->
-      withMVar (sqliteConnection saver) $ \connection ->
-        catch
-          ( do
-              let statement =
-                    writesInsertStatement (all (isSpecialChannel . fst) writes)
-              withTransaction connection $
-                mapM_
-                  (execute connection statement . writeRow checkpoint)
-                  (zip [0 ..] writes)
-              pure (Right ())
-          )
-          (pure . Left . backendFailure)
+      withSaverConnection saver $ \connection -> do
+        let statement =
+              writesInsertStatement (all (isSpecialChannel . fst) writes)
+        withTransaction connection $
+          mapM_
+            (execute connection statement . writeRow checkpoint)
+            (zip [0 ..] writes)
+        pure (Right ())
   where
     writeRow checkpoint (position, (channel, value)) =
       let typed = dumpsTyped value
@@ -529,15 +564,11 @@ putWrites saver config writes taskId taskPath =
 -- 'SaverBackend' result rather than an exception.
 deleteThread :: SqliteSaver -> ThreadId -> IO (Either SaverError ())
 deleteThread saver thread =
-  withMVar (sqliteConnection saver) $ \connection ->
-    catch
-      ( do
-          withTransaction connection $ do
-            execute connection deleteCheckpointsByThread (Only (unThreadId thread))
-            execute connection deleteWritesByThread (Only (unThreadId thread))
-          pure (Right ())
-      )
-      (pure . Left . backendFailure)
+  withSaverConnection saver $ \connection -> do
+    withTransaction connection $ do
+      execute connection deleteCheckpointsByThread (Only (unThreadId thread))
+      execute connection deleteWritesByThread (Only (unThreadId thread))
+    pure (Right ())
 
 -- | Read the checkpoint tuple addressed by a configuration.
 --
@@ -555,17 +586,13 @@ getCheckpointTuple ::
   CheckpointConfig ->
   IO (Either SaverError (Maybe (CheckpointTuple v)))
 getCheckpointTuple saver config =
-  withMVar (sqliteConnection saver) $ \connection ->
-    catch
-      ( do
-          row <- selectCheckpointRow connection config
-          case row of
-            Nothing -> pure (Right Nothing)
-            Just found -> do
-              built <- buildCheckpointTuple saver connection found
-              pure (Just <$> built)
-      )
-      (pure . Left . backendFailure)
+  withSaverConnection saver $ \connection -> do
+    row <- selectCheckpointRow connection config
+    case row of
+      Nothing -> pure (Right Nothing)
+      Just found -> do
+        built <- buildCheckpointTuple saver connection found
+        pure (Just <$> built)
 
 -- | List the checkpoint tuples a base configuration, a metadata filter, a
 -- @before@ cursor and a limit address, newest first by descending checkpoint
@@ -594,14 +621,10 @@ listCheckpoints saver baseConfig metadataFilter before limit =
   case searchWhere baseConfig (Map.map Just metadataFilter) before limit of
     Left failure -> pure (Left failure)
     Right (statement, parameters) ->
-      withMVar (sqliteConnection saver) $ \connection ->
-        catch
-          ( do
-              rows <- query connection statement parameters :: IO [CheckpointRow]
-              built <- traverse (buildCheckpointTuple saver connection) rows
-              pure (sequence built)
-          )
-          (pure . Left . backendFailure)
+      withSaverConnection saver $ \connection -> do
+        rows <- query connection statement parameters :: IO [CheckpointRow]
+        built <- traverse (buildCheckpointTuple saver connection) rows
+        pure (sequence built)
 
 -- | Return the delta history of each requested channel for the target
 -- checkpoint.
@@ -629,63 +652,59 @@ deltaChannelHistory ::
 deltaChannelHistory saver config channels
   | null channels = pure (Right Map.empty)
   | otherwise =
-      withMVar (sqliteConnection saver) $ \connection ->
-        catch
-          ( do
-              target <- resolveDeltaTarget connection config
-              case target of
-                Nothing -> pure (Right (emptyDeltaHistories channels))
-                Just (thread, namespace, targetId) -> do
-                  walked <-
-                    streamDeltaWalk
-                      saver
-                      connection
-                      thread
-                      namespace
-                      targetId
-                      channels
-                  case walked of
-                    Left failure -> pure (Left failure)
-                    Right state -> do
-                      hasTaskPath <- readIORef (sqliteHasTaskPath saver)
-                      let channelsWithChains =
-                            [ (channel, chain)
-                            | channel <- channels
-                            , let chain =
-                                    Map.findWithDefault
-                                      []
-                                      channel
-                                      (deltaWalkChains state)
-                            , not (List.null chain)
-                            ]
-                          statement =
-                            Query
-                              ( stage2Sql
-                                  (map (length . snd) channelsWithChains)
-                                  hasTaskPath
-                              )
-                          parameters =
-                            concat
-                              [ SQLText thread
-                                  : SQLText namespace
-                                  : SQLText channel
-                                  : map SQLText chain
-                              | (channel, chain) <- channelsWithChains
-                              ]
-                      rows <-
-                        ( if List.null channelsWithChains
-                            then pure []
-                            else query connection statement parameters
-                        ) :: IO [DeltaWriteRow]
-                      pure $
-                        assembleDeltaHistories
-                          (sqliteSerde saver)
-                          channels
-                          (deltaWalkChains state)
-                          (deltaWalkSeeds state)
-                          rows
-          )
-          (pure . Left . backendFailure)
+      withSaverConnection saver $ \connection -> do
+        target <- resolveDeltaTarget connection config
+        case target of
+          Nothing -> pure (Right (emptyDeltaHistories channels))
+          Just (thread, namespace, targetId) -> do
+            walked <-
+              streamDeltaWalk
+                saver
+                connection
+                thread
+                namespace
+                targetId
+                channels
+            case walked of
+              Left failure -> pure (Left failure)
+              Right state -> do
+                hasTaskPath <- readIORef (sqliteHasTaskPath saver)
+                let channelsWithChains =
+                      [ (channel, chain)
+                      | channel <- channels
+                      , let chain =
+                              Map.findWithDefault
+                                []
+                                channel
+                                (deltaWalkChains state)
+                      , not (List.null chain)
+                      ]
+                    statement =
+                      Query
+                        ( stage2Sql
+                            (map (length . snd) channelsWithChains)
+                            hasTaskPath
+                        )
+                    parameters =
+                      concat
+                        [ SQLText thread
+                            : SQLText namespace
+                            : SQLText channel
+                            : map SQLText chain
+                        | (channel, chain) <- channelsWithChains
+                        ]
+                rows <-
+                  ( if List.null channelsWithChains
+                      then pure []
+                      else query connection statement parameters
+                  ) :: IO [DeltaWriteRow]
+                pure $
+                  assembleDeltaHistories
+                    (sqliteSerde saver)
+                    channels
+                    (deltaWalkChains state)
+                    (deltaWalkSeeds state)
+                    rows
 
 -- | Resolve the checkpoint a delta-history request targets: its exact
 -- identifier when the configuration names one, or the greatest identifier in
