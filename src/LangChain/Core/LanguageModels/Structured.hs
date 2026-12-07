@@ -43,20 +43,24 @@ import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
+import LangChain.Core.Callbacks.Config (RunnableConfig)
 import LangChain.Core.LanguageModels.ChatModels
-  ( CallOptions
+  ( CallOptions (..)
   , ChatModel (..)
   , ChatModelError (..)
   , ModelInput
+  , Runnable
   , StructuredOptions (..)
   , StructuredOutput (..)
   , StructuredStrategy (..)
   , ToolChoice (..)
   , ToolDefinition (..)
   , bindTools
+  , defaultCallOptions
   , defaultStructuredOptions
   , invokeChatModel
   , requireStructuredStrategy
+  , runnableLambda
   )
 import LangChain.Core.Messages
   ( BaseMessage (..)
@@ -67,8 +71,8 @@ import LangChain.Core.Messages
   , messageText
   )
 
--- | A callable that invokes a bound model and parses one structured result.
-type StructuredCall = ModelInput -> CallOptions -> IO StructuredOutput
+-- | A runnable that invokes a bound model and parses one structured result.
+type StructuredCall = Runnable ModelInput StructuredOutput
 
 -- | A failure while reading the arguments of a structured-output tool call.
 --
@@ -129,11 +133,11 @@ withStructuredOutput model schema options
         Right StructuredToolCall -> do
           bound <- bindTools model [DefinitionSchema schema] ChoiceAny
           let schemaName = resolveSchemaName options schema
-          pure (runStructured bound schemaName options)
+          pure (runnableLambda (runStructured bound schemaName options))
         Right _ ->
           case chatModelStructuredCall model of
             Just structuredCall ->
-              pure (\_ _ -> structuredCall schema options)
+              pure (runnableLambda (\_ _ -> structuredCall schema options))
             Nothing -> Left (UnsupportedStructuredStrategy strategy)
   where
     strategy = structuredStrategy options
@@ -183,9 +187,16 @@ refusalFromMessage message =
         Nothing -> Nothing
 
 -- | Invoke a bound model and parse its structured result.
-runStructured :: ChatModel -> Text -> StructuredOptions -> StructuredCall
-runStructured model schemaName options input callOptions = do
-  message <- invokeChatModel model input callOptions
+runStructured ::
+  ChatModel ->
+  Text ->
+  StructuredOptions ->
+  RunnableConfig ->
+  ModelInput ->
+  IO StructuredOutput
+runStructured model schemaName options config input = do
+  message <-
+    invokeChatModel model input defaultCallOptions {callConfig = config}
   parseStructured options schemaName message
 
 -- | Parse one structured result from the assistant message.

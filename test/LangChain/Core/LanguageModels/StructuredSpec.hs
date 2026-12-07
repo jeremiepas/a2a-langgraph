@@ -1,11 +1,12 @@
 module LangChain.Core.LanguageModels.StructuredSpec (spec) where
 
 import Control.Exception (SomeException, fromException)
-import Data.Aeson (Value (..), object, toJSON, (.=))
+import Data.Aeson (Result (..), Value (..), fromJSON, object, toJSON, (.=))
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
+import LangChain.Core.Callbacks.Config (defaultRunnableConfig)
 import LangChain.Core.LanguageModels.ChatModels
   ( ChatModel (..)
   , ChatModelError (..)
@@ -14,7 +15,8 @@ import LangChain.Core.LanguageModels.ChatModels
   , StructuredStrategy (..)
   , ToolChoice (..)
   , ToolDefinition (..)
-  , defaultCallOptions
+  , chatModelRunnable
+  , invoke
   , simpleChatModel
   )
 import LangChain.Core.LanguageModels.Structured
@@ -32,6 +34,7 @@ import LangChain.Core.Messages
   , Content (..)
   , Message (..)
   , aiMessage
+  , humanMessage
   )
 import Test.Hspec
   ( Expectation
@@ -237,7 +240,7 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
       Left failure ->
         expectationFailure ("unexpected wrapper failure: " <> show failure)
       Right call -> do
-        _ <- call (ModelText "hello") defaultCallOptions
+        _ <- invoke call defaultRunnableConfig (ModelText "hello")
         readIORef toolsRef `shouldReturn` [DefinitionSchema answerSchema]
         readIORef choiceRef `shouldReturn` Just ChoiceAny
 
@@ -298,6 +301,40 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
           `shouldBe` "with_structured_output is not implemented for this model."
       Right _ -> expectationFailure "expected structured output to be refused"
 
+  it "invokes the structured runnable over ModelInput and returns the parsed value" $ do
+    let message =
+          AI
+            ( aiMessage
+                (BlockContent [toolCall "Answer" (object ["answer" .= ("yes" :: Text)])])
+            )
+    case withStructuredOutput (structuredModel message) answerSchema defaultStructuredOptions of
+      Left failure ->
+        expectationFailure ("unexpected wrapper failure: " <> show failure)
+      Right runnable -> do
+        output <- invoke runnable defaultRunnableConfig (ModelText "hello")
+        case output of
+          StructuredParsed (Just value) ->
+            value `shouldBe` object ["answer" .= ("yes" :: Text)]
+          _ -> expectationFailure "expected the parsed Answer argument object"
+
+  it "invokes the chat model runnable over a ModelInput and returns the message" $ do
+    let response = AI (aiMessage (TextContent "hello"))
+        model = simpleChatModel "test" (\_ -> pure response)
+    message <-
+      invoke (chatModelRunnable model) defaultRunnableConfig (ModelText "hello")
+    message `shouldBe` response
+
+  it "round trips a ModelInput through JSON" $ do
+    let textInput = ModelText "hello"
+        messageInput =
+          ModelMessages
+            [ Human (humanMessage (TextContent "hi"))
+            , AI (aiMessage (TextContent "hello"))
+            ]
+    (fromJSON (toJSON textInput) :: Result ModelInput) `shouldBe` Success textInput
+    (fromJSON (toJSON messageInput) :: Result ModelInput)
+      `shouldBe` Success messageInput
+
 -- | The schema the wrapper binds and names.
 answerSchema :: Value
 answerSchema =
@@ -336,7 +373,7 @@ callStructured model options =
   case withStructuredOutput model answerSchema options of
     Left failure ->
       fail ("unexpected structured-output wrapper failure: " <> show failure)
-    Right call -> call (ModelText "hello") defaultCallOptions
+    Right call -> invoke call defaultRunnableConfig (ModelText "hello")
 
 -- | A standard tool-call content block.
 toolCall :: Text -> Value -> Value

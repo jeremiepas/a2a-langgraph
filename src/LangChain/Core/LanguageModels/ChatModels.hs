@@ -21,6 +21,9 @@
 module LangChain.Core.LanguageModels.ChatModels
   ( ChatModel (..)
   , ModelInput (..)
+  , Runnable (..)
+  , runnableLambda
+  , invoke
   , CallOptions (..)
   , defaultCallOptions
   , GenerateRequest (..)
@@ -42,6 +45,7 @@ module LangChain.Core.LanguageModels.ChatModels
   , outputVersionOf
   , modelInputMessages
   , invokeChatModel
+  , chatModelRunnable
   , batchChatModel
   , generatePromptChatModel
   , generateChatModel
@@ -57,13 +61,15 @@ module LangChain.Core.LanguageModels.ChatModels
 
 import Control.Exception (Exception, SomeException, evaluate, throwIO, toException, try)
 import Control.Monad (forM, forM_)
-import Data.Aeson (Value (..), encode, toJSON)
+import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), encode, toJSON)
 import Data.Aeson.Key (Key)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
+import Data.Aeson.Types (Parser)
+import Data.Foldable (toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Lazy as TextLazy
@@ -107,6 +113,7 @@ import LangChain.Core.Messages
   , MessageChunk (..)
   , SystemMessage (..)
   , aiMessage
+  , contentFromValue
   , contentToValue
   , getBufferString
   , humanMessage
@@ -327,6 +334,56 @@ data ModelInput
   -- ^ A message list used unchanged.
   deriving stock (Eq, Show)
 
+-- | Write a model input in the JSON form of the runnable boundary.
+--
+-- A text is written as a JSON string and a message list as an array of
+-- message values, which is the Python @LanguageModelInput@ encoding.
+instance ToJSON ModelInput where
+  toJSON (ModelText text) = String text
+  toJSON (ModelMessages messages) = toJSON (map messageToValue messages)
+
+-- | Read a model input from the JSON form of the runnable boundary.
+--
+-- A JSON string becomes a 'ModelText' and a JSON array of messages becomes a
+-- 'ModelMessages'; any other value is refused.
+instance FromJSON ModelInput where
+  parseJSON (String text) = pure (ModelText text)
+  parseJSON (Array values) =
+    ModelMessages <$> traverse parseMessageValue (toList values)
+  parseJSON invalid =
+    fail
+      ( "ModelInput must be a string or an array of messages, got "
+          <> show invalid
+      )
+
+-- | Parse one message value inside a model input.
+parseMessageValue :: Value -> Parser Message
+parseMessageValue value =
+  maybe
+    (fail "ModelInput message is not a valid message object")
+    pure
+    (messageFromValue value)
+
+-- | A runnable value over an input and an output type.
+--
+-- This is the small part of the runnable record the model bridge needs: a
+-- name for tracing and one invoke operation. The full runnable combinators
+-- are provided by @a2a-langgraph-core-runnables@.
+data Runnable i o = Runnable
+  { runnableName :: !Text
+  -- ^ The name of the runnable, used for logging and tracing.
+  , runnableInvoke :: RunnableConfig -> i -> IO o
+  -- ^ The invoke operation of the runnable.
+  }
+
+-- | Build a runnable from one invoke function.
+runnableLambda :: (RunnableConfig -> i -> IO o) -> Runnable i o
+runnableLambda = Runnable "RunnableLambda"
+
+-- | Invoke a runnable with a configuration and an input.
+invoke :: Runnable i o -> RunnableConfig -> i -> IO o
+invoke runnable = runnableInvoke runnable
+
 -- | The options of one model call.
 --
 -- The options carry the configuration of the run, the stop words that cut the
@@ -496,6 +553,16 @@ invokeChatModel model input options = do
   case llmResultGenerations result of
     (candidate : _) : _ -> pure (candidateMessage candidate)
     _ -> throwIO (userError "invokeChatModel: the model returned no generation")
+
+-- | Expose a chat model as a runnable over 'ModelInput'.
+--
+-- The runnable invokes the model once with the configuration of the run and
+-- the default call options: no stop words, no call parameters and no bound
+-- tools of its own. The message of the first candidate is returned unchanged.
+chatModelRunnable :: ChatModel -> Runnable ModelInput Message
+chatModelRunnable model =
+  runnableLambda $ \config input ->
+    invokeChatModel model input defaultCallOptions {callConfig = config}
 
 -- | Run one model call per input and return one message per input.
 --
@@ -1331,6 +1398,61 @@ messageCacheJson message =
     )
   where
     base = messageBase message
+
+-- | The JSON form of one message at the runnable boundary.
+--
+-- The shape is the Python message JSON: a type, the content, the additional
+-- data, the response metadata, the name and the identifier. It is the inverse
+-- of 'messageFromValue' for every message the port can build.
+messageToValue :: Message -> Value
+messageToValue message =
+  Object
+    ( KeyMap.fromList
+        [ ("type", String (messageTypeName message))
+        , ("content", contentToValue (messageContent message))
+        , ("additional_kwargs", toJSON (baseMessageAdditionalKwargs base))
+        , ("response_metadata", toJSON (baseMessageResponseMetadata base))
+        , ("name", toJSON (baseMessageName base))
+        , ("id", toJSON (baseMessageId base))
+        ]
+    )
+  where
+    base = messageBase message
+
+-- | Read one message from the runnable-boundary JSON form.
+--
+-- An object whose @type@ is @ai@, @human@ or @system@ becomes that message;
+-- any other value is not a message.
+messageFromValue :: Value -> Maybe Message
+messageFromValue (Object object) = do
+  messageType <- lookupString "type" object
+  let base =
+        BaseMessage
+          { baseMessageContent =
+              contentFromValue
+                (fromMaybe (String "") (KeyMap.lookup "content" object))
+          , baseMessageAdditionalKwargs =
+              objectMap
+                (fromMaybe (Object KeyMap.empty) (KeyMap.lookup "additional_kwargs" object))
+          , baseMessageResponseMetadata =
+              objectMap
+                (fromMaybe (Object KeyMap.empty) (KeyMap.lookup "response_metadata" object))
+          , baseMessageName = lookupString "name" object
+          , baseMessageId = lookupString "id" object
+          }
+  case messageType of
+    "ai" -> Just (AI (AIMessage base))
+    "human" -> Just (Human (HumanMessage base))
+    "system" -> Just (System (SystemMessage base))
+    _ -> Nothing
+messageFromValue _ = Nothing
+
+-- | Read a JSON object as a text-keyed map.
+objectMap :: Value -> Map Text Value
+objectMap (Object object) =
+  Map.fromList
+    [(Key.toText key, value) | (key, value) <- KeyMap.toList object]
+objectMap _ = Map.empty
 
 -- | The Python type name of a message, used in a cache key.
 messageTypeName :: Message -> Text
