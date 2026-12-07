@@ -635,3 +635,41 @@ spec = do
                 ]
         LazyByteString.writeFile path (Aeson.encode wrongShape)
         loadStore path model `shouldThrow` isStoreJsonOrLoadError
+
+    it "builds, saves, loads, filters and runs MMR over the same documents" $
+      withTempDirectory $ \directory -> do
+        let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 6)
+            keptMetadata = Map.fromList [("group", Aeson.String "kept")]
+            droppedMetadata = Map.fromList [("group", Aeson.String "dropped")]
+            expectedDocuments =
+              [ Document (Just "1") "foo" keptMetadata
+              , Document (Just "2") "bar" keptMetadata
+              , Document (Just "3") "baz" keptMetadata
+              ]
+            keptFilter document =
+              Map.lookup "group" (documentMetadata document)
+                == Just (Aeson.String "kept")
+            path = directory <> "/integration/store.json"
+            identifierList = ["1", "2", "3"]
+        store <- newInMemoryVectorStore model
+        _ <-
+          addDocuments
+            store
+            (expectedDocuments ++ [Document (Just "4") "qux" droppedMetadata])
+            Nothing
+        builtDocuments <- getByIds store identifierList
+        dumpStore path store
+        loaded <- loadStore path model
+        loadedDocuments <- getByIds loaded identifierList
+        builtSearch <- similaritySearch store "foo" 10 (Just keptFilter)
+        loadedSearch <- similaritySearch loaded "foo" 10 (Just keptFilter)
+        builtMmr <-
+          maxMarginalRelevanceSearch store "foo" 10 20 0.5 (Just keptFilter)
+        loadedMmr <-
+          maxMarginalRelevanceSearch loaded "foo" 10 20 0.5 (Just keptFilter)
+        loadedDocuments `shouldBe` builtDocuments
+        builtDocuments `shouldMatchList` expectedDocuments
+        loadedSearch `shouldBe` builtSearch
+        builtSearch `shouldMatchList` expectedDocuments
+        loadedMmr `shouldBe` builtMmr
+        builtMmr `shouldMatchList` expectedDocuments
