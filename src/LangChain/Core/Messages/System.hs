@@ -4,7 +4,68 @@
 --
 -- | The system message and its chunk.
 --
--- This module is a placeholder; its definitions are added by a later task.
+-- A system message primes the behaviour of a model. It carries only the common
+-- fields of 'BaseMessage'; the type name @system@ identifies it in JSON. The
+-- chunk variant carries the same fields under the type name
+-- @SystemMessageChunk@, so a streaming model can yield fragments of a system
+-- message.
 module LangChain.Core.Messages.System
-  (
+  ( SystemMessage (..)
+  , SystemMessageChunk (..)
+  , systemMessageType
+  , systemMessageChunkType
+  , systemMessageToJson
+  , systemMessageFromJson
+  , systemMessageChunkToJson
+  , systemMessageChunkFromJson
   ) where
+
+import Data.Aeson (Value)
+import Data.Text (Text)
+import LangChain.Core.Messages.Base
+  ( BaseMessage
+  , MessageError
+  , messageFromJson
+  , messageToJson
+  )
+
+-- | The Python type name of a system message.
+systemMessageType :: Text
+systemMessageType = "system"
+
+-- | The Python type name of a system message chunk.
+systemMessageChunkType :: Text
+systemMessageChunkType = "SystemMessageChunk"
+
+-- | A message that primes the behaviour of the model.
+newtype SystemMessage = SystemMessage
+  { systemMessageBase :: BaseMessage
+  -- ^ The common fields of the message.
+  }
+  deriving stock (Eq, Show)
+
+-- | A streamed fragment of a system message.
+newtype SystemMessageChunk = SystemMessageChunk
+  { systemChunkMessage :: SystemMessage
+  -- ^ The system message the chunk continues.
+  }
+  deriving stock (Eq, Show)
+
+-- | Write a system message as the Python @{type, data}@ envelope.
+systemMessageToJson :: SystemMessage -> Value
+systemMessageToJson (SystemMessage message) =
+  messageToJson message systemMessageType
+
+-- | Read a system message from its Python @{type, data}@ envelope.
+systemMessageFromJson :: Value -> Either MessageError SystemMessage
+systemMessageFromJson = fmap SystemMessage . messageFromJson
+
+-- | Write a system message chunk as the Python @{type, data}@ envelope.
+systemMessageChunkToJson :: SystemMessageChunk -> Value
+systemMessageChunkToJson (SystemMessageChunk (SystemMessage message)) =
+  messageToJson message systemMessageChunkType
+
+-- | Read a system message chunk from its Python @{type, data}@ envelope.
+systemMessageChunkFromJson :: Value -> Either MessageError SystemMessageChunk
+systemMessageChunkFromJson =
+  fmap (SystemMessageChunk . SystemMessage) . messageFromJson

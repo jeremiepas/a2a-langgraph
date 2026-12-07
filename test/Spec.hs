@@ -1,6 +1,10 @@
 module Main (main) where
 
 import LangChain.Core.Messages.BaseSpec qualified as MessagesBaseSpec
+import LangChain.Core.Messages.ChatSpec qualified as MessagesChatSpec
+import LangChain.Core.Messages.FunctionSpec qualified as MessagesFunctionSpec
+import LangChain.Core.Messages.HumanSpec qualified as MessagesHumanSpec
+import LangChain.Core.Messages.SystemSpec qualified as MessagesSystemSpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
 import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
@@ -52,6 +56,10 @@ import Test.Hspec (hspec)
 main :: IO ()
 main = hspec $ do
   MessagesBaseSpec.spec
+  MessagesChatSpec.spec
+  MessagesFunctionSpec.spec
+  MessagesHumanSpec.spec
+  MessagesSystemSpec.spec
   MemoryCacheSpec.spec
   SqliteCacheSpec.spec
   BaseSpec.spec

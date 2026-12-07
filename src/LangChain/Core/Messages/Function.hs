@@ -4,7 +4,99 @@
 --
 -- | The function message and its chunk, which carry a required name.
 --
--- This module is a placeholder; its definitions are added by a later task.
+-- A function message passes the result of executing a function back to a
+-- model. It adds the required @name@ of the executed function to the common
+-- fields of 'BaseMessage'; the type name @function@ identifies it in JSON. The
+-- chunk variant carries the same name under the type name
+-- @FunctionMessageChunk@.
 module LangChain.Core.Messages.Function
-  (
+  ( FunctionMessage (..)
+  , FunctionMessageChunk (..)
+  , functionMessageType
+  , functionMessageChunkType
+  , functionMessageToJson
+  , functionMessageFromJson
+  , functionMessageChunkToJson
+  , functionMessageChunkFromJson
   ) where
+
+import Data.Aeson (Value)
+import Data.Text (Text)
+import LangChain.Core.Messages.Base
+  ( BaseMessage (..)
+  , MessageError (..)
+  , messageFromJson
+  , messageToJson
+  )
+
+-- | The Python type name of a function message.
+functionMessageType :: Text
+functionMessageType = "function"
+
+-- | The Python type name of a function message chunk.
+functionMessageChunkType :: Text
+functionMessageChunkType = "FunctionMessageChunk"
+
+-- | A message that carries the result of an executed function.
+data FunctionMessage = FunctionMessage
+  { functionMessageBase :: !BaseMessage
+  -- ^ The common fields of the message.
+  , functionMessageName :: !Text
+  -- ^ The name of the function that was executed.
+  }
+  deriving stock (Eq, Show)
+
+-- | A streamed fragment of a function message.
+newtype FunctionMessageChunk = FunctionMessageChunk
+  { functionChunkMessage :: FunctionMessage
+  -- ^ The function message the chunk continues.
+  }
+  deriving stock (Eq, Show)
+
+-- | Write a function message as the Python @{type, data}@ envelope.
+functionMessageToJson :: FunctionMessage -> Value
+functionMessageToJson message =
+  messageToJson
+    ( (functionMessageBase message)
+        { messageName = Just (functionMessageName message)
+        }
+    )
+    functionMessageType
+
+-- | Read a function message from its Python @{type, data}@ envelope.
+functionMessageFromJson :: Value -> Either MessageError FunctionMessage
+functionMessageFromJson value = do
+  base <- messageFromJson value
+  name <- readFunctionName base
+  pure
+    FunctionMessage
+      { functionMessageBase = base
+      , functionMessageName = name
+      }
+
+-- | Write a function message chunk as the Python @{type, data}@ envelope.
+functionMessageChunkToJson :: FunctionMessageChunk -> Value
+functionMessageChunkToJson (FunctionMessageChunk message) =
+  messageToJson
+    ( (functionMessageBase message)
+        { messageName = Just (functionMessageName message)
+        }
+    )
+    functionMessageChunkType
+
+-- | Read a function message chunk from its Python @{type, data}@ envelope.
+functionMessageChunkFromJson :: Value -> Either MessageError FunctionMessageChunk
+functionMessageChunkFromJson =
+  fmap FunctionMessageChunk . functionMessageFromJson
+
+-- | Read the required function name from the common fields.
+readFunctionName :: BaseMessage -> Either MessageError Text
+readFunctionName base =
+  case messageName base of
+    Just name -> Right name
+    Nothing ->
+      Left
+        MessageError
+          { messageErrorText =
+              "functionMessageFromJson: the name field is missing"
+          }

@@ -125,6 +125,10 @@ test-suite spec
   hs-source-dirs:   test
   main-is:          Spec.hs
   other-modules:    LangChain.Core.Messages.BaseSpec
+                  , LangChain.Core.Messages.ChatSpec
+                  , LangChain.Core.Messages.FunctionSpec
+                  , LangChain.Core.Messages.HumanSpec
+                  , LangChain.Core.Messages.SystemSpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
                   , LangGraph.Checkpoint.BaseSpec

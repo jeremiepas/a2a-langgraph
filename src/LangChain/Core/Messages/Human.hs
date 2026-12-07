@@ -4,7 +4,68 @@
 --
 -- | The human message and its chunk.
 --
--- This module is a placeholder; its definitions are added by a later task.
+-- A human message is the message a user sends to a model. It carries only the
+-- common fields of 'BaseMessage'; the type name @human@ identifies it in JSON.
+-- The chunk variant carries the same fields under the type name
+-- @HumanMessageChunk@, so a streaming model can yield fragments of a human
+-- message.
 module LangChain.Core.Messages.Human
-  (
+  ( HumanMessage (..)
+  , HumanMessageChunk (..)
+  , humanMessageType
+  , humanMessageChunkType
+  , humanMessageToJson
+  , humanMessageFromJson
+  , humanMessageChunkToJson
+  , humanMessageChunkFromJson
   ) where
+
+import Data.Aeson (Value)
+import Data.Text (Text)
+import LangChain.Core.Messages.Base
+  ( BaseMessage
+  , MessageError
+  , messageFromJson
+  , messageToJson
+  )
+
+-- | The Python type name of a human message.
+humanMessageType :: Text
+humanMessageType = "human"
+
+-- | The Python type name of a human message chunk.
+humanMessageChunkType :: Text
+humanMessageChunkType = "HumanMessageChunk"
+
+-- | A message from the user.
+newtype HumanMessage = HumanMessage
+  { humanMessageBase :: BaseMessage
+  -- ^ The common fields of the message.
+  }
+  deriving stock (Eq, Show)
+
+-- | A streamed fragment of a human message.
+newtype HumanMessageChunk = HumanMessageChunk
+  { humanChunkMessage :: HumanMessage
+  -- ^ The human message the chunk continues.
+  }
+  deriving stock (Eq, Show)
+
+-- | Write a human message as the Python @{type, data}@ envelope.
+humanMessageToJson :: HumanMessage -> Value
+humanMessageToJson (HumanMessage message) =
+  messageToJson message humanMessageType
+
+-- | Read a human message from its Python @{type, data}@ envelope.
+humanMessageFromJson :: Value -> Either MessageError HumanMessage
+humanMessageFromJson = fmap HumanMessage . messageFromJson
+
+-- | Write a human message chunk as the Python @{type, data}@ envelope.
+humanMessageChunkToJson :: HumanMessageChunk -> Value
+humanMessageChunkToJson (HumanMessageChunk (HumanMessage message)) =
+  messageToJson message humanMessageChunkType
+
+-- | Read a human message chunk from its Python @{type, data}@ envelope.
+humanMessageChunkFromJson :: Value -> Either MessageError HumanMessageChunk
+humanMessageChunkFromJson =
+  fmap (HumanMessageChunk . HumanMessage) . messageFromJson
