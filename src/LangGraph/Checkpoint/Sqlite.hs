@@ -14,13 +14,21 @@ module LangGraph.Checkpoint.Sqlite
   , newSqliteSaverFromConnection
   , withSqliteSaver
   , sqliteSetup
+  , sqliteCheckpointSaver
   , closeSqliteSaver
   ) where
 
-import Control.Concurrent.MVar (MVar, newMVar, takeMVar)
-import Control.Exception (bracket, throwIO, try)
+import Control.Concurrent.MVar (MVar, newMVar, takeMVar, withMVar)
+import Control.Exception (bracket, catch, throwIO, try)
+import Data.Aeson (Value, object, toJSON, (.=))
+import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.Key as AesonKey
+import Data.ByteString (ByteString)
+import qualified Data.ByteString.Lazy as ByteStringLazy
 import Data.Int (Int64)
 import Data.IORef (IORef, newIORef)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import Database.SQLite.Simple
@@ -30,11 +38,33 @@ import Database.SQLite.Simple
   , Query
   , SQLError (sqlError)
   , close
+  , execute
   , execute_
   , open
   , query_
   )
-import LangGraph.Checkpoint.Serde.Base (SerdeConfig)
+import LangGraph.Checkpoint.Base
+  ( Checkpoint (..)
+  , CheckpointConfig (..)
+  , CheckpointId (..)
+  , CheckpointMetadata (..)
+  , CheckpointNamespace (..)
+  , CheckpointSaver (..)
+  , CheckpointSource (..)
+  , MetadataValue (..)
+  , SaverError (..)
+  , ThreadId (..)
+  , checkpointNamespace
+  , getCheckpointMetadata
+  )
+import LangGraph.Checkpoint.Serde.Base
+  ( SerdeConfig
+  , SerdeType
+  , TypeTag (..)
+  , TypedValue (..)
+  , dumpsTyped
+  , withAllowedTags
+  )
 
 -- | The state of the SQLite checkpoint saver: its serializer configuration, the
 -- single connection, held behind an 'MVar' so that every operation shares one
@@ -86,6 +116,14 @@ writesCreateTable =
 writesAddTaskPath :: Query
 writesAddTaskPath =
   "ALTER TABLE writes ADD COLUMN task_path TEXT NOT NULL DEFAULT ''"
+
+-- | The statement that stores one checkpoint, replacing the row with the same
+-- thread, namespace and identifier when there is one.
+checkpointInsert :: Query
+checkpointInsert =
+  "INSERT OR REPLACE INTO checkpoints "
+    <> "(thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata) "
+    <> "VALUES (?, ?, ?, ?, ?, ?, ?)"
 
 -- | What set-up observes of a database before it decides what to create: the
 -- journal mode, the names of the tables that already exist and the columns of
@@ -244,6 +282,156 @@ newSqliteSaverFromConnection serdeConfig connection = do
 withSqliteSaver :: SerdeConfig -> FilePath -> (SqliteSaver -> IO a) -> IO a
 withSqliteSaver serdeConfig path action =
   bracket (newSqliteSaver serdeConfig path) closeSqliteSaver action
+
+-- | Expose a SQLite saver as the blocking 'IO' checkpoint saver record.
+--
+-- The returned record shares the saver's one connection: every operation takes
+-- the 'MVar' around it, so two operations from different threads never
+-- interleave. A write is committed by SQLite before the operation returns.
+--
+-- Only 'saverPut' is implemented so far; the other operations return a
+-- 'SaverUnsupported' result until they are added. The three operations the
+-- Python saver inherits from its base class stay unsupported for good.
+sqliteCheckpointSaver :: forall v. SerdeType v => SqliteSaver -> CheckpointSaver v
+sqliteCheckpointSaver saver =
+  CheckpointSaver
+    { saverSerde = sqliteSerde saver
+    , saverWithAllowlist = \extraTags ->
+        sqliteCheckpointSaver
+          saver {sqliteSerde = withAllowedTags extraTags (sqliteSerde saver)}
+    , saverGetTuple = \_ -> pure (notYetImplemented "get_tuple")
+    , saverList = \_ _ _ _ -> pure (notYetImplemented "list")
+    , saverPut = \config checkpoint metadata _newVersions -> do
+        result <- putCheckpoint saver config checkpoint metadata
+        pure (storedConfig config checkpoint <$ result)
+    , saverPutWrites = \_ _ _ _ -> pure (notYetImplemented "put_writes")
+    , saverDeleteThread = \_ -> pure (notYetImplemented "delete_thread")
+    , saverDeleteForRuns = \_ -> pure (notYetImplemented "delete_for_runs")
+    , saverCopyThread = \_ _ -> pure (notYetImplemented "copy_thread")
+    , saverPrune = \_ _ -> pure (notYetImplemented "prune")
+    , saverNextVersion = \_ -> pure (notYetImplemented "next_version")
+    , saverDeltaHistory = \_ _ -> pure (notYetImplemented "delta_channel_history")
+    }
+
+-- | The error an operation that is not implemented yet returns.
+notYetImplemented :: Text -> Either SaverError a
+notYetImplemented operation =
+  Left (SaverUnsupported (operation <> " is not implemented by the SQLite saver yet"))
+
+-- | Store one checkpoint with its merged metadata and its parent link.
+--
+-- The checkpoint is serialized as its type tag and payload, the merged
+-- metadata is encoded as compact UTF-8 JSON, and the parent is the checkpoint
+-- identifier carried by the write configuration. A row with the same thread,
+-- namespace and identifier is replaced. A SQLite failure becomes a
+-- 'SaverBackend' result rather than an exception.
+putCheckpoint ::
+  SerdeType v =>
+  SqliteSaver ->
+  CheckpointConfig ->
+  Checkpoint v ->
+  CheckpointMetadata ->
+  IO (Either SaverError ())
+putCheckpoint saver config checkpoint metadata =
+  withMVar (sqliteConnection saver) $ \connection ->
+    catch
+      ( do
+          let typed = dumpsTyped checkpoint
+              merged = checkpointMetadataJson (getCheckpointMetadata config metadata)
+          execute
+            connection
+            checkpointInsert
+            ( unThreadId (configThreadId config)
+            , unCheckpointNamespace (checkpointNamespace config)
+            , unCheckpointId (checkpointId checkpoint)
+            , fmap unCheckpointId (configCheckpoint config)
+            , unTypeTag (typedTag typed)
+            , typedPayload typed
+            , merged
+            )
+          pure (Right ())
+      )
+      (pure . Left . backendFailure)
+
+-- | Turn a SQLite exception into a saver failure.
+backendFailure :: SQLError -> SaverError
+backendFailure = SaverBackend . T.pack . show
+
+-- | The configuration that names a stored checkpoint, with the thread, the
+-- namespace and the checkpoint's own identifier and no metadata values.
+storedConfig :: CheckpointConfig -> Checkpoint v -> CheckpointConfig
+storedConfig config checkpoint =
+  CheckpointConfig
+    { configThreadId = configThreadId config
+    , configNamespace = Just (checkpointNamespace config)
+    , configCheckpoint = Just (checkpointId checkpoint)
+    , configMetadata = Map.empty
+    , configExtra = Map.empty
+    }
+
+-- | Encode a checkpoint's merged metadata as compact UTF-8 JSON.
+--
+-- The typed fields keep their Python names (@source@, @step@, @parents@,
+-- @run_id@ and @counters_since_delta_snapshot@) and the extra keys are merged
+-- next to them. Absent optional fields and empty maps are omitted, so the
+-- result has the shape of the dict the Python saver stores.
+checkpointMetadataJson :: CheckpointMetadata -> ByteString
+checkpointMetadataJson metadata =
+  ByteStringLazy.toStrict (Aeson.encode (object fields))
+  where
+    fields =
+      maybe [] (\source -> ["source" .= sourceText source]) (metadataSource metadata)
+        <> maybe [] (\step -> ["step" .= step]) (metadataStep metadata)
+        <> ["parents" .= parentsJson parents | not (Map.null parents)]
+        <> maybe [] (\runId -> ["run_id" .= runId]) (metadataRunId metadata)
+        <> [ "counters_since_delta_snapshot" .= countersJson counters
+           | not (Map.null counters)
+           ]
+        <> [ AesonKey.fromText key .= metadataValueJson value
+           | (key, value) <- Map.toList (metadataExtra metadata)
+           ]
+    parents = metadataParents metadata
+    counters = metadataCountersSinceDeltaSnapshot metadata
+
+-- | The JSON text of a checkpoint source.
+sourceText :: CheckpointSource -> Text
+sourceText source =
+  case source of
+    SourceInput -> "input"
+    SourceLoop -> "loop"
+    SourceUpdate -> "update"
+    SourceFork -> "fork"
+
+-- | Render the parent map as a JSON object keyed by namespace.
+parentsJson :: Map CheckpointNamespace CheckpointId -> Value
+parentsJson parents =
+  object
+    [ AesonKey.fromText (unCheckpointNamespace namespace) .= unCheckpointId checkpoint
+    | (namespace, checkpoint) <- Map.toList parents
+    ]
+
+-- | Render the delta counters as a JSON object of two-element arrays.
+countersJson :: Map Text (Int, Int) -> Value
+countersJson counters =
+  object
+    [ AesonKey.fromText channel .= [updates, supersteps]
+    | (channel, (updates, supersteps)) <- Map.toList counters
+    ]
+
+-- | Render one metadata value as its JSON value.
+metadataValueJson :: MetadataValue -> Value
+metadataValueJson value =
+  case value of
+    MetaText text -> toJSON text
+    MetaInt number -> toJSON number
+    MetaBool boolean -> toJSON boolean
+    MetaDouble number -> toJSON number
+    MetaMap fields ->
+      object
+        [ AesonKey.fromText key .= metadataValueJson field
+        | (key, field) <- Map.toList fields
+        ]
+    MetaList values -> toJSON (map metadataValueJson values)
 
 -- | Close the connection backing a SQLite saver.
 --
