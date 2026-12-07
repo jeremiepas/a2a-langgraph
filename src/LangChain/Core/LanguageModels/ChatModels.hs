@@ -30,6 +30,9 @@ module LangChain.Core.LanguageModels.ChatModels
   , ToolDefinition (..)
   , ToolChoice (..)
   , StructuredStrategy (..)
+  , StructuredOptions (..)
+  , defaultStructuredOptions
+  , StructuredOutput (..)
   , ChatModelStreamError (..)
   , ChatModelCacheError (..)
   , ChatModelError (..)
@@ -60,6 +63,7 @@ import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Lazy as TextLazy
@@ -197,6 +201,56 @@ data StructuredStrategy
   | StructuredJsonSchema
   -- ^ Ask the model for JSON that follows the schema.
   deriving stock (Eq, Ord, Show)
+
+-- | The options of a structured-output wrapper.
+--
+-- The strategy selects the provider technique. The remaining options carry the
+-- @include_raw@ shape, an optional schema name, the provider @strict@ flag and
+-- any extra provider keys.
+data StructuredOptions = StructuredOptions
+  { structuredIncludeRaw :: !Bool
+  -- ^ Return a 'StructuredRaw' value instead of a 'StructuredParsed' one.
+  , structuredStrategy :: !StructuredStrategy
+  -- ^ The structured-output strategy the wrapper asks the model for.
+  , structuredName :: !(Maybe Text)
+  -- ^ An explicit schema name; when absent the schema supplies the name.
+  , structuredStrict :: !(Maybe Bool)
+  -- ^ The provider @strict@ flag, kept for a provider that accepts one.
+  , structuredExtra :: !(Map Text Value)
+  -- ^ Extra provider keys, kept for a provider that accepts them.
+  }
+  deriving stock (Eq, Show)
+
+-- | The default structured options: no raw message, the tool-call strategy, no
+-- explicit name, no strict flag and no extra keys.
+defaultStructuredOptions :: StructuredOptions
+defaultStructuredOptions =
+  StructuredOptions
+    { structuredIncludeRaw = False
+    , structuredStrategy = StructuredToolCall
+    , structuredName = Nothing
+    , structuredStrict = Nothing
+    , structuredExtra = Map.empty
+    }
+
+-- | The result of a structured-output call.
+--
+-- Without the raw message the wrapper returns 'StructuredParsed': the parsed
+-- value or 'Nothing' when the model made no matching tool call. With the raw
+-- message it returns 'StructuredRaw', which keeps the message, the parsed value
+-- or 'Nothing', and the parsing failure or 'Nothing'.
+data StructuredOutput
+  = StructuredParsed !(Maybe Value)
+  -- ^ The parsed argument object, or 'Nothing' when no call matched.
+  | StructuredRaw
+      { structuredRawMessage :: !Message
+      -- ^ The message the model returned.
+      , structuredParsedValue :: !(Maybe Value)
+      -- ^ The parsed argument object, or 'Nothing' when there was none.
+      , structuredParsingError :: !(Maybe SomeException)
+      -- ^ The parsing failure, or 'Nothing' when parsing succeeded.
+      }
+  deriving stock (Show)
 
 -- | A failure of a streaming chat model call.
 --
@@ -352,6 +406,9 @@ data ChatModel = ChatModel
   , chatModelStructuredStrategies :: ![StructuredStrategy]
   -- ^ The structured-output strategies the provider offers beyond the
   -- tool-call strategy; the tool-call strategy needs only tool support.
+  , chatModelStructuredCall :: !(Maybe (Value -> StructuredOptions -> IO StructuredOutput))
+  -- ^ The provider hook for the JSON-mode and JSON-schema strategies; those
+  -- strategies are offered only when the hook is present.
   , chatModelCombineOutputs :: [Maybe Value] -> Value
   -- ^ The combination of the provider outputs of a batch.
   }
@@ -360,7 +417,8 @@ data ChatModel = ChatModel
 --
 -- The cache setting is 'CacheDefault', the streaming switch is
 -- 'StreamingAllowed', there is no stream operation, no rate limiter, no
--- profile, no structured-output strategy and no identifying parameter. The
+-- profile, no structured-output strategy, no structured-output hook and no
+-- identifying parameter. The
 -- output version stays 'Nothing' until 'newChatModel' resolves it, and the
 -- provider outputs of a batch combine to the empty object.
 defaultChatModel :: Text -> (GenerateRequest -> IO ChatResult) -> ChatModel
@@ -377,6 +435,7 @@ defaultChatModel modelType generateOperation =
     , chatModelProfile = Nothing
     , chatModelSupportsTools = False
     , chatModelStructuredStrategies = []
+    , chatModelStructuredCall = Nothing
     , chatModelCombineOutputs = const (Object KeyMap.empty)
     }
 
@@ -535,9 +594,10 @@ bindTools model tools choice
 -- | Check that a model offers a structured-output strategy.
 --
 -- The tool-call strategy needs tool support. The JSON-mode and JSON-schema
--- strategies need tool support and must be listed in
--- 'chatModelStructuredStrategies'. A model that does not offer the strategy
--- is refused with 'UnsupportedStructuredStrategy', which names it.
+-- strategies need tool support, must be listed in
+-- 'chatModelStructuredStrategies' and must supply 'chatModelStructuredCall'. A
+-- model that does not offer the strategy is refused with
+-- 'UnsupportedStructuredStrategy', which names it.
 requireStructuredStrategy ::
   ChatModel ->
   StructuredStrategy ->
@@ -556,6 +616,7 @@ supportsStructuredStrategy model strategy =
   where
     listed =
       chatModelSupportsTools model
+        && isJust (chatModelStructuredCall model)
         && strategy `elem` chatModelStructuredStrategies model
 
 -- | Run the native stream loop of a model.

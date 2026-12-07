@@ -34,7 +34,8 @@ import LangChain.Core.Messages
   , aiMessage
   )
 import Test.Hspec
-  ( Spec
+  ( Expectation
+  , Spec
   , describe
   , expectationFailure
   , it
@@ -258,26 +259,43 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
     resolveSchemaName namedOptions titleSchema
       `shouldBe` "Custom"
 
-  it "refuses a JSON strategy the model does not offer" $ do
-    let message = AI (aiMessage (TextContent "done"))
-        model = structuredModel message
-        options =
+  it "refuses the JSON-mode and JSON-schema strategies unless the model lists them and supplies a structured call" $ do
+    let model = structuredModel (AI (aiMessage (TextContent "done")))
+        jsonMode =
           defaultStructuredOptions
             { structuredStrategy = StructuredJsonMode
             }
-    case withStructuredOutput model answerSchema options of
-      Left failure ->
-        failure `shouldBe` UnsupportedStructuredStrategy StructuredJsonMode
-      Right _ ->
-        expectationFailure "expected the JSON mode strategy to be refused"
+        jsonSchema =
+          defaultStructuredOptions
+            { structuredStrategy = StructuredJsonSchema
+            }
+        listed =
+          model
+            { chatModelStructuredStrategies =
+                [StructuredJsonMode, StructuredJsonSchema]
+            }
+        supplied =
+          listed
+            { chatModelStructuredCall =
+                Just (\_ _ -> pure (StructuredParsed Nothing))
+            }
+    expectUnsupported StructuredJsonMode model jsonMode
+    expectUnsupported StructuredJsonSchema model jsonSchema
+    expectUnsupported StructuredJsonMode listed jsonMode
+    expectUnsupported StructuredJsonSchema listed jsonSchema
+    expectAccepted supplied jsonMode
+    expectAccepted supplied jsonSchema
 
-  it "refuses structured output on a model without tool support" $ do
+  it "refuses structured output on a model without tool support with the documented message" $ do
     let model =
           simpleChatModel
             "test"
             (\_ -> pure (AI (aiMessage (TextContent "done"))))
     case withStructuredOutput model answerSchema defaultStructuredOptions of
-      Left failure -> failure `shouldBe` StructuredOutputNotImplemented
+      Left failure -> do
+        failure `shouldBe` StructuredOutputNotImplemented
+        show failure
+          `shouldBe` "with_structured_output is not implemented for this model."
       Right _ -> expectationFailure "expected structured output to be refused"
 
 -- | The schema the wrapper binds and names.
@@ -294,6 +312,23 @@ structuredModel response =
   (simpleChatModel "test" (\_ -> pure response))
     { chatModelSupportsTools = True
     }
+
+-- | Check that the wrapper refuses a strategy with its named failure.
+expectUnsupported :: StructuredStrategy -> ChatModel -> StructuredOptions -> Expectation
+expectUnsupported strategy model options =
+  case withStructuredOutput model answerSchema options of
+    Left failure ->
+      failure `shouldBe` UnsupportedStructuredStrategy strategy
+    Right _ ->
+      expectationFailure ("expected " <> show strategy <> " to be refused")
+
+-- | Check that the wrapper accepts a strategy the model offers.
+expectAccepted :: ChatModel -> StructuredOptions -> Expectation
+expectAccepted model options =
+  case withStructuredOutput model answerSchema options of
+    Left failure ->
+      expectationFailure ("expected the strategy to be accepted, got " <> show failure)
+    Right _ -> pure ()
 
 -- | Build the wrapper, fail on a refusal, and invoke it once.
 callStructured :: ChatModel -> StructuredOptions -> IO StructuredOutput

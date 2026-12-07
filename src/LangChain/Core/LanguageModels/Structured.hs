@@ -32,7 +32,7 @@ module LangChain.Core.LanguageModels.Structured
   , refusalFromMessage
   ) where
 
-import Control.Exception (Exception, SomeException, throwIO, toException)
+import Control.Exception (Exception, throwIO, toException)
 import Data.Aeson (Value (..), eitherDecodeStrict')
 import Data.Aeson.Key (Key)
 import qualified Data.Aeson.KeyMap as KeyMap
@@ -48,11 +48,15 @@ import LangChain.Core.LanguageModels.ChatModels
   , ChatModel (..)
   , ChatModelError (..)
   , ModelInput
+  , StructuredOptions (..)
+  , StructuredOutput (..)
   , StructuredStrategy (..)
   , ToolChoice (..)
   , ToolDefinition (..)
   , bindTools
+  , defaultStructuredOptions
   , invokeChatModel
+  , requireStructuredStrategy
   )
 import LangChain.Core.Messages
   ( BaseMessage (..)
@@ -62,56 +66,6 @@ import LangChain.Core.Messages
   , messageContent
   , messageText
   )
-
--- | The options of a structured-output wrapper.
---
--- The strategy selects the provider technique. The remaining options carry the
--- @include_raw@ shape, an optional schema name, the provider @strict@ flag and
--- any extra provider keys.
-data StructuredOptions = StructuredOptions
-  { structuredIncludeRaw :: !Bool
-  -- ^ Return a 'StructuredRaw' value instead of a 'StructuredParsed' one.
-  , structuredStrategy :: !StructuredStrategy
-  -- ^ The structured-output strategy the wrapper asks the model for.
-  , structuredName :: !(Maybe Text)
-  -- ^ An explicit schema name; when absent the schema supplies the name.
-  , structuredStrict :: !(Maybe Bool)
-  -- ^ The provider @strict@ flag, kept for a provider that accepts one.
-  , structuredExtra :: !(Map Text Value)
-  -- ^ Extra provider keys, kept for a provider that accepts them.
-  }
-  deriving stock (Eq, Show)
-
--- | The default structured options: no raw message, the tool-call strategy, no
--- explicit name, no strict flag and no extra keys.
-defaultStructuredOptions :: StructuredOptions
-defaultStructuredOptions =
-  StructuredOptions
-    { structuredIncludeRaw = False
-    , structuredStrategy = StructuredToolCall
-    , structuredName = Nothing
-    , structuredStrict = Nothing
-    , structuredExtra = Map.empty
-    }
-
--- | The result of a structured-output call.
---
--- Without the raw message the wrapper returns 'StructuredParsed': the parsed
--- value or 'Nothing' when the model made no matching tool call. With the raw
--- message it returns 'StructuredRaw', which keeps the message, the parsed value
--- or 'Nothing', and the parsing failure or 'Nothing'.
-data StructuredOutput
-  = StructuredParsed !(Maybe Value)
-  -- ^ The parsed argument object, or 'Nothing' when no call matched.
-  | StructuredRaw
-      { structuredRawMessage :: !Message
-      -- ^ The message the model returned.
-      , structuredParsedValue :: !(Maybe Value)
-      -- ^ The parsed argument object, or 'Nothing' when there was none.
-      , structuredParsingError :: !(Maybe SomeException)
-      -- ^ The parsing failure, or 'Nothing' when parsing succeeded.
-      }
-  deriving stock (Show)
 
 -- | A callable that invokes a bound model and parses one structured result.
 type StructuredCall = ModelInput -> CallOptions -> IO StructuredOutput
@@ -157,8 +111,10 @@ instance Exception ModelRefusalError
 -- 'StructuredCall' invokes the bound model and parses the first matching tool
 -- call. A model without tool support is refused with
 -- 'StructuredOutputNotImplemented'. The JSON-mode and JSON-schema strategies
--- need a provider hook that this library does not have yet, so they are refused
--- with 'UnsupportedStructuredStrategy' naming the strategy.
+-- are offered only when the model lists them in
+-- 'chatModelStructuredStrategies' and supplies 'chatModelStructuredCall'; a
+-- model that does not offer the requested strategy is refused with
+-- 'UnsupportedStructuredStrategy' naming it.
 withStructuredOutput ::
   ChatModel ->
   Value ->
@@ -168,12 +124,19 @@ withStructuredOutput model schema options
   | not (chatModelSupportsTools model) =
       Left StructuredOutputNotImplemented
   | otherwise =
-      case structuredStrategy options of
-        StructuredToolCall -> do
+      case requireStructuredStrategy model strategy of
+        Left failure -> Left failure
+        Right StructuredToolCall -> do
           bound <- bindTools model [DefinitionSchema schema] ChoiceAny
           let schemaName = resolveSchemaName options schema
           pure (runStructured bound schemaName options)
-        strategy -> Left (UnsupportedStructuredStrategy strategy)
+        Right _ ->
+          case chatModelStructuredCall model of
+            Just structuredCall ->
+              pure (\_ _ -> structuredCall schema options)
+            Nothing -> Left (UnsupportedStructuredStrategy strategy)
+  where
+    strategy = structuredStrategy options
 
 -- | Resolve the name a tool call must carry.
 --

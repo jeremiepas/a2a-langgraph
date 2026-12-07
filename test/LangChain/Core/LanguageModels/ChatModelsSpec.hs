@@ -45,6 +45,7 @@ import LangChain.Core.LanguageModels.ChatModels
   , ModelInput (..)
   , OutputVersion (..)
   , StreamingSwitch (..)
+  , StructuredOutput (..)
   , StructuredStrategy (..)
   , ToolChoice (..)
   , ToolDefinition (..)
@@ -1125,7 +1126,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     (_, warning) <- captureStderr (newChatModel model)
     warning `shouldBe` ""
 
-  it "refuses the JSON strategies when a model lists no strategies" $ do
+  it "refuses the JSON strategies unless the model lists them and supplies a structured call" $ do
     let model =
           (defaultChatModel "test" emptyGeneration)
             { chatModelSupportsTools = True
@@ -1142,8 +1143,17 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
                 [StructuredJsonMode, StructuredJsonSchema]
             }
     requireStructuredStrategy listed StructuredJsonMode
-      `shouldBe` Right StructuredJsonMode
+      `shouldBe` Left (UnsupportedStructuredStrategy StructuredJsonMode)
     requireStructuredStrategy listed StructuredJsonSchema
+      `shouldBe` Left (UnsupportedStructuredStrategy StructuredJsonSchema)
+    let supplied =
+          listed
+            { chatModelStructuredCall =
+                Just (\_ _ -> pure (StructuredParsed Nothing))
+            }
+    requireStructuredStrategy supplied StructuredJsonMode
+      `shouldBe` Right StructuredJsonMode
+    requireStructuredStrategy supplied StructuredJsonSchema
       `shouldBe` Right StructuredJsonSchema
 
 -- | The messages used by the unchanged-list example.
