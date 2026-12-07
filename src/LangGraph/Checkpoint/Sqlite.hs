@@ -61,6 +61,7 @@ import LangGraph.Checkpoint.Base
   , ThreadId (..)
   , checkpointNamespace
   , getCheckpointMetadata
+  , writesIdxMap
   )
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeConfig
@@ -152,6 +153,20 @@ checkpointSelectLatest =
     <> "type, checkpoint, metadata FROM checkpoints "
     <> "WHERE thread_id = ? AND checkpoint_ns = ? "
     <> "ORDER BY checkpoint_id DESC LIMIT 1"
+
+-- | The statement that stores one pending write.
+--
+-- A call whose channels are all special replaces the row at the same task
+-- identifier and index; every other call ignores a second row at an existing
+-- key. The caller's task path is stored unchanged.
+writesInsertStatement :: Bool -> Query
+writesInsertStatement replace =
+  ( if replace
+      then "INSERT OR REPLACE INTO writes "
+      else "INSERT OR IGNORE INTO writes "
+  )
+    <> "(thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel, type, value) "
+    <> "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
 -- | The columns of one checkpoint row: its thread, namespace, identifier,
 -- optional parent, optional type tag, optional checkpoint payload and optional
@@ -323,10 +338,10 @@ withSqliteSaver serdeConfig path action =
 -- the 'MVar' around it, so two operations from different threads never
 -- interleave. A write is committed by SQLite before the operation returns.
 --
--- Only 'saverPut' and 'saverGetTuple' are implemented so far; the other
--- operations return a 'SaverUnsupported' result until they are added. The three
--- operations the Python saver inherits from its base class stay unsupported
--- for good.
+-- Only 'saverPut', 'saverGetTuple' and 'saverPutWrites' are implemented so
+-- far; the other operations return a 'SaverUnsupported' result until they are
+-- added. The three operations the Python saver inherits from its base class
+-- stay unsupported for good.
 sqliteCheckpointSaver :: forall v. SerdeType v => SqliteSaver -> CheckpointSaver v
 sqliteCheckpointSaver saver =
   CheckpointSaver
@@ -339,7 +354,8 @@ sqliteCheckpointSaver saver =
     , saverPut = \config checkpoint metadata _newVersions -> do
         result <- putCheckpoint saver config checkpoint metadata
         pure (storedConfig config checkpoint <$ result)
-    , saverPutWrites = \_ _ _ _ -> pure (notYetImplemented "put_writes")
+    , saverPutWrites = \config writes taskId taskPath ->
+        putWrites saver config writes taskId taskPath
     , saverDeleteThread = \_ -> pure (notYetImplemented "delete_thread")
     , saverDeleteForRuns = \_ -> pure (notYetImplemented "delete_for_runs")
     , saverCopyThread = \_ _ -> pure (notYetImplemented "copy_thread")
@@ -391,6 +407,59 @@ putCheckpoint saver config checkpoint metadata =
 -- | Turn a SQLite exception into a saver failure.
 backendFailure :: SQLError -> SaverError
 backendFailure = SaverBackend . T.pack . show
+
+-- | Whether a channel has a reserved negative write index.
+isSpecialChannel :: Text -> Bool
+isSpecialChannel channel = Map.member channel writesIdxMap
+
+-- | Store the intermediate writes of one task at a checkpoint.
+--
+-- Every write keeps the caller's task identifier and task path, the channel and
+-- the serialized value. The index is the one 'writesIdxMap' reserves for
+-- @__error__@, @__scheduled__@, @__interrupt__@ and @__resume__@, and the
+-- position in the call otherwise. A call whose channels are all special may
+-- replace a row at the same task identifier and index; every other call ignores
+-- a repeated one. A configuration without a checkpoint identifier is an
+-- unsupported operation, and a SQLite failure becomes a 'SaverBackend' result.
+putWrites ::
+  forall v.
+  SerdeType v =>
+  SqliteSaver ->
+  CheckpointConfig ->
+  [(Text, v)] ->
+  Text ->
+  Text ->
+  IO (Either SaverError ())
+putWrites saver config writes taskId taskPath =
+  case configCheckpoint config of
+    Nothing ->
+      pure (Left (SaverUnsupported "put_writes requires a checkpoint identifier"))
+    Just checkpoint ->
+      withMVar (sqliteConnection saver) $ \connection ->
+        catch
+          ( do
+              let statement =
+                    writesInsertStatement (all (isSpecialChannel . fst) writes)
+              mapM_
+                (execute connection statement . writeRow checkpoint)
+                (zip [0 ..] writes)
+              pure (Right ())
+          )
+          (pure . Left . backendFailure)
+  where
+    writeRow checkpoint (position, (channel, value)) =
+      let typed = dumpsTyped value
+          index = Map.findWithDefault position channel writesIdxMap
+       in ( unThreadId (configThreadId config)
+          , maybe "" unCheckpointNamespace (configNamespace config)
+          , unCheckpointId checkpoint
+          , taskId
+          , taskPath
+          , index
+          , channel
+          , unTypeTag (typedTag typed)
+          , typedPayload typed
+          )
 
 -- | Read the checkpoint tuple addressed by a configuration.
 --

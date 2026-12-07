@@ -207,6 +207,56 @@ spec = describe "LangGraph.Checkpoint.Sqlite operations" $ do
       (tupleParentConfig child >>= configCheckpoint)
         `shouldBe` Just (CheckpointId "cp0")
 
+  it "persists the task path ~__pregel_pull, node" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = sqliteCheckpointSaver saver
+          config = rootConfig (ThreadId "put-writes-path")
+          checkpointConfig = config {configCheckpoint = Just (CheckpointId "cp1")}
+      store checkpointSaver config (testCheckpoint (CheckpointId "cp1") "hello")
+      _ <-
+        expectRight
+          =<< saverPutWrites
+            checkpointSaver
+            checkpointConfig
+            [("ch", "v")]
+            "task-1"
+            "~__pregel_pull, node"
+      rows <-
+        withMVar (sqliteConnection saver) $ \connection ->
+          query
+            connection
+            "SELECT task_path FROM writes WHERE task_id = ? AND checkpoint_id = ?"
+            ("task-1" :: Text, "cp1" :: Text) ::
+            IO [Only Text]
+      rows `shouldBe` [Only "~__pregel_pull, node"]
+
+  it "stores a repeated write once at the same task id and index" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = sqliteCheckpointSaver saver
+          config = rootConfig (ThreadId "put-writes-idempotent")
+          checkpointConfig = config {configCheckpoint = Just (CheckpointId "cp1")}
+      store checkpointSaver config (testCheckpoint (CheckpointId "cp1") "hello")
+      _ <-
+        expectRight
+          =<< saverPutWrites
+            checkpointSaver
+            checkpointConfig
+            [("ch", "val")]
+            "task1"
+            ""
+      _ <-
+        expectRight
+          =<< saverPutWrites
+            checkpointSaver
+            checkpointConfig
+            [("ch", "val")]
+            "task1"
+            ""
+      tuple <- expectTuple =<< saverGetTuple checkpointSaver checkpointConfig
+      tuplePendingWrites tuple `shouldBe` Just [PendingWrite "task1" "ch" "val"]
+
   it "orders pending writes by task path, then task id, then index" $
     withTempSaver $ \saver -> do
       let checkpointSaver :: CheckpointSaver Text
