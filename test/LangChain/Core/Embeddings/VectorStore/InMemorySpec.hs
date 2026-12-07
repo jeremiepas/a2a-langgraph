@@ -476,5 +476,22 @@ spec = do
           0.1
           (Just (\document -> documentId document /= Just "1"))
       map documentContent results `shouldBe` ["beta", "gamma"]
+
+    it "returns four documents with foo first and not foo second for k 10 and lambda 0.1" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 6)
+      store <- fromTexts model ["foo", "foo", "fou", "foy"] Nothing Nothing
+      results <- maxMarginalRelevanceSearch store "foo" 10 20 0.1 Nothing
+      map documentContent results `shouldMatchList` ["foo", "foo", "fou", "foy"]
+      case map documentContent results of
+        firstText : secondText : _ -> do
+          firstText `shouldBe` "foo"
+          secondText `shouldSatisfy` (/= "foo")
+        _ -> expectationFailure "expected four documents"
+
+    it "returns nothing for k 0" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 6)
+      store <- fromTexts model ["foo", "foo", "fou", "foy"] Nothing Nothing
+      results <- maxMarginalRelevanceSearch store "foo" 0 20 0.1 Nothing
+      results `shouldBe` []
   describe "Saving and loading the store" $ do
     pure ()
