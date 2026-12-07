@@ -3,12 +3,18 @@
 -- Licensed under the MIT License; see LICENSE.
 --
 
--- | The fake chat models for tests.
+-- | The fake chat models for tests, exposed as public test support.
 --
 -- This module ports @libs/core/langchain_core/language_models/fake_chat_models.py@
 -- of @langchain-core@ 1.8.6. Every fake model is a 'ChatModel' value whose
 -- responses are a list consumed in order and wrapping back to the first after
--- the last. The models need no network, provider client or tokenizer.
+-- the last. A message-list model cycles through its messages; a string-list
+-- model cycles through its texts, streams their characters and can fail at a
+-- configured chunk number; the simple model answers @fake response@; the
+-- generic model consumes an IO message producer and splits a streamed AI
+-- message on whitespace while keeping the whitespace; and the parrot model
+-- returns the last input message and refuses an empty message list. The models
+-- need no network, provider client or tokenizer.
 module LangChain.Core.Callbacks.FakeModels
   ( FakeListChatModelError
     -- ^ The failure raised by a fake list model at a chosen streamed piece.

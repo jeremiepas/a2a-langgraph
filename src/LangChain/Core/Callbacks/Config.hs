@@ -3,15 +3,27 @@
 -- Licensed under the MIT License; see LICENSE.
 --
 
--- | The run configuration a model call reads.
+-- | The run configuration and the explicit configuration chain.
 --
--- This is the part of @LangChain.Core.Callbacks.Config@ that
--- @LangChain.Core.LanguageModels.ChatModels@ reads: the tags, metadata,
--- callbacks and run identifier of a call, and the helpers that turn them into
--- a callback manager. The callbacks layer is ported by
--- @a2a-langgraph-core-callbacks-config@; this module keeps the chat model
--- compilable until that change is merged and matches the names that change
--- exposes.
+-- A 'RunnableConfig' carries the tags, metadata, callbacks, run name, maximum
+-- concurrency, recursion limit, configurable values and run identifier of a
+-- call, plus the extra keys that 'ensureConfig' folds into the configurable
+-- map. The defaults are no tags, metadata, callbacks, run name, run identifier
+-- or maximum concurrency, the recursion limit @25@ and an empty configurable
+-- map.
+--
+-- 'ensureConfig' copies the mutable values and leaves its input unchanged.
+-- 'mergeConfigs' merges from left to right: tags are sorted and deduplicated,
+-- metadata merges per key with the nested @lc_versions@ map one level deeper,
+-- configurable values merge with the later value winning, and the default
+-- recursion limit does not replace a limit already present. Patching keeps an
+-- absent field, drops the run name and run identifier when the callbacks are
+-- replaced, and merges configurable values with the patch winning.
+--
+-- The configuration is passed explicitly. A function that asks for it receives
+-- the configuration of its call, a nested call receives its parent's
+-- configuration as a value, and no global, thread-local or ambient current
+-- configuration exists.
 module LangChain.Core.Callbacks.Config
   ( RunnableConfig (..)
   , defaultRunnableConfig

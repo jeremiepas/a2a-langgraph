@@ -3,15 +3,23 @@
 -- Licensed under the MIT License; see LICENSE.
 --
 
--- | The run identifier and the event surface the output and chat model types
--- share with the callbacks layer.
+-- | The vocabulary of the callback layer.
 --
--- Only the part of @LangChain.Core.Callbacks.Base@ that
--- @LangChain.Core.Outputs.RunInfo@ and
--- @LangChain.Core.LanguageModels.ChatModels@ read is kept here. The callbacks
--- layer is ported by @a2a-langgraph-core-callbacks-config@; this module keeps
--- the chat model compilable until that change is merged and matches the names
--- that change exposes.
+-- A run is named by a 'RunId'. Every 'CallbackEvent' carries an 'EventMeta'
+-- with the run identifier, the parent run identifier when there is one, the
+-- tags and the metadata. The start events, the new-token event, the model end
+-- and model error events, the custom event and the tool start event also carry
+-- the tags and the metadata of the run; a start event carries the payload of
+-- its run, such as the serialized model and the message batches of a chat model
+-- start.
+--
+-- A 'CallbackHandler' declares the event categories it ignores through
+-- 'HandlerIgnore' and says with 'handlerRaiseError' whether its failure reaches
+-- the caller. The callback manager keeps its handlers and its inheritable
+-- handlers in two lists, so a child run inherits only what the caller marks as
+-- inheritable. 'CallbackError' reports a dispatch that lacks a parent run, an
+-- extra dispatch argument, an unimplemented event, a closed file or a missing
+-- colour.
 module LangChain.Core.Callbacks.Base
   ( RunId (..)
   , HandlerIgnore (..)

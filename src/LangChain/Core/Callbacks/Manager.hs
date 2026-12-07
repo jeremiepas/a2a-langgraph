@@ -3,14 +3,23 @@
 -- Licensed under the MIT License; see LICENSE.
 --
 
--- | The run managers and the event dispatchers of a model call.
+-- | The callback manager, the run managers and the event dispatchers.
 --
--- This is the part of @LangChain.Core.Callbacks.Manager@ that
--- @LangChain.Core.LanguageModels.ChatModels@ reads: one run manager per prompt,
--- the chat-model start dispatcher and the end, error and new-token reporters.
--- The callbacks layer is ported by @a2a-langgraph-core-callbacks-config@; this
--- module keeps the chat model compilable until that change is merged and
--- matches the names that change exposes.
+-- A 'CallbackManager' holds the handlers of a run and the inheritable handlers
+-- a child run receives, next to the parent run identifier, the tags and
+-- metadata and their inheritable counterparts. The operations keep the two
+-- handler lists apart, move a repeated tag to the end and merge metadata per
+-- key with the nested @lc_versions@ map one level deeper.
+--
+-- Every start dispatcher returns the 'RunManager' that reports the end or the
+-- error of the run and generates a run identifier when the caller gives none.
+-- 'childManager' takes only the inheritable handlers, tags and metadata and
+-- sets the parent run identifier to the run's identifier; the extra tag of a
+-- child is not inherited further. The event reporters honour the ignore flags
+-- of a handler, and a handler failure is logged and skipped unless the handler
+-- asks for it to be raised. A chat model start that a handler does not
+-- implement falls back to the LLM start with the prompt strings of its
+-- batches.
 module LangChain.Core.Callbacks.Manager
   ( StartOptions (..)
   , defaultStartOptions
