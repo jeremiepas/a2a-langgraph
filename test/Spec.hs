@@ -1,5 +1,10 @@
 module Main (main) where
 
+import LangChain.Core.Embeddings.FakeSpec qualified as EmbeddingsFakeSpec
+import LangChain.Core.Embeddings.LicenseSpec qualified as EmbeddingsLicenseSpec
+import LangChain.Core.Embeddings.VectorStore.InMemorySpec qualified as EmbeddingsInMemorySpec
+import LangChain.Core.Embeddings.VectorStore.UtilsSpec qualified as EmbeddingsUtilsSpec
+import LangChain.Core.EmbeddingsSpec qualified as EmbeddingsSpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
 import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
@@ -50,6 +55,11 @@ import Test.Hspec (hspec)
 
 main :: IO ()
 main = hspec $ do
+  EmbeddingsLicenseSpec.spec
+  EmbeddingsSpec.spec
+  EmbeddingsFakeSpec.spec
+  EmbeddingsUtilsSpec.spec
+  EmbeddingsInMemorySpec.spec
   MemoryCacheSpec.spec
   SqliteCacheSpec.spec
   BaseSpec.spec
