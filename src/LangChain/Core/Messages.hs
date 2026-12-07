@@ -2,7 +2,7 @@
 -- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
 --
-{-# OPTIONS_GHC -Wno-dodgy-exports -Wno-unused-imports #-}
+{-# OPTIONS_GHC -Wno-dodgy-exports -Wno-duplicate-exports -Wno-unused-imports #-}
 -- | The message layer of the library.
 --
 -- This umbrella module re-exports the common message record, the message and
@@ -28,7 +28,19 @@ module LangChain.Core.Messages
 import LangChain.Core.Messages.AI
 -- The tool status constructor is also named MessageError; keep it and hide the
 -- base error type from the umbrella to avoid two exports of the same name.
-import LangChain.Core.Messages.Base hiding (MessageError)
+-- The common-record field selectors below are hidden for the same reason: the
+-- 'Types' accessors read the same fields from the union and carry the names the
+-- graph layer uses.
+import LangChain.Core.Messages.Base
+  hiding
+    ( MessageError
+    , messageAdditionalKwargs
+    , messageContent
+    , messageId
+    , messageName
+    , messageResponseMetadata
+    , messageText
+    )
 import LangChain.Core.Messages.Chat
 import LangChain.Core.Messages.Function
 import LangChain.Core.Messages.Human
