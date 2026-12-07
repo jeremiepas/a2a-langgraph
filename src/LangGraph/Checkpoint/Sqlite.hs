@@ -20,13 +20,16 @@ module LangGraph.Checkpoint.Sqlite
 
 import Control.Concurrent.MVar (MVar, newMVar, takeMVar, withMVar)
 import Control.Exception (bracket, catch, throwIO, try)
-import Data.Aeson (Value, object, toJSON, (.=))
+import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as AesonKey
+import qualified Data.Aeson.KeyMap as KeyMap
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy as ByteStringLazy
+import Data.Foldable (toList)
 import Data.Int (Int64)
-import Data.IORef (IORef, newIORef)
+import Data.IORef (IORef, newIORef, readIORef)
+import qualified Data.List as List
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -41,6 +44,7 @@ import Database.SQLite.Simple
   , execute
   , execute_
   , open
+  , query
   , query_
   )
 import LangGraph.Checkpoint.Base
@@ -51,6 +55,7 @@ import LangGraph.Checkpoint.Base
   , CheckpointNamespace (..)
   , CheckpointSaver (..)
   , CheckpointSource (..)
+  , CheckpointTuple (..)
   , MetadataValue (..)
   , SaverError (..)
   , ThreadId (..)
@@ -59,11 +64,17 @@ import LangGraph.Checkpoint.Base
   )
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeConfig
+  , SerdeError (..)
   , SerdeType
   , TypeTag (..)
   , TypedValue (..)
   , dumpsTyped
+  , loadsTyped
   , withAllowedTags
+  )
+import LangGraph.Checkpoint.Sqlite.Utils
+  ( loadPendingWrites
+  , pendingWritesSql
   )
 
 -- | The state of the SQLite checkpoint saver: its serializer configuration, the
@@ -124,6 +135,29 @@ checkpointInsert =
   "INSERT OR REPLACE INTO checkpoints "
     <> "(thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata) "
     <> "VALUES (?, ?, ?, ?, ?, ?, ?)"
+
+-- | The statement that reads one checkpoint by its exact thread, namespace and
+-- identifier.
+checkpointSelectExact :: Query
+checkpointSelectExact =
+  "SELECT thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, "
+    <> "type, checkpoint, metadata FROM checkpoints "
+    <> "WHERE thread_id = ? AND checkpoint_ns = ? AND checkpoint_id = ?"
+
+-- | The statement that reads the checkpoint with the greatest identifier in a
+-- thread and namespace.
+checkpointSelectLatest :: Query
+checkpointSelectLatest =
+  "SELECT thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, "
+    <> "type, checkpoint, metadata FROM checkpoints "
+    <> "WHERE thread_id = ? AND checkpoint_ns = ? "
+    <> "ORDER BY checkpoint_id DESC LIMIT 1"
+
+-- | The columns of one checkpoint row: its thread, namespace, identifier,
+-- optional parent, optional type tag, optional checkpoint payload and optional
+-- metadata JSON.
+type CheckpointRow =
+  (Text, Text, Text, Maybe Text, Maybe Text, Maybe ByteString, Maybe ByteString)
 
 -- | What set-up observes of a database before it decides what to create: the
 -- journal mode, the names of the tables that already exist and the columns of
@@ -289,9 +323,10 @@ withSqliteSaver serdeConfig path action =
 -- the 'MVar' around it, so two operations from different threads never
 -- interleave. A write is committed by SQLite before the operation returns.
 --
--- Only 'saverPut' is implemented so far; the other operations return a
--- 'SaverUnsupported' result until they are added. The three operations the
--- Python saver inherits from its base class stay unsupported for good.
+-- Only 'saverPut' and 'saverGetTuple' are implemented so far; the other
+-- operations return a 'SaverUnsupported' result until they are added. The three
+-- operations the Python saver inherits from its base class stay unsupported
+-- for good.
 sqliteCheckpointSaver :: forall v. SerdeType v => SqliteSaver -> CheckpointSaver v
 sqliteCheckpointSaver saver =
   CheckpointSaver
@@ -299,7 +334,7 @@ sqliteCheckpointSaver saver =
     , saverWithAllowlist = \extraTags ->
         sqliteCheckpointSaver
           saver {sqliteSerde = withAllowedTags extraTags (sqliteSerde saver)}
-    , saverGetTuple = \_ -> pure (notYetImplemented "get_tuple")
+    , saverGetTuple = getCheckpointTuple saver
     , saverList = \_ _ _ _ -> pure (notYetImplemented "list")
     , saverPut = \config checkpoint metadata _newVersions -> do
         result <- putCheckpoint saver config checkpoint metadata
@@ -356,6 +391,281 @@ putCheckpoint saver config checkpoint metadata =
 -- | Turn a SQLite exception into a saver failure.
 backendFailure :: SQLError -> SaverError
 backendFailure = SaverBackend . T.pack . show
+
+-- | Read the checkpoint tuple addressed by a configuration.
+--
+-- With a checkpoint identifier the exact row is selected; without one, the row
+-- with the greatest identifier in the thread and namespace is selected. A
+-- missing thread, namespace or identifier returns no tuple. The tuple carries
+-- the configuration of the found checkpoint, the decoded checkpoint and
+-- metadata, the parent configuration only when the row names a non-empty
+-- parent, and the pending writes ordered by task path, task identifier and
+-- index.
+getCheckpointTuple ::
+  forall v.
+  SerdeType v =>
+  SqliteSaver ->
+  CheckpointConfig ->
+  IO (Either SaverError (Maybe (CheckpointTuple v)))
+getCheckpointTuple saver config =
+  withMVar (sqliteConnection saver) $ \connection ->
+    catch
+      ( selectCheckpointRow connection config >>= buildTuple connection )
+      (pure . Left . backendFailure)
+  where
+    buildTuple connection row =
+      case row of
+        Nothing -> pure (Right Nothing)
+        Just (threadText, namespaceText, checkpointText, parentText, storedType, storedCheckpoint, storedMetadata) ->
+          let decoded =
+                decodeCheckpointRow
+                  (sqliteSerde saver)
+                  storedType
+                  storedCheckpoint
+                  storedMetadata
+           in case decoded of
+                Left failure -> pure (Left failure)
+                Right (checkpoint, metadata) -> do
+                  hasTaskPath <- readIORef (sqliteHasTaskPath saver)
+                  writeRows <-
+                    query
+                      connection
+                      (pendingWritesSql hasTaskPath)
+                      (threadText, namespaceText, checkpointText) ::
+                      IO [(Text, Text, Maybe Text, Maybe ByteString, Text, Int64)]
+                  case loadPendingWrites (sqliteSerde saver) writeRows of
+                    Left failure -> pure (Left failure)
+                    Right pendingWrites ->
+                      pure
+                        ( Right
+                            ( Just
+                                CheckpointTuple
+                                  { tupleConfig =
+                                      namedConfig
+                                        (ThreadId threadText)
+                                        (CheckpointNamespace namespaceText)
+                                        (Just (CheckpointId checkpointText))
+                                  , tupleCheckpoint = checkpoint
+                                  , tupleMetadata = metadata
+                                  , tupleParentConfig =
+                                      parentConfig
+                                        (ThreadId threadText)
+                                        (CheckpointNamespace namespaceText)
+                                        parentText
+                                  , tuplePendingWrites = Just pendingWrites
+                                  }
+                            )
+                        )
+
+-- | Select the checkpoint row a configuration addresses, either by its exact
+-- identifier or by the greatest identifier in the thread and namespace.
+selectCheckpointRow :: Connection -> CheckpointConfig -> IO (Maybe CheckpointRow)
+selectCheckpointRow connection config =
+  case configCheckpoint config of
+    Just checkpoint -> do
+      rows <-
+        query
+          connection
+          checkpointSelectExact
+          (thread, namespace, unCheckpointId checkpoint) ::
+          IO [CheckpointRow]
+      pure (firstRow rows)
+    Nothing -> do
+      rows <-
+        query connection checkpointSelectLatest (thread, namespace) ::
+          IO [CheckpointRow]
+      pure (firstRow rows)
+  where
+    thread = unThreadId (configThreadId config)
+    namespace = unCheckpointNamespace (checkpointNamespace config)
+    firstRow rows = case rows of
+      row : _ -> Just row
+      [] -> Nothing
+
+-- | Decode the checkpoint blob and the metadata JSON of one checkpoint row.
+decodeCheckpointRow ::
+  forall v.
+  SerdeType v =>
+  SerdeConfig ->
+  Maybe Text ->
+  Maybe ByteString ->
+  Maybe ByteString ->
+  Either SaverError (Checkpoint v, CheckpointMetadata)
+decodeCheckpointRow serde storedType storedCheckpoint storedMetadata = do
+  checkpoint <-
+    case (storedType, storedCheckpoint) of
+      (Just tag, Just payload) ->
+        let decoded =
+              loadsTyped serde (TypedValue (TypeTag tag) payload) ::
+                Either SerdeError (Checkpoint v)
+         in case decoded of
+              Left failure -> Left (SaverDecode failure)
+              Right value -> Right value
+      _ ->
+        Left
+          ( SaverDecode
+              (DecodeFailed (TypeTag "checkpoint") "checkpoint row has no type or payload")
+          )
+  metadata <- decodeCheckpointMetadata storedMetadata
+  pure (checkpoint, metadata)
+
+-- | The metadata of a checkpoint whose JSON column is absent or holds null.
+emptyCheckpointMetadata :: CheckpointMetadata
+emptyCheckpointMetadata =
+  CheckpointMetadata
+    { metadataSource = Nothing
+    , metadataStep = Nothing
+    , metadataParents = Map.empty
+    , metadataRunId = Nothing
+    , metadataCountersSinceDeltaSnapshot = Map.empty
+    , metadataExtra = Map.empty
+    }
+
+-- | The serializer tag used to name a metadata decoding failure.
+metadataBlobTag :: TypeTag
+metadataBlobTag = TypeTag "LangGraph.Checkpoint.Base.CheckpointMetadata"
+
+-- | Decode the UTF-8 JSON metadata column, treating an absent or null blob as
+-- the empty metadata record and restoring the typed fields and extra values.
+decodeCheckpointMetadata :: Maybe ByteString -> Either SaverError CheckpointMetadata
+decodeCheckpointMetadata Nothing = Right emptyCheckpointMetadata
+decodeCheckpointMetadata (Just blob) =
+  case Aeson.eitherDecodeStrict' blob of
+    Left reason -> Left (SaverDecode (DecodeFailed metadataBlobTag (T.pack reason)))
+    Right value -> checkpointMetadataFromJson value
+
+-- | Restore a checkpoint metadata record from the JSON object a put stored.
+checkpointMetadataFromJson :: Value -> Either SaverError CheckpointMetadata
+checkpointMetadataFromJson Null = Right emptyCheckpointMetadata
+checkpointMetadataFromJson (Object fields) =
+  Right (List.foldl' addField emptyCheckpointMetadata (KeyMap.toList fields))
+  where
+    addField metadata (key, value) =
+      let name = AesonKey.toText key
+       in case (name, value) of
+            ("source", String source) ->
+              case checkpointSourceFromText source of
+                Just found -> metadata {metadataSource = Just found}
+                Nothing -> insertExtra metadata key value
+            ("step", Number _) ->
+              case jsonInt value of
+                Just step -> metadata {metadataStep = Just step}
+                Nothing -> insertExtra metadata key value
+            ("parents", Object parents) ->
+              metadata {metadataParents = parentsFromJson parents}
+            ("run_id", String runId) ->
+              metadata {metadataRunId = Just runId}
+            ("counters_since_delta_snapshot", Object counters) ->
+              metadata
+                { metadataCountersSinceDeltaSnapshot =
+                    countersFromJson counters
+                }
+            (_, Null) -> metadata
+            _ -> insertExtra metadata key value
+    insertExtra metadata key value =
+      metadata
+        { metadataExtra =
+            Map.insert
+              (AesonKey.toText key)
+              (jsonMetadataValue value)
+              (metadataExtra metadata)
+        }
+checkpointMetadataFromJson _ =
+  Left
+    ( SaverDecode
+        (DecodeFailed metadataBlobTag "checkpoint metadata must be a JSON object")
+    )
+
+-- | Parse a checkpoint source name from its stored text.
+checkpointSourceFromText :: Text -> Maybe CheckpointSource
+checkpointSourceFromText source =
+  case source of
+    "input" -> Just SourceInput
+    "loop" -> Just SourceLoop
+    "update" -> Just SourceUpdate
+    "fork" -> Just SourceFork
+    _ -> Nothing
+
+-- | Restore the parent map from a JSON object keyed by namespace.
+parentsFromJson :: KeyMap.KeyMap Value -> Map CheckpointNamespace CheckpointId
+parentsFromJson parents =
+  Map.fromList
+    [ (CheckpointNamespace (AesonKey.toText key), CheckpointId identifier)
+    | (key, String identifier) <- KeyMap.toList parents
+    ]
+
+-- | Restore the counters-since-delta-snapshot map from a JSON object whose
+-- values are two-element arrays.
+countersFromJson :: KeyMap.KeyMap Value -> Map Text (Int, Int)
+countersFromJson counters =
+  Map.fromList
+    [ (AesonKey.toText channel, pair)
+    | (channel, Array values) <- KeyMap.toList counters
+    , Just pair <- [counterPair (toList values)]
+    ]
+  where
+    counterPair [updates, supersteps] =
+      (,) <$> jsonInt updates <*> jsonInt supersteps
+    counterPair _ = Nothing
+
+-- | Decode an integral JSON number.
+jsonInt :: Value -> Maybe Int
+jsonInt value =
+  case Aeson.fromJSON value :: Aeson.Result Int of
+    Aeson.Success number -> Just number
+    Aeson.Error _ -> Nothing
+
+-- | Restore one extra metadata value from its JSON form.
+jsonMetadataValue :: Value -> MetadataValue
+jsonMetadataValue value =
+  case value of
+    String text -> MetaText text
+    Number _ ->
+      case Aeson.fromJSON value :: Aeson.Result Int of
+        Aeson.Success number -> MetaInt number
+        Aeson.Error _ ->
+          case Aeson.fromJSON value :: Aeson.Result Double of
+            Aeson.Success number -> MetaDouble number
+            Aeson.Error _ -> MetaDouble 0
+    Bool boolean -> MetaBool boolean
+    Object fields ->
+      MetaMap
+        ( Map.fromList
+            [ (AesonKey.toText key, jsonMetadataValue field)
+            | (key, field) <- KeyMap.toList fields
+            ]
+        )
+    Array values -> MetaList (map jsonMetadataValue (toList values))
+    Null -> MetaText ""
+
+-- | The configuration that names a thread, namespace and optional checkpoint
+-- and carries no metadata values.
+namedConfig ::
+  ThreadId ->
+  CheckpointNamespace ->
+  Maybe CheckpointId ->
+  CheckpointConfig
+namedConfig thread namespace checkpoint =
+  CheckpointConfig
+    { configThreadId = thread
+    , configNamespace = Just namespace
+    , configCheckpoint = checkpoint
+    , configMetadata = Map.empty
+    , configExtra = Map.empty
+    }
+
+-- | The parent configuration, present only when the stored parent identifier
+-- is non-empty.
+parentConfig ::
+  ThreadId ->
+  CheckpointNamespace ->
+  Maybe Text ->
+  Maybe CheckpointConfig
+parentConfig thread namespace storedParent =
+  case storedParent of
+    Just parent | not (T.null parent) ->
+      Just (namedConfig thread namespace (Just (CheckpointId parent)))
+    _ -> Nothing
 
 -- | The configuration that names a stored checkpoint, with the thread, the
 -- namespace and the checkpoint's own identifier and no metadata values.

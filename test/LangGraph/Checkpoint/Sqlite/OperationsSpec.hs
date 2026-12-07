@@ -10,7 +10,7 @@ import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..), getCurrentTime)
-import Database.SQLite.Simple (Only (..), query, query_)
+import Database.SQLite.Simple (Connection, Only (..), execute, query, query_)
 import System.Directory (doesFileExist, getTemporaryDirectory, removeFile)
 import System.FilePath ((</>))
 import Test.Hspec
@@ -30,7 +30,10 @@ import LangGraph.Checkpoint.Base
   , CheckpointNamespace (..)
   , CheckpointSaver (..)
   , CheckpointSource (..)
+  , CheckpointTuple (..)
   , MetadataValue (..)
+  , PendingWrite (..)
+  , SaverError
   , ThreadId (..)
   , checkpointSerdeConfig
   , rootConfig
@@ -39,6 +42,7 @@ import LangGraph.Checkpoint.Serde.Base
   ( SerdeError
   , TypeTag (..)
   , TypedValue (..)
+  , dumpsTyped
   , loadsTyped
   )
 import LangGraph.Checkpoint.Sqlite
@@ -49,7 +53,7 @@ import LangGraph.Checkpoint.Sqlite
 
 -- | The tests of the SQLite saver's checkpoint operations.
 spec :: Spec
-spec = describe "LangGraph.Checkpoint.Sqlite put" $ do
+spec = describe "LangGraph.Checkpoint.Sqlite operations" $ do
   it "stores cp1 with msg hello and reads it back through the result configuration" $
     withTempSaver $ \saver -> do
       let checkpointSaver :: CheckpointSaver Text
@@ -129,6 +133,124 @@ spec = describe "LangGraph.Checkpoint.Sqlite put" $ do
         withMVar (sqliteConnection saver) $ \connection ->
           query_ connection "SELECT COUNT(*) FROM checkpoints" :: IO [Only Int64]
       rows `shouldBe` [Only 1]
+
+  it "returns the latest checkpoint cp2 and its parent config when no identifier is given" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = sqliteCheckpointSaver saver
+          config = rootConfig (ThreadId "get-latest")
+      store checkpointSaver config (testCheckpoint (CheckpointId "cp0") "zero")
+      store
+        checkpointSaver
+        (config {configCheckpoint = Just (CheckpointId "cp0")})
+        (testCheckpoint (CheckpointId "cp1") "one")
+      store
+        checkpointSaver
+        (config {configCheckpoint = Just (CheckpointId "cp1")})
+        (testCheckpoint (CheckpointId "cp2") "two")
+      tuple <- expectTuple =<< saverGetTuple checkpointSaver config
+      configCheckpoint (tupleConfig tuple) `shouldBe` Just (CheckpointId "cp2")
+      configNamespace (tupleConfig tuple) `shouldBe` Just (CheckpointNamespace "")
+      (tupleParentConfig tuple >>= configCheckpoint) `shouldBe` Just (CheckpointId "cp1")
+      metadataStep (tupleMetadata tuple) `shouldBe` Just 1
+      Map.lookup "msg" (checkpointValues (tupleCheckpoint tuple)) `shouldBe` Just "two"
+
+  it "returns the exact checkpoint named by the configuration" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = sqliteCheckpointSaver saver
+          config = rootConfig (ThreadId "get-exact")
+      store checkpointSaver config (testCheckpoint (CheckpointId "cp1") "exact")
+      tuple <-
+        expectTuple
+          =<< saverGetTuple
+            checkpointSaver
+            (config {configCheckpoint = Just (CheckpointId "cp1")})
+      configCheckpoint (tupleConfig tuple) `shouldBe` Just (CheckpointId "cp1")
+      Map.lookup "msg" (checkpointValues (tupleCheckpoint tuple)) `shouldBe` Just "exact"
+      (tuplePendingWrites tuple) `shouldBe` Just []
+
+  it "returns no tuple for the missing identifier" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = sqliteCheckpointSaver saver
+          config = rootConfig (ThreadId "get-missing")
+      store checkpointSaver config (testCheckpoint (CheckpointId "cp1") "hello")
+      result <-
+        expectRight
+          =<< saverGetTuple
+            checkpointSaver
+            (config {configCheckpoint = Just (CheckpointId "missing")})
+      result `shouldBe` Nothing
+
+  it "returns the parent configuration only for the checkpoint with a parent" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = sqliteCheckpointSaver saver
+          config = rootConfig (ThreadId "get-parent")
+      store checkpointSaver config (testCheckpoint (CheckpointId "cp0") "root")
+      store
+        checkpointSaver
+        (config {configCheckpoint = Just (CheckpointId "cp0")})
+        (testCheckpoint (CheckpointId "cp1") "child")
+      root <-
+        expectTuple
+          =<< saverGetTuple
+            checkpointSaver
+            (config {configCheckpoint = Just (CheckpointId "cp0")})
+      child <-
+        expectTuple
+          =<< saverGetTuple
+            checkpointSaver
+            (config {configCheckpoint = Just (CheckpointId "cp1")})
+      tupleParentConfig root `shouldBe` Nothing
+      (tupleParentConfig child >>= configCheckpoint)
+        `shouldBe` Just (CheckpointId "cp0")
+
+  it "orders pending writes by task path, then task id, then index" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = sqliteCheckpointSaver saver
+          config = rootConfig (ThreadId "get-writes")
+      store checkpointSaver config (testCheckpoint (CheckpointId "cp1") "hello")
+      withMVar (sqliteConnection saver) $ \connection -> do
+        insertWrite connection "get-writes" "cp1" "z-task" "~pull, 01" 0 "ch" "first"
+        insertWrite connection "get-writes" "cp1" "a-task" "~pull, 02" 0 "ch" "second"
+        insertWrite connection "get-writes" "cp1" "m-task" "" 0 "ch" "1"
+      tuple <- expectTuple =<< saverGetTuple checkpointSaver config
+      map pendingValue (maybe [] id (tuplePendingWrites tuple))
+        `shouldBe` ["1", "first", "second"]
+
+-- | Insert one pending-write row directly, so a read can be tested before the
+-- put-writes operation exists.
+insertWrite ::
+  Connection ->
+  Text ->
+  Text ->
+  Text ->
+  Text ->
+  Int ->
+  Text ->
+  Text ->
+  IO ()
+insertWrite connection thread checkpoint taskId taskPath idx channel value = do
+  let typed = dumpsTyped value
+  execute
+    connection
+    ( "INSERT INTO writes "
+        <> "(thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel, type, value) "
+        <> "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+    ( thread
+    , "" :: Text
+    , checkpoint
+    , taskId
+    , taskPath
+    , idx
+    , channel
+    , unTypeTag (typedTag typed)
+    , typedPayload typed
+    )
 
 -- | Store one checkpoint with the given text value and ignore its result.
 store ::
@@ -247,4 +369,16 @@ expectRight result =
     Right value -> pure value
     Left failure ->
       expectationFailure ("expected a successful result, got " <> show failure)
+        >> fail "unreachable after expectationFailure"
+
+-- | Unwrap a checkpoint tuple or fail the test when the saver returned none.
+expectTuple ::
+  Either SaverError (Maybe (CheckpointTuple v)) ->
+  IO (CheckpointTuple v)
+expectTuple result = do
+  maybeTuple <- expectRight result
+  case maybeTuple of
+    Just tuple -> pure tuple
+    Nothing ->
+      expectationFailure "expected a checkpoint tuple, got no tuple"
         >> fail "unreachable after expectationFailure"

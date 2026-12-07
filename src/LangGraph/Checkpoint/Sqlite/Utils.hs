@@ -5,9 +5,28 @@
 -- | Shared helpers for the SQLite checkpoint saver.
 module LangGraph.Checkpoint.Sqlite.Utils
   ( pendingWritesSql
+  , loadPendingWrites
   ) where
 
+import Data.Bifunctor (first)
+import Data.ByteString (ByteString)
+import Data.Int (Int64)
+import qualified Data.List as List
+import Data.Text (Text)
 import Database.SQLite.Simple (Query (..))
+import LangGraph.Checkpoint.Base
+  ( PendingWrite (..)
+  , SaverError (..)
+  , writesSortKey
+  )
+import LangGraph.Checkpoint.Serde.Base
+  ( SerdeConfig
+  , SerdeError (..)
+  , SerdeType
+  , TypeTag (..)
+  , TypedValue (..)
+  , loadsTyped
+  )
 
 -- | The select that reads a checkpoint's pending writes, in the column order
 -- @(task_id, channel, type, value, task_path, idx)@.
@@ -23,3 +42,37 @@ pendingWritesSql hasTaskPath =
       <> (if hasTaskPath then "task_path" else "''")
       <> ", idx FROM writes "
       <> "WHERE thread_id = ? AND checkpoint_ns = ? AND checkpoint_id = ?"
+
+-- | Decode the rows of 'pendingWritesSql' in the order a superstep replays
+-- them: by task path, then task identifier, then index.
+--
+-- The row columns are @(task_id, channel, type, value, task_path, idx)@. A
+-- write stored without a task path has the empty path and therefore sorts
+-- before every write with one. Only the task identifier, channel and decoded
+-- value are kept; the task path, index and type tag are not returned.
+loadPendingWrites ::
+  SerdeType v =>
+  SerdeConfig ->
+  [(Text, Text, Maybe Text, Maybe ByteString, Text, Int64)] ->
+  Either SaverError [PendingWrite v]
+loadPendingWrites serde rows =
+  traverse decodeRow (List.sortOn sortKey rows)
+  where
+    sortKey (taskId, _channel, _tag, _value, taskPath, idx) =
+      writesSortKey taskPath taskId (fromIntegral idx)
+    decodeRow (taskId, channel, storedType, storedValue, _taskPath, _idx) =
+      case (storedType, storedValue) of
+        (Just tag, Just payload) -> do
+          value <-
+            first SaverDecode (loadsTyped serde (TypedValue (TypeTag tag) payload))
+          pure
+            PendingWrite
+              { pendingTaskId = taskId
+              , pendingChannel = channel
+              , pendingValue = value
+              }
+        _ ->
+          Left
+            ( SaverDecode
+                (DecodeFailed (TypeTag "pending write") "write row has no type or value")
+            )
