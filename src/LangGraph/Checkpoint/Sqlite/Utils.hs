@@ -43,23 +43,35 @@ pendingWritesSql hasTaskPath =
       <> ", idx FROM writes "
       <> "WHERE thread_id = ? AND checkpoint_ns = ? AND checkpoint_id = ?"
 
+-- | One row of 'pendingWritesSql': task identifier, channel, optional type
+-- tag, optional payload, task path and index.
+type PendingWriteRow = (Text, Text, Maybe Text, Maybe ByteString, Text, Int64)
+
+-- | Sort pending-write rows by task path, then task identifier, then index.
+--
+-- This is the order a superstep replays them. A write stored without a task
+-- path has the empty path and therefore sorts before every write with one, and
+-- the task path is compared before the task identifier, so two parallel writes
+-- replay in task-path order even when their task identifiers sort the other way.
+orderPendingWrites :: [PendingWriteRow] -> [PendingWriteRow]
+orderPendingWrites =
+  List.sortOn $ \(taskId, _channel, _tag, _value, taskPath, idx) ->
+    writesSortKey taskPath taskId (fromIntegral idx)
+
 -- | Decode the rows of 'pendingWritesSql' in the order a superstep replays
 -- them: by task path, then task identifier, then index.
 --
--- The row columns are @(task_id, channel, type, value, task_path, idx)@. A
--- write stored without a task path has the empty path and therefore sorts
--- before every write with one. Only the task identifier, channel and decoded
--- value are kept; the task path, index and type tag are not returned.
+-- The row columns are @(task_id, channel, type, value, task_path, idx)@. Only
+-- the task identifier, channel and decoded value are kept; the task path,
+-- index and type tag are not returned.
 loadPendingWrites ::
   SerdeType v =>
   SerdeConfig ->
-  [(Text, Text, Maybe Text, Maybe ByteString, Text, Int64)] ->
+  [PendingWriteRow] ->
   Either SaverError [PendingWrite v]
 loadPendingWrites serde rows =
-  traverse decodeRow (List.sortOn sortKey rows)
+  traverse decodeRow (orderPendingWrites rows)
   where
-    sortKey (taskId, _channel, _tag, _value, taskPath, idx) =
-      writesSortKey taskPath taskId (fromIntegral idx)
     decodeRow (taskId, channel, storedType, storedValue, _taskPath, _idx) =
       case (storedType, storedValue) of
         (Just tag, Just payload) -> do

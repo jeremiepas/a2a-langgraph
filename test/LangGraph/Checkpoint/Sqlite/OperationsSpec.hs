@@ -50,6 +50,7 @@ import LangGraph.Checkpoint.Sqlite
   , sqliteCheckpointSaver
   , withSqliteSaver
   )
+import LangGraph.Checkpoint.Sqlite.Utils (loadPendingWrites)
 
 -- | The tests of the SQLite saver's checkpoint operations.
 spec :: Spec
@@ -257,7 +258,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite operations" $ do
       tuple <- expectTuple =<< saverGetTuple checkpointSaver checkpointConfig
       tuplePendingWrites tuple `shouldBe` Just [PendingWrite "task1" "ch" "val"]
 
-  it "orders pending writes by task path, then task id, then index" $
+  it "replays a pathless write before parallel writes sorted by task path" $
     withTempSaver $ \saver -> do
       let checkpointSaver :: CheckpointSaver Text
           checkpointSaver = sqliteCheckpointSaver saver
@@ -268,8 +269,49 @@ spec = describe "LangGraph.Checkpoint.Sqlite operations" $ do
         insertWrite connection "get-writes" "cp1" "a-task" "~pull, 02" 0 "ch" "second"
         insertWrite connection "get-writes" "cp1" "m-task" "" 0 "ch" "1"
       tuple <- expectTuple =<< saverGetTuple checkpointSaver config
-      map pendingValue (maybe [] id (tuplePendingWrites tuple))
-        `shouldBe` ["1", "first", "second"]
+      let writes = maybe [] id (tuplePendingWrites tuple)
+      map pendingValue writes `shouldBe` ["1", "first", "second"]
+      map pendingTaskId writes `shouldBe` ["m-task", "z-task", "a-task"]
+      map pendingChannel writes `shouldBe` ["ch", "ch", "ch"]
+
+  it "loads only the task id, channel and value in task path, task id and index order" $
+    withTempSaver $ \saver -> do
+      let rows =
+            [ pendingWriteRow "b-task" "ch" "~pull" 0 "b0"
+            , pendingWriteRow "a-task" "ch" "~pull" 1 "a1"
+            , pendingWriteRow "a-task" "ch" "~pull" 0 "a0"
+            , pendingWriteRow "c-task" "ch" "" 0 "c0"
+            ]
+      writes <-
+        expectRight
+          ( loadPendingWrites (sqliteSerde saver) rows ::
+              Either SaverError [PendingWrite Text]
+          )
+      writes
+        `shouldBe` [ PendingWrite "c-task" "ch" "c0"
+                   , PendingWrite "a-task" "ch" "a0"
+                   , PendingWrite "a-task" "ch" "a1"
+                   , PendingWrite "b-task" "ch" "b0"
+                   ]
+
+-- | One row in the shape 'loadPendingWrites' reads: task identifier, channel,
+-- type tag, payload, task path and index.
+pendingWriteRow ::
+  Text ->
+  Text ->
+  Text ->
+  Int64 ->
+  Text ->
+  (Text, Text, Maybe Text, Maybe ByteString, Text, Int64)
+pendingWriteRow taskId channel taskPath idx value =
+  let typed = dumpsTyped value
+   in ( taskId
+      , channel
+      , Just (unTypeTag (typedTag typed))
+      , Just (typedPayload typed)
+      , taskPath
+      , idx
+      )
 
 -- | Insert one pending-write row directly, so a read can be tested before the
 -- put-writes operation exists.
