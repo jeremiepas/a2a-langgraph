@@ -10,10 +10,17 @@
 -- @normalized_finish_reason@ and, when relevant, the @finish_state@ on its
 -- response metadata; the library reads the three keys and never invents a
 -- reason. A key is read only when its value is a non-empty text, and the text
--- is copied unchanged.
+-- is copied unchanged. Core applies two corrections to the normalized reason:
+-- a refusal block makes it @refusal@, and a @stop@ on a message with tool
+-- calls becomes @tool_call@.
 module LangChain.Core.LanguageModels.Stream.Finish
   ( FinishFields (..)
   , finishFields
+  , stop
+  , length
+  , tool_call
+  , refusal
+  , other
   ) where
 
 import Data.Aeson (Value (..))
@@ -21,6 +28,27 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
+import Prelude hiding (length)
+
+-- | The normalized finish reason @stop@.
+stop :: Text
+stop = "stop"
+
+-- | The normalized finish reason @length@.
+length :: Text
+length = "length"
+
+-- | The normalized finish reason @tool_call@.
+tool_call :: Text
+tool_call = "tool_call"
+
+-- | The normalized finish reason @refusal@.
+refusal :: Text
+refusal = "refusal"
+
+-- | The normalized finish reason @other@.
+other :: Text
+other = "other"
 
 -- | The finish fields a provider set on a response metadata map.
 --
@@ -42,15 +70,33 @@ data FinishFields = FinishFields
 -- @normalized_finish_reason@ and @finish_state@ from @response_metadata@ when
 -- the value is truthy, and leaves every other key out. An absent map, a map
 -- without those keys and a map whose values are not text all give the empty
--- record. The two flags belong to the normalized-reason corrections of a later
--- step and do not change the fields read here.
+-- record.
+--
+-- The two flags correct a present normalized reason only. A refusal block
+-- makes it 'refusal', even when the provider normalized it to 'stop'; a
+-- normalized 'stop' on a message with tool calls becomes 'tool_call'. Any
+-- other value, including 'length' with tool calls, is kept, and the raw
+-- reason and the finish state are never changed.
 finishFields :: Maybe (Map Text Value) -> Bool -> Bool -> FinishFields
-finishFields metadata _hasToolCalls _hasRefusal =
+finishFields metadata hasToolCalls hasRefusal =
   FinishFields
     { finishReason = readField "finish_reason" metadata
-    , finishNormalizedReason = readField "normalized_finish_reason" metadata
+    , finishNormalizedReason =
+        correctNormalizedReason
+          (readField "normalized_finish_reason" metadata)
+          hasToolCalls
+          hasRefusal
     , finishState = readField "finish_state" metadata
     }
+
+-- | Apply the two provider-agnostic corrections to a present normalized
+-- reason. An absent reason stays absent.
+correctNormalizedReason :: Maybe Text -> Bool -> Bool -> Maybe Text
+correctNormalizedReason Nothing _ _ = Nothing
+correctNormalizedReason (Just normalized) hasToolCalls hasRefusal
+  | hasRefusal = Just refusal
+  | normalized == stop && hasToolCalls = Just tool_call
+  | otherwise = Just normalized
 
 -- | Look a truthy textual field up, copying its text unchanged.
 readField :: Text -> Maybe (Map Text Value) -> Maybe Text
