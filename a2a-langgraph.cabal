@@ -37,15 +37,25 @@ library
   import:           shared
   hs-source-dirs:   src
   exposed-modules:  LangChain.Core.Caches
+                  , LangChain.Core.Callbacks
                   , LangChain.Core.Callbacks.Base
-                  , LangChain.Core.Callbacks.Config
-                  , LangChain.Core.Callbacks.FakeModels
                   , LangChain.Core.Callbacks.Manager
+                  , LangChain.Core.Callbacks.Config
+                  , LangChain.Core.Callbacks.Retry
+                  , LangChain.Core.Callbacks.RootListeners
+                  , LangChain.Core.Callbacks.StdOut
+                  , LangChain.Core.Callbacks.StreamingStdOut
+                  , LangChain.Core.Callbacks.File
+                  , LangChain.Core.Callbacks.Input
+                  , LangChain.Core.Callbacks.Agents
+                  , LangChain.Core.Callbacks.FakeModels
+                  , LangChain.Core.Utils.Input
+                  , LangChain.Core.Agents
                   , LangChain.Core.Embeddings
                   , LangChain.Core.Embeddings.Fake
-                  , LangChain.Core.Embeddings.VectorStore
                   , LangChain.Core.Embeddings.VectorStore.InMemory
                   , LangChain.Core.Embeddings.VectorStore.Types
+                  , LangChain.Core.Embeddings.VectorStore
                   , LangChain.Core.Embeddings.VectorStore.Utils
                   , LangChain.Core.Globals
                   , LangChain.Core.LanguageModels
