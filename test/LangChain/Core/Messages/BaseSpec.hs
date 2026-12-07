@@ -1,12 +1,18 @@
 module LangChain.Core.Messages.BaseSpec (spec) where
 
 import Data.Aeson (Value (..), object, toJSON, (.=))
+import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import LangChain.Core.Messages.Base
-  ( Content (..)
+  ( BaseMessage (..)
+  , Content (..)
   , contentFromValue
   , contentToValue
+  , messageFromJson
   , messageText
+  , messageToJson
+  , messageToObject
+  , messagesToObject
   )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -50,3 +56,52 @@ spec = describe "LangChain.Core.Messages.Base" $ do
                   ]
               )
       messageText content `shouldBe` "Hello World"
+
+  describe "BaseMessage" $ do
+    it "writes and reads back the human message Hi, m1, bob with every key" $ do
+      let message =
+            BaseMessage
+              { messageContent = TextContent "Hi"
+              , messageAdditionalKwargs = Map.empty
+              , messageResponseMetadata = Map.empty
+              , messageName = Just "bob"
+              , messageId = Just "m1"
+              }
+          dataObject =
+            object
+              [ "content" .= ("Hi" :: Text)
+              , "additional_kwargs" .= object []
+              , "response_metadata" .= object []
+              , "type" .= ("human" :: Text)
+              , "name" .= ("bob" :: Text)
+              , "id" .= ("m1" :: Text)
+              ]
+          expected =
+            object
+              [ "type" .= ("human" :: Text)
+              , "data" .= dataObject
+              ]
+      messageToObject message "human" `shouldBe` dataObject
+      messageToJson message "human" `shouldBe` expected
+      messageFromJson expected `shouldBe` Right message
+      messagesToObject [("human", message)] `shouldBe` toJSON [expected]
+
+    it "reads a numeric identifier as text" $ do
+      let value =
+            object
+              [ "content" .= ("Hi" :: Text)
+              , "additional_kwargs" .= object []
+              , "response_metadata" .= object []
+              , "type" .= ("human" :: Text)
+              , "name" .= ("bob" :: Text)
+              , "id" .= (1 :: Int)
+              ]
+          message =
+            BaseMessage
+              { messageContent = TextContent "Hi"
+              , messageAdditionalKwargs = Map.empty
+              , messageResponseMetadata = Map.empty
+              , messageName = Just "bob"
+              , messageId = Just "1"
+              }
+      messageFromJson value `shouldBe` Right message

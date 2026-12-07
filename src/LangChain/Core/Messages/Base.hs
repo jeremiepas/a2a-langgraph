@@ -13,9 +13,21 @@ module LangChain.Core.Messages.Base
   , contentToValue
   , contentFromValue
   , messageText
+  , BaseMessage (..)
+  , MessageError (..)
+  , messageToObject
+  , messagesToObject
+  , messageToJson
+  , messageFromJson
   ) where
 
-import Data.Aeson (Value (..))
+import Data.Aeson (Value (..), fromJSON, object, toJSON, (.=))
+import Data.Aeson.Key (Key)
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KeyMap
+import Data.Aeson.Types (Result (..))
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
 import LangChain.Core.Messages.Content
@@ -65,3 +77,144 @@ messageText (BlockContent blocks) = Text.concat (map blockText blocks)
     blockText :: ContentBlock -> Text
     blockText (TextBlock block) = textBlockText block
     blockText (NonStandardBlock _) = ""
+
+-- | The fields every message carries.
+--
+-- The content, the additional data and the response metadata are the common
+-- payload of a message. The additional data and the response metadata default
+-- to an empty object and the name and the identifier are optional, following
+-- the Python @BaseMessage@. The Python @type@ field is not stored here: the
+-- writer takes it as an argument and puts it in the @type@ key of both the
+-- envelope and the @data@ object, so a message of any type shares these five
+-- fields.
+data BaseMessage = BaseMessage
+  { messageContent :: !Content
+  -- ^ The content of the message.
+  , messageAdditionalKwargs :: !(Map Text Value)
+  -- ^ Provider-specific data, an empty object when absent.
+  , messageResponseMetadata :: !(Map Text Value)
+  -- ^ The response metadata, an empty object when absent.
+  , messageName :: !(Maybe Text)
+  -- ^ The optional name of the message.
+  , messageId :: !(Maybe Text)
+  -- ^ The optional identifier of the message, stored as text.
+  }
+  deriving stock (Eq, Show)
+
+-- | An error raised while reading a message or merging messages.
+--
+-- The port keeps the Python message text so a caller can report the same
+-- failure. The error is one constructor with a text field for now; the type
+-- modules and the utilities add more specific constructors by extending this
+-- sum without changing the reader's shape.
+newtype MessageError = MessageError
+  { messageErrorText :: Text
+  -- ^ A human-readable description of the failure.
+  }
+  deriving stock (Eq, Show)
+
+-- | Write the @data@ object of a message.
+--
+-- The object carries every field of the Python @BaseMessage@ in its
+-- @model_dump@ order: the content, the additional data, the response metadata,
+-- the message type, the name and the identifier. An absent name or identifier
+-- is written as JSON @null@, matching the Python dump.
+messageToObject :: BaseMessage -> Text -> Value
+messageToObject message messageType =
+  object
+    [ "content" .= contentToValue (messageContent message)
+    , "additional_kwargs" .= mapObject (messageAdditionalKwargs message)
+    , "response_metadata" .= mapObject (messageResponseMetadata message)
+    , "type" .= messageType
+    , "name" .= messageName message
+    , "id" .= messageId message
+    ]
+
+-- | Write a list of typed messages as a JSON array.
+--
+-- Every pair is written as the @{type, data}@ object of 'messageToJson', so
+-- the result is the Python @messages_to_dict@ array.
+messagesToObject :: [(Text, BaseMessage)] -> Value
+messagesToObject messages =
+  toJSON [messageToJson message messageType | (messageType, message) <- messages]
+
+-- | Write a message as the Python @{type, data}@ envelope.
+--
+-- The @type@ key holds the Python message type and the @data@ key holds the
+-- object written by 'messageToObject'.
+messageToJson :: BaseMessage -> Text -> Value
+messageToJson message messageType =
+  object
+    [ "type" .= messageType
+    , "data" .= messageToObject message messageType
+    ]
+
+-- | Read a message from its Python @{type, data}@ envelope.
+--
+-- The data object is read back into the five common fields. The reader also
+-- accepts a bare @data@ object, which is useful for callers that already
+-- looked the type up. A value that is not an object, or an envelope whose
+-- @data@ is not an object, is a 'MessageError'.
+messageFromJson :: Value -> Either MessageError BaseMessage
+messageFromJson (Object envelope) =
+  case KeyMap.lookup "data" envelope of
+    Just (Object dataObject) -> baseMessageFromObject dataObject
+    Nothing -> baseMessageFromObject envelope
+    Just _ ->
+      Left
+        MessageError
+          { messageErrorText = "messageFromJson: the data field is not an object"
+          }
+messageFromJson _ =
+  Left
+    MessageError
+      { messageErrorText = "messageFromJson: expected a JSON object"
+      }
+
+-- | Read the five common fields from a data object.
+baseMessageFromObject :: KeyMap.KeyMap Value -> Either MessageError BaseMessage
+baseMessageFromObject dataObject =
+  Right
+    BaseMessage
+      { messageContent =
+          maybe (TextContent "") contentFromValue (KeyMap.lookup "content" dataObject)
+      , messageAdditionalKwargs = readMapObject "additional_kwargs" dataObject
+      , messageResponseMetadata = readMapObject "response_metadata" dataObject
+      , messageName = readOptionalText "name" dataObject
+      , messageId = readOptionalText "id" dataObject
+      }
+
+-- | Write a map as a JSON object.
+mapObject :: Map Text Value -> Value
+mapObject values =
+  Object
+    ( KeyMap.fromList
+        [(Key.fromText key, value) | (key, value) <- Map.toList values]
+    )
+
+-- | Read an object field as a map, defaulting to the empty map.
+readMapObject :: Key -> KeyMap.KeyMap Value -> Map Text Value
+readMapObject key objectValue =
+  case KeyMap.lookup key objectValue of
+    Just (Object values) ->
+      Map.fromList
+        [(Key.toText name, value) | (name, value) <- KeyMap.toList values]
+    _ -> Map.empty
+
+-- | Read an optional text field, accepting a number as its text.
+readOptionalText :: Key -> KeyMap.KeyMap Value -> Maybe Text
+readOptionalText key objectValue =
+  case KeyMap.lookup key objectValue of
+    Just (String text) -> Just text
+    Just value@(Number _) -> numberText value
+    _ -> Nothing
+
+-- | Render a JSON number as text, following the identifier coercion.
+numberText :: Value -> Maybe Text
+numberText value =
+  case (fromJSON value :: Result Int) of
+    Success intValue -> Just (Text.pack (show intValue))
+    Error _ ->
+      case (fromJSON value :: Result Double) of
+        Success doubleValue -> Just (Text.pack (show doubleValue))
+        Error _ -> Nothing
