@@ -58,6 +58,7 @@ import LangGraph.Checkpoint.Base
   , CheckpointSource (..)
   , CheckpointTuple (..)
   , MetadataValue (..)
+  , PruneStrategy
   , SaverError (..)
   , ThreadId (..)
   , checkpointNamespace
@@ -370,9 +371,9 @@ sqliteCheckpointSaver saver =
     , saverPutWrites = \config writes taskId taskPath ->
         putWrites saver config writes taskId taskPath
     , saverDeleteThread = deleteThread saver
-    , saverDeleteForRuns = \_ -> pure (notYetImplemented "delete_for_runs")
-    , saverCopyThread = \_ _ -> pure (notYetImplemented "copy_thread")
-    , saverPrune = \_ _ -> pure (notYetImplemented "prune")
+    , saverDeleteForRuns = deleteForRuns
+    , saverCopyThread = copyThread
+    , saverPrune = prune
     , saverNextVersion = \_ -> pure (notYetImplemented "next_version")
     , saverDeltaHistory = \_ _ -> pure (notYetImplemented "delta_channel_history")
     }
@@ -381,6 +382,33 @@ sqliteCheckpointSaver saver =
 notYetImplemented :: Text -> Either SaverError a
 notYetImplemented operation =
   Left (SaverUnsupported (operation <> " is not implemented by the SQLite saver yet"))
+
+-- | The result of an operation the SQLite saver deliberately does not support.
+--
+-- The Python saver inherits these operations from its base class, which raises
+-- @NotImplementedError@; the Haskell saver reports the same outcome as a
+-- 'SaverUnsupported' value. No statement runs, so no row changes.
+unsupportedOperation :: Text -> Either SaverError a
+unsupportedOperation operation =
+  Left (SaverUnsupported (operation <> " is not supported by the SQLite saver"))
+
+-- | Report that deleting the checkpoints of runs is unsupported.
+--
+-- The SQLite saver does not implement @delete_for_runs@; no row changes.
+deleteForRuns :: [Text] -> IO (Either SaverError ())
+deleteForRuns _ = pure (unsupportedOperation "delete_for_runs")
+
+-- | Report that copying a thread is unsupported.
+--
+-- The SQLite saver does not implement @copy_thread@; no row changes.
+copyThread :: ThreadId -> ThreadId -> IO (Either SaverError ())
+copyThread _ _ = pure (unsupportedOperation "copy_thread")
+
+-- | Report that pruning a thread is unsupported.
+--
+-- The SQLite saver does not implement @prune@; no row changes.
+prune :: [ThreadId] -> PruneStrategy -> IO (Either SaverError ())
+prune _ _ = pure (unsupportedOperation "prune")
 
 -- | Store one checkpoint with its merged metadata and its parent link.
 --

@@ -8,6 +8,7 @@ import Data.ByteString (ByteString)
 import Data.Int (Int64)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
+import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..), getCurrentTime)
 import Database.SQLite.Simple (Connection, Only (..), execute, query, query_)
@@ -33,7 +34,8 @@ import LangGraph.Checkpoint.Base
   , CheckpointTuple (..)
   , MetadataValue (..)
   , PendingWrite (..)
-  , SaverError
+  , PruneStrategy (..)
+  , SaverError (..)
   , ThreadId (..)
   , checkpointSerdeConfig
   , rootConfig
@@ -344,6 +346,43 @@ spec = describe "LangGraph.Checkpoint.Sqlite operations" $ do
       result <- saverDeleteThread checkpointSaver (ThreadId "unknown-thread")
       result `shouldBe` Right ()
 
+  it "returns SaverUnsupported for delete-for-runs, copy-thread and prune and leaves the rows unchanged" $
+    withTempSaver $ \saver -> do
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = sqliteCheckpointSaver saver
+          config = rootConfig (ThreadId "unsupported")
+          checkpointConfig = config {configCheckpoint = Just (CheckpointId "cp1")}
+      store checkpointSaver config (testCheckpoint (CheckpointId "cp1") "hello")
+      _ <-
+        expectRight
+          =<< saverPutWrites
+            checkpointSaver
+            checkpointConfig
+            [("ch", "write")]
+            "task-1"
+            "~pull, node"
+      before <- snapshotRows saver
+      expectUnsupported "delete_for_runs"
+        =<< saverDeleteForRuns checkpointSaver ["run-1"]
+      expectUnsupported "copy_thread"
+        =<< saverCopyThread
+          checkpointSaver
+          (ThreadId "unsupported")
+          (ThreadId "copy-target")
+      expectUnsupported "prune"
+        =<< saverPrune checkpointSaver [ThreadId "unsupported"] KeepLatest
+      after <- snapshotRows saver
+      after `shouldBe` before
+      tuple <- expectTuple =<< saverGetTuple checkpointSaver checkpointConfig
+      Map.lookup "msg" (checkpointValues (tupleCheckpoint tuple))
+        `shouldBe` Just "hello"
+      tuplePendingWrites tuple
+        `shouldBe` Just [PendingWrite "task-1" "ch" "write"]
+      copied <-
+        expectRight
+          =<< saverGetTuple checkpointSaver (rootConfig (ThreadId "copy-target"))
+      copied `shouldBe` Nothing
+
 -- | One row in the shape 'loadPendingWrites' reads: task identifier, channel,
 -- type tag, payload, task path and index.
 pendingWriteRow ::
@@ -524,3 +563,60 @@ expectTuple result = do
     Nothing ->
       expectationFailure "expected a checkpoint tuple, got no tuple"
         >> fail "unreachable after expectationFailure"
+
+-- | Fail the test unless an operation reports 'SaverUnsupported' and its message
+-- names the operation.
+expectUnsupported :: Text -> Either SaverError a -> IO ()
+expectUnsupported operation result =
+  case result of
+    Left (SaverUnsupported message) ->
+      T.isInfixOf operation message `shouldBe` True
+    Left failure ->
+      expectationFailure
+        ("expected SaverUnsupported for " <> T.unpack operation <> ", got " <> show failure)
+        >> fail "unreachable after expectationFailure"
+    Right _ ->
+      expectationFailure
+        ("expected SaverUnsupported for " <> T.unpack operation <> ", got a successful result")
+        >> fail "unreachable after expectationFailure"
+
+-- | The columns of one checkpoint row, in the order 'snapshotRows' reads them.
+type CheckpointSnapshot =
+  (Text, Text, Text, Maybe Text, Maybe Text, Maybe ByteString, Maybe ByteString)
+
+-- | The columns of one pending-write row, in the order 'snapshotRows' reads
+-- them.
+type WriteSnapshot =
+  ( Text
+  , Text
+  , Text
+  , Text
+  , Text
+  , Int64
+  , Text
+  , Maybe Text
+  , Maybe ByteString
+  )
+
+-- | Read every checkpoint and pending-write row so a test can prove that an
+-- unsupported operation changed nothing.
+snapshotRows :: SqliteSaver -> IO ([CheckpointSnapshot], [WriteSnapshot])
+snapshotRows saver =
+  withMVar (sqliteConnection saver) $ \connection -> do
+    checkpoints <-
+      query_
+        connection
+        ( "SELECT thread_id, checkpoint_ns, checkpoint_id, "
+            <> "parent_checkpoint_id, type, checkpoint, metadata FROM checkpoints "
+            <> "ORDER BY thread_id, checkpoint_ns, checkpoint_id"
+        ) ::
+        IO [CheckpointSnapshot]
+    writes <-
+      query_
+        connection
+        ( "SELECT thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, "
+            <> "idx, channel, type, value FROM writes "
+            <> "ORDER BY thread_id, checkpoint_ns, checkpoint_id, task_id, idx"
+        ) ::
+        IO [WriteSnapshot]
+    pure (checkpoints, writes)
