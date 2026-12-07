@@ -1,6 +1,6 @@
 module LangChain.Core.LanguageModels.Stream.ModelSpec (spec) where
 
-import Data.Aeson (Value, toJSON)
+import Data.Aeson (Value, object, toJSON, (.=))
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -18,6 +18,7 @@ import LangChain.Core.LanguageModels.Stream.Types
   ( BlockIndex (..)
   , ContentBlock (..)
   , Delta (..)
+  , NonStandardContentBlock (..)
   , StreamEvent (..)
   , TextContentBlock (..)
   )
@@ -132,6 +133,72 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Model" $ do
     messageText output `shouldBe` "hello"
     messageContent output `shouldBe` [textBlockAt 0 "hello"]
 
+  it "iterates Hi then ' there' and ends at Hi there" $ do
+    pulls <- newIORef 0
+    source <- sourceOf pulls hiThereEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    first <- textProjectionNext (modelStreamText stream)
+    second <- textProjectionNext (modelStreamText stream)
+    third <- textProjectionNext (modelStreamText stream)
+    first `shouldBe` Just "Hi"
+    second `shouldBe` Just " there"
+    third `shouldBe` Nothing
+    final <- textProjectionFinal (modelStreamText stream)
+    final `shouldBe` "Hi there"
+    output <- modelStreamOutput stream
+    messageText output `shouldBe` "Hi there"
+    messageContent output `shouldBe` [textBlockAt 0 "Hi there"]
+
+  it "yields no text and an empty final text for a data delta at index 1" $ do
+    pulls <- newIORef 0
+    source <- sourceOf pulls dataOnlyEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    next <- textProjectionNext (modelStreamText stream)
+    next `shouldBe` Nothing
+    final <- textProjectionFinal (modelStreamText stream)
+    final `shouldBe` ""
+    output <- modelStreamOutput stream
+    messageText output `shouldBe` ""
+
+  it "finishes two reasoning blocks one and two with onetwo" $ do
+    pulls <- newIORef 0
+    source <- sourceOf pulls twoReasoningBlockEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    first <- textProjectionNext (modelStreamReasoning stream)
+    second <- textProjectionNext (modelStreamReasoning stream)
+    third <- textProjectionNext (modelStreamReasoning stream)
+    first `shouldBe` Just "one"
+    second `shouldBe` Just "two"
+    third `shouldBe` Nothing
+    final <- textProjectionFinal (modelStreamReasoning stream)
+    final `shouldBe` "onetwo"
+
+  it "joins reasoning blocks in ascending index order when block 1 streams first" $ do
+    pulls <- newIORef 0
+    source <- sourceOf pulls reversedReasoningBlockEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    first <- textProjectionNext (modelStreamReasoning stream)
+    second <- textProjectionNext (modelStreamReasoning stream)
+    third <- textProjectionNext (modelStreamReasoning stream)
+    first `shouldBe` Just "two"
+    second `shouldBe` Just "one"
+    third `shouldBe` Nothing
+    final <- textProjectionFinal (modelStreamReasoning stream)
+    final `shouldBe` "onetwo"
+
+  it "yields thi then nking and ends at thinking for a corrected reasoning finish" $ do
+    pulls <- newIORef 0
+    source <- sourceOf pulls correctedReasoningFinishEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    first <- textProjectionNext (modelStreamReasoning stream)
+    second <- textProjectionNext (modelStreamReasoning stream)
+    third <- textProjectionNext (modelStreamReasoning stream)
+    first `shouldBe` Just "thi"
+    second `shouldBe` Just "nking"
+    third `shouldBe` Nothing
+    final <- textProjectionFinal (modelStreamReasoning stream)
+    final `shouldBe` "thinking"
+
   it "ends at XXXbb after block 0 streams aaa, block 1 streams bb, block 0 finishes XXX and block 1 finishes bb" $ do
     pulls <- newIORef 0
     source <- sourceOf pulls outOfOrderFinishEvents
@@ -202,6 +269,65 @@ correctedFinishEvents =
   , messageFinish
   ]
 
+-- | One text block that streams @Hi@ and @ there@.
+hiThereEvents :: [StreamEvent]
+hiThereEvents =
+  [ messageStart
+  , ContentBlockStart (BlockIndexInt 0) (textBlock "")
+  , ContentBlockDelta (BlockIndexInt 0) (TextDelta "Hi")
+  , ContentBlockDelta (BlockIndexInt 0) (TextDelta " there")
+  , ContentBlockFinish (BlockIndexInt 0) (textBlock "Hi there")
+  , messageFinish
+  ]
+
+-- | A data delta at index 1 and no text delta.
+dataOnlyEvents :: [StreamEvent]
+dataOnlyEvents =
+  [ messageStart
+  , ContentBlockStart (BlockIndexInt 1) (dataBlock (toJSON ("payload" :: Text)))
+  , ContentBlockDelta (BlockIndexInt 1) (DataDelta (toJSON ("payload" :: Text)))
+  , ContentBlockFinish (BlockIndexInt 1) (dataBlock (toJSON ("payload" :: Text)))
+  , messageFinish
+  ]
+
+-- | Two reasoning blocks at wire indices 0 and 1.
+twoReasoningBlockEvents :: [StreamEvent]
+twoReasoningBlockEvents =
+  [ messageStart
+  , ContentBlockStart (BlockIndexInt 0) (reasoningBlock "")
+  , ContentBlockDelta (BlockIndexInt 0) (ReasoningDelta "one")
+  , ContentBlockFinish (BlockIndexInt 0) (reasoningBlock "one")
+  , ContentBlockStart (BlockIndexInt 1) (reasoningBlock "")
+  , ContentBlockDelta (BlockIndexInt 1) (ReasoningDelta "two")
+  , ContentBlockFinish (BlockIndexInt 1) (reasoningBlock "two")
+  , messageFinish
+  ]
+
+-- | Two reasoning blocks whose deltas arrive in the opposite order of their
+-- wire indices.
+reversedReasoningBlockEvents :: [StreamEvent]
+reversedReasoningBlockEvents =
+  [ messageStart
+  , ContentBlockStart (BlockIndexInt 1) (reasoningBlock "")
+  , ContentBlockDelta (BlockIndexInt 1) (ReasoningDelta "two")
+  , ContentBlockFinish (BlockIndexInt 1) (reasoningBlock "two")
+  , ContentBlockStart (BlockIndexInt 0) (reasoningBlock "")
+  , ContentBlockDelta (BlockIndexInt 0) (ReasoningDelta "one")
+  , ContentBlockFinish (BlockIndexInt 0) (reasoningBlock "one")
+  , messageFinish
+  ]
+
+-- | One reasoning block whose finish corrects the partial reasoning @thi@ to
+-- @thinking@.
+correctedReasoningFinishEvents :: [StreamEvent]
+correctedReasoningFinishEvents =
+  [ messageStart
+  , ContentBlockStart (BlockIndexInt 0) (reasoningBlock "")
+  , ContentBlockDelta (BlockIndexInt 0) (ReasoningDelta "thi")
+  , ContentBlockFinish (BlockIndexInt 0) (reasoningBlock "thinking")
+  , messageFinish
+  ]
+
 -- | Two text blocks whose finishes arrive out of order.
 outOfOrderFinishEvents :: [StreamEvent]
 outOfOrderFinishEvents =
@@ -265,6 +391,36 @@ textBlockAt index text =
       , textBlockIndex = Just (BlockIndexInt index)
       , textBlockExtras = Map.empty
       }
+
+-- | A non-standard block that carries the given value.
+nonStandardBlock :: Value -> ContentBlock
+nonStandardBlock value =
+  NonStandardBlock
+    NonStandardContentBlock
+      { nonStandardBlockValue = value
+      , nonStandardBlockId = Nothing
+      , nonStandardBlockIndex = Nothing
+      }
+
+-- | A data block that carries the given value.
+dataBlock :: Value -> ContentBlock
+dataBlock value =
+  nonStandardBlock
+    ( object
+        [ "type" .= ("data" :: Text)
+        , "data" .= value
+        ]
+    )
+
+-- | A reasoning block that carries the given reasoning.
+reasoningBlock :: Text -> ContentBlock
+reasoningBlock reasoning =
+  nonStandardBlock
+    ( object
+        [ "type" .= ("reasoning" :: Text)
+        , "reasoning" .= reasoning
+        ]
+    )
 
 -- | Build a source that yields the events in order and counts its pulls.
 sourceOf :: IORef Int -> [StreamEvent] -> IO EventSource

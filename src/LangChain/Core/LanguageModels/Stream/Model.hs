@@ -35,7 +35,8 @@ module LangChain.Core.LanguageModels.Stream.Model
 import Control.Applicative ((<|>))
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Control.Exception (Exception, throwIO)
-import Data.Aeson (Value)
+import Data.Aeson (Value (..))
+import qualified Data.Aeson.KeyMap as KeyMap
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -257,7 +258,7 @@ newChatModelStream constructorId source = do
       source
       constructorId
       reasoningDelta
-      (const Nothing)
+      finishedReasoning
       reasoningTextOf
   toolCallProjection <- newToolCallProjection stateVar source constructorId
   let cursor = do
@@ -303,6 +304,25 @@ reasoningDelta _ = Nothing
 finishedText :: ContentBlock -> Maybe Text
 finishedText (TextBlock block) = Just (textBlockText block)
 finishedText (NonStandardBlock _) = Nothing
+
+-- | The authoritative reasoning of a finished block, when the block carries
+-- reasoning.
+--
+-- A reasoning block is a non-standard block until the content-blocks change
+-- supplies its own arm, so the reasoning field is read from the block value.
+finishedReasoning :: ContentBlock -> Maybe Text
+finishedReasoning (NonStandardBlock block) =
+  reasoningValue (nonStandardBlockValue block)
+finishedReasoning (TextBlock _) = Nothing
+
+-- | Read the reasoning field of a non-standard reasoning block.
+reasoningValue :: Value -> Maybe Text
+reasoningValue (Object objectValue) =
+  case (KeyMap.lookup "type" objectValue, KeyMap.lookup "reasoning" objectValue) of
+    (Just (String blockType), Just (String reasoning))
+      | blockType == "reasoning" -> Just reasoning
+    _ -> Nothing
+reasoningValue _ = Nothing
 
 -- | Whether a slot finished with a text block.
 slotFinishedTextBlock :: BlockSlot -> Bool
@@ -544,16 +564,20 @@ deltaSlot delta slot =
          current {slotSnapshot = Map.union fields (slotSnapshot current)}
        LegacyBlockDelta block -> current {slotLegacy = Just block}
 
--- | Store a finished block and replace the authoritative text it carries.
+-- | Store a finished block and replace the authoritative text and reasoning it
+-- carries.
 finishSlot :: ContentBlock -> Maybe BlockSlot -> BlockSlot
 finishSlot block slot =
   let current = maybe emptyBlockSlot id slot
-      authoritative = case block of
+      authoritativeText = case block of
         TextBlock textBlock -> textBlockText textBlock
         NonStandardBlock _ -> slotText current
+      authoritativeReasoning =
+        maybe (slotReasoning current) id (finishedReasoning block)
   in current
        { slotFinished = Just block
-       , slotText = authoritative
+       , slotText = authoritativeText
+       , slotReasoning = authoritativeReasoning
        }
 
 -- | The empty slot of a block that no event named yet.
