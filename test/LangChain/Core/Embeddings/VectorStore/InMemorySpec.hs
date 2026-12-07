@@ -17,6 +17,8 @@ import LangChain.Core.Embeddings.VectorStore.InMemory
   , deleteByIds
   , fromTexts
   , getByIds
+  , maxMarginalRelevanceSearch
+  , maxMarginalRelevanceSearchByVector
   , newInMemoryVectorStore
   , similaritySearch
   , similaritySearchByVector
@@ -407,6 +409,72 @@ spec = do
                           , Document (Just "doc_3") "third document" Map.empty
                           ]
   describe "Maximal marginal relevance search" $ do
-    pure ()
+    it "returns the MMR documents in selection order and not in score order" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 2)
+          entries =
+            Map.fromList
+              [ ("1", VectorEntry "1" [1, 0] "alpha" Map.empty)
+              , ("2", VectorEntry "2" [1, 0] "beta" Map.empty)
+              , ("3", VectorEntry "3" [0, 1] "gamma" Map.empty)
+              ]
+      store <- newInMemoryVectorStore model
+      writeIORef (storeEntries store) entries
+      results <-
+        maxMarginalRelevanceSearchByVector store [1, 0] 3 20 0.1 Nothing
+      map documentContent results `shouldBe` ["alpha", "gamma", "beta"]
+
+    it "searches by text and returns the same selection order as the vector search" $ do
+      let model =
+            Embeddings
+              { embedDocuments = \texts -> pure (replicate (length texts) [1, 0])
+              , embedQuery = \_ -> pure [1, 0]
+              }
+          entries =
+            Map.fromList
+              [ ("1", VectorEntry "1" [1, 0] "alpha" Map.empty)
+              , ("2", VectorEntry "2" [1, 0] "beta" Map.empty)
+              , ("3", VectorEntry "3" [0, 1] "gamma" Map.empty)
+              ]
+      store <- newInMemoryVectorStore model
+      writeIORef (storeEntries store) entries
+      byVector <-
+        maxMarginalRelevanceSearchByVector store [1, 0] 3 20 0.1 Nothing
+      byText <- maxMarginalRelevanceSearch store "ignored" 3 20 0.1 Nothing
+      map documentId byText `shouldBe` map documentId byVector
+      map documentContent byText `shouldBe` ["alpha", "gamma", "beta"]
+
+    it "prefetches only the best fetch-k candidates before selecting" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 2)
+          entries =
+            Map.fromList
+              [ ("1", VectorEntry "1" [1, 0] "alpha" Map.empty)
+              , ("2", VectorEntry "2" [1, 0] "beta" Map.empty)
+              , ("3", VectorEntry "3" [0, 1] "gamma" Map.empty)
+              ]
+      store <- newInMemoryVectorStore model
+      writeIORef (storeEntries store) entries
+      results <-
+        maxMarginalRelevanceSearchByVector store [1, 0] 3 2 0.5 Nothing
+      map documentId results `shouldBe` [Just "1", Just "2"]
+
+    it "applies the filter during the MMR prefetch so a filtered document is never selected" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 2)
+          entries =
+            Map.fromList
+              [ ("1", VectorEntry "1" [1, 0] "alpha" Map.empty)
+              , ("2", VectorEntry "2" [1, 0] "beta" Map.empty)
+              , ("3", VectorEntry "3" [0, 1] "gamma" Map.empty)
+              ]
+      store <- newInMemoryVectorStore model
+      writeIORef (storeEntries store) entries
+      results <-
+        maxMarginalRelevanceSearchByVector
+          store
+          [1, 0]
+          3
+          20
+          0.1
+          (Just (\document -> documentId document /= Just "1"))
+      map documentContent results `shouldBe` ["beta", "gamma"]
   describe "Saving and loading the store" $ do
     pure ()

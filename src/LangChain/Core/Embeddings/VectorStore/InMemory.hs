@@ -19,6 +19,8 @@ module LangChain.Core.Embeddings.VectorStore.InMemory
   , similaritySearchByVector
   , similaritySearchWithScore
   , similaritySearch
+  , maxMarginalRelevanceSearchByVector
+  , maxMarginalRelevanceSearch
   ) where
 
 import Control.Exception (Exception, throwIO)
@@ -33,7 +35,11 @@ import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUID
 import LangChain.Core.Embeddings (Embeddings (..))
 import LangChain.Core.Embeddings.VectorStore.Types (Document (..), VectorEntry (..))
-import LangChain.Core.Embeddings.VectorStore.Utils (CosineError, cosineSimilarity)
+import LangChain.Core.Embeddings.VectorStore.Utils
+  ( CosineError
+  , cosineSimilarity
+  , maximalMarginalRelevance
+  )
 
 -- | A failure of an in-memory vector store operation.
 data StoreError
@@ -246,6 +252,72 @@ similaritySearch
 similaritySearch store query k maybeFilter = do
   scored <- similaritySearchWithScore store query k maybeFilter
   pure (map fst scored)
+
+-- | Search by a query vector with maximal marginal relevance.
+--
+-- The best @fetchK@ matching documents are taken first by
+-- 'similaritySearchWithScoreByVector' with the optional filter applied, so a
+-- document the filter refuses is never a candidate. 'maximalMarginalRelevance'
+-- then selects at most @k@ candidates, and the result holds those documents in
+-- selection order rather than in the score order of the prefetch. A @k@ of zero
+-- or less returns nothing, and a @k@ larger than the number of candidates
+-- returns every candidate. The store is not changed and the embedding model is
+-- not called.
+maxMarginalRelevanceSearchByVector
+  :: InMemoryVectorStore
+  -> [Double]
+  -> Int
+  -> Int
+  -> Double
+  -> Maybe DocumentFilter
+  -> IO [Document]
+maxMarginalRelevanceSearchByVector store query k fetchK lambdaMult maybeFilter = do
+  candidates <- prefetchByVector store query fetchK maybeFilter
+  case maximalMarginalRelevance query (map fst candidates) lambdaMult k of
+    Left err -> throwIO (StoreCosineError err)
+    Right indices ->
+      pure
+        [ document
+        | index <- indices
+        , (_, document) <- take 1 (drop index candidates)
+        ]
+
+-- | Search by a query text with maximal marginal relevance.
+--
+-- The query is embedded exactly once with the query operation of the store's
+-- model, then the search is the one of 'maxMarginalRelevanceSearchByVector'.
+-- The result is in selection order and not in score order.
+maxMarginalRelevanceSearch
+  :: InMemoryVectorStore
+  -> Text
+  -> Int
+  -> Int
+  -> Double
+  -> Maybe DocumentFilter
+  -> IO [Document]
+maxMarginalRelevanceSearch store query k fetchK lambdaMult maybeFilter = do
+  queryVector <- embedQuery (storeEmbeddingModel store) query
+  maxMarginalRelevanceSearchByVector store queryVector k fetchK lambdaMult maybeFilter
+
+-- | Take the best @fetchK@ matching documents by similarity search, together
+-- with the vector of each candidate in the same order, so that maximal marginal
+-- relevance can score a candidate against the query and against the selected
+-- candidates.
+prefetchByVector
+  :: InMemoryVectorStore
+  -> [Double]
+  -> Int
+  -> Maybe DocumentFilter
+  -> IO [([Double], Document)]
+prefetchByVector store query fetchK maybeFilter = do
+  hits <- similaritySearchWithScoreByVector store query fetchK maybeFilter
+  entries <- readIORef (storeEntries store)
+  pure
+    [ (entryVector entry, document)
+    | (document, _) <- hits
+    , Just identifier <- [documentId document]
+    , Just entry <- [Map.lookup identifier entries]
+    ]
 
 -- | Whether a document satisfies an optional search filter.
 satisfiesFilter :: Maybe DocumentFilter -> Document -> Bool
