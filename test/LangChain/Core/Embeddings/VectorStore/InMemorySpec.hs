@@ -26,7 +26,16 @@ import LangChain.Core.Embeddings.VectorStore.InMemory
   , storeEntries
   )
 import LangChain.Core.Embeddings.VectorStore.Types (Document (..), VectorEntry (..))
-import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy, shouldThrow)
+import Test.Hspec
+  ( Spec
+  , describe
+  , expectationFailure
+  , it
+  , shouldBe
+  , shouldMatchList
+  , shouldSatisfy
+  , shouldThrow
+  )
 
 -- | The tests of the in-memory vector store.
 spec :: Spec
@@ -322,7 +331,81 @@ spec = do
           documentContent secondDocument `shouldBe` "foo"
         _ -> expectationFailure "expected exactly two scored results for bar"
   describe "Filtering a search" $ do
-    pure ()
+    it "keeps foo with metadata id 1 for query fee" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+          metadata =
+            [ Map.fromList [("id", Aeson.Number 1)]
+            , Map.fromList [("id", Aeson.Number 2)]
+            ]
+      store <- newInMemoryVectorStore model
+      _ <- addTexts store ["foo", "bar"] (Just metadata) (Just ["1", "2"])
+      results <-
+        similaritySearch
+          store
+          "fee"
+          4
+          ( Just
+              ( \document ->
+                  Map.lookup "id" (documentMetadata document)
+                    == Just (Aeson.Number 1)
+              )
+          )
+      results `shouldBe` [Document (Just "1") "foo" (metadata !! 0)]
+
+    it "returns nothing for metadata id 3" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+          metadata =
+            [ Map.fromList [("id", Aeson.Number 1)]
+            , Map.fromList [("id", Aeson.Number 2)]
+            ]
+      store <- newInMemoryVectorStore model
+      _ <- addTexts store ["foo", "bar"] (Just metadata) (Just ["1", "2"])
+      results <-
+        similaritySearch
+          store
+          "fee"
+          4
+          ( Just
+              ( \document ->
+                  Map.lookup "id" (documentMetadata document)
+                    == Just (Aeson.Number 3)
+              )
+          )
+      results `shouldBe` []
+
+    it "returns second document for id doc_2 and doc_1 plus doc_3 for the set" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+      store <-
+        fromTexts
+          model
+          ["first document", "second document", "third document"]
+          Nothing
+          (Just ["doc_1", "doc_2", "doc_3"])
+      byIdentifier <-
+        similaritySearch
+          store
+          "document"
+          4
+          (Just (\document -> documentId document == Just "doc_2"))
+      byIdentifier
+        `shouldBe` [Document (Just "doc_2") "second document" Map.empty]
+      bySet <-
+        similaritySearch
+          store
+          "document"
+          4
+          ( Just
+              ( \document ->
+                  maybe
+                    False
+                    (`elem` ["doc_1", "doc_3"])
+                    (documentId document)
+              )
+          )
+      bySet
+        `shouldMatchList` [ Document (Just "doc_1") "first document" Map.empty
+                          , Document (Just "doc_3") "third document" Map.empty
+                          ]
   describe "Maximal marginal relevance search" $ do
     pure ()
   describe "Saving and loading the store" $ do
