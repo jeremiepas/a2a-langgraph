@@ -5,6 +5,7 @@ import LangGraph.Checkpoint.DeltaFixtures qualified as DeltaFixtures
 import LangGraph.Checkpoint.DeltaHistorySpec qualified as DeltaHistorySpec
 import LangGraph.Checkpoint.IdSpec qualified as IdSpec
 import LangGraph.Checkpoint.MemorySpec qualified as MemorySpec
+import LangGraph.Checkpoint.Sqlite.SchemaSpec qualified as SchemaSpec
 import LangGraph.Checkpoint.PutWritesSpec qualified as PutWritesSpec
 import LangGraph.Checkpoint.Conformance.CapabilitiesSpec qualified as CapabilitiesSpec
 import LangGraph.Checkpoint.Conformance.InitializerSpec qualified as InitializerSpec
@@ -32,6 +33,7 @@ main = hspec $ do
   DeltaHistorySpec.spec
   IdSpec.spec
   MemorySpec.spec
+  SchemaSpec.spec
   PutWritesSpec.spec
   CapabilitiesSpec.spec
   ConformanceSpec.spec
