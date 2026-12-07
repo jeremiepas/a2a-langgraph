@@ -145,6 +145,21 @@ spec = do
         `shouldThrow` (== StoreMetadataCountMismatch 1 2)
       after <- readIORef (storeEntries store)
       after `shouldBe` before
+
+    it "refuses a model that returns one vector for two texts with StoreVectorCountMismatch" $ do
+      let oneVectorModel =
+            Embeddings
+              { embedDocuments = \_ -> pure [[0, 0, 0]]
+              , embedQuery = \_ -> pure [0, 0, 0]
+              }
+      store <- newInMemoryVectorStore oneVectorModel
+      _ <- addDocuments store [Document (Just "kept") "kept" Map.empty] Nothing
+      before <- readIORef (storeEntries store)
+      addTexts store ["foo", "bar"] Nothing (Just ["1", "2"])
+        `shouldThrow` (== StoreVectorCountMismatch 1 2)
+      after <- readIORef (storeEntries store)
+      after `shouldBe` before
+
   describe "Delete by identifier" $ do
     pure ()
   describe "Get documents by identifier" $ do

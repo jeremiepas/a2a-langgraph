@@ -34,6 +34,9 @@ data StoreError
   | -- | A non-empty metadata list does not hold one object per text, given as
     -- the number of metadata objects and the number of texts.
     StoreMetadataCountMismatch !Int !Int
+  | -- | The embedding model returned another number of vectors than it was
+    -- given texts, given as the number of vectors and the number of texts.
+    StoreVectorCountMismatch !Int !Int
   deriving stock (Eq, Show)
 
 -- | A store failure can be thrown and caught as an exception.
@@ -55,17 +58,20 @@ newInMemoryVectorStore model = InMemoryVectorStore model <$> newIORef Map.empty
 
 -- | Add documents to the store and return their identifiers in document order.
 --
--- The texts of all documents are embedded in one call to the store's model. A
--- non-empty identifier list must hold one identifier per document, otherwise
--- the operation fails with 'StoreIdCountMismatch' before changing the store. A
--- valid list is used in document order and wins over the identifier each
--- document carries; without one, the identifier of the document is used, and a
--- document without an identifier gets a fresh version 4 UUID. Adding a
--- document whose identifier already exists replaces its entry.
+-- The texts of all documents are embedded in one call to the store's model. The
+-- result must hold one vector per document, otherwise the operation fails with
+-- 'StoreVectorCountMismatch' before changing the store. A non-empty identifier
+-- list must hold one identifier per document, otherwise the operation fails
+-- with 'StoreIdCountMismatch' before changing the store. A valid list is used
+-- in document order and wins over the identifier each document carries; without
+-- one, the identifier of the document is used, and a document without an
+-- identifier gets a fresh version 4 UUID. Adding a document whose identifier
+-- already exists replaces its entry.
 addDocuments :: InMemoryVectorStore -> [Document] -> Maybe [Text] -> IO [Text]
 addDocuments store documents maybeIdentifiers = do
   let texts = map documentContent documents
   vectors <- embedDocuments (storeEmbeddingModel store) texts
+  checkVectorCount vectors documents
   checkIdentifierCount documents maybeIdentifiers
   identifiers <- resolveIdentifiers documents maybeIdentifiers
   let entries =
@@ -110,6 +116,15 @@ fromTexts model texts maybeMetadata maybeIdentifiers = do
   store <- newInMemoryVectorStore model
   _ <- addTexts store texts maybeMetadata maybeIdentifiers
   pure store
+
+-- | Refuse a model result that does not hold one vector per document, which
+-- would otherwise silently drop documents when zipping the vectors with the
+-- identifiers.
+checkVectorCount :: [[Double]] -> [Document] -> IO ()
+checkVectorCount vectors documents =
+  if length vectors /= length documents
+    then throwIO (StoreVectorCountMismatch (length vectors) (length documents))
+    else pure ()
 
 -- | Refuse a non-empty identifier list that does not hold one identifier per
 -- document. An absent or empty list is accepted, as the document identifiers
