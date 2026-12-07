@@ -11,11 +11,13 @@ import LangChain.Core.LanguageModels.Stream.Bridge
   , chunksToEvents
   , chunksToMessage
   , finalizeBlock
+  , messageToEvents
   , startSkeleton
   )
 import LangChain.Core.LanguageModels.Stream.Finish (FinishFields (..))
 import LangChain.Core.LanguageModels.Stream.Model
-  ( Message (..)
+  ( InvalidToolCall (..)
+  , Message (..)
   , MessageContent (..)
   , ToolCall (..)
   )
@@ -686,6 +688,144 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
                  , (BlockIndexInt 1, "reasoning")
                  ]
 
+  it "replays Hello world as message start, block start, text delta, block finish and message finish with start id msg-1" $ do
+    events <-
+      messageToEvents
+        Nothing
+        (messageOf (Just "msg-1") (MessageText "Hello world"))
+    map eventName events
+      `shouldBe` [ "message-start"
+                 , "content-block-start"
+                 , "content-block-delta"
+                 , "content-block-finish"
+                 , "message-finish"
+                 ]
+    case events of
+      [ MessageStart identifier _ _
+        , ContentBlockStart startIndex start
+        , ContentBlockDelta deltaIndex (TextDelta deltaText)
+        , ContentBlockFinish finishIndex finished
+        , MessageFinish {}
+        ] -> do
+          identifier `shouldBe` Just "msg-1"
+          startIndex `shouldBe` BlockIndexInt 0
+          blockTextValue start `shouldBe` ""
+          deltaIndex `shouldBe` BlockIndexInt 0
+          deltaText `shouldBe` "Hello world"
+          finishIndex `shouldBe` BlockIndexInt 0
+          blockTextValue finished `shouldBe` "Hello world"
+      other -> fail ("unexpected text replay: " <> show other)
+
+  it "replays empty content as exactly message start and message finish" $ do
+    events <-
+      messageToEvents
+        Nothing
+        (messageOf (Just "msg-empty") (MessageText ""))
+    map eventName events
+      `shouldBe` ["message-start", "message-finish"]
+
+  it "emits no content-block-delta and one tool_call finish with args {q: hi}" $ do
+    let toolCallValue =
+          object
+            [ "type" .= ("tool_call" :: Text)
+            , "id" .= ("tc1" :: Text)
+            , "name" .= ("search" :: Text)
+            , "args" .= object ["q" .= ("hi" :: Text)]
+            ]
+        message =
+          (messageOf (Just "msg-1") (MessageBlocks [nonStandardBlock toolCallValue (Just "tc1")]))
+            { messageToolCalls =
+                [ ToolCall
+                    { toolCallId = "tc1"
+                    , toolCallName = "search"
+                    , toolCallArgs = object ["q" .= ("hi" :: Text)]
+                    , toolCallType = "tool_call"
+                    }
+                ]
+            }
+    events <- messageToEvents Nothing message
+    [() | ContentBlockDelta _ _ <- events] `shouldBe` []
+    case [block | ContentBlockFinish _ block <- events] of
+      [block] -> do
+        blockTypeName block `shouldBe` "tool_call"
+        blockJsonField "args" block
+          `shouldBe` Just (object ["q" .= ("hi" :: Text)])
+      other -> fail ("unexpected tool call replay finishes: " <> show other)
+
+  it "replays msg-orig with the start id msg-override" $ do
+    events <-
+      messageToEvents
+        (Just "msg-override")
+        (messageOf (Just "msg-orig") (MessageText "hi"))
+    case events of
+      (MessageStart identifier _ _ : _) ->
+        identifier `shouldBe` Just "msg-override"
+      other -> fail ("unexpected override replay: " <> show other)
+
+  it "sends the arguments of a replayed tool call chunk as one slice" $ do
+    let chunkValue =
+          object
+            [ "type" .= ("tool_call_chunk" :: Text)
+            , "id" .= ("tc1" :: Text)
+            , "name" .= ("search" :: Text)
+            , "args" .= ("{\"q\": \"hi\"}" :: Text)
+            ]
+        message =
+          messageOf
+            (Just "msg-1")
+            (MessageBlocks [nonStandardBlock chunkValue (Just "tc1")])
+    events <- messageToEvents Nothing message
+    let deltas =
+          [ arguments
+          | ContentBlockDelta _ (ToolCallArgsDelta arguments) <- events
+          ]
+    deltas `shouldBe` ["{\"q\": \"hi\"}"]
+
+  it "surfaces invalid tool calls as finished blocks and lands the usage on the message finish" $ do
+    let usage =
+          UsageMetadata
+            { usageInputTokens = 10
+            , usageOutputTokens = 5
+            , usageTotalTokens = 15
+            , usageInputTokenDetails = Map.empty
+            , usageOutputTokenDetails = Map.empty
+            }
+        invalidCall =
+          InvalidToolCall
+            { invalidToolCallType = "invalid_tool_call"
+            , invalidToolCallId = Just "bad1"
+            , invalidToolCallName = Just "search"
+            , invalidToolCallArgs = Just "not json"
+            , invalidToolCallError =
+                Just "Failed to parse tool call arguments as JSON"
+            }
+        message =
+          (messageOf (Just "msg-1") (MessageBlocks []))
+            { messageInvalidToolCalls = [invalidCall]
+            , messageUsageMetadata = Just usage
+            , messageResponseMetadata =
+                Map.singleton "finish_reason" (String "stop")
+            }
+    events <- messageToEvents Nothing message
+    map eventName events
+      `shouldBe` [ "message-start"
+                 , "content-block-start"
+                 , "content-block-finish"
+                 , "message-finish"
+                 ]
+    case [block | ContentBlockFinish _ block <- events] of
+      [block] -> do
+        blockTypeName block `shouldBe` "invalid_tool_call"
+        blockJsonText "id" block `shouldBe` Just "bad1"
+        blockJsonText "args" block `shouldBe` Just "not json"
+      other -> fail ("unexpected invalid replay finishes: " <> show other)
+    case reverse events of
+      (MessageFinish metadata finishUsage finishFieldsValue _ : _) -> do
+        metadata `shouldBe` Map.singleton "finish_reason" (String "stop")
+        finishUsage `shouldBe` Just usage
+        finishFieldsValue `shouldBe` FinishFields (Just "stop") Nothing Nothing
+      other -> fail ("unexpected invalid replay finish: " <> show other)
+
 -- | Build the non-standard carrier of a provider block object.
 nonStandardBlock :: Value -> Maybe Text -> ContentBlock
 nonStandardBlock value identifier =
@@ -748,6 +888,20 @@ startedValue other = error ("expected a non-standard start, got " <> show other)
 finalizedValue :: ContentBlock -> Value
 finalizedValue (NonStandardBlock block) = nonStandardBlockValue block
 finalizedValue other = error ("expected a non-standard block, got " <> show other)
+
+-- | One assembled message with no optional metadata.
+messageOf :: Maybe Text -> MessageContent -> Message
+messageOf identifier content =
+  Message
+    { messageId = identifier
+    , messageContent = content
+    , messageText = ""
+    , messageToolCalls = []
+    , messageInvalidToolCalls = []
+    , messageResponseMetadata = Map.empty
+    , messageUsageMetadata = Nothing
+    , messageAdditionalKwargs = Map.empty
+    }
 
 -- | One chunk of a streamed assistant message with no metadata.
 chunkOf :: [ContentBlock] -> MessageChunk

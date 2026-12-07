@@ -24,6 +24,7 @@ module LangChain.Core.LanguageModels.Stream.Bridge
   , finalizeBlock
   , chunksToEvents
   , chunksToMessage
+  , messageToEvents
   ) where
 
 import Control.Applicative ((<|>))
@@ -39,7 +40,9 @@ import Data.Text.Encoding (encodeUtf8)
 import LangChain.Core.LanguageModels.Stream.Finish (finishFields)
 import LangChain.Core.LanguageModels.Stream.Model
   ( EventSource (..)
-  , Message
+  , InvalidToolCall (..)
+  , Message (..)
+  , MessageContent (..)
   , modelStreamOutput
   , newChatModelStream
   )
@@ -170,6 +173,102 @@ chunksToMessage messageId chunks = do
   stream <- newChatModelStream messageId source
   message <- modelStreamOutput stream
   pure (message, gatewayMetadataOf chunks)
+
+-- | Replay an existing message as the event stream of a call.
+--
+-- A message that comes back whole, from a graph node, a checkpoint or a cache
+-- hit, is replayed so its consumers see the same lifecycle a live call
+-- produces: a message start, then for every content block a start, its delta
+-- when the block has incremental content and its finish, then the message
+-- finish. A text or reasoning block yields one delta with its whole content and
+-- a tool call chunk yields its arguments as one slice, while an already
+-- finalized block yields no delta. The invalid tool calls the assembled message
+-- keeps out of its content surface as finished @invalid_tool_call@ blocks, the
+-- usage lands on the message finish, and the finish metadata and the additional
+-- keyword arguments are preserved. The identifier given to the replay wins over
+-- the identifier of the message, and the message start keeps only the provider
+-- and model hints of the response metadata.
+messageToEvents :: Maybe Text -> Message -> IO [StreamEvent]
+messageToEvents overrideId message =
+  pure (startEvent : concatMap blockEvents indexedBlocks <> [finishEvent])
+  where
+    blocks = replayBlocks message
+    indexedBlocks = zip [0 ..] blocks
+    startEvent =
+      MessageStart
+        { messageStartId = overrideId <|> messageId message
+        , messageStartRole = Just "assistant"
+        , messageStartMetadata = startMetadata (messageResponseMetadata message)
+        }
+    blockEvents (position, block) =
+      ContentBlockStart wireIndex (startSkeleton block)
+        : ( maybe
+              []
+              (\delta -> [ContentBlockDelta wireIndex delta])
+              (blockDelta block)
+              <> [ContentBlockFinish wireIndex (finalizeBlock block)]
+          )
+      where
+        wireIndex = BlockIndexInt position
+    finishEvent =
+      MessageFinish
+        { messageFinishMetadata = messageResponseMetadata message
+        , messageFinishUsage = messageUsageMetadata message
+        , messageFinishFields =
+            finishFields
+              (Just (messageResponseMetadata message))
+              hasToolCalls
+              hasRefusal
+        , messageFinishAdditionalKwargs = messageAdditionalKwargs message
+        }
+    hasToolCalls = not (null (messageToolCalls message))
+    hasRefusal = any ((== "refusal") . contentBlockType) blocks
+
+-- | The content blocks a replay emits, in wire order.
+--
+-- The finished blocks of the assembled message are replayed first, and the
+-- invalid tool calls kept beside the content follow them, each as an
+-- @invalid_tool_call@ block. A message whose content is the accumulated text
+-- of a call that finished no block replays that text as one text block; an
+-- empty text replays no block at all.
+replayBlocks :: Message -> [ContentBlock]
+replayBlocks message =
+  contentReplayBlocks (messageContent message)
+    <> map invalidToolCallBlock (messageInvalidToolCalls message)
+
+-- | The blocks of the message content.
+contentReplayBlocks :: MessageContent -> [ContentBlock]
+contentReplayBlocks (MessageBlocks blocks) = blocks
+contentReplayBlocks (MessageText text)
+  | Text.null text = []
+  | otherwise =
+      [ TextBlock
+          TextContentBlock
+            { textBlockText = text
+            , textBlockAnnotations = []
+            , textBlockId = Nothing
+            , textBlockIndex = Nothing
+            , textBlockExtras = Map.empty
+            }
+      ]
+
+-- | Turn an invalid tool call into the finished block of a replay.
+invalidToolCallBlock :: InvalidToolCall -> ContentBlock
+invalidToolCallBlock invalidCall =
+  NonStandardBlock
+    NonStandardContentBlock
+      { nonStandardBlockValue = Object (KeyMap.fromList fields)
+      , nonStandardBlockId = invalidToolCallId invalidCall
+      , nonStandardBlockIndex = Nothing
+      }
+  where
+    fields =
+      [(Key.fromText "type", String "invalid_tool_call")]
+        <> textField "id" (invalidToolCallId invalidCall)
+        <> textField "name" (invalidToolCallName invalidCall)
+        <> textField "args" (invalidToolCallArgs invalidCall)
+        <> textField "error" (invalidToolCallError invalidCall)
+    textField key = maybe [] (\value -> [(Key.fromText key, String value)])
 
 -- | Build a source that yields a fixed list of events.
 --
