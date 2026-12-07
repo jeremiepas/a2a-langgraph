@@ -1,16 +1,197 @@
 module LangChain.Core.Messages.AISpec (spec) where
 
-import Data.Aeson (Value, object, (.=))
+import Data.Aeson (Value, object, toJSON, (.=))
 import qualified Data.Map.Strict as Map
 import LangChain.Core.Messages.AI
-  ( UsageMetadata (..)
+  ( AIMessage (..)
+  , AIMessageChunk (..)
+  , ChunkPosition (..)
+  , UsageMetadata (..)
+  , aiMessageChunkFromJson
+  , aiMessageChunkToJson
+  , aiMessageChunkType
+  , aiMessageFromJson
+  , aiMessageToJson
+  , aiMessageType
+  , newAIMessage
+  , newAIMessageChunk
   , usageMetadataFromJson
   , usageMetadataToJson
+  )
+import LangChain.Core.Messages.Base
+  ( BaseMessage (..)
+  , Content (..)
+  )
+import LangChain.Core.Messages.Content
+  ( ContentBlock (..)
+  , NonStandardContentBlock (..)
+  )
+import LangChain.Core.Messages.Tool
+  ( ToolCall (..)
+  , invalidToolCall
+  , toolCall
+  , toolCallChunk
+  , toolCallTypeName
   )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 spec :: Spec
 spec = describe "LangChain.Core.Messages.AI" $ do
+  describe "type names" $ do
+    it "reports ai and AIMessageChunk" $ do
+      aiMessageType `shouldBe` "ai"
+      aiMessageChunkType `shouldBe` "AIMessageChunk"
+
+  describe "AIMessage tool calls" $ do
+    it "completes a plain tool call with the tool_call marker" $ do
+      let plain =
+            ToolCall
+              { toolCallId = Just "abc"
+              , toolCallName = "foo"
+              , toolCallArgs = object ["a" .= ("b" :: String)]
+              , toolCallType = Nothing
+              }
+          message =
+            newAIMessage
+              (baseMessage (TextContent ""))
+              [plain]
+              []
+              Nothing
+      aiToolCalls message
+        `shouldBe` [ toolCall
+                       (Just "abc")
+                       "foo"
+                       (object ["a" .= ("b" :: String)])
+                   ]
+      map toolCallType (aiToolCalls message) `shouldBe` [Just toolCallTypeName]
+
+    it "splits two raw provider calls into one valid foo call and one invalid bar call" $ do
+      let rawCalls =
+            toJSON
+              ( [ object
+                    [ "function"
+                        .= object
+                          [ "name" .= ("foo" :: String)
+                          , "arguments" .= ("{\"a\": 1}" :: String)
+                          ]
+                    ]
+                , object
+                    [ "function"
+                        .= object
+                          [ "name" .= ("bar" :: String)
+                          , "arguments" .= ("{" :: String)
+                          ]
+                    ]
+                ]
+                  :: [Value]
+              )
+          base =
+            (baseMessage (TextContent ""))
+              { messageAdditionalKwargs =
+                  Map.fromList [("tool_calls", rawCalls)]
+              }
+          message = newAIMessage base [] [] Nothing
+      aiToolCalls message
+        `shouldBe` [toolCall Nothing "foo" (object ["a" .= (1 :: Int)])]
+      aiInvalidToolCalls message
+        `shouldBe` [invalidToolCall Nothing (Just "bar") (Just "{") Nothing]
+
+    it "adds a tool call from a content block" $ do
+      let block =
+            NonStandardBlock
+              NonStandardContentBlock
+                { nonStandardBlockValue =
+                    object
+                      [ "type" .= ("tool_call" :: String)
+                      , "name" .= ("foo" :: String)
+                      , "args" .= object ["a" .= (1 :: Int)]
+                      , "id" .= ("1" :: String)
+                      ]
+                , nonStandardBlockId = Just "1"
+                , nonStandardBlockIndex = Nothing
+                }
+          message =
+            newAIMessage
+              (baseMessage (BlockContent [block]))
+              []
+              []
+              Nothing
+      aiToolCalls message
+        `shouldBe` [ toolCall
+                       (Just "1")
+                       "foo"
+                       (object ["a" .= (1 :: Int)])
+                   ]
+
+  describe "AIMessageChunk tool calls" $ do
+    it "parses one complete tool call chunk into a foo call with identifier 1" $ do
+      let chunk = toolCallChunk (Just "1") (Just "foo") (Just "{\"a\": 1}") (Just 0)
+          message =
+            newAIMessageChunk
+              (newAIMessage (baseMessage (TextContent "")) [] [] Nothing)
+              [chunk]
+              Nothing
+      aiToolCalls (aiChunkMessage message)
+        `shouldBe` [ toolCall
+                       (Just "1")
+                       "foo"
+                       (object ["a" .= (1 :: Int)])
+                   ]
+      aiInvalidToolCalls (aiChunkMessage message) `shouldBe` []
+      aiChunkToolCallChunks message `shouldBe` [chunk]
+
+    it "turns a missing argument text into an empty object" $ do
+      let chunk = toolCallChunk Nothing (Just "foo") Nothing (Just 0)
+          message =
+            newAIMessageChunk
+              (newAIMessage (baseMessage (TextContent "")) [] [] Nothing)
+              [chunk]
+              Nothing
+      aiToolCalls (aiChunkMessage message)
+        `shouldBe` [toolCall Nothing "foo" (object [])]
+
+    it "turns a non-object argument into an invalid call" $ do
+      let chunk = toolCallChunk Nothing (Just "foo") (Just "[1]") (Just 0)
+          message =
+            newAIMessageChunk
+              (newAIMessage (baseMessage (TextContent "")) [] [] Nothing)
+              [chunk]
+              Nothing
+      aiInvalidToolCalls (aiChunkMessage message)
+        `shouldBe` [invalidToolCall Nothing (Just "foo") (Just "[1]") Nothing]
+
+  describe "JSON" $ do
+    it "writes and reads back an AI message with a tool call and usage" $ do
+      let usage =
+            UsageMetadata
+              { usageInputTokens = 1
+              , usageOutputTokens = 2
+              , usageTotalTokens = 3
+              , usageInputTokenDetails = Map.empty
+              , usageOutputTokenDetails = Map.empty
+              }
+          message =
+            newAIMessage
+              ((baseMessage (TextContent "x")) {messageId = Just "1"})
+              [toolCall (Just "abc") "foo" (object ["a" .= ("b" :: String)])]
+              []
+              (Just usage)
+      aiMessageFromJson (aiMessageToJson message) `shouldBe` Right message
+
+    it "writes and reads back an AI message chunk" $ do
+      let chunkMessage =
+            newAIMessageChunk
+              (newAIMessage (baseMessage (TextContent "x")) [] [] Nothing)
+              [ toolCallChunk
+                  (Just "1")
+                  (Just "foo")
+                  (Just "{\"a\":1}")
+                  (Just 0)
+              ]
+              (Just ChunkLast)
+      aiMessageChunkFromJson (aiMessageChunkToJson chunkMessage)
+        `shouldBe` Right chunkMessage
+
   describe "UsageMetadata JSON" $ do
     it "reads 350/240/590 with cache read 100 and reasoning 200" $ do
       let input = usageWithDetails
@@ -51,6 +232,17 @@ spec = describe "LangChain.Core.Messages.AI" $ do
               }
       usageMetadataFromJson input `shouldBe` Right expected
       usageMetadataToJson expected `shouldBe` input
+
+-- | Build an AI message's common fields with no additional data.
+baseMessage :: Content -> BaseMessage
+baseMessage content =
+  BaseMessage
+    { messageContent = content
+    , messageAdditionalKwargs = Map.empty
+    , messageResponseMetadata = Map.empty
+    , messageName = Nothing
+    , messageId = Nothing
+    }
 
 -- | The usage example of the spec, with both detail objects.
 usageWithDetails :: Value

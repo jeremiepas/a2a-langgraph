@@ -4,24 +4,71 @@
 --
 -- | The AI message and chunk, tool calls and usage metadata.
 --
--- This module holds the usage metadata of an assistant message. The three
--- counts are required and the two detail objects are maps of integer counts
--- that a provider may leave absent or only partly fill.
+-- An AI message is a model response. It carries the common fields of
+-- 'BaseMessage', the tool calls the model asked for, the calls whose arguments
+-- could not be read and optional usage metadata. The chunk variant adds the
+-- tool-call fragments a streaming model yields and the position of the chunk in
+-- the stream. The constructors complete a plain tool call with its marker,
+-- read raw provider calls from @additional_kwargs["tool_calls"]@ and parse a
+-- chunk's fragments into tool calls, following the Python @AIMessage@ and
+-- @AIMessageChunk@ validators.
 module LangChain.Core.Messages.AI
   ( UsageMetadata (..)
   , usageMetadataToJson
   , usageMetadataFromJson
+  , AIMessage (..)
+  , AIMessageChunk (..)
+  , ChunkPosition (..)
+  , aiMessageType
+  , aiMessageChunkType
+  , newAIMessage
+  , newAIMessageChunk
+  , aiMessageToJson
+  , aiMessageFromJson
+  , aiMessageChunkToJson
+  , aiMessageChunkFromJson
   ) where
 
-import Data.Aeson (Value (..), fromJSON, object, (.=))
+import Data.Aeson (Value (..), eitherDecodeStrict', encode, fromJSON, object, toJSON, (.=))
 import Data.Aeson.Key (Key)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Aeson.Types (Pair, Result (..))
+import qualified Data.ByteString.Lazy as Lazy
+import Data.Either (partitionEithers)
+import Data.Foldable (toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (mapMaybe)
 import Data.Text (Text)
-import LangChain.Core.Messages.Base (MessageError (..))
+import qualified Data.Text as Text
+import Data.Text.Encoding (decodeUtf8, encodeUtf8)
+import LangChain.Core.Messages.Base
+  ( BaseMessage (..)
+  , Content (..)
+  , MessageError (..)
+  , messageFromJson
+  , messageToObject
+  )
+import LangChain.Core.Messages.Content
+  ( ContentBlock (..)
+  , NonStandardContentBlock (..)
+  )
+import LangChain.Core.Messages.Tool
+  ( InvalidToolCall (..)
+  , ToolCall (..)
+  , ToolCallChunk (..)
+  , defaultToolParser
+  , invalidToolCall
+  , invalidToolCallFromJson
+  , invalidToolCallToJson
+  , toolCallChunk
+  , toolCallChunkFromJson
+  , toolCallChunkToJson
+  , toolCallFromJson
+  , toolCallToJson
+  , toolCallTypeName
+  )
 
 -- | The token usage of an assistant message.
 --
@@ -42,6 +89,129 @@ data UsageMetadata = UsageMetadata
   -- ^ The provider-specific output token counts.
   }
   deriving stock (Eq, Show)
+
+-- | An AI message and its tool calls.
+--
+-- The message is a model response. The tool calls are the valid requests the
+-- model made, the invalid calls keep requests whose raw arguments could not be
+-- read, and the usage metadata is the optional token count the provider
+-- reported.
+data AIMessage = AIMessage
+  { aiMessageBase :: !BaseMessage
+  -- ^ The common fields of the message.
+  , aiToolCalls :: ![ToolCall]
+  -- ^ The valid tool calls the model asked for.
+  , aiInvalidToolCalls :: ![InvalidToolCall]
+  -- ^ The tool calls whose arguments could not be read.
+  , aiUsageMetadata :: !(Maybe UsageMetadata)
+  -- ^ The optional token usage of the response.
+  }
+  deriving stock (Eq, Show)
+
+-- | A streamed fragment of an AI message.
+--
+-- The embedded message holds the fields that accumulate across the stream, the
+-- tool-call chunks hold the fragments of the calls, and the position marks the
+-- final chunk of the stream.
+data AIMessageChunk = AIMessageChunk
+  { aiChunkMessage :: !AIMessage
+  -- ^ The AI message the chunk continues.
+  , aiChunkToolCallChunks :: ![ToolCallChunk]
+  -- ^ The tool-call fragments this chunk carries.
+  , aiChunkPosition :: !(Maybe ChunkPosition)
+  -- ^ The position of the chunk in the stream, when it is the last one.
+  }
+  deriving stock (Eq, Show)
+
+-- | The position of a chunk in a streamed message.
+--
+-- Python only types the final chunk, so the sum has one constructor whose
+-- Python text is @last@.
+data ChunkPosition
+  = ChunkLast
+  -- ^ The chunk ends the stream.
+  deriving stock (Eq, Ord, Show)
+
+-- | The Python type name of an AI message.
+aiMessageType :: Text
+aiMessageType = "ai"
+
+-- | The Python type name of an AI message chunk.
+aiMessageChunkType :: Text
+aiMessageChunkType = "AIMessageChunk"
+
+-- | Build an AI message, completing and parsing its tool calls.
+--
+-- Every explicit tool call is completed with the @tool_call@ marker. When no
+-- explicit tool call is given, the constructor reads the tool-call blocks of a
+-- block content; when neither an explicit tool call nor an invalid call is
+-- given, it also reads the raw provider calls under
+-- @additional_kwargs["tool_calls"]@, splitting them into valid and invalid
+-- calls with 'defaultToolParser'.
+newAIMessage ::
+  BaseMessage ->
+  [ToolCall] ->
+  [InvalidToolCall] ->
+  Maybe UsageMetadata ->
+  AIMessage
+newAIMessage base toolCalls invalidCalls usage =
+  AIMessage
+    { aiMessageBase = base
+    , aiToolCalls = calls
+    , aiInvalidToolCalls = invalids
+    , aiUsageMetadata = usage
+    }
+  where
+    completedCalls = map completeToolCall toolCalls
+    blockCalls = map completeToolCall (toolCallsFromContent (messageContent base))
+    (rawCalls, rawInvalidCalls) = rawToolCalls base
+
+    calls
+      | not (null toolCalls) = completedCalls
+      | not (null blockCalls) = blockCalls
+      | null invalidCalls = rawCalls
+      | otherwise = []
+
+    invalids
+      | not (null toolCalls) = invalidCalls
+      | not (null blockCalls) = invalidCalls
+      | null invalidCalls = rawInvalidCalls
+      | otherwise = invalidCalls
+
+-- | Build an AI message chunk, parsing its tool-call fragments.
+--
+-- When the chunk carries tool-call fragments, every fragment is read as a tool
+-- call: a missing or empty argument text becomes an empty object, a parsed
+-- object becomes a valid call, and a fragment whose arguments do not read as an
+-- object becomes an invalid call. When no fragment is given, the constructor
+-- derives the fragments from the embedded message's tool calls, following the
+-- Python @init_tool_calls@ validator.
+newAIMessageChunk ::
+  AIMessage ->
+  [ToolCallChunk] ->
+  Maybe ChunkPosition ->
+  AIMessageChunk
+newAIMessageChunk message chunks position =
+  case chunks of
+    [] ->
+      AIMessageChunk
+        { aiChunkMessage = message
+        , aiChunkToolCallChunks =
+            map toolCallToChunk (aiToolCalls message)
+              <> map invalidCallToChunk (aiInvalidToolCalls message)
+        , aiChunkPosition = position
+        }
+    _ ->
+      let (invalids, calls) = partitionEithers (map parseToolCallChunk chunks)
+       in AIMessageChunk
+            { aiChunkMessage =
+                message
+                  { aiToolCalls = calls
+                  , aiInvalidToolCalls = invalids
+                  }
+            , aiChunkToolCallChunks = chunks
+            , aiChunkPosition = position
+            }
 
 -- | Write usage metadata in the Python JSON form.
 --
@@ -84,6 +254,239 @@ usageMetadataFromJson _ =
     ( MessageError
         "usageMetadataFromJson: expected a JSON object"
     )
+
+-- | Write an AI message as the Python @{type, data}@ envelope.
+aiMessageToJson :: AIMessage -> Value
+aiMessageToJson = aiMessageEnvelope aiMessageType
+
+-- | Read an AI message from its Python @{type, data}@ envelope.
+--
+-- The tool calls and invalid calls are read from their arrays, the usage
+-- metadata is read when present, and the constructor applies the raw provider
+-- call parse when neither call array is given.
+aiMessageFromJson :: Value -> Either MessageError AIMessage
+aiMessageFromJson value = do
+  base <- messageFromJson value
+  toolCalls <- readCallsField "tool_calls" toolCallFromJson value
+  invalidCalls <- readCallsField "invalid_tool_calls" invalidToolCallFromJson value
+  usage <- readUsageField value
+  pure (newAIMessage base toolCalls invalidCalls usage)
+
+-- | Write an AI message chunk as the Python @{type, data}@ envelope.
+aiMessageChunkToJson :: AIMessageChunk -> Value
+aiMessageChunkToJson (AIMessageChunk message chunks position) =
+  object
+    [ "type" .= aiMessageChunkType
+    , "data"
+        .= insertFields
+          [ ("tool_call_chunks", toJSON (map toolCallChunkToJson chunks))
+          , ("chunk_position", maybe Null (String . chunkPositionText) position)
+          ]
+          (aiMessageDataObject aiMessageChunkType message)
+    ]
+
+-- | Read an AI message chunk from its Python @{type, data}@ envelope.
+--
+-- The embedded AI message is read first, then the tool-call fragments and the
+-- chunk position, and the constructor parses the fragments into tool calls.
+aiMessageChunkFromJson :: Value -> Either MessageError AIMessageChunk
+aiMessageChunkFromJson value = do
+  message <- aiMessageFromJson value
+  chunks <- readCallsField "tool_call_chunks" toolCallChunkFromJson value
+  position <- readChunkPosition value
+  pure (newAIMessageChunk message chunks position)
+
+-- | Write an AI message under the given type name as its Python envelope.
+aiMessageEnvelope :: Text -> AIMessage -> Value
+aiMessageEnvelope messageType message =
+  object
+    [ "type" .= messageType
+    , "data" .= aiMessageDataObject messageType message
+    ]
+
+-- | Write the data object of an AI message.
+aiMessageDataObject :: Text -> AIMessage -> Value
+aiMessageDataObject messageType message =
+  insertFields
+    [ ( "tool_calls"
+      , toJSON (map (toolCallToJson . completeToolCall) (aiToolCalls message))
+      )
+    , ("invalid_tool_calls", toJSON (map invalidToolCallToJson (aiInvalidToolCalls message)))
+    , ( "usage_metadata"
+      , maybe Null usageMetadataToJson (aiUsageMetadata message)
+      )
+    ]
+    (messageToObject (aiMessageBase message) messageType)
+
+-- | Complete a plain tool call with the Python type marker.
+completeToolCall :: ToolCall -> ToolCall
+completeToolCall call = call {toolCallType = Just toolCallTypeName}
+
+-- | Read the tool-call blocks of a block content.
+--
+-- A non-standard block whose @type@ is @tool_call@ is read as a 'ToolCall'.
+-- The other blocks, and a text content, contribute no call.
+toolCallsFromContent :: Content -> [ToolCall]
+toolCallsFromContent (BlockContent blocks) = mapMaybe blockToolCall blocks
+toolCallsFromContent _ = []
+
+-- | Read one content block as a tool call when it is a @tool_call@ block.
+blockToolCall :: ContentBlock -> Maybe ToolCall
+blockToolCall (NonStandardBlock block) =
+  case nonStandardBlockValue block of
+    value@(Object fields)
+      | lookupType fields == Just "tool_call" ->
+          either (const Nothing) Just (toolCallFromJson value)
+    _ -> Nothing
+blockToolCall _ = Nothing
+
+-- | Read the @type@ field of a JSON object.
+lookupType :: KeyMap.KeyMap Value -> Maybe Text
+lookupType fields =
+  case KeyMap.lookup "type" fields of
+    Just (String text) -> Just text
+    _ -> Nothing
+
+-- | Parse the raw provider tool calls of the additional data.
+rawToolCalls :: BaseMessage -> ([ToolCall], [InvalidToolCall])
+rawToolCalls base =
+  case Map.lookup "tool_calls" (messageAdditionalKwargs base) of
+    Just (Array rawCalls) -> defaultToolParser (toList rawCalls)
+    _ -> ([], [])
+
+-- | Parse one tool-call fragment into a valid or invalid call.
+--
+-- A missing or empty argument text becomes an empty object. A text that reads
+-- as a JSON object becomes a valid call with the chunk's name, identifier and
+-- argument object. Any other text, including text that does not parse or parses
+-- to a non-object, becomes an invalid call that keeps the raw argument text and
+-- has no error text.
+parseToolCallChunk :: ToolCallChunk -> Either InvalidToolCall ToolCall
+parseToolCallChunk chunk =
+  case toolCallChunkArgs chunk of
+    Just rawArguments
+      | not (Text.null rawArguments) ->
+          case eitherDecodeStrict' (encodeUtf8 rawArguments) :: Either String Value of
+            Right arguments@(Object _) ->
+              Right
+                ToolCall
+                  { toolCallId = toolCallChunkId chunk
+                  , toolCallName = maybe "" id (toolCallChunkName chunk)
+                  , toolCallArgs = arguments
+                  , toolCallType = Just toolCallTypeName
+                  }
+            _ -> Left invalid
+    _ ->
+      Right
+        ToolCall
+          { toolCallId = toolCallChunkId chunk
+          , toolCallName = maybe "" id (toolCallChunkName chunk)
+          , toolCallArgs = Object mempty
+          , toolCallType = Just toolCallTypeName
+          }
+  where
+    invalid =
+      invalidToolCall
+        (toolCallChunkId chunk)
+        (toolCallChunkName chunk)
+        (toolCallChunkArgs chunk)
+        Nothing
+
+-- | Derive a tool-call fragment from a complete tool call.
+toolCallToChunk :: ToolCall -> ToolCallChunk
+toolCallToChunk call =
+  toolCallChunk
+    (toolCallId call)
+    (Just (toolCallName call))
+    (Just (jsonText (toolCallArgs call)))
+    Nothing
+
+-- | Derive a tool-call fragment from an invalid tool call.
+invalidCallToChunk :: InvalidToolCall -> ToolCallChunk
+invalidCallToChunk call =
+  toolCallChunk
+    (invalidToolCallId call)
+    (invalidToolCallName call)
+    (invalidToolCallArgs call)
+    Nothing
+
+-- | Render a JSON value as compact text.
+jsonText :: Value -> Text
+jsonText = decodeUtf8 . Lazy.toStrict . encode
+
+-- | Render a chunk position as the Python string.
+chunkPositionText :: ChunkPosition -> Text
+chunkPositionText ChunkLast = "last"
+
+-- | Insert fields into the data object of an envelope.
+insertFields :: [(Key, Value)] -> Value -> Value
+insertFields fields (Object objectValue) =
+  Object
+    ( foldr
+        (\(key, fieldValue) accumulated -> KeyMap.insert key fieldValue accumulated)
+        objectValue
+        fields
+    )
+insertFields _ value = value
+
+-- | Read an array field and parse each element.
+--
+-- An absent or null field is the empty list. A field that is not an array is a
+-- 'MessageError'.
+readCallsField ::
+  Key ->
+  (Value -> Either MessageError a) ->
+  Value ->
+  Either MessageError [a]
+readCallsField key parse value =
+  case dataField key value of
+    Nothing -> Right []
+    Just Null -> Right []
+    Just (Array values) -> traverse parse (toList values)
+    Just _ ->
+      Left
+        ( MessageError
+            ( "aiMessageFromJson: the "
+                <> Key.toText key
+                <> " field is not an array"
+            )
+        )
+
+-- | Read the optional usage metadata field.
+readUsageField :: Value -> Either MessageError (Maybe UsageMetadata)
+readUsageField value =
+  case dataField "usage_metadata" value of
+    Nothing -> Right Nothing
+    Just Null -> Right Nothing
+    Just usage -> Just <$> usageMetadataFromJson usage
+
+-- | Read the optional chunk position field.
+readChunkPosition :: Value -> Either MessageError (Maybe ChunkPosition)
+readChunkPosition value =
+  case dataField "chunk_position" value of
+    Nothing -> Right Nothing
+    Just Null -> Right Nothing
+    Just (String "last") -> Right (Just ChunkLast)
+    Just (String other) ->
+      Left
+        ( MessageError
+            ( "aiMessageChunkFromJson: unexpected chunk position "
+                <> other
+            )
+        )
+    Just _ ->
+      Left
+        ( MessageError
+            "aiMessageChunkFromJson: the chunk_position field is not text"
+        )
+
+-- | Read a field from the data object of an envelope or from a bare data object.
+dataField :: Key -> Value -> Maybe Value
+dataField key (Object envelope) =
+  case KeyMap.lookup "data" envelope of
+    Just (Object dataObject) -> KeyMap.lookup key dataObject
+    _ -> KeyMap.lookup key envelope
+dataField _ _ = Nothing
 
 -- | Write a non-empty detail map under its Python key.
 detailField :: Key -> Map Text Int -> [Pair]
