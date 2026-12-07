@@ -4,6 +4,7 @@ import LangChain.Core.CachesSpec qualified as CachesSpec
 import LangChain.Core.GlobalsSpec qualified as GlobalsSpec
 import LangChain.Core.LanguageModels.BaseSpec qualified as LanguageModelsBaseSpec
 import LangChain.Core.OutputsSpec qualified as OutputsSpec
+import LangChain.Core.RateLimitersSpec qualified as RateLimitersSpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
 import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
@@ -58,6 +59,7 @@ main = hspec $ do
   GlobalsSpec.spec
   LanguageModelsBaseSpec.spec
   OutputsSpec.spec
+  RateLimitersSpec.spec
   MemoryCacheSpec.spec
   SqliteCacheSpec.spec
   BaseSpec.spec

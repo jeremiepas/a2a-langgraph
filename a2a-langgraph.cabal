@@ -48,6 +48,7 @@ library
                   , LangChain.Core.Outputs.Generation
                   , LangChain.Core.Outputs.LLMResult
                   , LangChain.Core.Outputs.RunInfo
+                  , LangChain.Core.RateLimiters
                   , LangGraph
                   , LangGraph.Cache.Base
                   , LangGraph.Cache.Memory
@@ -124,6 +125,7 @@ test-suite spec
                   , LangChain.Core.GlobalsSpec
                   , LangChain.Core.LanguageModels.BaseSpec
                   , LangChain.Core.OutputsSpec
+                  , LangChain.Core.RateLimitersSpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
                   , LangGraph.Checkpoint.BaseSpec
