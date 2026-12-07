@@ -24,7 +24,7 @@ import Test.Hspec (Spec, describe, it, shouldBe)
 -- | The tests of the base language model and its token counter.
 spec :: Spec
 spec = describe "LangChain.Core.LanguageModels.Base" $ do
-  it "counts three tokens for a bb ccc" $ do
+  it "Tokens of a text and of a message list: counts three tokens for a bb ccc" $ do
     getNumTokens whitespaceModel "a bb ccc" `shouldBe` Right 3
     getTokenIds whitespaceModel "a bb ccc" `shouldBe` Right [0, 1, 2]
 
@@ -44,7 +44,7 @@ spec = describe "LangChain.Core.LanguageModels.Base" $ do
     getNumTokensFromMessages whitespaceModel messages tools `shouldBe` Right 4
     getNumTokensFromMessages whitespaceModel messages [] `shouldBe` Right 4
 
-  it "fails with No token encoder is configured for this model." $ do
+  it "Counting without an encoder fails: fails with No token encoder is configured for this model." $ do
     getNumTokens noEncoderModel "hello" `shouldBe` Left NoTokenEncoder
     either displayException (const "") (getNumTokens noEncoderModel "hello")
       `shouldBe` "No token encoder is configured for this model."

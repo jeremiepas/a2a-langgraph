@@ -23,7 +23,7 @@ import Test.Hspec
 -- | The tests of the process-wide settings.
 spec :: Spec
 spec = describe "LangChain.Core.Globals" $ do
-  it "returns the cache after setLlmCache and Nothing after setLlmCache Nothing" $ do
+  it "The global cache can be set and cleared: returns the cache after setLlmCache and Nothing after setLlmCache Nothing" $ do
     cache <- newInMemoryCache Nothing
     cacheUpdate cache "prompt" "llm_string" [generation "hello"]
     setLlmCache (Just cache)

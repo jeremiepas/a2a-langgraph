@@ -51,7 +51,7 @@ import Test.Hspec
 -- | The tests of the structured-output wrapper.
 spec :: Spec
 spec = describe "LangChain.Core.LanguageModels.Structured" $ do
-  it "returns the argument object of a matching Answer tool call" $ do
+  it "A tool call is parsed into the schema value: returns the argument object of a matching Answer tool call" $ do
     let message =
           AI
             ( aiMessage
@@ -74,7 +74,7 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
       StructuredParsed Nothing -> pure ()
       _ -> expectationFailure "expected no parsed value"
 
-  it "returns the raw message with no parsed value and no error when no call matches" $ do
+  it "No tool call gives no parsed value: returns the raw message with no parsed value and no error when no call matches" $ do
     let message = AI (aiMessage (TextContent "no call"))
     output <-
       callStructured
@@ -87,12 +87,12 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
         failure `shouldSatisfy` isNothing
       _ -> expectationFailure "expected a raw structured result"
 
-  it "raises a model refusal error when the model refuses without the raw message" $ do
+  it "A refusal fails the call or becomes the parsing failure: raises a model refusal error when the model refuses without the raw message" $ do
     callStructured (structuredModel refusalMessage) defaultStructuredOptions
       `shouldThrow` refusalWithMessage
         "Model refused to produce the requested output (category='safety'): I cannot help"
 
-  it "returns a model refusal error as the parsing failure with the raw message" $ do
+  it "A refusal fails the call or becomes the parsing failure: returns a model refusal error as the parsing failure with the raw message" $ do
     let message =
           AI
             ( aiMessage

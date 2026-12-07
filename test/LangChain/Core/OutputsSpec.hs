@@ -42,7 +42,7 @@ import Test.Hspec (Spec, describe, it, shouldBe)
 spec :: Spec
 spec = do
   describe "LangChain.Core.Outputs.Generation" $ do
-    it "concatenates Hel and lo to Hello and merges the info a and b" $ do
+    it "Two text chunks concatenate their text and their info: concatenates Hel and lo to Hello and merges the info a and b" $ do
       let left =
             GenerationChunk
               { generationChunkText = "Hel"
@@ -99,7 +99,7 @@ spec = do
       textOf (BlockContent [block [("text", "foo"), ("type", "text")]])
         `shouldBe` "foo"
 
-    it "gives foobar for a text, reasoning and text content" $ do
+    it "The text of a chat generation follows the message content: gives foobar for a text, reasoning and text content" $ do
       let content =
             BlockContent
               [ block [("type", "text"), ("text", "foo")]
@@ -117,7 +117,7 @@ spec = do
     it "gives the empty string for an empty content list" $ do
       textOf (BlockContent []) `shouldBe` ""
 
-    it "gives the empty string for a tool_use block" $ do
+    it "A message with no text gives an empty text: gives the empty string for a tool_use block" $ do
       let content =
             BlockContent
               [object [("type" .= ("tool_use" :: Text)), ("tool_use" .= object [])]]
@@ -138,7 +138,7 @@ spec = do
               [("a", toJSON (1 :: Int)), ("b", toJSON (2 :: Int))]
       addChatGenerationChunk left right `shouldBe` Right expected
 
-    it "returns Nothing for an empty chat chunk list" $ do
+    it "Merging an empty chunk list gives nothing: returns Nothing for an empty chat chunk list" $ do
       mergeChatGenerationChunks [] `shouldBe` Right Nothing
 
     it "returns the single chunk for a one-element list and folds three chunks left to right" $ do
@@ -158,7 +158,7 @@ spec = do
       chatResultOutput result `shouldBe` Just (object [])
 
   describe "LangChain.Core.Outputs.LLMResult" $ do
-    it "keeps token usage on the first prompt and gives the second an empty token usage" $ do
+    it "Flattening keeps token usage on the first prompt only: keeps token usage on the first prompt and gives the second an empty token usage" $ do
       let firstGeneration = plain "first"
           secondGeneration = plain "second"
           output =

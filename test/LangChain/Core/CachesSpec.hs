@@ -24,7 +24,7 @@ spec = describe "LangChain.Core.Caches" $ do
     cache <- newInMemoryCache Nothing
     cacheLookup cache "prompt1" "llm_string1" `shouldReturn` Nothing
 
-  it "evicts prompt1 when prompt3 is written to a cache of two" $ do
+  it "A bounded cache evicts the oldest entry: evicts prompt1 when prompt3 is written to a cache of two" $ do
     cache <- newInMemoryCache (Just 2)
     cacheUpdate cache "prompt1" "llm_string1" [generation "one"]
     cacheUpdate cache "prompt2" "llm_string2" [generation "two"]
@@ -35,7 +35,7 @@ spec = describe "LangChain.Core.Caches" $ do
     cacheLookup cache "prompt3" "llm_string3"
       `shouldReturn` Just [generation "three"]
 
-  it "fails with maxsize must be greater than 0 for a maximum of zero" $ do
+  it "A maximum of zero is refused: fails with maxsize must be greater than 0 for a maximum of zero" $ do
     newInMemoryCache (Just 0)
       `shouldThrow` ( \failure ->
                         displayException (failure :: CacheError)

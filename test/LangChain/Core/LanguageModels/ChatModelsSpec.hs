@@ -140,7 +140,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     defaultGenerateRequest
       `shouldBe` GenerateRequest [] [] Map.empty [] Nothing
 
-  it "passes one DefinitionSchema tool named Answer and ChoiceAny to the recording model" $ do
+  it "A bound schema reaches the model as one tool requiring any call: passes one DefinitionSchema tool named Answer and ChoiceAny to the recording model" $ do
     toolsRef <- newIORef []
     choiceRef <- newIORef Nothing
     let schema =
@@ -184,7 +184,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     message <- invokeChatModel model (ModelText "hello") defaultCallOptions
     message `shouldBe` AI (aiMessage (TextContent "hello"))
 
-  it "returns an assistant message hello when the text hello is invoked" $ do
+  it "Invoking a text returns an assistant message: returns an assistant message hello when the text hello is invoked" $ do
     let model =
           simpleChatModel
             "test"
@@ -241,7 +241,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     map (map candidateContent) (llmResultGenerations result)
       `shouldBe` [[Just "reply"], [Just "reply"]]
 
-  it "records two runs of batch size one for the two message lists" $ do
+  it "A batch reports one run of batch size one per input: records two runs of batch size one for the two message lists" $ do
     eventsRef <- newIORef []
     counterRef <- newIORef (0 :: Int)
     let responses = map (Text.pack . show) ([0 .. 99] :: [Int])
@@ -286,7 +286,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     length (nub (map fst starts)) `shouldBe` 2
     length ends `shouldBe` 2
 
-  it "streams one chunk whose content is invoke for a model that only generates" $ do
+  it "A model with no stream operation falls back to one chunk: streams one chunk whose content is invoke for a model that only generates" $ do
     let model =
           simpleChatModel
             "test"
@@ -294,7 +294,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     chunks <- streamChatModel model (ModelText "hello") defaultCallOptions
     chunks `shouldBe` [AIChunk (aiMessageChunk (TextContent "invoke"))]
 
-  it "yields one chunk whose content is invoke when the model has no stream operation" $ do
+  it "A model without a stream operation still streams one chunk: yields one chunk whose content is invoke when the model has no stream operation" $ do
     let model =
           simpleChatModel
             "test"
@@ -302,7 +302,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     chunks <- streamChatModel model (ModelMessages []) defaultCallOptions
     chunks `shouldBe` [AIChunk (aiMessageChunk (TextContent "invoke"))]
 
-  it "yields hello, space and world then one empty chunk marked last, all with one identifier" $ do
+  it "A stream ends with an empty last chunk: yields hello, space and world then one empty chunk marked last, all with one identifier" $ do
     let providerChunk content =
           ChatGenerationChunk (AIChunk (aiMessageChunk content)) Nothing
         model =
@@ -476,7 +476,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     chunks <- streamChatModel model (ModelText "hello") defaultCallOptions
     chunks `shouldBe` [AIChunk (aiMessageChunk (TextContent "invoke"))]
 
-  it "gives invoke at never, stream at always, and stream then invoke at skip-only-with-tools" $ do
+  it "The three settings of the streaming switch: gives invoke at never, stream at always, and stream then invoke at skip-only-with-tools" $ do
     let streamed =
           ChatGenerationChunk
             (AIChunk (aiMessageChunk (TextContent "stream")))
@@ -540,7 +540,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     streamChatModel model (ModelText "hello") defaultCallOptions
       `shouldThrow` (== StreamChunkNotAssistant)
 
-  it "sees one start with batch size one, one end with one candidate, and no error" $ do
+  it "One invocation reports one start and one end: sees one start with batch size one, one end with one candidate, and no error" $ do
     eventsRef <- newIORef []
     let config =
           defaultRunnableConfig
@@ -758,7 +758,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
           )
       chatModelOutputVersion model `shouldBe` Just ContentProviderVersion
 
-  it "rewrites content to one text block with output_version v1 and keeps hello by default" $ do
+  it "The standard version rewrites the content of a message: rewrites content to one text block with output_version v1 and keeps hello by default" $ do
     let message = AI (aiMessage (TextContent "hello"))
         standardModel =
           (simpleChatModel "test" (\_ -> pure message))
@@ -781,7 +781,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
       invokeChatModel providerModel (ModelText "hello") defaultCallOptions
     messageContent providerMessage `shouldBe` TextContent "hello"
 
-  it "reads LC_OUTPUT_VERSION v1 on a fresh model and returns the standard content" $
+  it "The environment variable sets the default version: reads LC_OUTPUT_VERSION v1 on a fresh model and returns the standard content" $
     withEnvironment "LC_OUTPUT_VERSION" (Just "v1") $ do
       model <-
         newChatModel
@@ -848,7 +848,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
                  , BlockContent [indexedText "e" 7]
                  ]
 
-  it "returns hello, hello, goodbye and leaves the global cache empty and the local cache with two entries" $ do
+  it "A local cache is used and the global cache is left empty: returns hello, hello, goodbye and leaves the global cache empty and the local cache with two entries" $ do
     global <- newInMemoryCache Nothing
     local <- newInMemoryCache Nothing
     responsesRef <- newIORef (["hello", "goodbye"] :: [Text])
@@ -895,7 +895,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
       cacheLookup global promptKey modelKey `shouldReturn` Nothing
       cacheLookup global otherKey modelKey `shouldReturn` Nothing
 
-  it "returns hello then goodbye with no global entry when the cache is disabled" $ do
+  it "A disabled cache calls the model every time: returns hello then goodbye with no global entry when the cache is disabled" $ do
     global <- newInMemoryCache Nothing
     responsesRef <- newIORef (["hello", "goodbye"] :: [Text])
     let model =
@@ -921,7 +921,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         `shouldBe` [TextContent "hello", TextContent "goodbye"]
       cacheLookup global promptKey modelKey `shouldReturn` Nothing
 
-  it "sets total_cost to 0 on the second response" $ do
+  it "A cache hit zeroes the total token cost: sets total_cost to 0 on the second response" $ do
     local <- newInMemoryCache Nothing
     let usage =
           object
@@ -959,7 +959,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
             ]
         )
 
-  it "returns the same first response for unique-id-1, unique-id-2 and no id and leaves one entry" $ do
+  it "Message identifiers do not change the cache key: returns the same first response for unique-id-1, unique-id-2 and no id and leaves one entry" $ do
     local <- newInMemoryCache Nothing
     updatesRef <- newIORef (0 :: Int)
     responsesRef <- newIORef (["hello", "goodbye"] :: [Text])
@@ -1019,7 +1019,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     cacheLookup local (cachePromptKey [prompt]) modelKey
       `shouldReturn` Just expected
 
-  it "turns a cached plain generation hello into an assistant message" $ do
+  it "A cached plain generation becomes a chat generation: turns a cached plain generation hello into an assistant message" $ do
     local <- newInMemoryCache Nothing
     callsRef <- newIORef (0 :: Int)
     let model =
@@ -1061,7 +1061,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
           "Asked to cache, but no cache found at `langchain.cache`."
             `Text.isInfixOf` Text.pack (displayException (failure :: SomeException))
 
-  it "waits for the first call and returns the two cache hits in under a twentieth of a second" $ do
+  it "A cache hit consumes no token: waits for the first call and returns the two cache hits in under a twentieth of a second" $ do
     local <- newInMemoryCache Nothing
     limiter <-
       newInMemoryRateLimiter

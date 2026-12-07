@@ -53,12 +53,12 @@ spec = describe "LangChain.Core.LanguageModels.ModelProfile" $ do
                  , "temperature"
                  ]
 
-  it "produces no warning for max_input_tokens and tool_calling" $ do
+  it "A declared-only profile is silent: produces no warning for max_input_tokens and tool_calling" $ do
     modelProfileUnknownKeys declaredProfile `shouldBe` []
     modelProfileWarning declaredProfile `shouldBe` Nothing
     modelProfileWarning emptyProfile `shouldBe` Nothing
 
-  it "produces one warning naming another then future_field and saying to consider upgrading langchain-core" $ do
+  it "An extra key is reported once: produces one warning naming another then future_field and saying to consider upgrading langchain-core" $ do
     modelProfileUnknownKeys extraProfile `shouldBe` ["another", "future_field"]
     modelProfileWarning extraProfile
       `shouldBe` Just

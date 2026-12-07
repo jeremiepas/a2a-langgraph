@@ -52,7 +52,7 @@ import Test.Hspec
 -- | The tests of the fake chat models and their re-export.
 spec :: Spec
 spec = describe "LangChain.Core.LanguageModels.Fake" $ do
-  it "returns a, b, a for three invocations of a fake holding a and b" $ do
+  it "A list of responses wraps around: returns a, b, a for three invocations of a fake holding a and b" $ do
     model <- newFakeListModel ["a", "b"]
     messages <- forM [1 .. 3 :: Int] $ \_ ->
       invokeChatModel model (ModelText "hello") defaultCallOptions
@@ -72,7 +72,7 @@ spec = describe "LangChain.Core.LanguageModels.Fake" $ do
     finished <- getMonotonicTime
     finished - started `shouldSatisfy` (>= 0.10)
 
-  it "delivers the first piece then raises FakeListChatModelError on piece one" $ do
+  it "A chosen streamed piece fails the call: delivers the first piece then raises FakeListChatModelError on piece one" $ do
     model <-
       newFakeListModelWith
         defaultFakeListModelOptions {fakeListErrorOnChunkNumber = Just 1}

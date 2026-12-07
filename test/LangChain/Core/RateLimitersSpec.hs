@@ -21,7 +21,7 @@ import Test.Hspec
 -- | The tests of the in-memory token bucket.
 spec :: Spec
 spec = describe "LangChain.Core.RateLimiters" $ do
-  it "returns false at 0 and 0.2, true with one token at 2.0, true with zero immediately, true with one at 4.1" $ do
+  it "Two requests per second and a bucket of two: returns false at 0 and 0.2, true with one token at 2.0, true with zero immediately, true with one at 4.1" $ do
     now <- newIORef 0
     limiter <- newInMemoryRateLimiterWith (testClock now) bucketOfTwo
     nonBlockingAcquire limiter `shouldReturn` False
@@ -36,7 +36,7 @@ spec = describe "LangChain.Core.RateLimiters" $ do
     nonBlockingAcquire limiter `shouldReturn` True
     nonBlockingAcquire limiter `shouldReturn` False
 
-  it "leaves 199 tokens at 100 seconds and 499 at 10100 seconds" $ do
+  it "The bucket is capped: leaves 199 tokens at 100 seconds and 499 at 10100 seconds" $ do
     now <- newIORef 0
     limiter <- newInMemoryRateLimiterWith (testClock now) bucketOfFiveHundred
     nonBlockingAcquire limiter `shouldReturn` False
