@@ -42,6 +42,7 @@ library
                   , LangChain.Core.Callbacks.FakeModels
                   , LangChain.Core.Callbacks.Manager
                   , LangChain.Core.Globals
+                  , LangChain.Core.LanguageModels
                   , LangChain.Core.LanguageModels.Base
                   , LangChain.Core.LanguageModels.ChatModels
                   , LangChain.Core.LanguageModels.Fake
@@ -135,6 +136,7 @@ test-suite spec
                   , LangChain.Core.LanguageModels.FakeSpec
                   , LangChain.Core.LanguageModels.ModelProfileSpec
                   , LangChain.Core.LanguageModels.StructuredSpec
+                  , LangChain.Core.LanguageModelsSpec
                   , LangChain.Core.OutputsSpec
                   , LangChain.Core.RateLimitersSpec
                   , LangGraph.Cache.MemoryCacheSpec

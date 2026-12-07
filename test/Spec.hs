@@ -7,6 +7,7 @@ import LangChain.Core.LanguageModels.ChatModelsSpec qualified as LanguageModelsC
 import LangChain.Core.LanguageModels.FakeSpec qualified as LanguageModelsFakeSpec
 import LangChain.Core.LanguageModels.ModelProfileSpec qualified as LanguageModelsModelProfileSpec
 import LangChain.Core.LanguageModels.StructuredSpec qualified as LanguageModelsStructuredSpec
+import LangChain.Core.LanguageModelsSpec qualified as LanguageModelsSpec
 import LangChain.Core.OutputsSpec qualified as OutputsSpec
 import LangChain.Core.RateLimitersSpec qualified as RateLimitersSpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
@@ -66,6 +67,7 @@ main = hspec $ do
   LanguageModelsFakeSpec.spec
   LanguageModelsModelProfileSpec.spec
   LanguageModelsStructuredSpec.spec
+  LanguageModelsSpec.spec
   OutputsSpec.spec
   RateLimitersSpec.spec
   MemoryCacheSpec.spec
