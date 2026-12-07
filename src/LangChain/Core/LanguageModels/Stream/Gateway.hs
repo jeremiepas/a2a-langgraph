@@ -28,6 +28,7 @@ module LangChain.Core.LanguageModels.Stream.Gateway
   , mkGatewayOverride
   , withGatewayOverride
   , resolveGatewayConfig
+  , gatewayEnvironment
   , sameOrigin
   , gatewayMetadataHeader
   , gatewayMetadataResponseKey
@@ -37,7 +38,7 @@ module LangChain.Core.LanguageModels.Stream.Gateway
   , stripGatewayMetadata
   ) where
 
-import Control.Monad (guard)
+import Control.Monad (forM, guard)
 import Data.Aeson (Value (..), decodeStrict')
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
@@ -48,6 +49,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (encodeUtf8)
+import System.Environment (lookupEnv)
 
 -- | The inputs a provider gives to the gateway resolver.
 --
@@ -214,6 +216,28 @@ resolveGatewayConfig context environment options =
             , gatewayBaseUrlFromGateway = baseUrlFromGateway
             , gatewayHeaders = gatewayOverrideHeaders override
             }
+
+-- | Read the process environment snapshot a gateway resolution needs.
+--
+-- The snapshot holds the @LANGSMITH_GATEWAY@ switch, the gateway key, the
+-- LangSmith key and the provider base-URL and API-key variables named by the
+-- options. An unset variable is omitted and an empty value is kept, so the
+-- resolver can treat it as absent. This is the only function of the module that
+-- reads the process environment; 'resolveGatewayConfig' stays pure in the
+-- returned map, which lets a caller read the environment once and lets a test
+-- pass a hand-written snapshot.
+gatewayEnvironment :: GatewayOptions -> IO (Map Text Text)
+gatewayEnvironment options = do
+  values <- forM names $ \name -> (,) name <$> lookupEnv (Text.unpack name)
+  pure (Map.fromList [(name, Text.pack value) | (name, Just value) <- values])
+  where
+    names =
+      [ gatewaySwitchEnv
+      , gatewayApiKeyEnvName
+      , langsmithApiKeyEnvName
+      , gatewayBaseUrlEnv options
+      , gatewayApiKeyEnv options
+      ]
 
 -- | Resolve a call when no request-scoped override is in force.
 resolveGatewayConfigWithoutOverride ::

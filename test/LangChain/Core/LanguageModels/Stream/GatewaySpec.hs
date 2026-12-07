@@ -1,5 +1,6 @@
 module LangChain.Core.LanguageModels.Stream.GatewaySpec (spec) where
 
+import Control.Exception (bracket)
 import Control.Monad (forM_)
 import Data.Aeson (Value (..), object, (.=))
 import Data.Map.Strict (Map)
@@ -12,6 +13,7 @@ import LangChain.Core.LanguageModels.Stream.Gateway
   , GatewayOptions (..)
   , GatewayOverride (..)
   , applyGatewayHeaders
+  , gatewayEnvironment
   , gatewayRunMetadata
   , mkGatewayOverride
   , parseGatewayMetadata
@@ -20,6 +22,7 @@ import LangChain.Core.LanguageModels.Stream.Gateway
   , stripGatewayMetadata
   , withGatewayOverride
   )
+import System.Environment (lookupEnv, setEnv, unsetEnv)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldThrow)
 
 -- | The tests of the gateway base URL resolution.
@@ -74,10 +77,33 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Gateway" $ do
     gatewayBaseUrlFromGateway (resolve Map.empty defaultOptions)
       `shouldBe` False
 
+  describe "gatewayEnvironment" $ do
+    it "snapshots the gateway and provider variables and resolves purely in a hand-written map" $ do
+      let testOptions =
+            options
+              { gatewayBaseUrlEnv = "A2A_TEST_GATEWAY_BASE_URL"
+              , gatewayApiKeyEnv = "A2A_TEST_GATEWAY_API_KEY"
+              }
+          environment =
+            environmentFrom
+              [ ("LANGSMITH_GATEWAY", "https://eu.gateway.example.com/")
+              , ("LANGSMITH_GATEWAY_API_KEY", "gateway-key")
+              , ("LANGSMITH_API_KEY", "langsmith-key")
+              , ("A2A_TEST_GATEWAY_BASE_URL", "https://provider.example.com")
+              , ("A2A_TEST_GATEWAY_API_KEY", "provider-key")
+              ]
+      withEnvironment (Map.toList environment) $ do
+        snapshot <- gatewayEnvironment testOptions
+        snapshot `shouldBe` environment
+      let config = resolve environment testOptions
+      gatewayBaseUrl config `shouldBe` Just "https://provider.example.com"
+      gatewayApiKey config `shouldBe` Just "provider-key"
+      gatewayBaseUrlFromGateway config `shouldBe` False
+
   it "keeps an explicit key unchanged" $ do
     let explicitOptions = options {gatewayExplicitApiKey = Just "explicit-key"}
         environment =
-          gatewayEnvironment
+          environmentFrom
             [ ("LANGSMITH_GATEWAY", "true")
             , ("LANGSMITH_GATEWAY_API_KEY", "gateway-key")
             , ("LANGSMITH_API_KEY", "langsmith-key")
@@ -88,7 +114,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Gateway" $ do
 
   it "resolves gateway-key when the gateway, LangSmith and provider keys are all set and the gateway is on" $ do
     let environment =
-          gatewayEnvironment
+          environmentFrom
             [ ("LANGSMITH_GATEWAY", "true")
             , ("LANGSMITH_GATEWAY_API_KEY", "gateway-key")
             , ("LANGSMITH_API_KEY", "langsmith-key")
@@ -99,13 +125,13 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Gateway" $ do
 
   it "falls back to the LangSmith key and then the provider key on the gateway" $ do
     let withLangsmith =
-          gatewayEnvironment
+          environmentFrom
             [ ("LANGSMITH_GATEWAY", "true")
             , ("LANGSMITH_API_KEY", "langsmith-key")
             , ("OPENAI_API_KEY", "provider-key")
             ]
         withProvider =
-          gatewayEnvironment
+          environmentFrom
             [ ("LANGSMITH_GATEWAY", "true")
             , ("OPENAI_API_KEY", "provider-key")
             ]
@@ -118,7 +144,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Gateway" $ do
     let explicitBaseUrl = "https://EU.gateway.example.com:443/openai/v1"
         explicitOptions = options {gatewayExplicitBaseUrl = Just explicitBaseUrl}
         environment =
-          gatewayEnvironment
+          environmentFrom
             [ ("LANGSMITH_GATEWAY", "https://eu.gateway.example.com")
             , ("LANGSMITH_GATEWAY_API_KEY", "gateway-key")
             ]
@@ -134,7 +160,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Gateway" $ do
                 Just "https://eu.gateway.example.com/openai/v1"
             }
         environment =
-          gatewayEnvironment
+          environmentFrom
             [ ("LANGSMITH_GATEWAY", "https://eu.gateway.example.com")
             , ("LANGSMITH_GATEWAY_API_KEY", "gateway-key")
             , ("OPENAI_API_KEY", "provider-key")
@@ -144,7 +170,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Gateway" $ do
 
   it "keeps https://eu.gateway.example.com.attacker.example and https://eu.gateway.example.com@evil.com/v1 and uses no gateway key" $ do
     let environment =
-          gatewayEnvironment
+          environmentFrom
             [ ("LANGSMITH_GATEWAY", "https://eu.gateway.example.com")
             , ("LANGSMITH_GATEWAY_API_KEY", "gateway-key")
             ]
@@ -160,7 +186,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Gateway" $ do
 
   it "resolves provider-key when the gateway is unset and the gateway key is set" $ do
     let environment =
-          gatewayEnvironment
+          environmentFrom
             [ ("LANGSMITH_GATEWAY_API_KEY", "gateway-key")
             , ("OPENAI_API_KEY", "provider-key")
             ]
@@ -169,7 +195,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Gateway" $ do
 
   it "ignores the gateway key when the gateway is off" $ do
     let environment =
-          gatewayEnvironment
+          environmentFrom
             [("LANGSMITH_GATEWAY_API_KEY", "gateway-key")]
         explicitOptions =
           options
@@ -210,7 +236,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Gateway" $ do
   describe "withGatewayOverride" $ do
     it "uses the override base URL and ctx-key inside the callback and restores the previous values outside" $ do
       let environment =
-            gatewayEnvironment
+            environmentFrom
               [ ("LANGSMITH_GATEWAY", "https://eu.gateway.example.com")
               , ("LANGSMITH_GATEWAY_API_KEY", "env-gateway-key")
               , ("LANGSMITH_API_KEY", "env-langsmith-key")
@@ -268,7 +294,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Gateway" $ do
 
     it "keeps the outer values after an error inside the callback" $ do
       let environment =
-            gatewayEnvironment
+            environmentFrom
               [ ("LANGSMITH_GATEWAY", "https://eu.gateway.example.com")
               , ("LANGSMITH_GATEWAY_API_KEY", "env-gateway-key")
               , ("OPENAI_API_KEY", "env-provider-key")
@@ -415,8 +441,25 @@ withSwitch :: Text -> Map Text Text
 withSwitch value = Map.singleton "LANGSMITH_GATEWAY" value
 
 -- | An environment snapshot assembled from the given variables.
-gatewayEnvironment :: [(Text, Text)] -> Map Text Text
-gatewayEnvironment = Map.fromList
+environmentFrom :: [(Text, Text)] -> Map Text Text
+environmentFrom = Map.fromList
+
+-- | Run an action with the given variables set, restoring their previous values
+-- afterwards so a test never leaks into the process environment.
+withEnvironment :: [(Text, Text)] -> IO a -> IO a
+withEnvironment variables action =
+  bracket (traverse save variables) (mapM_ restore) $ \_ -> do
+    forM_ variables $ \(name, value) ->
+      setEnv (Text.unpack name) (Text.unpack value)
+    action
+  where
+    save (name, _) = do
+      previous <- lookupEnv (Text.unpack name)
+      pure (name, Text.pack <$> previous)
+    restore (name, previous) =
+      case previous of
+        Just value -> setEnv (Text.unpack name) (Text.unpack value)
+        Nothing -> unsetEnv (Text.unpack name)
 
 -- | Build a valid gateway override, failing the test on a validation error.
 override :: Maybe Text -> Text -> GatewayOverride
