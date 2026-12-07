@@ -15,6 +15,7 @@ import LangChain.Core.Embeddings.VectorStore.InMemory
   , addTexts
   , deleteByIds
   , fromTexts
+  , getByIds
   , newInMemoryVectorStore
   , storeEmbeddingModel
   , storeEntries
@@ -188,7 +189,33 @@ spec = do
       afterEmptyList <- readIORef (storeEntries store)
       afterEmptyList `shouldBe` before
   describe "Get documents by identifier" $ do
-    pure ()
+    it "returns foo for 1 and baz for 3 with their metadata and nothing for 5" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+      let metadata = Map.fromList [("metadata", Aeson.String "value")]
+      store <- newInMemoryVectorStore model
+      _ <-
+        addDocuments
+          store
+          [ Document (Just "1") "foo" metadata
+          , Document (Just "2") "bar" Map.empty
+          , Document (Just "3") "baz" Map.empty
+          ]
+          Nothing
+      documents <- getByIds store ["1", "3", "5"]
+      documents
+        `shouldBe` [ Document (Just "1") "foo" metadata
+                   , Document (Just "3") "baz" Map.empty
+                   ]
+
+    it "returns a duplicated identifier twice" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+      store <- newInMemoryVectorStore model
+      _ <- addDocuments store [Document (Just "1") "foo" Map.empty] Nothing
+      documents <- getByIds store ["1", "1"]
+      documents
+        `shouldBe` [ Document (Just "1") "foo" Map.empty
+                   , Document (Just "1") "foo" Map.empty
+                   ]
   describe "Similarity search" $ do
     pure ()
   describe "Similarity search with scores" $ do

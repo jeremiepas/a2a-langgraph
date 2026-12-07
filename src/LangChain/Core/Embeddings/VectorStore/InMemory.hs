@@ -12,12 +12,13 @@ module LangChain.Core.Embeddings.VectorStore.InMemory
   , addDocuments
   , addTexts
   , fromTexts
+  , getByIds
   , deleteByIds
   ) where
 
 import Control.Exception (Exception, throwIO)
 import Data.Aeson (Value)
-import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
@@ -117,6 +118,25 @@ fromTexts model texts maybeMetadata maybeIdentifiers = do
   store <- newInMemoryVectorStore model
   _ <- addTexts store texts maybeMetadata maybeIdentifiers
   pure store
+
+-- | Get the documents at the given identifiers.
+--
+-- The result follows the order of the requested identifiers and skips the
+-- identifiers that do not exist. Each returned document carries the stored
+-- identifier, text and metadata, and a repeated identifier returns its document
+-- again.
+getByIds :: InMemoryVectorStore -> [Text] -> IO [Document]
+getByIds store identifiers = do
+  entries <- readIORef (storeEntries store)
+  pure
+    [ Document
+        { documentId = Just (entryId entry)
+        , documentContent = entryText entry
+        , documentMetadata = entryMetadata entry
+        }
+    | identifier <- identifiers
+    , Just entry <- [Map.lookup identifier entries]
+    ]
 
 -- | Delete the entries at the given identifiers.
 --
