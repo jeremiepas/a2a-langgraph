@@ -39,16 +39,20 @@ import LangChain.Core.LanguageModels.Base (BaseLanguageModel (..))
 import LangChain.Core.LanguageModels.ChatModels
   ( CallOptions (..)
   , ChatModel (..)
+  , ChatModelError (..)
   , ChatModelStreamError (..)
   , GenerateRequest (..)
   , ModelInput (..)
   , OutputVersion (..)
   , StreamingSwitch (..)
+  , ToolChoice (..)
+  , ToolDefinition (..)
   , cacheModelKey
   , cachePromptKey
   , defaultCallOptions
   , defaultChatModel
   , batchChatModel
+  , bindTools
   , defaultGenerateRequest
   , formatForTracing
   , generateChatModel
@@ -127,7 +131,52 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
   it "defaults the call and generation requests to empty values" $ do
     defaultCallOptions
       `shouldBe` CallOptions defaultRunnableConfig [] Map.empty []
-    defaultGenerateRequest `shouldBe` GenerateRequest [] [] Map.empty
+    defaultGenerateRequest
+      `shouldBe` GenerateRequest [] [] Map.empty [] Nothing
+
+  it "passes one DefinitionSchema tool named Answer and ChoiceAny to the recording model" $ do
+    toolsRef <- newIORef []
+    choiceRef <- newIORef Nothing
+    let schema =
+          object
+            [ "title" .= ("Answer" :: Text)
+            , "type" .= ("object" :: Text)
+            ]
+        model =
+          ( simpleChatModel "test" $ \request -> do
+              modifyIORef' toolsRef (const (generateTools request))
+              modifyIORef' choiceRef (const (generateToolChoice request))
+              pure (AI (aiMessage (TextContent "hello")))
+          )
+            { chatModelSupportsTools = True
+            }
+    case bindTools model [DefinitionSchema schema] ChoiceAny of
+      Left failure ->
+        expectationFailure ("unexpected binding failure: " <> show failure)
+      Right bound -> do
+        message <- invokeChatModel bound (ModelText "hello") defaultCallOptions
+        message `shouldBe` AI (aiMessage (TextContent "hello"))
+        tools <- readIORef toolsRef
+        tools `shouldBe` [DefinitionSchema schema]
+        case tools of
+          [DefinitionSchema (Object boundSchema)] ->
+            KeyMap.lookup "title" boundSchema
+              `shouldBe` Just (toJSON ("Answer" :: Text))
+          _ -> expectationFailure "expected one DefinitionSchema tool"
+        choice <- readIORef choiceRef
+        choice `shouldBe` Just ChoiceAny
+
+  it "fails with BindToolsNotImplemented for a model without tool support and leaves it usable without tools" $ do
+    let schema = object ["title" .= ("Answer" :: Text)]
+        model =
+          simpleChatModel
+            "test"
+            (\_ -> pure (AI (aiMessage (TextContent "hello"))))
+    case bindTools model [DefinitionSchema schema] ChoiceAny of
+      Left failure -> failure `shouldBe` BindToolsNotImplemented
+      Right _ -> expectationFailure "expected BindToolsNotImplemented"
+    message <- invokeChatModel model (ModelText "hello") defaultCallOptions
+    message `shouldBe` AI (aiMessage (TextContent "hello"))
 
   it "returns an assistant message hello when the text hello is invoked" $ do
     let model =

@@ -27,8 +27,11 @@ module LangChain.Core.LanguageModels.ChatModels
   , defaultGenerateRequest
   , OutputVersion (..)
   , StreamingSwitch (..)
+  , ToolDefinition (..)
+  , ToolChoice (..)
   , ChatModelStreamError (..)
   , ChatModelCacheError (..)
+  , ChatModelError (..)
   , defaultChatModel
   , simpleChatModel
   , newChatModel
@@ -43,6 +46,7 @@ module LangChain.Core.LanguageModels.ChatModels
   , cacheModelKey
   , shouldStream
   , streamChatModel
+  , bindTools
   , formatForTracing
   ) where
 
@@ -147,6 +151,37 @@ data StreamingSwitch
   -- ^ Use the stream operation only when the call passes no tools.
   deriving stock (Eq, Show)
 
+-- | A tool a caller binds to a chat model.
+--
+-- A provider reads the definitions from the 'GenerateRequest' of every call
+-- and converts them to its wire form. The three arms mirror the definition
+-- sum of @a2a-langgraph-core-tools@: a tool, a JSON schema and a declared
+-- function.
+data ToolDefinition
+  = DefinitionTool !Value
+  -- ^ A tool, represented by the JSON description of the tool.
+  | DefinitionSchema !Value
+  -- ^ A JSON schema whose @title@ names the tool.
+  | DefinitionFunction !Text !(Maybe Text) ![Value]
+  -- ^ A declared function: its name, its optional description and the JSON
+  -- schemas of its arguments.
+  deriving stock (Eq, Show)
+
+-- | The tool choice of a chat model call.
+--
+-- The four states follow the Python model: let the model choose, require any
+-- tool call, require no tool call, or require one named tool.
+data ToolChoice
+  = ChoiceModel
+  -- ^ Let the model choose whether to call a tool.
+  | ChoiceAny
+  -- ^ Require a call to any bound tool.
+  | ChoiceNone
+  -- ^ Require that the model call no tool.
+  | ChoiceNamed !Text
+  -- ^ Require a call to the tool with the given name.
+  deriving stock (Eq, Show)
+
 -- | A failure of a streaming chat model call.
 --
 -- The stream operation may yield no chunk, and the fallback of a model without
@@ -184,6 +219,22 @@ instance Show ChatModelCacheError where
 
 -- | A cache failure can abort a model call.
 instance Exception ChatModelCacheError
+
+-- | A failure of the tool binding of a chat model.
+--
+-- The only failure is a model whose provider does not implement tool binding.
+data ChatModelError
+  = -- | The model does not implement binding tools.
+    BindToolsNotImplemented
+  deriving stock (Eq)
+
+-- | Show the Python message of a tool binding failure.
+instance Show ChatModelError where
+  show BindToolsNotImplemented =
+    "bind_tools is not implemented for this model."
+
+-- | A tool binding failure can abort a call.
+instance Exception ChatModelError
 
 -- | The input of a model call.
 --
@@ -232,13 +283,17 @@ data GenerateRequest = GenerateRequest
   -- ^ The stop words that cut the output.
   , generateParams :: !(Map Text Value)
   -- ^ The call parameters passed to the provider.
+  , generateTools :: ![ToolDefinition]
+  -- ^ The tool definitions bound to every call of the model.
+  , generateToolChoice :: !(Maybe ToolChoice)
+  -- ^ The tool choice bound to every call of the model, when one is set.
   }
   deriving stock (Eq, Show)
 
--- | The default generation request: no messages, no stop words and no
--- parameters.
+-- | The default generation request: no messages, no stop words, no
+-- parameters, no tools and no tool choice.
 defaultGenerateRequest :: GenerateRequest
-defaultGenerateRequest = GenerateRequest [] [] Map.empty
+defaultGenerateRequest = GenerateRequest [] [] Map.empty [] Nothing
 
 -- | A chat model.
 --
@@ -267,6 +322,8 @@ data ChatModel = ChatModel
   -- 'newChatModel'.
   , chatModelProfile :: !(Maybe ModelProfile)
   -- ^ The optional capability profile of the model.
+  , chatModelSupportsTools :: !Bool
+  -- ^ Whether the provider implements tool binding.
   , chatModelCombineOutputs :: [Maybe Value] -> Value
   -- ^ The combination of the provider outputs of a batch.
   }
@@ -290,6 +347,7 @@ defaultChatModel modelType generateOperation =
     , chatModelDisableStreaming = StreamingAllowed
     , chatModelOutputVersion = Nothing
     , chatModelProfile = Nothing
+    , chatModelSupportsTools = False
     , chatModelCombineOutputs = const (Object KeyMap.empty)
     }
 
@@ -411,6 +469,40 @@ streamChatModel model input options =
         AI assistant -> pure [AIChunk (chunkOfMessage assistant)]
         _ -> throwIO StreamChunkNotAssistant
 
+-- | Bind a list of tool definitions and a tool choice to a model.
+--
+-- A model whose provider does not implement tool binding is refused with
+-- 'BindToolsNotImplemented'. Otherwise every call of the returned model
+-- carries the definitions and the choice in its 'GenerateRequest', before the
+-- provider operation runs; the messages and the result types are unchanged.
+-- Binding a model again replaces the definitions of the earlier binding.
+bindTools ::
+  ChatModel ->
+  [ToolDefinition] ->
+  ToolChoice ->
+  Either ChatModelError ChatModel
+bindTools model tools choice
+  | not (chatModelSupportsTools model) = Left BindToolsNotImplemented
+  | otherwise =
+      Right
+        model
+          { chatModelGenerate =
+              \request -> chatModelGenerate model (withTools request)
+          , chatModelStream =
+              fmap
+                (\stream request -> stream (withTools request))
+                (chatModelStream model)
+          }
+  where
+    withTools request
+      | null (generateTools request)
+      , generateToolChoice request == Nothing =
+          request
+            { generateTools = tools
+            , generateToolChoice = Just choice
+            }
+      | otherwise = request
+
 -- | Run the native stream loop of a model.
 --
 -- The call opens one run with the configuration and the model tags and
@@ -487,6 +579,8 @@ streamRequest _ input options =
     { generateMessages = modelInputMessages input
     , generateStop = callStop options
     , generateParams = callParams options
+    , generateTools = []
+    , generateToolChoice = Nothing
     }
 
 -- | Turn a generated assistant message into one assistant message chunk.
@@ -972,6 +1066,8 @@ generateWithCache model messages options = do
         { generateMessages = messages
         , generateStop = callStop options
         , generateParams = callParams options
+        , generateTools = []
+        , generateToolChoice = Nothing
         }
 
 -- | Resolve the cache a call reads and writes.
