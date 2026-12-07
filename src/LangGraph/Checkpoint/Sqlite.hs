@@ -4,7 +4,7 @@
 --
 -- | A LangGraph checkpoint saver backed by a SQLite database.
 --
--- This module provides the saver state ('SqliteSaver'), the builders that open a
+-- This module provides the saver state (@SqliteSaver@), the builders that open a
 -- connection ('newSqliteSaver', 'newSqliteSaverFromConnection',
 -- 'withSqliteSaver'), the set-up that runs on the connection
 -- ('sqliteSetup'), and the operation that closes the connection
@@ -340,7 +340,7 @@ withSaverConnection saver action =
       (pure . Left . backendFailure)
 
 -- | Set up the checkpoint schema on the connection: enable write-ahead logging
--- when it is not already active, create only the 'checkpoints' and 'writes'
+-- when it is not already active, create only the @checkpoints@ and @writes@
 -- tables that are missing and add the @task_path@ column to a legacy @writes@
 -- table that lacks it.
 --

@@ -214,10 +214,6 @@ pendingWritesSql hasTaskPath =
       <> ", idx FROM writes "
       <> "WHERE thread_id = ? AND checkpoint_ns = ? AND checkpoint_id = ?"
 
--- | One row of 'pendingWritesSql': task identifier, channel, optional type
--- tag, optional payload, task path and index.
-type PendingWriteRow = (Text, Text, Maybe Text, Maybe ByteString, Text, Int64)
-
 -- | The sort key of a stored write row: task path, then task identifier, then
 -- index.
 --
@@ -231,8 +227,11 @@ writeRowSortKey taskPath taskId idx =
 
 -- | Sort pending-write rows by task path, then task identifier, then index.
 --
--- This is the order a superstep replays them.
-orderPendingWrites :: [PendingWriteRow] -> [PendingWriteRow]
+-- A row is @(task_id, channel, type, value, task_path, idx)@, the column order
+-- of 'pendingWritesSql'. This is the order a superstep replays them.
+orderPendingWrites ::
+  [(Text, Text, Maybe Text, Maybe ByteString, Text, Int64)] ->
+  [(Text, Text, Maybe Text, Maybe ByteString, Text, Int64)]
 orderPendingWrites =
   List.sortOn $ \(taskId, _channel, _tag, _value, taskPath, idx) ->
     writeRowSortKey taskPath taskId idx
@@ -246,7 +245,7 @@ orderPendingWrites =
 loadPendingWrites ::
   SerdeType v =>
   SerdeConfig ->
-  [PendingWriteRow] ->
+  [(Text, Text, Maybe Text, Maybe ByteString, Text, Int64)] ->
   Either SaverError [PendingWrite v]
 loadPendingWrites serde rows =
   traverse decodeRow (orderPendingWrites rows)
