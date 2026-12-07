@@ -117,7 +117,11 @@ test-suite spec
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Spec.hs
-  other-modules:    LangChain.Core.Embeddings.LicenseSpec
+  other-modules:    LangChain.Core.Embeddings.FakeSpec
+                  , LangChain.Core.Embeddings.LicenseSpec
+                  , LangChain.Core.Embeddings.VectorStore.InMemorySpec
+                  , LangChain.Core.Embeddings.VectorStore.UtilsSpec
+                  , LangChain.Core.EmbeddingsSpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
                   , LangGraph.Checkpoint.BaseSpec
