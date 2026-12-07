@@ -4,6 +4,7 @@ import LangChain.Core.Messages.BaseSpec qualified as MessagesBaseSpec
 import LangChain.Core.Messages.ChatSpec qualified as MessagesChatSpec
 import LangChain.Core.Messages.FunctionSpec qualified as MessagesFunctionSpec
 import LangChain.Core.Messages.HumanSpec qualified as MessagesHumanSpec
+import LangChain.Core.Messages.ModifierSpec qualified as MessagesModifierSpec
 import LangChain.Core.Messages.SystemSpec qualified as MessagesSystemSpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
@@ -59,6 +60,7 @@ main = hspec $ do
   MessagesChatSpec.spec
   MessagesFunctionSpec.spec
   MessagesHumanSpec.spec
+  MessagesModifierSpec.spec
   MessagesSystemSpec.spec
   MemoryCacheSpec.spec
   SqliteCacheSpec.spec
