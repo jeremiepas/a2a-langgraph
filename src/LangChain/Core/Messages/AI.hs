@@ -16,6 +16,8 @@ module LangChain.Core.Messages.AI
   ( UsageMetadata (..)
   , usageMetadataToJson
   , usageMetadataFromJson
+  , addUsage
+  , subtractUsage
   , AIMessage (..)
   , AIMessageChunk (..)
   , ChunkPosition (..)
@@ -69,6 +71,7 @@ import LangChain.Core.Messages.Tool
   , toolCallToJson
   , toolCallTypeName
   )
+import LangChain.Core.Messages.Usage (dictIntOp)
 
 -- | The token usage of an assistant message.
 --
@@ -254,6 +257,62 @@ usageMetadataFromJson _ =
     ( MessageError
         "usageMetadataFromJson: expected a JSON object"
     )
+
+-- | Add two optional usage metadata values.
+--
+-- Two absent usages give zero, one absent usage returns the present one
+-- unchanged, and two present usages add the three counts and recursively add
+-- every matching integer in their detail objects. A key that only one side
+-- holds is kept, following the Python @add_usage@.
+addUsage ::
+  Maybe UsageMetadata ->
+  Maybe UsageMetadata ->
+  UsageMetadata
+addUsage = combineUsage (+)
+
+-- | Subtract the right usage metadata from the left.
+--
+-- The three counts and every matching detail integer use @max(left - right, 0)@,
+-- so no count becomes negative. Two absent usages give zero and one absent usage
+-- returns the present one unchanged, following the Python @subtract_usage@.
+subtractUsage ::
+  Maybe UsageMetadata ->
+  Maybe UsageMetadata ->
+  UsageMetadata
+subtractUsage = combineUsage (\left right -> max (left - right) 0)
+
+-- | Combine two optional usages with the given integer operation.
+--
+-- The operation runs through 'dictIntOp' over the JSON form of the two records,
+-- which keeps the detail recursion and the missing-key default in one place.
+-- The JSON writer emits a well-formed usage object, so the read back cannot
+-- fail; the fallback keeps this function total.
+combineUsage ::
+  (Int -> Int -> Int) ->
+  Maybe UsageMetadata ->
+  Maybe UsageMetadata ->
+  UsageMetadata
+combineUsage _ Nothing Nothing = zeroUsage
+combineUsage _ (Just usage) Nothing = usage
+combineUsage _ Nothing (Just usage) = usage
+combineUsage operation (Just left) (Just right) =
+  case dictIntOp operation 0 0 (usageMetadataToJson left) (usageMetadataToJson right) of
+    Right value ->
+      case usageMetadataFromJson value of
+        Right usage -> usage
+        Left _ -> zeroUsage
+    Left _ -> zeroUsage
+
+-- | The zero usage metadata, with no detail keys.
+zeroUsage :: UsageMetadata
+zeroUsage =
+  UsageMetadata
+    { usageInputTokens = 0
+    , usageOutputTokens = 0
+    , usageTotalTokens = 0
+    , usageInputTokenDetails = Map.empty
+    , usageOutputTokenDetails = Map.empty
+    }
 
 -- | Write an AI message as the Python @{type, data}@ envelope.
 aiMessageToJson :: AIMessage -> Value

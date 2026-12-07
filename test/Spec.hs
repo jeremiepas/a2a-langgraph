@@ -8,6 +8,7 @@ import LangChain.Core.Messages.HumanSpec qualified as MessagesHumanSpec
 import LangChain.Core.Messages.ModifierSpec qualified as MessagesModifierSpec
 import LangChain.Core.Messages.SystemSpec qualified as MessagesSystemSpec
 import LangChain.Core.Messages.ToolSpec qualified as MessagesToolSpec
+import LangChain.Core.Messages.UsageSpec qualified as MessagesUsageSpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
 import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
@@ -66,6 +67,7 @@ main = hspec $ do
   MessagesModifierSpec.spec
   MessagesSystemSpec.spec
   MessagesToolSpec.spec
+  MessagesUsageSpec.spec
   MemoryCacheSpec.spec
   SqliteCacheSpec.spec
   BaseSpec.spec

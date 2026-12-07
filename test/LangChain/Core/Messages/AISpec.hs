@@ -2,11 +2,14 @@ module LangChain.Core.Messages.AISpec (spec) where
 
 import Data.Aeson (Value, object, toJSON, (.=))
 import qualified Data.Map.Strict as Map
+import Data.Text (Text)
 import LangChain.Core.Messages.AI
   ( AIMessage (..)
   , AIMessageChunk (..)
   , ChunkPosition (..)
   , UsageMetadata (..)
+  , addUsage
+  , subtractUsage
   , aiMessageChunkFromJson
   , aiMessageChunkToJson
   , aiMessageChunkType
@@ -233,6 +236,57 @@ spec = describe "LangChain.Core.Messages.AI" $ do
       usageMetadataFromJson input `shouldBe` Right expected
       usageMetadataToJson expected `shouldBe` input
 
+  describe "usage arithmetic" $ do
+    it "adds two absent usages to zero" $ do
+      addUsage Nothing Nothing `shouldBe` zeroUsage
+
+    it "returns the present usage when one side is absent" $ do
+      let usage = usageMetadata 10 20 30 Map.empty Map.empty
+      addUsage (Just usage) Nothing `shouldBe` usage
+      addUsage Nothing (Just usage) `shouldBe` usage
+      subtractUsage (Just usage) Nothing `shouldBe` usage
+      subtractUsage Nothing (Just usage) `shouldBe` usage
+
+    it "adds 10/20/30 and 5/10/15 to 15/30/45" $ do
+      addUsage
+        (Just (usageMetadata 10 20 30 Map.empty Map.empty))
+        (Just (usageMetadata 5 10 15 Map.empty Map.empty))
+        `shouldBe` usageMetadata 15 30 45 Map.empty Map.empty
+
+    it "adds input audio 5 and 3 to 8 and output reasoning 10 and 5 to 15" $ do
+      let left =
+            usageMetadata
+              10
+              20
+              30
+              (Map.fromList [("audio" :: Text, 5)])
+              (Map.fromList [("reasoning" :: Text, 10)])
+          right =
+            usageMetadata
+              5
+              10
+              15
+              (Map.fromList [("audio" :: Text, 3)])
+              (Map.fromList [("reasoning" :: Text, 5)])
+          result = addUsage (Just left) (Just right)
+      usageInputTokenDetails result `shouldBe` Map.fromList [("audio" :: Text, 8)]
+      usageOutputTokenDetails result `shouldBe` Map.fromList [("reasoning" :: Text, 15)]
+
+    it "subtracts 5/10/15 from 10/20/30 to 5/10/15" $ do
+      subtractUsage
+        (Just (usageMetadata 10 20 30 Map.empty Map.empty))
+        (Just (usageMetadata 5 10 15 Map.empty Map.empty))
+        `shouldBe` usageMetadata 5 10 15 Map.empty Map.empty
+
+    it "floors a negative subtraction at zero" $ do
+      subtractUsage
+        (Just (usageMetadata 5 10 15 Map.empty Map.empty))
+        (Just (usageMetadata 10 20 30 Map.empty Map.empty))
+        `shouldBe` usageMetadata 0 0 0 Map.empty Map.empty
+
+    it "subtracts two absent usages to zero" $ do
+      subtractUsage Nothing Nothing `shouldBe` zeroUsage
+
 -- | Build an AI message's common fields with no additional data.
 baseMessage :: Content -> BaseMessage
 baseMessage content =
@@ -243,6 +297,27 @@ baseMessage content =
     , messageName = Nothing
     , messageId = Nothing
     }
+
+-- | Build usage metadata from the three counts and the two detail maps.
+usageMetadata ::
+  Int ->
+  Int ->
+  Int ->
+  Map.Map Text Int ->
+  Map.Map Text Int ->
+  UsageMetadata
+usageMetadata inputTokens outputTokens totalTokens inputDetails outputDetails =
+  UsageMetadata
+    { usageInputTokens = inputTokens
+    , usageOutputTokens = outputTokens
+    , usageTotalTokens = totalTokens
+    , usageInputTokenDetails = inputDetails
+    , usageOutputTokenDetails = outputDetails
+    }
+
+-- | The zero usage metadata.
+zeroUsage :: UsageMetadata
+zeroUsage = usageMetadata 0 0 0 Map.empty Map.empty
 
 -- | The usage example of the spec, with both detail objects.
 usageWithDetails :: Value
