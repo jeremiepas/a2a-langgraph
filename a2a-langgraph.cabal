@@ -40,6 +40,7 @@ library
                   , LangChain.Core.Callbacks.Base
                   , LangChain.Core.Globals
                   , LangChain.Core.LanguageModels.Base
+                  , LangChain.Core.LanguageModels.ChatModels
                   , LangChain.Core.LanguageModels.ModelProfile
                   , LangChain.Core.Load.Serializable
                   , LangChain.Core.Messages
@@ -125,6 +126,7 @@ test-suite spec
   other-modules:    LangChain.Core.CachesSpec
                   , LangChain.Core.GlobalsSpec
                   , LangChain.Core.LanguageModels.BaseSpec
+                  , LangChain.Core.LanguageModels.ChatModelsSpec
                   , LangChain.Core.LanguageModels.ModelProfileSpec
                   , LangChain.Core.OutputsSpec
                   , LangChain.Core.RateLimitersSpec
