@@ -28,6 +28,7 @@ module LangChain.Core.LanguageModels.ChatModels
   , OutputVersion (..)
   , StreamingSwitch (..)
   , ChatModelStreamError (..)
+  , ChatModelCacheError (..)
   , defaultChatModel
   , simpleChatModel
   , newChatModel
@@ -37,6 +38,9 @@ module LangChain.Core.LanguageModels.ChatModels
   , batchChatModel
   , generatePromptChatModel
   , generateChatModel
+  , generateWithCache
+  , cachePromptKey
+  , cacheModelKey
   , shouldStream
   , streamChatModel
   , formatForTracing
@@ -44,7 +48,7 @@ module LangChain.Core.LanguageModels.ChatModels
 
 import Control.Exception (Exception, SomeException, evaluate, throwIO, toException, try)
 import Control.Monad (forM, forM_)
-import Data.Aeson (Value (..), toJSON)
+import Data.Aeson (Value (..), encode, toJSON)
 import Data.Aeson.Key (Key)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
@@ -52,7 +56,10 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
-import LangChain.Core.Caches (CacheSetting (..))
+import qualified Data.Text.Lazy as TextLazy
+import qualified Data.Text.Lazy.Encoding as TextLazyEncoding
+import LangChain.Core.Caches (Cache (..), CacheSetting (..))
+import LangChain.Core.Globals (getLlmCache)
 import LangChain.Core.Callbacks.Base
   ( CallbackManager (..)
   , LlmResponse (..)
@@ -90,8 +97,11 @@ import LangChain.Core.Messages
   , MessageChunk (..)
   , SystemMessage (..)
   , aiMessage
+  , contentToValue
   , getBufferString
   , humanMessage
+  , messageBase
+  , messageContent
   , messageText
   )
 import LangChain.Core.Outputs.ChatGeneration
@@ -107,7 +117,7 @@ import LangChain.Core.Outputs.ChatResult
 import LangChain.Core.Outputs.Generation (generationText)
 import LangChain.Core.Outputs.LLMResult (LLMResult (..))
 import LangChain.Core.Outputs.RunInfo (RunInfo (..))
-import LangChain.Core.RateLimiters (RateLimiter)
+import LangChain.Core.RateLimiters (RateLimiter (..))
 import System.Environment (lookupEnv)
 
 -- | The output version of message content.
@@ -157,6 +167,23 @@ instance Show ChatModelStreamError where
 
 -- | A streaming chat model failure can abort a call.
 instance Exception ChatModelStreamError
+
+-- | A failure of the cache path of a model call.
+--
+-- The only failure is a model whose cache setting requires the process-wide
+-- cache while no global cache is set.
+data ChatModelCacheError
+  = -- | The model was asked to cache but found no global cache.
+    AskedToCacheWithoutCache
+  deriving stock (Eq)
+
+-- | Show the Python message of a cache failure.
+instance Show ChatModelCacheError where
+  show AskedToCacheWithoutCache =
+    "Asked to cache, but no cache found at `langchain.cache`."
+
+-- | A cache failure can abort a model call.
+instance Exception ChatModelCacheError
 
 -- | The input of a model call.
 --
@@ -899,6 +926,141 @@ generatePromptChatModel :: ChatModel -> [ModelInput] -> CallOptions -> IO LLMRes
 generatePromptChatModel model inputs options =
   generateChatModel model (map modelInputMessages inputs) options
 
+-- | Run one model call through the cache path.
+--
+-- The cache setting is resolved first: 'CacheDisabled' never reads or writes a
+-- cache, 'CacheCustom' uses the supplied cache, 'CacheDefault' uses the
+-- process-wide cache when one is set, and 'CacheGlobal' requires the
+-- process-wide cache and fails with 'AskedToCacheWithoutCache' when it is
+-- absent. A lookup miss acquires one rate-limiter token before the model is
+-- called, and the generated candidates are written back only after the call
+-- succeeds. A hit returns the stored candidates as a 'ChatResult' without
+-- calling the model or consuming a token.
+generateWithCache :: ChatModel -> [Message] -> CallOptions -> IO ChatResult
+generateWithCache model messages options = do
+  resolvedCache <- resolveCallCache model
+  case resolvedCache of
+    Nothing -> runProvider
+    Just cache -> do
+      let promptKey = cachePromptKey messages
+          modelKey = cacheModelKey model options
+      cached <- cacheLookup cache promptKey modelKey
+      case cached of
+        Just generations -> pure (cachedChatResult generations)
+        Nothing -> do
+          result <- runProvider
+          cacheUpdate
+            cache
+            promptKey
+            modelKey
+            (map ChatGenerationValue (chatResultGenerations result))
+          pure result
+  where
+    runProvider = do
+      acquireRateLimit model
+      chatModelGenerate model request
+    request =
+      GenerateRequest
+        { generateMessages = messages
+        , generateStop = callStop options
+        , generateParams = callParams options
+        }
+
+-- | Resolve the cache a call reads and writes.
+--
+-- A disabled setting answers 'Nothing', a custom setting answers its cache,
+-- the default setting answers the process-wide cache when one is set and
+-- 'Nothing' otherwise, and the global setting requires the process-wide cache
+-- and fails with 'AskedToCacheWithoutCache' when it is absent.
+resolveCallCache :: ChatModel -> IO (Maybe Cache)
+resolveCallCache model =
+  case baseCache (chatModelBase model) of
+    CacheDisabled -> pure Nothing
+    CacheCustom cache -> pure (Just cache)
+    CacheDefault -> getLlmCache
+    CacheGlobal -> do
+      global <- getLlmCache
+      case global of
+        Just cache -> pure (Just cache)
+        Nothing -> throwIO AskedToCacheWithoutCache
+
+-- | Acquire one rate-limiter token before the model is called.
+--
+-- A model without a limiter calls the model at once. The acquire is blocking
+-- and its answer is ignored, following the Python call path.
+acquireRateLimit :: ChatModel -> IO ()
+acquireRateLimit model =
+  case chatModelRateLimiter model of
+    Nothing -> pure ()
+    Just limiter -> do
+      _ <- rateLimiterAcquire limiter True
+      pure ()
+
+-- | Convert the generations stored in a cache into a chat result.
+--
+-- A chat generation is returned unchanged and a plain generation becomes a
+-- chat generation whose assistant message holds the generation text. A cache
+-- hit carries no provider output.
+cachedChatResult :: [GenerationValue] -> ChatResult
+cachedChatResult generations =
+  ChatResult
+    { chatResultGenerations = map cachedGeneration generations
+    , chatResultOutput = Nothing
+    }
+  where
+    cachedGeneration (ChatGenerationValue generation) = generation
+    cachedGeneration (PlainGeneration generation) =
+      chatGeneration
+        (AI (aiMessage (TextContent (generationText generation))))
+        Nothing
+
+-- | The prompt part of a cache key.
+--
+-- The key is the JSON dump of the messages with their identifiers removed, so
+-- two messages that differ only by identifier share a key.
+cachePromptKey :: [Message] -> Text
+cachePromptKey messages =
+  TextLazy.toStrict
+    (TextLazyEncoding.decodeUtf8 (encode (map messageCacheJson messages)))
+
+-- | The model-configuration part of a cache key.
+--
+-- The key is the JSON dump of the invocation parameters sorted by name. The
+-- parameters are the identifying parameters, the model type, the stop words
+-- and the call parameters; the rate limiter, the cache, the profile and the
+-- other settings are absent.
+cacheModelKey :: ChatModel -> CallOptions -> Text
+cacheModelKey model options =
+  TextLazy.toStrict
+    ( TextLazyEncoding.decodeUtf8
+        (encode (Map.toAscList (invocationParameters model options)))
+    )
+
+-- | The JSON form of one message for a cache key.
+--
+-- The identifier is left out so that a message and its copy with another
+-- identifier share a key. The role, content, additional data, response
+-- metadata and name are kept.
+messageCacheJson :: Message -> Value
+messageCacheJson message =
+  Object
+    ( KeyMap.fromList
+        [ ("type", String (messageTypeName message))
+        , ("content", contentToValue (messageContent message))
+        , ("additional_kwargs", toJSON (baseMessageAdditionalKwargs base))
+        , ("response_metadata", toJSON (baseMessageResponseMetadata base))
+        , ("name", toJSON (baseMessageName base))
+        ]
+    )
+  where
+    base = messageBase message
+
+-- | The Python type name of a message, used in a cache key.
+messageTypeName :: Message -> Text
+messageTypeName (AI _) = "ai"
+messageTypeName (Human _) = "human"
+messageTypeName (System _) = "system"
+
 -- | Run one chat model call over one or more message lists.
 --
 -- The call computes the invocation parameters and the options, formats the
@@ -963,14 +1125,8 @@ generateResults model options runManagers messageLists = go [] (zip runManagers 
     version = outputVersionOf model
     go completed [] = pure (reverse completed)
     go completed ((runManager, messages) : rest) = do
-      let request =
-            GenerateRequest
-              { generateMessages = messages
-              , generateStop = callStop options
-              , generateParams = callParams options
-              }
       outcome <-
-        try (chatModelGenerate model request) ::
+        try (generateWithCache model messages options) ::
           IO (Either SomeException ChatResult)
       case outcome of
         Left failure -> do

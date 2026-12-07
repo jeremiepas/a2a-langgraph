@@ -27,6 +27,12 @@ import LangChain.Core.Callbacks.Config
   ( RunnableConfig (..)
   , defaultRunnableConfig
   )
+import LangChain.Core.Caches
+  ( Cache (..)
+  , CacheSetting (..)
+  , newInMemoryCache
+  )
+import LangChain.Core.Globals (getLlmCache, setLlmCache)
 import LangChain.Core.LanguageModels.Base (BaseLanguageModel (..))
 import LangChain.Core.LanguageModels.ChatModels
   ( CallOptions (..)
@@ -36,6 +42,8 @@ import LangChain.Core.LanguageModels.ChatModels
   , ModelInput (..)
   , OutputVersion (..)
   , StreamingSwitch (..)
+  , cacheModelKey
+  , cachePromptKey
   , defaultCallOptions
   , defaultChatModel
   , batchChatModel
@@ -84,6 +92,7 @@ import Test.Hspec
   , expectationFailure
   , it
   , shouldBe
+  , shouldReturn
   , shouldSatisfy
   , shouldThrow
   )
@@ -719,6 +728,96 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
                  , BlockContent [indexedText "e" 7]
                  ]
 
+  it "returns hello, hello, goodbye and leaves the global cache empty and the local cache with two entries" $ do
+    global <- newInMemoryCache Nothing
+    local <- newInMemoryCache Nothing
+    responsesRef <- newIORef (["hello", "goodbye"] :: [Text])
+    let model =
+          ( simpleChatModel "test" $ \_ -> do
+              response <-
+                atomicModifyIORef' responsesRef $ \case
+                  (next : rest) -> (rest, next)
+                  [] -> (["hello"], "hello")
+              pure (AI (aiMessage (TextContent response)))
+          )
+            { chatModelBase =
+                (chatModelBase (defaultChatModel "test" emptyGeneration))
+                  { baseCache = CacheCustom local
+                  }
+            }
+        prompt = ModelText "How are you?"
+        otherPrompt = ModelText "meow?"
+        promptKey = cachePromptKey (modelInputMessages prompt)
+        otherKey = cachePromptKey (modelInputMessages otherPrompt)
+        modelKey = cacheModelKey model defaultCallOptions
+    withGlobalCache (Just global) $ do
+      first <- invokeChatModel model prompt defaultCallOptions
+      second <- invokeChatModel model prompt defaultCallOptions
+      cachedFirst <- cacheLookup local promptKey modelKey
+      cachedFirst `shouldSatisfy` isJust
+      cacheLookup local otherKey modelKey `shouldReturn` Nothing
+      third <- invokeChatModel model otherPrompt defaultCallOptions
+      map messageContent [first, second, third]
+        `shouldBe` [ TextContent "hello"
+                   , TextContent "hello"
+                   , TextContent "goodbye"
+                   ]
+      cacheLookup local promptKey modelKey
+        `shouldReturn` Just
+          [ ChatGenerationValue
+              (chatGeneration (AI (aiMessage (TextContent "hello"))) Nothing)
+          ]
+      cacheLookup local otherKey modelKey
+        `shouldReturn` Just
+          [ ChatGenerationValue
+              (chatGeneration (AI (aiMessage (TextContent "goodbye"))) Nothing)
+          ]
+      cacheLookup global promptKey modelKey `shouldReturn` Nothing
+      cacheLookup global otherKey modelKey `shouldReturn` Nothing
+
+  it "returns hello then goodbye with no global entry when the cache is disabled" $ do
+    global <- newInMemoryCache Nothing
+    responsesRef <- newIORef (["hello", "goodbye"] :: [Text])
+    let model =
+          ( simpleChatModel "test" $ \_ -> do
+              response <-
+                atomicModifyIORef' responsesRef $ \case
+                  (next : rest) -> (rest, next)
+                  [] -> (["hello"], "hello")
+              pure (AI (aiMessage (TextContent response)))
+          )
+            { chatModelBase =
+                (chatModelBase (defaultChatModel "test" emptyGeneration))
+                  { baseCache = CacheDisabled
+                  }
+            }
+        prompt = ModelText "How are you?"
+        promptKey = cachePromptKey (modelInputMessages prompt)
+        modelKey = cacheModelKey model defaultCallOptions
+    withGlobalCache (Just global) $ do
+      first <- invokeChatModel model prompt defaultCallOptions
+      second <- invokeChatModel model prompt defaultCallOptions
+      map messageContent [first, second]
+        `shouldBe` [TextContent "hello", TextContent "goodbye"]
+      cacheLookup global promptKey modelKey `shouldReturn` Nothing
+
+  it "fails with Asked to cache but no cache found for the global setting without a cache" $
+    withGlobalCache Nothing $ do
+      let model =
+            ( simpleChatModel
+                "test"
+                (\_ -> pure (AI (aiMessage (TextContent "hello"))))
+            )
+              { chatModelBase =
+                  (chatModelBase (defaultChatModel "test" emptyGeneration))
+                    { baseCache = CacheGlobal
+                    }
+              }
+      invokeChatModel model (ModelText "hello") defaultCallOptions
+        `shouldThrow` \failure ->
+          "Asked to cache, but no cache found at `langchain.cache`."
+            `Text.isInfixOf` Text.pack (displayException (failure :: SomeException))
+
   it "emits one profile warning naming another then future_field" $ do
     let model =
           (defaultChatModel "test" emptyGeneration)
@@ -845,6 +944,14 @@ withEnvironment name value action = do
   where
     setOrUnset Nothing = unsetEnv name
     setOrUnset (Just configured) = setEnv name configured
+
+-- | Run an action with the given global cache, restoring the previous global
+-- cache afterwards.
+withGlobalCache :: Maybe Cache -> IO a -> IO a
+withGlobalCache cache action = do
+  previous <- getLlmCache
+  setLlmCache cache
+  action `finally` setLlmCache previous
 
 -- | Run an action with standard error redirected to a temporary file, and
 -- answer the action result together with the captured text.
