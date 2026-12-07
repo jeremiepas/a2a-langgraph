@@ -6,7 +6,7 @@ import qualified Data.ByteString as ByteString
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.List (nub)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
@@ -51,7 +51,13 @@ import LangChain.Core.LanguageModels.ChatModels
   )
 import LangChain.Core.LanguageModels.ModelProfile (ModelProfile (..))
 import LangChain.Core.Messages
-  ( Content (..)
+  ( AIMessage (..)
+  , AIMessageChunk (..)
+  , BaseMessage (..)
+  , ChunkPosition (..)
+  , Content (..)
+  , HumanMessage (..)
+  , HumanMessageChunk (..)
   , Message (..)
   , MessageChunk (..)
   , aiMessage
@@ -226,6 +232,110 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     chunks <- streamChatModel model (ModelMessages []) defaultCallOptions
     chunks `shouldBe` [AIChunk (aiMessageChunk (TextContent "invoke"))]
 
+  it "yields hello, space and world then one empty chunk marked last, all with one identifier" $ do
+    let providerChunk content =
+          ChatGenerationChunk (AIChunk (aiMessageChunk content)) Nothing
+        model =
+          ( simpleChatModel
+              "test"
+              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+          )
+            { chatModelStream =
+                Just
+                  ( \_ ->
+                      pure
+                        [ providerChunk (TextContent "hello")
+                        , providerChunk (TextContent " ")
+                        , providerChunk (TextContent "world")
+                        ]
+                  )
+            }
+    chunks <- streamChatModel model (ModelText "hello world") defaultCallOptions
+    map messageChunkContent chunks
+      `shouldBe` [ TextContent "hello"
+                 , TextContent " "
+                 , TextContent "world"
+                 , TextContent ""
+                 ]
+    case reverse chunks of
+      (AIChunk finalChunk : _) ->
+        aiChunkPosition finalChunk `shouldBe` Just ChunkPositionLast
+      _ -> expectationFailure "expected an assistant chunk at the end"
+    let identifiers = map messageChunkIdentifier chunks
+    length (nub identifiers) `shouldBe` 1
+    mapM_ (`shouldSatisfy` isJust) identifiers
+
+  it "copies the generation info into the response metadata of every chunk" $ do
+    let info =
+          Just
+            (Map.fromList [("finish_reason", toJSON ("stop" :: Text))])
+        chunk =
+          ChatGenerationChunk
+            (AIChunk (aiMessageChunk (TextContent "hello")))
+            info
+        model =
+          ( simpleChatModel
+              "test"
+              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+          )
+            { chatModelStream = Just (\_ -> pure [chunk])
+            }
+    chunks <- streamChatModel model (ModelText "hello") defaultCallOptions
+    case chunks of
+      (AIChunk firstChunk : _) ->
+        Map.lookup
+          "finish_reason"
+          (baseMessageResponseMetadata (aiMessageBase (aiChunkMessage firstChunk)))
+          `shouldBe` Just (toJSON ("stop" :: Text))
+      _ -> expectationFailure "expected an assistant chunk at the start"
+
+  it "uses the provider identifier when present and the run identifier otherwise" $ do
+    let providerChunks =
+          [ ChatGenerationChunk
+              ( withMessageIdentifier
+                  "provider-id"
+                  (AIChunk (aiMessageChunk (TextContent "hello")))
+              )
+              Nothing
+          , ChatGenerationChunk
+              (AIChunk (aiMessageChunk (TextContent " world")))
+              Nothing
+          ]
+        providerModel =
+          ( simpleChatModel
+              "test"
+              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+          )
+            { chatModelStream = Just (\_ -> pure providerChunks)
+            }
+        runModel =
+          ( simpleChatModel
+              "test"
+              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+          )
+            { chatModelStream =
+                Just
+                  ( \_ ->
+                      pure
+                        [ ChatGenerationChunk
+                            (AIChunk (aiMessageChunk (TextContent "hello")))
+                            Nothing
+                        ]
+                  )
+            }
+        config = defaultRunnableConfig {rcRunId = Just (RunId "run-1")}
+    providerResult <-
+      streamChatModel providerModel (ModelText "hello world") defaultCallOptions
+    map messageChunkIdentifier providerResult
+      `shouldBe` [Just "provider-id", Just "provider-id", Just "provider-id"]
+    runResult <-
+      streamChatModel
+        runModel
+        (ModelText "hello")
+        defaultCallOptions {callConfig = config}
+    map messageChunkIdentifier runResult
+      `shouldBe` [Just "lc_run-run-1", Just "lc_run-run-1"]
+
   it "falls back to invoke when the streaming switch is disabled" $ do
     let streamed =
           ChatGenerationChunk
@@ -388,6 +498,45 @@ candidateContent (ChatGenerationValue generation) =
     TextContent text -> Just text
     BlockContent _ -> Nothing
 candidateContent (PlainGeneration _) = Nothing
+
+-- | The content of one message chunk.
+messageChunkContent :: MessageChunk -> Content
+messageChunkContent (AIChunk chunk) =
+  messageContent (AI (aiChunkMessage chunk))
+messageChunkContent (HumanChunk chunk) =
+  messageContent (Human (humanChunkMessage chunk))
+
+-- | The identifier of one message chunk.
+messageChunkIdentifier :: MessageChunk -> Maybe Text
+messageChunkIdentifier (AIChunk chunk) =
+  baseMessageId (aiMessageBase (aiChunkMessage chunk))
+messageChunkIdentifier (HumanChunk chunk) =
+  baseMessageId (humanMessageBase (humanChunkMessage chunk))
+
+-- | Give one message chunk a provider identifier.
+withMessageIdentifier :: Text -> MessageChunk -> MessageChunk
+withMessageIdentifier identifier (AIChunk chunk) =
+  AIChunk
+    chunk
+      { aiChunkMessage =
+          (aiChunkMessage chunk)
+            { aiMessageBase =
+                (aiMessageBase (aiChunkMessage chunk))
+                  { baseMessageId = Just identifier
+                  }
+            }
+      }
+withMessageIdentifier identifier (HumanChunk chunk) =
+  HumanChunk
+    chunk
+      { humanChunkMessage =
+          (humanChunkMessage chunk)
+            { humanMessageBase =
+                (humanMessageBase (humanChunkMessage chunk))
+                  { baseMessageId = Just identifier
+                  }
+            }
+      }
 
 -- | A generation operation that produces no candidate.
 emptyGeneration :: GenerateRequest -> IO ChatResult

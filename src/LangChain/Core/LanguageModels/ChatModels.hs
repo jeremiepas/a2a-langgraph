@@ -42,7 +42,7 @@ module LangChain.Core.LanguageModels.ChatModels
   , formatForTracing
   ) where
 
-import Control.Exception (Exception, SomeException, throwIO, try)
+import Control.Exception (Exception, SomeException, throwIO, toException, try)
 import Control.Monad (forM, forM_)
 import Data.Aeson (Value (..), toJSON)
 import Data.Aeson.Key (Key)
@@ -51,10 +51,12 @@ import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
+import qualified Data.Text as Text
 import LangChain.Core.Caches (CacheSetting (..))
 import LangChain.Core.Callbacks.Base
   ( CallbackManager (..)
   , LlmResponse (..)
+  , RunId (..)
   )
 import LangChain.Core.Callbacks.Config
   ( RunnableConfig (..)
@@ -68,6 +70,7 @@ import LangChain.Core.Callbacks.Manager
   , defaultStartOptions
   , llmEnd
   , llmError
+  , llmNewToken
   , onChatModelStart
   )
 import LangChain.Core.LanguageModels.Base
@@ -79,19 +82,23 @@ import LangChain.Core.Messages
   ( AIMessage (..)
   , AIMessageChunk (..)
   , BaseMessage (..)
+  , ChunkPosition (..)
   , Content (..)
   , HumanMessage (..)
+  , HumanMessageChunk (..)
   , Message (..)
   , MessageChunk (..)
   , SystemMessage (..)
   , aiMessage
   , getBufferString
   , humanMessage
+  , messageText
   )
 import LangChain.Core.Outputs.ChatGeneration
   ( ChatGeneration (..)
   , ChatGenerationChunk (..)
   , chatGeneration
+  , mergeChatGenerationChunks
   )
 import LangChain.Core.Outputs.ChatResult
   ( ChatResult (..)
@@ -347,16 +354,24 @@ shouldStream model _options =
 -- | Stream one chat model call and yield its message chunks.
 --
 -- When the model supplies a stream operation and 'shouldStream' allows it, the
--- call yields one message chunk per provider chunk. Otherwise it falls back to
--- the non-streaming call: exactly one chunk holds the result of
+-- call opens one run, reports a chat-model start event and walks the provider
+-- chunks: every chunk receives an identifier (the provider identifier when the
+-- provider assigned one, a run-derived identifier otherwise), the generation
+-- info is copied into the message response metadata, the standard output
+-- version rewrites the content, and every chunk is reported with
+-- 'llmNewToken'. When the provider did not mark a last chunk, a final empty
+-- chunk marked 'ChunkPositionLast' is appended. Otherwise the call falls back
+-- to the non-streaming call: exactly one chunk holds the result of
 -- 'invokeChatModel'. A fallback result that is not an assistant message fails
--- with 'StreamChunkNotAssistant'.
+-- with 'StreamChunkNotAssistant'. An empty provider stream fails with
+-- 'NoGenerationChunks', and a provider failure is reported with 'llmError'
+-- before it is rethrown.
 streamChatModel :: ChatModel -> ModelInput -> CallOptions -> IO [MessageChunk]
 streamChatModel model input options =
   case chatModelStream model of
     Just stream
       | shouldStream model options ->
-          map chatGenerationChunkMessage <$> stream (streamRequest model input options)
+          streamWithCallbacks model stream input options
     _ -> fallbackChunk
   where
     fallbackChunk = do
@@ -364,6 +379,75 @@ streamChatModel model input options =
       case message of
         AI assistant -> pure [AIChunk (chunkOfMessage assistant)]
         _ -> throwIO StreamChunkNotAssistant
+
+-- | Run the native stream loop of a model.
+--
+-- The call opens one run with the configuration and the model tags and
+-- metadata, then walks the provider chunks. A provider failure is reported on
+-- the run with the chunks already processed and rethrown. A stream that
+-- produced no chunk reports 'NoGenerationChunks' and fails. On success the
+-- final chunk list, including the appended empty last chunk, is reported as
+-- new-token events and as the end of the run.
+streamWithCallbacks ::
+  ChatModel ->
+  (GenerateRequest -> IO [ChatGenerationChunk]) ->
+  ModelInput ->
+  CallOptions ->
+  IO [MessageChunk]
+streamWithCallbacks model stream input options = do
+  let config = callConfig options
+      configuredManager = configCallbackManager config
+      manager =
+        configuredManager
+          { managerTags = managerTags configuredManager <> baseTags (chatModelBase model)
+          , managerMetadata =
+              Map.union
+                (baseMetadata (chatModelBase model))
+                (managerMetadata configuredManager)
+          }
+      startOpts =
+        defaultStartOptions
+          { startRunId = rcRunId config
+          , startInvocationParams = invocationParameters model options
+          , startOptions = callOptionValues options
+          , startBatchSize = 1
+          }
+      messages = modelInputMessages input
+      formattedMessages = formatForTracing messages
+  runManagers <-
+    onChatModelStart
+      manager
+      startOpts
+      (modelDescription model)
+      [formattedMessages]
+      [[bufferedPrompt formattedMessages]]
+  case runManagers of
+    [] -> throwIO (userError "streamChatModel: the callbacks layer opened no run")
+    (runManager : _) -> do
+      outcome <-
+        try (stream (streamRequest model input options)) ::
+          IO (Either SomeException [ChatGenerationChunk])
+      case outcome of
+        Left failure -> do
+          llmError runManager failure (Just (streamLlmResponse []))
+          throwIO failure
+        Right providerChunks -> do
+          let runIdentifier = deriveRunMessageId (runManagerId runManager)
+              (processedChunks, providerIdentifier) =
+                processStreamChunks model runIdentifier providerChunks
+          if null processedChunks
+            then do
+              let failure = NoGenerationChunks
+              llmError runManager (toException failure) (Just (streamLlmResponse []))
+              throwIO failure
+            else do
+              let generationChunks =
+                    appendLastChunk providerIdentifier runIdentifier processedChunks
+              forM_ generationChunks $ \generationChunk ->
+                let chunk = chatGenerationChunkMessage generationChunk
+                 in llmNewToken runManager (messageChunkText chunk) (Just chunk)
+              llmEnd runManager (streamLlmResponse generationChunks)
+              pure (map chatGenerationChunkMessage generationChunks)
 
 -- | The generation request of a streaming call.
 streamRequest :: ChatModel -> ModelInput -> CallOptions -> GenerateRequest
@@ -382,6 +466,296 @@ chunkOfMessage message =
     , aiChunkToolCallChunks = []
     , aiChunkPosition = Nothing
     }
+
+-- | Process the provider chunks of a stream in order.
+--
+-- The first provider identifier seen is carried to the later chunks that carry
+-- no identifier, following the Python loop. A chunk without an identifier
+-- receives the carried provider identifier or the run-derived identifier; a
+-- chunk that already carries one keeps it. The generation info of each chunk
+-- is copied into its response metadata and the standard output version
+-- rewrites the content.
+processStreamChunks ::
+  ChatModel ->
+  Text ->
+  [ChatGenerationChunk] ->
+  ([ChatGenerationChunk], Maybe Text)
+processStreamChunks model runIdentifier = go Nothing []
+  where
+    version = outputVersionOf model
+    go providerIdentifier completed [] = (reverse completed, providerIdentifier)
+    go providerIdentifier completed (chunk : rest) =
+      let message = chatGenerationChunkMessage chunk
+          providerId = case providerIdentifier of
+            Just existing -> Just existing
+            Nothing -> providerIdentifierOf message
+          identifiedMessage = case messageChunkIdentifier message of
+            Just _ -> message
+            Nothing -> setMessageChunkIdentifier (maybe runIdentifier id providerId) message
+          withMetadata = copyGenerationInfo chunk identifiedMessage
+          withVersion = applyOutputVersion version withMetadata
+          processedChunk = chunk {chatGenerationChunkMessage = withVersion}
+       in go providerId (processedChunk : completed) rest
+
+-- | The identifier of a message chunk, when it has one.
+messageChunkIdentifier :: MessageChunk -> Maybe Text
+messageChunkIdentifier (AIChunk chunk) =
+  baseMessageId (aiMessageBase (aiChunkMessage chunk))
+messageChunkIdentifier (HumanChunk chunk) =
+  baseMessageId (humanMessageBase (humanChunkMessage chunk))
+
+-- | The provider identifier of a message chunk.
+--
+-- An identifier that starts with the generated @lc_@ or @lc_run-@ prefix is
+-- not a provider identifier, following @_provider_message_id@.
+providerIdentifierOf :: MessageChunk -> Maybe Text
+providerIdentifierOf message =
+  case messageChunkIdentifier message of
+    Just identifier
+      | not ("lc_run-" `Text.isPrefixOf` identifier)
+      , not ("lc_" `Text.isPrefixOf` identifier) ->
+          Just identifier
+    _ -> Nothing
+
+-- | Set the identifier of a message chunk.
+setMessageChunkIdentifier :: Text -> MessageChunk -> MessageChunk
+setMessageChunkIdentifier identifier (AIChunk chunk) =
+  AIChunk
+    chunk
+      { aiChunkMessage =
+          (aiChunkMessage chunk)
+            { aiMessageBase =
+                (aiMessageBase (aiChunkMessage chunk))
+                  { baseMessageId = Just identifier
+                  }
+            }
+      }
+setMessageChunkIdentifier identifier (HumanChunk chunk) =
+  HumanChunk
+    chunk
+      { humanChunkMessage =
+          (humanChunkMessage chunk)
+            { humanMessageBase =
+                (humanMessageBase (humanChunkMessage chunk))
+                  { baseMessageId = Just identifier
+                  }
+            }
+      }
+
+-- | Copy the generation info of a chunk into the response metadata.
+--
+-- The existing response metadata wins on a shared key, following
+-- @_gen_info_and_msg_metadata@.
+copyGenerationInfo :: ChatGenerationChunk -> MessageChunk -> MessageChunk
+copyGenerationInfo chunk =
+  mapMessageChunkBase $ \base ->
+    base
+      { baseMessageResponseMetadata =
+          Map.union
+            (baseMessageResponseMetadata base)
+            (maybe Map.empty id (chatGenerationChunkInfo chunk))
+      }
+
+-- | Apply a function to the common fields of a message chunk.
+mapMessageChunkBase :: (BaseMessage -> BaseMessage) -> MessageChunk -> MessageChunk
+mapMessageChunkBase apply (AIChunk chunk) =
+  AIChunk
+    chunk
+      { aiChunkMessage =
+          (aiChunkMessage chunk)
+            { aiMessageBase = apply (aiMessageBase (aiChunkMessage chunk))
+            }
+      }
+mapMessageChunkBase apply (HumanChunk chunk) =
+  HumanChunk
+    chunk
+      { humanChunkMessage =
+          (humanChunkMessage chunk)
+            { humanMessageBase = apply (humanMessageBase (humanChunkMessage chunk))
+            }
+      }
+
+-- | Rewrite a message chunk for the output version of the model.
+--
+-- The provider version is the identity. The standard version replaces the
+-- content with its standard blocks, records @output_version = v1@ in the
+-- response metadata and gives every block an index that increases each time
+-- the block type changes.
+applyOutputVersion :: OutputVersion -> MessageChunk -> MessageChunk
+applyOutputVersion ContentProviderVersion = id
+applyOutputVersion ContentStandardVersion =
+  mapMessageChunkBase $ \base ->
+    base
+      { baseMessageContent =
+          BlockContent
+            (indexContentBlocks (contentToStandardBlocks (baseMessageContent base)))
+      , baseMessageResponseMetadata =
+          Map.insert
+            "output_version"
+            (String "v1")
+            (baseMessageResponseMetadata base)
+      }
+
+-- | Convert content to the standard content blocks of the @v1@ version.
+contentToStandardBlocks :: Content -> [Value]
+contentToStandardBlocks (TextContent text)
+  | Text.null text = []
+  | otherwise = [textBlock text]
+contentToStandardBlocks (BlockContent blocks) = map standardBlock blocks
+
+-- | Build the standard text block.
+textBlock :: Text -> Value
+textBlock text =
+  Object
+    ( KeyMap.fromList
+        [ ("type", String "text")
+        , ("text", String text)
+        ]
+    )
+
+-- | Convert one content block to its standard form.
+--
+-- A known block type without a legacy @source_type@ is kept as is; a string and
+-- any other value become a text block or a @non_standard@ wrapper.
+standardBlock :: Value -> Value
+standardBlock (Object object)
+  | Just blockType <- lookupString "type" object
+  , blockType `elem` knownBlockTypes
+  , not (KeyMap.member "source_type" object) =
+      Object object
+  | otherwise = nonStandardBlock (Object object)
+standardBlock (String text) = textBlock text
+standardBlock value = nonStandardBlock value
+
+-- | Wrap a value that is not a standard content block.
+nonStandardBlock :: Value -> Value
+nonStandardBlock value =
+  Object
+    ( KeyMap.fromList
+        [ ("type", String "non_standard")
+        , ("value", value)
+        ]
+    )
+
+-- | The block types declared by the @v1@ message content of langchain-core.
+knownBlockTypes :: [Text]
+knownBlockTypes =
+  [ "text"
+  , "reasoning"
+  , "refusal"
+  , "tool_call"
+  , "invalid_tool_call"
+  , "tool_call_chunk"
+  , "image"
+  , "audio"
+  , "file"
+  , "text-plain"
+  , "video"
+  , "server_tool_call"
+  , "server_tool_call_chunk"
+  , "server_tool_result"
+  , "non_standard"
+  ]
+
+-- | Give every streamed content block an index.
+--
+-- The index starts at zero, increases each time the block type changes and is
+-- only written when the block has none, following the Python stream loop.
+indexContentBlocks :: [Value] -> [Value]
+indexContentBlocks = go (-1) ""
+  where
+    go :: Int -> Text -> [Value] -> [Value]
+    go _ _ [] = []
+    go index indexType (block : rest) =
+      case block of
+        Object object ->
+          let blockType = maybe "" id (lookupString "type" object)
+              (nextIndex, nextType)
+                | blockType /= indexType = (index + 1, blockType)
+                | otherwise = (index, indexType)
+              indexed =
+                if KeyMap.member "index" object
+                  then block
+                  else Object (KeyMap.insert "index" (toJSON nextIndex) object)
+           in indexed : go nextIndex nextType rest
+        _ -> block : go index indexType rest
+
+-- | Append the final empty chunk of a stream when the provider did not mark a
+-- last chunk.
+--
+-- The chunk carries the carried provider identifier or the run-derived
+-- identifier and its content has the same arm as the last provider chunk, as
+-- the Python stream does.
+appendLastChunk ::
+  Maybe Text ->
+  Text ->
+  [ChatGenerationChunk] ->
+  [ChatGenerationChunk]
+appendLastChunk providerIdentifier runIdentifier chunks =
+  case reverse chunks of
+    (lastChunk : _) ->
+      case chatGenerationChunkMessage lastChunk of
+        AIChunk assistant ->
+          case aiChunkPosition assistant of
+            Just _ -> chunks
+            Nothing ->
+              chunks
+                <> [ ChatGenerationChunk
+                       (AIChunk (emptyLastChunk (baseMessageContent (aiMessageBase (aiChunkMessage assistant)))))
+                       Nothing
+                   ]
+        _ -> chunks
+    [] -> chunks
+  where
+    identifier = maybe runIdentifier id providerIdentifier
+    emptyLastChunk content =
+      let emptyMessage = aiMessage (emptyContentFor content)
+       in AIMessageChunk
+            { aiChunkMessage =
+                emptyMessage
+                  { aiMessageBase =
+                      (aiMessageBase emptyMessage)
+                        { baseMessageId = Just identifier
+                        }
+                  }
+            , aiChunkToolCallChunks = []
+            , aiChunkPosition = Just ChunkPositionLast
+            }
+
+-- | The empty content of the final chunk, in the arm of the last chunk.
+emptyContentFor :: Content -> Content
+emptyContentFor (BlockContent _) = BlockContent []
+emptyContentFor (TextContent _) = TextContent ""
+
+-- | The run-derived identifier of a streamed message.
+deriveRunMessageId :: RunId -> Text
+deriveRunMessageId runId = "lc_run-" <> unRunId runId
+
+-- | The text of one message chunk.
+messageChunkText :: MessageChunk -> Text
+messageChunkText (AIChunk chunk) = messageText (AI (aiChunkMessage chunk))
+messageChunkText (HumanChunk chunk) = messageText (Human (humanChunkMessage chunk))
+
+-- | The end response of a streamed call.
+--
+-- The streamed chunks merge into one generation, which is the single candidate
+-- of the single prompt.
+streamLlmResponse :: [ChatGenerationChunk] -> LlmResponse
+streamLlmResponse chunks =
+  LlmResponse
+    { llmResponseGenerations =
+        case mergeChatGenerationChunks chunks of
+          Right (Just merged) ->
+            [[messageOfChunk (chatGenerationChunkMessage merged)]]
+          _ -> []
+    , llmResponseLlmOutput = Nothing
+    , llmResponseRaw = Null
+    }
+
+-- | Convert one message chunk to the message of the same type.
+messageOfChunk :: MessageChunk -> Message
+messageOfChunk (AIChunk chunk) = AI (aiChunkMessage chunk)
+messageOfChunk (HumanChunk chunk) = Human (humanChunkMessage chunk)
 
 -- | The message of one candidate generation.
 candidateMessage :: GenerationValue -> Message
