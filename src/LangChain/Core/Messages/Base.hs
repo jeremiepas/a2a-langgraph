@@ -19,6 +19,9 @@ module LangChain.Core.Messages.Base
   , messagesToObject
   , messageToJson
   , messageFromJson
+  , lcAutoPrefix
+  , lcIdPrefix
+  , ensureId
   ) where
 
 import Data.Aeson (Value (..), fromJSON, object, toJSON, (.=))
@@ -30,6 +33,8 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
+import qualified Data.UUID as UUID
+import qualified Data.UUID.V4 as UUID
 import LangChain.Core.Messages.Content
   ( ContentBlock (..)
   , TextContentBlock (..)
@@ -112,6 +117,30 @@ newtype MessageError = MessageError
   -- ^ A human-readable description of the failure.
   }
   deriving stock (Eq, Show)
+
+-- | The prefix of an identifier that LangChain generated automatically.
+--
+-- The Python @LC_AUTO_PREFIX@ marks a generated message or content-block
+-- identifier, so a caller can tell it apart from a provider-assigned one.
+lcAutoPrefix :: Text
+lcAutoPrefix = "lc_"
+
+-- | The prefix of an internal tracing or callback identifier.
+--
+-- The Python @LC_ID_PREFIX@ marks a run identifier, which the tracing system
+-- uses to track the parent-child relationships between operations.
+lcIdPrefix :: Text
+lcIdPrefix = "lc_run-"
+
+-- | Return an identifier, generating a version 4 UUID when absent.
+--
+-- A present, non-empty identifier is returned unchanged. An absent or empty
+-- identifier becomes a fresh UUID drawn by 'Data.UUID.V4.nextRandom' and
+-- prefixed with 'lcAutoPrefix', matching the Python @ensure_id@.
+ensureId :: Maybe Text -> IO Text
+ensureId (Just identifier)
+  | not (Text.null identifier) = pure identifier
+ensureId _ = (lcAutoPrefix <>) . UUID.toText <$> UUID.nextRandom
 
 -- | Write the @data@ object of a message.
 --

@@ -3,18 +3,22 @@ module LangChain.Core.Messages.BaseSpec (spec) where
 import Data.Aeson (Value (..), object, toJSON, (.=))
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
+import Data.Text qualified as Text
 import LangChain.Core.Messages.Base
   ( BaseMessage (..)
   , Content (..)
   , contentFromValue
   , contentToValue
+  , ensureId
+  , lcAutoPrefix
+  , lcIdPrefix
   , messageFromJson
   , messageText
   , messageToJson
   , messageToObject
   , messagesToObject
   )
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 
 spec :: Spec
 spec = describe "LangChain.Core.Messages.Base" $ do
@@ -105,3 +109,19 @@ spec = describe "LangChain.Core.Messages.Base" $ do
               , messageId = Just "1"
               }
       messageFromJson value `shouldBe` Right message
+
+  describe "identifiers" $ do
+    it "exposes the Python auto and run prefixes" $ do
+      lcAutoPrefix `shouldBe` "lc_"
+      lcIdPrefix `shouldBe` "lc_run-"
+
+    it "keeps a present identifier unchanged" $ do
+      identifier <- ensureId (Just "m1")
+      identifier `shouldBe` "m1"
+
+    it "prefixes a generated identifier with lc_ and differs between two calls" $ do
+      first <- ensureId Nothing
+      second <- ensureId Nothing
+      first `shouldSatisfy` Text.isPrefixOf lcAutoPrefix
+      second `shouldSatisfy` Text.isPrefixOf lcAutoPrefix
+      first `shouldSatisfy` (/= second)
