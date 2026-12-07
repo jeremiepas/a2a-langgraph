@@ -6,6 +6,9 @@ Copyright (c) 2024 LangChain, Inc.
 Portions adapted from LangGraph <https://github.com/langchain-ai/langgraph>,
 commit 3e3dbd4, under the MIT License.
 
+Portions ported from langchain-core <https://github.com/langchain-ai/langchain>,
+commit b76f7c3, under the MIT License.
+
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
