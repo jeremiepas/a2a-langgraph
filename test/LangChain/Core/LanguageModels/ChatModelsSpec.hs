@@ -840,6 +840,66 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
             ]
         )
 
+  it "returns the same first response for unique-id-1, unique-id-2 and no id and leaves one entry" $ do
+    local <- newInMemoryCache Nothing
+    updatesRef <- newIORef (0 :: Int)
+    responsesRef <- newIORef (["hello", "goodbye"] :: [Text])
+    let countingCache =
+          local
+            { cacheUpdate = \promptKey configurationKey generations -> do
+                modifyIORef' updatesRef (+ 1)
+                cacheUpdate local promptKey configurationKey generations
+            }
+        model =
+          ( simpleChatModel "test" $ \_ -> do
+              response <-
+                atomicModifyIORef' responsesRef $ \case
+                  (next : rest) -> (rest, next)
+                  [] -> (["hello"], "hello")
+              pure (AI (aiMessage (TextContent response)))
+          )
+            { chatModelBase =
+                (chatModelBase (defaultChatModel "test" emptyGeneration))
+                  { baseCache = CacheCustom countingCache
+                  }
+            }
+        message = humanMessage (TextContent "How are you?")
+        prompt = Human message
+        identified identifier =
+          Human
+            ( message
+                { humanMessageBase =
+                    (humanMessageBase message)
+                      { baseMessageId = Just identifier
+                      }
+                }
+            )
+        modelKey = cacheModelKey model defaultCallOptions
+        expected =
+          [ ChatGenerationValue
+              (chatGeneration (AI (aiMessage (TextContent "hello"))) Nothing)
+          ]
+    first <-
+      invokeChatModel
+        model
+        (ModelMessages [identified "unique-id-1"])
+        defaultCallOptions
+    second <-
+      invokeChatModel
+        model
+        (ModelMessages [identified "unique-id-2"])
+        defaultCallOptions
+    third <- invokeChatModel model (ModelMessages [prompt]) defaultCallOptions
+    map messageContent [first, second, third]
+      `shouldBe` replicate 3 (TextContent "hello")
+    cachePromptKey [identified "unique-id-1"]
+      `shouldBe` cachePromptKey [prompt]
+    cachePromptKey [identified "unique-id-2"]
+      `shouldBe` cachePromptKey [prompt]
+    readIORef updatesRef `shouldReturn` 1
+    cacheLookup local (cachePromptKey [prompt]) modelKey
+      `shouldReturn` Just expected
+
   it "turns a cached plain generation hello into an assistant message" $ do
     local <- newInMemoryCache Nothing
     callsRef <- newIORef (0 :: Int)
