@@ -19,10 +19,20 @@ import LangChain.Core.Outputs.ChatGeneration
   , chatGeneration
   , mergeChatGenerationChunks
   )
+import LangChain.Core.Outputs.ChatResult
+  ( ChatResult (..)
+  , GenerationValue (..)
+  )
 import LangChain.Core.Outputs.Generation
-  ( GenerationChunk (..)
+  ( Generation (..)
+  , GenerationChunk (..)
   , mergeGenerationInfo
   )
+import LangChain.Core.Outputs.LLMResult
+  ( LLMResult (..)
+  , flattenLLMResult
+  )
+import LangChain.Core.Outputs.RunInfo (RunInfo (..))
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | The tests of the result types and their concatenation.
@@ -136,6 +146,64 @@ spec = do
       mergeChatGenerationChunks [first] `shouldBe` Right (Just first)
       mergeChatGenerationChunks [first, second, third]
         `shouldBe` Right (Just expected)
+
+  describe "LangChain.Core.Outputs.ChatResult" $ do
+    it "holds the candidate generations and the provider output" $ do
+      let generation = chatGeneration (assistant (TextContent "hello")) Nothing
+          result = ChatResult [generation] (Just (object []))
+      chatResultGenerations result `shouldBe` [generation]
+      chatResultOutput result `shouldBe` Just (object [])
+
+  describe "LangChain.Core.Outputs.LLMResult" $ do
+    it "keeps token usage on the first prompt and gives the second an empty token usage" $ do
+      let firstGeneration = plain "first"
+          secondGeneration = plain "second"
+          output =
+            object
+              ["token_usage" .= object ["total_tokens" .= (10 :: Int)]]
+          result =
+            LLMResult
+              { llmResultGenerations = [[firstGeneration], [secondGeneration]]
+              , llmResultOutput = Just output
+              , llmResultRun = Nothing
+              }
+          expected =
+            [ LLMResult
+                { llmResultGenerations = [[firstGeneration]]
+                , llmResultOutput = Just output
+                , llmResultRun = Nothing
+                }
+            , LLMResult
+                { llmResultGenerations = [[secondGeneration]]
+                , llmResultOutput = Just (object ["token_usage" .= object []])
+                , llmResultRun = Nothing
+                }
+            ]
+      flattenLLMResult result `shouldBe` expected
+
+    it "leaves the provider output absent when it is absent" $ do
+      let result =
+            LLMResult
+              { llmResultGenerations = [[plain "first"], [plain "second"]]
+              , llmResultOutput = Nothing
+              , llmResultRun = Nothing
+              }
+      map llmResultOutput (flattenLLMResult result) `shouldBe` [Nothing, Nothing]
+
+    it "compares two LLMResults equal when they differ only by run info" $ do
+      let generation = plain "hello"
+          result run =
+            LLMResult
+              { llmResultGenerations = [[generation]]
+              , llmResultOutput = Just (object [])
+              , llmResultRun = run
+              }
+      result (Just [RunInfo "run-1"])
+        `shouldBe` result (Just [RunInfo "run-2"])
+
+-- | Build a plain generation value from its text.
+plain :: Text -> GenerationValue
+plain text = PlainGeneration (Generation text Nothing)
 
 -- | Build a generation information map from key and value pairs.
 info :: [(Text, Value)] -> Map Text Value

@@ -38,7 +38,10 @@ library
   hs-source-dirs:   src
   exposed-modules:  LangChain.Core.Messages
                   , LangChain.Core.Outputs.ChatGeneration
+                  , LangChain.Core.Outputs.ChatResult
                   , LangChain.Core.Outputs.Generation
+                  , LangChain.Core.Outputs.LLMResult
+                  , LangChain.Core.Outputs.RunInfo
                   , LangGraph
                   , LangGraph.Cache.Base
                   , LangGraph.Cache.Memory
