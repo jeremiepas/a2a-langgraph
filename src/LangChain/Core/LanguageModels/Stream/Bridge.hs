@@ -5,10 +5,10 @@
 
 -- | The compatibility bridge from provider chunks to protocol events.
 --
--- This module ports the start skeleton, the block ledger and the chunk
--- stream of @libs/core/langchain_core/language_models/_compat_bridge.py@ of
--- @langchain-core@ 1.8.6. A content block start carries the correlation and
--- small metadata of its block, but not its heavy payload: inline media, parsed
+-- Ported from @libs/core/langchain_core/language_models/_compat_bridge.py@ of
+-- @langchain-core@ 1.8.6. This module provides the start skeleton, the block
+-- ledger and the chunk stream. A content block start carries the correlation
+-- and small metadata of its block, but not its heavy payload: inline media, parsed
 -- tool call arguments, arbitrary non-standard values and the other fields that
 -- the finish carries in full. The bridge builds a start with 'startSkeleton'
 -- and finishes the block with the complete payload.

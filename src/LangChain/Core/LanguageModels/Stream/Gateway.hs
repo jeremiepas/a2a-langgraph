@@ -5,8 +5,8 @@
 
 -- | The LangSmith gateway configuration of a chat model.
 --
--- This module ports the base URL and API key resolution of
--- @libs/core/langchain_core/utils/_gateway.py@ of @langchain-core@ 1.8.6. A
+-- Ported from @libs/core/langchain_core/utils/_gateway.py@ of @langchain-core@
+-- 1.8.6. This module provides the base URL and API key resolution. A
 -- provider resolves its base URL in a fixed order: the explicit base URL, the
 -- provider's base URL environment variable, the @LANGSMITH_GATEWAY@ switch and
 -- finally the provider default. The switch accepts @true@, @1@ and @yes@ in any

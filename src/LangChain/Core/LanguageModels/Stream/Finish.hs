@@ -5,8 +5,8 @@
 
 -- | The finish fields a provider sets on its response metadata.
 --
--- This module ports @libs/core/langchain_core/language_models/_finish_reason.py@
--- of @langchain-core@ 1.8.6. A provider writes the raw @finish_reason@, the
+-- Ported from @libs/core/langchain_core/language_models/_finish_reason.py@ of
+-- @langchain-core@ 1.8.6. A provider writes the raw @finish_reason@, the
 -- @normalized_finish_reason@ and, when relevant, the @finish_state@ on its
 -- response metadata; the library reads the three keys and never invents a
 -- reason. A key is read only when its value is a non-empty text, and the text

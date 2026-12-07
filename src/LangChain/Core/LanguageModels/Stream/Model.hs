@@ -5,9 +5,9 @@
 
 -- | The buffered event stream of a chat model call.
 --
--- This module ports the stream and projection machinery of
--- @libs/core/langchain_core/language_models/chat_model_stream.py@ of
--- @langchain-core@ 1.8.6. One source produces the protocol events of a call;
+-- Ported from @libs/core/langchain_core/language_models/chat_model_stream.py@
+-- of @langchain-core@ 1.8.6. This module provides the stream and projection
+-- machinery. One source produces the protocol events of a call;
 -- the stream appends every event to one growing log and each projection reads
 -- that log through its own cursor. Reading a cursor that has caught up with
 -- the log pulls the next event from the source, so an event is seen once by

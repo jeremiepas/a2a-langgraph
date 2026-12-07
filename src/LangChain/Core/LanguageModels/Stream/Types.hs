@@ -5,9 +5,9 @@
 
 -- | The typed events and deltas of a chat model call.
 --
--- This module ports the event and delta vocabulary of
--- @libs/core/langchain_core/language_models/chat_model_stream.py@ of
--- @langchain-core@ 1.8.6. A call exposes one fixed lifecycle: one message
+-- Ported from @libs/core/langchain_core/language_models/chat_model_stream.py@
+-- of @langchain-core@ 1.8.6. This module provides the event and delta
+-- vocabulary. A call exposes one fixed lifecycle: one message
 -- start, a start, its deltas and its finish for every content block, then one
 -- message finish. The event and delta sums keep that order and the kind of a
 -- delta in the type, so a consumer does not have to inspect a JSON object.
