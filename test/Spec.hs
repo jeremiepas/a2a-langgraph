@@ -3,6 +3,7 @@ module Main (main) where
 import LangChain.Core.LanguageModels.Stream.BridgeSpec qualified as BridgeSpec
 import LangChain.Core.LanguageModels.Stream.FinishSpec qualified as FinishSpec
 import LangChain.Core.LanguageModels.Stream.GatewaySpec qualified as GatewaySpec
+import LangChain.Core.LanguageModels.Stream.LicenseSpec qualified as StreamLicenseSpec
 import LangChain.Core.LanguageModels.Stream.ModelSpec qualified as StreamModelSpec
 import LangChain.Core.LanguageModels.Stream.TypesSpec qualified as StreamTypesSpec
 import LangChain.Core.LanguageModels.StreamSpec qualified as StreamUmbrellaSpec
@@ -59,6 +60,7 @@ main = hspec $ do
   BridgeSpec.spec
   FinishSpec.spec
   GatewaySpec.spec
+  StreamLicenseSpec.spec
   StreamTypesSpec.spec
   StreamModelSpec.spec
   StreamUmbrellaSpec.spec
