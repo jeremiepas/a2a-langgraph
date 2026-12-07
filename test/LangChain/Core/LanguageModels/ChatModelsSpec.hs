@@ -3,7 +3,8 @@ module LangChain.Core.LanguageModels.ChatModelsSpec (spec) where
 import Control.Exception (finally)
 import Data.Aeson (toJSON)
 import qualified Data.ByteString as ByteString
-import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
+import Data.List (nub)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
 import Data.Text (Text)
@@ -36,6 +37,7 @@ import LangChain.Core.LanguageModels.ChatModels
   , StreamingSwitch (..)
   , defaultCallOptions
   , defaultChatModel
+  , batchChatModel
   , defaultGenerateRequest
   , generateChatModel
   , generatePromptChatModel
@@ -52,6 +54,7 @@ import LangChain.Core.Messages
   , aiMessage
   , humanMessage
   , messageContent
+  , systemMessage
   )
 import LangChain.Core.Outputs.ChatGeneration (ChatGeneration (..), chatGeneration)
 import LangChain.Core.Outputs.ChatResult (ChatResult (..), GenerationValue (..))
@@ -152,6 +155,51 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
                  ]
     map (map candidateContent) (llmResultGenerations result)
       `shouldBe` [[Just "reply"], [Just "reply"]]
+
+  it "records two runs of batch size one for the two message lists" $ do
+    eventsRef <- newIORef []
+    counterRef <- newIORef (0 :: Int)
+    let responses = map (Text.pack . show) ([0 .. 99] :: [Int])
+        model =
+          simpleChatModel "test" $ \_ -> do
+            index <-
+              atomicModifyIORef' counterRef (\current -> (current + 1, current))
+            pure
+              ( AI
+                  ( aiMessage
+                      (TextContent (responses !! (index `mod` length responses)))
+                  )
+              )
+        config =
+          defaultRunnableConfig
+            { rcCallbacks = HandlerList [recordingHandler eventsRef]
+            }
+        options = defaultCallOptions {callConfig = config}
+        firstPrompt =
+          [ System (systemMessage (TextContent "You are a test user."))
+          , Human (humanMessage (TextContent "Hello, I am a test user."))
+          ]
+        secondPrompt =
+          [ System (systemMessage (TextContent "You are a test user."))
+          , Human (humanMessage (TextContent "Hello, I not a test user."))
+          ]
+    messages <-
+      batchChatModel
+        model
+        [ModelMessages firstPrompt, ModelMessages secondPrompt]
+        options
+    map messageContent messages
+      `shouldBe` [TextContent "0", TextContent "1"]
+    events <- reverse <$> readIORef eventsRef
+    let starts =
+          [ (eventRunId meta, batchSize)
+          | EvChatModelStart meta _ _ _ _ _ batchSize <- events
+          ]
+        ends = [() | EvLlmEnd _ _ <- events]
+    length starts `shouldBe` 2
+    map snd starts `shouldBe` [1, 1]
+    length (nub (map fst starts)) `shouldBe` 2
+    length ends `shouldBe` 2
 
   it "sees one start with batch size one, one end with one candidate, and no error" $ do
     eventsRef <- newIORef []

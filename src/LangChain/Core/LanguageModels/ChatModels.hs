@@ -33,13 +33,14 @@ module LangChain.Core.LanguageModels.ChatModels
   , outputVersionOf
   , modelInputMessages
   , invokeChatModel
+  , batchChatModel
   , generatePromptChatModel
   , generateChatModel
   , formatForTracing
   ) where
 
 import Control.Exception (SomeException, throwIO, try)
-import Control.Monad (forM_)
+import Control.Monad (forM, forM_)
 import Data.Aeson (Value (..), toJSON)
 import Data.Aeson.Key (Key)
 import qualified Data.Aeson.Key as Key
@@ -55,6 +56,7 @@ import LangChain.Core.Callbacks.Base
 import LangChain.Core.Callbacks.Config
   ( RunnableConfig (..)
   , configCallbackManager
+  , configsForBatch
   , defaultRunnableConfig
   )
 import LangChain.Core.Callbacks.Manager
@@ -285,6 +287,21 @@ invokeChatModel model input options = do
   case llmResultGenerations result of
     (candidate : _) : _ -> pure (candidateMessage candidate)
     _ -> throwIO (userError "invokeChatModel: the model returned no generation")
+
+-- | Run one model call per input and return one message per input.
+--
+-- Every input is invoked with its own configuration from 'configsForBatch', so
+-- the results keep the input order, each input gets its own run and every run
+-- reports a batch size of one. The first input keeps the run identifier of the
+-- call configuration and the others receive a fresh run. An empty input list
+-- makes no call and returns no message.
+batchChatModel :: ChatModel -> [ModelInput] -> CallOptions -> IO [Message]
+batchChatModel model inputs options =
+  forM
+    (zip (configsForBatch (callConfig options) (length inputs)) inputs)
+    (\(config, input) ->
+      invokeChatModel model input options {callConfig = config}
+    )
 
 -- | The message of one candidate generation.
 candidateMessage :: GenerationValue -> Message
