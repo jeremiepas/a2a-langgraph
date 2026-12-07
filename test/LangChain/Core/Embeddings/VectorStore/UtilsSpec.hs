@@ -1,7 +1,8 @@
 module LangChain.Core.Embeddings.VectorStore.UtilsSpec (spec) where
 
 import LangChain.Core.Embeddings.VectorStore.Utils
-  ( cosineSimilarity
+  ( CosineError (..)
+  , cosineSimilarity
   , cosineSimilarityMatrix
   )
 import Test.Hspec (Spec, describe, it, shouldBe)
@@ -25,6 +26,24 @@ spec = do
     it "keeps the signs for [[5],[-3]] against [[2],[-1],[4]]" $ do
       cosineSimilarityMatrix [[5], [-3]] [[2], [-1], [4]]
         `shouldBe` Right [[1, -1, 1], [-1, 1, -1]]
+
+    it "returns CosineDimensionMismatch for widths two and three" $ do
+      cosineSimilarityMatrix [[1, 2]] [[1, 2, 3]]
+        `shouldBe` Left
+          CosineDimensionMismatch
+            { cosineRowsX = 1
+            , cosineColumnsX = 2
+            , cosineRowsY = 1
+            , cosineColumnsY = 3
+            }
+
+    it "returns CosineAllNaN for a zero row" $ do
+      cosineSimilarityMatrix [[0, 0, 0]] [[1, 2, 3]]
+        `shouldBe` Left CosineAllNaN
+
+    it "turns one non-finite score into zero and keeps the other finite scores" $ do
+      cosineSimilarityMatrix [[0, 0], [1, 0]] [[1, 0]]
+        `shouldBe` Right [[0], [1]]
 
     it "returns Right [] for cosineSimilarity with no candidate rows" $ do
       cosineSimilarity [1, 2, 3] [] `shouldBe` Right []
