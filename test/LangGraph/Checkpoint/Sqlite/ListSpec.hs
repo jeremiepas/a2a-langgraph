@@ -5,6 +5,7 @@ import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..), getCurrentTime)
+import Database.SQLite.Simple (SQLData (..))
 import System.Directory (doesFileExist, getTemporaryDirectory, removeFile)
 import System.FilePath ((</>))
 import Test.Hspec
@@ -25,6 +26,8 @@ import LangGraph.Checkpoint.Base
   , CheckpointSaver (..)
   , CheckpointSource (..)
   , CheckpointTuple (..)
+  , MetadataValue (..)
+  , SaverError (..)
   , ThreadId (..)
   , checkpointSerdeConfig
   , rootConfig
@@ -34,6 +37,7 @@ import LangGraph.Checkpoint.Sqlite
   , sqliteCheckpointSaver
   , withSqliteSaver
   )
+import LangGraph.Checkpoint.Sqlite.Utils (metadataPredicate)
 
 -- | The tests of the SQLite saver's list operation and its base-configuration
 -- filters.
@@ -81,39 +85,292 @@ spec = describe "LangGraph.Checkpoint.Sqlite list" $ do
                    , Just (CheckpointNamespace "")
                    ]
 
+  it "keeps the checkpoint whose source is input" $
+    withTempSaver $ \saver -> do
+      let thread = ThreadId "filter-source"
+      storeWith
+        saver
+        (rootConfig thread)
+        (testCheckpoint "cp-input")
+        (testMetadataWith SourceInput 2)
+      storeWith
+        saver
+        (rootConfig thread)
+        (testCheckpoint "cp-loop")
+        (testMetadataWith SourceLoop 1)
+      tuples <-
+        listTuplesWith
+          saver
+          (Just (rootConfig thread))
+          (Map.singleton "source" (MetaText "input"))
+      map (checkpointId . tupleCheckpoint) tuples
+        `shouldBe` [CheckpointId "cp-input"]
+
+  it "requires source input and step 2 to both match" $
+    withTempSaver $ \saver -> do
+      let thread = ThreadId "filter-source-step"
+      storeWith
+        saver
+        (rootConfig thread)
+        (testCheckpoint "cp-input-1")
+        (testMetadataWith SourceInput 1)
+      storeWith
+        saver
+        (rootConfig thread)
+        (testCheckpoint "cp-loop-1")
+        (testMetadataWith SourceLoop 1)
+      storeWith
+        saver
+        (rootConfig thread)
+        (testCheckpoint "cp-input-2")
+        (testMetadataWith SourceInput 2)
+      tuples <-
+        listTuplesWith
+          saver
+          (Just (rootConfig thread))
+          ( Map.fromList
+              [ ("source", MetaText "input")
+              , ("step", MetaInt 2)
+              ]
+          )
+      map (configCheckpoint . tupleConfig) tuples
+        `shouldBe` [Just (CheckpointId "cp-input-2")]
+
+  it "filters top-level and nested hyphen and digit keys" $
+    withTempSaver $ \saver -> do
+      let thread = ThreadId "filter-custom-keys"
+          metadata =
+            (testMetadataWith SourceLoop 1)
+              { metadataExtra =
+                  Map.fromList
+                    [ ("access-level", MetaText "public")
+                    , ( "user"
+                      , MetaMap
+                          ( Map.fromList
+                              [ ("access-level", MetaText "nested")
+                              , ("123abc", MetaText "ok2")
+                              ]
+                          )
+                      )
+                    , ("123abc", MetaText "ok")
+                    ]
+              }
+      storeWith saver (rootConfig thread) (testCheckpoint "cp-custom") metadata
+      mapM_
+        ( \entry -> do
+            tuples <-
+              listTuplesWith
+                saver
+                (Just (rootConfig thread))
+                (Map.fromList [entry])
+            map (configCheckpoint . tupleConfig) tuples
+              `shouldBe` [Just (CheckpointId "cp-custom")]
+        )
+        [ ("access-level", MetaText "public")
+        , ("user.access-level", MetaText "nested")
+        , ("123abc", MetaText "ok")
+        , ("user.123abc", MetaText "ok2")
+        ]
+
+  it "rejects the injection payload and names the key in SaverUnsupported" $
+    withTempSaver $ \saver -> do
+      let payload =
+            "access') = 'public' OR '1'='1' OR json_extract(metadata, '$."
+      result <-
+        saverList
+          (sqliteCheckpointSaver saver :: CheckpointSaver Text)
+          (Just (rootConfig (ThreadId "injection")))
+          (Map.singleton payload (MetaText "dummy"))
+          Nothing
+          Nothing
+      case result of
+        Left (SaverUnsupported message) ->
+          message `shouldBe` ("invalid filter key: " <> payload)
+        Left other ->
+          expectationFailure
+            ("expected an invalid-filter-key error, got " <> show other)
+        Right tuples ->
+          expectationFailure
+            ( "expected an invalid-filter-key error, got "
+                <> show (length tuples)
+                <> " tuples"
+            )
+
+  it "compares null with IS, booleans with 1 or 0 and objects and lists with compact JSON" $ do
+    metadataPredicate (Map.singleton "score" Nothing)
+      `shouldBe` Right
+        ( ["json_extract(CAST(metadata AS TEXT), '$.score') IS ?"]
+        , [SQLNull]
+        )
+    metadataPredicate (Map.singleton "flag" (Just (MetaBool True)))
+      `shouldBe` Right
+        ( ["json_extract(CAST(metadata AS TEXT), '$.flag') = ?"]
+        , [SQLInteger 1]
+        )
+    metadataPredicate (Map.singleton "flag" (Just (MetaBool False)))
+      `shouldBe` Right
+        ( ["json_extract(CAST(metadata AS TEXT), '$.flag') = ?"]
+        , [SQLInteger 0]
+        )
+    metadataPredicate
+      ( Map.singleton
+          "object"
+          (Just (MetaMap (Map.singleton "a" (MetaText "b"))))
+      )
+      `shouldBe` Right
+        ( ["json_extract(CAST(metadata AS TEXT), '$.object') = ?"]
+        , [SQLText "{\"a\":\"b\"}"]
+        )
+    metadataPredicate
+      (Map.singleton "list" (Just (MetaList [MetaInt 1, MetaText "x"])))
+      `shouldBe` Right
+        ( ["json_extract(CAST(metadata AS TEXT), '$.list') = ?"]
+        , [SQLText "[1,\"x\"]"]
+        )
+
+  it "filters object and list metadata values through their compact JSON" $
+    withTempSaver $ \saver -> do
+      let thread = ThreadId "filter-json-values"
+          writes = MetaMap (Map.singleton "foo" (MetaText "bar"))
+          tags = MetaList [MetaText "a", MetaText "b"]
+          metadata =
+            (testMetadataWith SourceLoop 1)
+              { metadataExtra =
+                  Map.fromList
+                    [ ("writes", writes)
+                    , ("tags", tags)
+                    ]
+              }
+      storeWith saver (rootConfig thread) (testCheckpoint "cp-json") metadata
+      objectTuples <-
+        listTuplesWith
+          saver
+          (Just (rootConfig thread))
+          (Map.singleton "writes" writes)
+      map (configCheckpoint . tupleConfig) objectTuples
+        `shouldBe` [Just (CheckpointId "cp-json")]
+      listTuples' <-
+        listTuplesWith
+          saver
+          (Just (rootConfig thread))
+          (Map.singleton "tags" tags)
+      map (configCheckpoint . tupleConfig) listTuples'
+        `shouldBe` [Just (CheckpointId "cp-json")]
+
+  it "excludes cp2 and newer when before is cp2" $
+    withTempSaver $ \saver -> do
+      let thread = ThreadId "cursor-thread"
+      mapM_
+        (\identifier -> store saver (rootConfig thread) (testCheckpoint identifier))
+        ["cp0", "cp1", "cp2", "cp3"]
+      tuples <-
+        listTuplesPage
+          saver
+          (Just (rootConfig thread))
+          (Just ((rootConfig thread) {configCheckpoint = Just (CheckpointId "cp2")}))
+          Nothing
+      map (configCheckpoint . tupleConfig) tuples
+        `shouldBe` [Just (CheckpointId "cp1"), Just (CheckpointId "cp0")]
+
+  it "returns no checkpoint for a limit of zero" $
+    withTempSaver $ \saver -> do
+      let thread = ThreadId "limit-zero"
+      mapM_
+        (\identifier -> store saver (rootConfig thread) (testCheckpoint identifier))
+        ["cp0", "cp1", "cp2", "cp3", "cp4"]
+      tuples <-
+        listTuplesPage saver (Just (rootConfig thread)) Nothing (Just 0)
+      tuples `shouldBe` []
+
+  it "returns every matching tuple when no limit is given" $
+    withTempSaver $ \saver -> do
+      let thread = ThreadId "no-limit"
+      mapM_
+        (\identifier -> store saver (rootConfig thread) (testCheckpoint identifier))
+        ["cp0", "cp1", "cp2", "cp3", "cp4"]
+      tuples <-
+        listTuplesPage saver (Just (rootConfig thread)) Nothing Nothing
+      map (configCheckpoint . tupleConfig) tuples
+        `shouldBe` [ Just (CheckpointId "cp4")
+                   , Just (CheckpointId "cp3")
+                   , Just (CheckpointId "cp2")
+                   , Just (CheckpointId "cp1")
+                   , Just (CheckpointId "cp0")
+                   ]
+
 -- | List checkpoint tuples through the saver, failing the test on an error.
 listTuples ::
   SqliteSaver ->
   Maybe CheckpointConfig ->
   IO [CheckpointTuple Text]
-listTuples saver config =
+listTuples saver config = listTuplesWith saver config Map.empty
+
+-- | List checkpoint tuples through the saver with a metadata filter, failing
+-- the test on an error.
+listTuplesWith ::
+  SqliteSaver ->
+  Maybe CheckpointConfig ->
+  Map.Map Text MetadataValue ->
+  IO [CheckpointTuple Text]
+listTuplesWith saver config metadataFilter =
+  expectRight
+    =<< saverList
+      (sqliteCheckpointSaver saver)
+      config
+      metadataFilter
+      Nothing
+      Nothing
+
+-- | List checkpoint tuples through the saver with a @before@ cursor and a
+-- limit, failing the test on an error.
+listTuplesPage ::
+  SqliteSaver ->
+  Maybe CheckpointConfig ->
+  Maybe CheckpointConfig ->
+  Maybe Int ->
+  IO [CheckpointTuple Text]
+listTuplesPage saver config before limit =
   expectRight
     =<< saverList
       (sqliteCheckpointSaver saver)
       config
       Map.empty
-      Nothing
-      Nothing
+      before
+      limit
 
 -- | Store one checkpoint with a loop metadata record and ignore its result.
 store :: SqliteSaver -> CheckpointConfig -> Checkpoint Text -> IO ()
-store saver config checkpoint = do
+store saver config checkpoint =
+  storeWith saver config checkpoint testMetadata
+
+-- | Store one checkpoint with the given metadata and ignore its result.
+storeWith ::
+  SqliteSaver ->
+  CheckpointConfig ->
+  Checkpoint Text ->
+  CheckpointMetadata ->
+  IO ()
+storeWith saver config checkpoint metadata = do
   _ <-
     expectRight
       =<< saverPut
         (sqliteCheckpointSaver saver)
         config
         checkpoint
-        testMetadata
+        metadata
         (Map.singleton "msg" (VersionInt 1))
   pure ()
 
 -- | A loop metadata record at step one.
 testMetadata :: CheckpointMetadata
-testMetadata =
+testMetadata = testMetadataWith SourceLoop 1
+
+-- | A metadata record with the given source and step.
+testMetadataWith :: CheckpointSource -> Int -> CheckpointMetadata
+testMetadataWith source step =
   CheckpointMetadata
-    { metadataSource = Just SourceLoop
-    , metadataStep = Just 1
+    { metadataSource = Just source
+    , metadataStep = Just step
     , metadataParents = Map.empty
     , metadataRunId = Nothing
     , metadataCountersSinceDeltaSnapshot = Map.empty

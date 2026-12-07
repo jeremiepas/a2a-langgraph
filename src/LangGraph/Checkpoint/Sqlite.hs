@@ -365,8 +365,8 @@ sqliteCheckpointSaver saver =
         sqliteCheckpointSaver
           saver {sqliteSerde = withAllowedTags extraTags (sqliteSerde saver)}
     , saverGetTuple = getCheckpointTuple saver
-    , saverList = \config _metadataFilter _before _limit ->
-        listCheckpoints saver config
+    , saverList = \config metadataFilter before limit ->
+        listCheckpoints saver config metadataFilter before limit
     , saverPut = \config checkpoint metadata _newVersions -> do
         result <- putCheckpoint saver config checkpoint metadata
         pure (storedConfig config checkpoint <$ result)
@@ -550,30 +550,41 @@ getCheckpointTuple saver config =
       )
       (pure . Left . backendFailure)
 
--- | List the checkpoint tuples a base configuration addresses, newest first by
--- descending checkpoint identifier.
+-- | List the checkpoint tuples a base configuration, a metadata filter, a
+-- @before@ cursor and a limit address, newest first by descending checkpoint
+-- identifier.
 --
 -- A base configuration filters by thread and, when it names them, by namespace
 -- and checkpoint identifier; no base configuration lists every thread and
--- namespace. Every returned tuple carries the pending writes of its checkpoint
--- in task-path, task-identifier and index order. A SQLite failure becomes a
--- 'SaverBackend' result rather than an exception.
+-- namespace. Each metadata filter key adds a predicate on the stored JSON
+-- metadata, and an invalid key returns an invalid-filter-key error before any
+-- statement runs. A @before@ configuration excludes its checkpoint identifier
+-- and every greater one, and a positive limit caps the result; a limit of zero
+-- or less returns no tuple and no limit returns every matching tuple. Every
+-- returned tuple carries the pending writes of its checkpoint in task-path,
+-- task-identifier and index order. A SQLite failure becomes a 'SaverBackend'
+-- result rather than an exception.
 listCheckpoints ::
   forall v.
   SerdeType v =>
   SqliteSaver ->
   Maybe CheckpointConfig ->
+  Map Text MetadataValue ->
+  Maybe CheckpointConfig ->
+  Maybe Int ->
   IO (Either SaverError [CheckpointTuple v])
-listCheckpoints saver baseConfig =
-  withMVar (sqliteConnection saver) $ \connection ->
-    catch
-      ( do
-          let (statement, parameters) = searchWhere baseConfig
-          rows <- query connection statement parameters :: IO [CheckpointRow]
-          built <- traverse (buildCheckpointTuple saver connection) rows
-          pure (sequence built)
-      )
-      (pure . Left . backendFailure)
+listCheckpoints saver baseConfig metadataFilter before limit =
+  case searchWhere baseConfig (Map.map Just metadataFilter) before limit of
+    Left failure -> pure (Left failure)
+    Right (statement, parameters) ->
+      withMVar (sqliteConnection saver) $ \connection ->
+        catch
+          ( do
+              rows <- query connection statement parameters :: IO [CheckpointRow]
+              built <- traverse (buildCheckpointTuple saver connection) rows
+              pure (sequence built)
+          )
+          (pure . Left . backendFailure)
 
 -- | Decode one checkpoint row and attach the configuration it names, its
 -- pending writes and, when the row carries one, its parent configuration.
