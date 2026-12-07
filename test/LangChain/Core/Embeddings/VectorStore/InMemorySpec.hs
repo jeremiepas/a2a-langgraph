@@ -423,6 +423,23 @@ spec = do
         maxMarginalRelevanceSearchByVector store [1, 0] 3 20 0.1 Nothing
       map documentContent results `shouldBe` ["alpha", "gamma", "beta"]
 
+    it "pins the stub vectors [[1,0],[1,0],[0,1]] to the index order 0, 2, 1" $ do
+      let model =
+            Embeddings
+              { embedDocuments = \texts ->
+                  pure (take (length texts) [[1, 0], [1, 0], [0, 1]])
+              , embedQuery = \_ -> pure [1, 0]
+              }
+      store <-
+        fromTexts
+          model
+          ["index 0", "index 1", "index 2"]
+          Nothing
+          (Just ["0", "1", "2"])
+      results <- maxMarginalRelevanceSearch store "stub query" 3 20 0.1 Nothing
+      map documentId results `shouldBe` [Just "0", Just "2", Just "1"]
+      map documentContent results `shouldBe` ["index 0", "index 2", "index 1"]
+
     it "searches by text and returns the same selection order as the vector search" $ do
       let model =
             Embeddings
