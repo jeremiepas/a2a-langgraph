@@ -10,6 +10,7 @@ import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
+import GHC.Clock (getMonotonicTime)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import LangChain.Core.Callbacks.Base
   ( CallbackEvent (..)
@@ -84,6 +85,7 @@ import LangChain.Core.Outputs.ChatGeneration
 import LangChain.Core.Outputs.ChatResult (ChatResult (..), GenerationValue (..))
 import LangChain.Core.Outputs.Generation (Generation (..))
 import LangChain.Core.Outputs.LLMResult (LLMResult (..))
+import LangChain.Core.RateLimiters (RateLimiterOptions (..), newInMemoryRateLimiter)
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.IO (hClose, hFlush, openBinaryTempFile, stderr)
@@ -941,6 +943,46 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         `shouldThrow` \failure ->
           "Asked to cache, but no cache found at `langchain.cache`."
             `Text.isInfixOf` Text.pack (displayException (failure :: SomeException))
+
+  it "waits for the first call and returns the two cache hits in under a twentieth of a second" $ do
+    local <- newInMemoryCache Nothing
+    limiter <-
+      newInMemoryRateLimiter
+        RateLimiterOptions
+          { rateRequestsPerSecond = 10
+          , rateCheckEveryNSeconds = 0.005
+          , rateMaxBucketSize = 1
+          }
+    callsRef <- newIORef (0 :: Int)
+    let model =
+          ( simpleChatModel "test" $ \_ -> do
+              modifyIORef' callsRef (+ 1)
+              pure (AI (aiMessage (TextContent "hello")))
+          )
+            { chatModelBase =
+                (chatModelBase (defaultChatModel "test" emptyGeneration))
+                  { baseCache = CacheCustom local
+                  }
+            , chatModelRateLimiter = Just limiter
+            }
+        prompt = ModelText "How are you?"
+        promptKey = cachePromptKey (modelInputMessages prompt)
+        modelKey = cacheModelKey model defaultCallOptions
+    firstStart <- getMonotonicTime
+    first <- invokeChatModel model prompt defaultCallOptions
+    firstEnd <- getMonotonicTime
+    first `shouldBe` AI (aiMessage (TextContent "hello"))
+    (firstEnd - firstStart) `shouldSatisfy` (>= 0.05)
+    hitsStart <- getMonotonicTime
+    second <- invokeChatModel model prompt defaultCallOptions
+    third <- invokeChatModel model prompt defaultCallOptions
+    hitsEnd <- getMonotonicTime
+    map messageContent [second, third]
+      `shouldBe` [TextContent "hello", TextContent "hello"]
+    (hitsEnd - hitsStart) `shouldSatisfy` (< 0.05)
+    readIORef callsRef `shouldReturn` 1
+    cachedEntry <- cacheLookup local promptKey modelKey
+    cachedEntry `shouldSatisfy` isJust
 
   it "emits one profile warning naming another then future_field" $ do
     let model =
