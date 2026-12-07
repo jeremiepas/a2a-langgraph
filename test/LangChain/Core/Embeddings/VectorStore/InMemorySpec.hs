@@ -10,7 +10,8 @@ import LangChain.Core.Embeddings.Fake
   , deterministicEmbeddingModel
   )
 import LangChain.Core.Embeddings.VectorStore.InMemory
-  ( addDocuments
+  ( StoreError (..)
+  , addDocuments
   , addTexts
   , fromTexts
   , newInMemoryVectorStore
@@ -18,7 +19,7 @@ import LangChain.Core.Embeddings.VectorStore.InMemory
   , storeEntries
   )
 import LangChain.Core.Embeddings.VectorStore.Types (Document (..), VectorEntry (..))
-import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldThrow)
 
 -- | The tests of the in-memory vector store.
 spec :: Spec
@@ -124,6 +125,26 @@ spec = do
         `shouldBe` [Just "foo", Just "bar", Just "baz"]
       map (fmap entryMetadata . (`Map.lookup` builtEntries)) ["1", "2", "3"]
         `shouldBe` [Just Map.empty, Just Map.empty, Just Map.empty]
+
+    it "refuses one identifier for two texts and changes nothing" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+      store <- newInMemoryVectorStore model
+      _ <- addDocuments store [Document (Just "kept") "kept" Map.empty] Nothing
+      before <- readIORef (storeEntries store)
+      addTexts store ["foo", "bar"] Nothing (Just ["1"])
+        `shouldThrow` (== StoreIdCountMismatch 1 2)
+      after <- readIORef (storeEntries store)
+      after `shouldBe` before
+
+    it "refuses one metadata object for two texts and changes nothing" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+      store <- newInMemoryVectorStore model
+      _ <- addDocuments store [Document (Just "kept") "kept" Map.empty] Nothing
+      before <- readIORef (storeEntries store)
+      addTexts store ["foo", "bar"] (Just [Map.empty]) Nothing
+        `shouldThrow` (== StoreMetadataCountMismatch 1 2)
+      after <- readIORef (storeEntries store)
+      after `shouldBe` before
   describe "Delete by identifier" $ do
     pure ()
   describe "Get documents by identifier" $ do
