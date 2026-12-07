@@ -1,5 +1,6 @@
 module Main (main) where
 
+import LangChain.Core.CachesSpec qualified as CachesSpec
 import LangChain.Core.OutputsSpec qualified as OutputsSpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
@@ -51,6 +52,7 @@ import Test.Hspec (hspec)
 
 main :: IO ()
 main = hspec $ do
+  CachesSpec.spec
   OutputsSpec.spec
   MemoryCacheSpec.spec
   SqliteCacheSpec.spec

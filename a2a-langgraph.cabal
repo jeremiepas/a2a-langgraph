@@ -36,7 +36,8 @@ common shared
 library
   import:           shared
   hs-source-dirs:   src
-  exposed-modules:  LangChain.Core.Callbacks.Base
+  exposed-modules:  LangChain.Core.Caches
+                  , LangChain.Core.Callbacks.Base
                   , LangChain.Core.Load.Serializable
                   , LangChain.Core.Messages
                   , LangChain.Core.Outputs
@@ -117,7 +118,8 @@ test-suite spec
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Spec.hs
-  other-modules:    LangChain.Core.OutputsSpec
+  other-modules:    LangChain.Core.CachesSpec
+                  , LangChain.Core.OutputsSpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
                   , LangGraph.Checkpoint.BaseSpec
