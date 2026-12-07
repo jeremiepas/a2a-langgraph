@@ -1,7 +1,7 @@
 module LangChain.Core.LanguageModels.ChatModelsSpec (spec) where
 
 import Control.Exception (SomeException, displayException, finally)
-import Data.Aeson (toJSON)
+import Data.Aeson (Value, object, toJSON, (.=))
 import qualified Data.ByteString as ByteString
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.List (nub)
@@ -63,6 +63,7 @@ import LangChain.Core.Messages
   , aiMessage
   , aiMessageChunk
   , humanMessage
+  , messageBase
   , messageContent
   , systemMessage
   )
@@ -561,6 +562,96 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
               }
           )
       chatModelOutputVersion model `shouldBe` Just ContentProviderVersion
+
+  it "rewrites content to one text block with output_version v1 and keeps hello by default" $ do
+    let message = AI (aiMessage (TextContent "hello"))
+        standardModel =
+          (simpleChatModel "test" (\_ -> pure message))
+            { chatModelOutputVersion = Just ContentStandardVersion
+            }
+        providerModel =
+          (simpleChatModel "test" (\_ -> pure message))
+            { chatModelOutputVersion = Just ContentProviderVersion
+            }
+        expectedBlock =
+          object ["type" .= ("text" :: Text), "text" .= ("hello" :: Text)]
+    standardMessage <-
+      invokeChatModel standardModel (ModelText "hello") defaultCallOptions
+    messageContent standardMessage `shouldBe` BlockContent [expectedBlock]
+    Map.lookup
+      "output_version"
+      (baseMessageResponseMetadata (messageBase standardMessage))
+      `shouldBe` Just (toJSON ("v1" :: Text))
+    providerMessage <-
+      invokeChatModel providerModel (ModelText "hello") defaultCallOptions
+    messageContent providerMessage `shouldBe` TextContent "hello"
+
+  it "reads LC_OUTPUT_VERSION v1 on a fresh model and returns the standard content" $
+    withEnvironment "LC_OUTPUT_VERSION" (Just "v1") $ do
+      model <-
+        newChatModel
+          ( simpleChatModel
+              "test"
+              (\_ -> pure (AI (aiMessage (TextContent "hello"))))
+          )
+      message <- invokeChatModel model (ModelText "hello") defaultCallOptions
+      messageContent message
+        `shouldBe` BlockContent
+          [object ["type" .= ("text" :: Text), "text" .= ("hello" :: Text)]]
+      Map.lookup
+        "output_version"
+        (baseMessageResponseMetadata (messageBase message))
+        `shouldBe` Just (toJSON ("v1" :: Text))
+
+  it "increases the block index only when the block type changes and leaves an existing index alone" $ do
+    let providerChunk blocks =
+          ChatGenerationChunk
+            (AIChunk (aiMessageChunk (BlockContent blocks)))
+            Nothing
+        textBlockOf :: Text -> Value
+        textBlockOf text =
+          object ["type" .= ("text" :: Text), "text" .= text]
+        indexedText :: Text -> Int -> Value
+        indexedText text index =
+          object
+            [ "type" .= ("text" :: Text)
+            , "text" .= text
+            , "index" .= (index :: Int)
+            ]
+        model =
+          ( simpleChatModel
+              "test"
+              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+          )
+            { chatModelStream =
+                Just
+                  ( \_ ->
+                      pure
+                        [ providerChunk [textBlockOf "a", textBlockOf "b"]
+                        , providerChunk
+                            [ object ["type" .= ("reasoning" :: Text), "reasoning" .= ("r" :: Text)]
+                            , textBlockOf "c"
+                            , textBlockOf "d"
+                            ]
+                        , providerChunk [indexedText "e" 7]
+                        ]
+                  )
+            , chatModelOutputVersion = Just ContentStandardVersion
+            }
+    chunks <- streamChatModel model (ModelText "hello") defaultCallOptions
+    map messageChunkContent (take 3 chunks)
+      `shouldBe` [ BlockContent [indexedText "a" 0, indexedText "b" 0]
+                 , BlockContent
+                     [ object
+                         [ "type" .= ("reasoning" :: Text)
+                         , "reasoning" .= ("r" :: Text)
+                         , "index" .= (1 :: Int)
+                         ]
+                     , indexedText "c" 2
+                     , indexedText "d" 2
+                     ]
+                 , BlockContent [indexedText "e" 7]
+                 ]
 
   it "emits one profile warning naming another then future_field" $ do
     let model =

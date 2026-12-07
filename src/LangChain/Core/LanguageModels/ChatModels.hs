@@ -486,22 +486,29 @@ collectStreamChunks ::
   RunManager ->
   [ChatGenerationChunk] ->
   IO ([ChatGenerationChunk], Maybe Text)
-collectStreamChunks model runIdentifier runManager = go Nothing []
+collectStreamChunks model runIdentifier runManager = go Nothing (-1, "") []
   where
     version = outputVersionOf model
-    go providerIdentifier completed chunks = do
+    go providerIdentifier indexState completed chunks = do
       outcome <-
         try
           ( nextProcessedChunk
               runIdentifier
               version
               providerIdentifier
+              indexState
               chunks
           ) ::
           IO
             ( Either
                 SomeException
-                (Maybe (ChatGenerationChunk, Maybe Text, [ChatGenerationChunk]))
+                ( Maybe
+                    ( ChatGenerationChunk
+                    , Maybe Text
+                    , (Int, Text)
+                    , [ChatGenerationChunk]
+                    )
+                )
             )
       case outcome of
         Left failure -> do
@@ -511,35 +518,46 @@ collectStreamChunks model runIdentifier runManager = go Nothing []
             (Just (streamLlmResponse (reverse completed)))
           throwIO failure
         Right Nothing -> pure (reverse completed, providerIdentifier)
-        Right (Just (processedChunk, nextProviderIdentifier, rest)) ->
-          go nextProviderIdentifier (processedChunk : completed) rest
+        Right (Just (processedChunk, nextProviderIdentifier, nextIndexState, rest)) ->
+          go nextProviderIdentifier nextIndexState (processedChunk : completed) rest
 
 -- | Force and process the next provider chunk of a stream.
 --
 -- The list spine and the processed chunk are forced inside the caller's
 -- exception handler, so a provider that yields one chunk and then raises
--- reports only the chunks it delivered.
+-- reports only the chunks it delivered. The block index state is threaded
+-- through the chunks so that an index increases when the block type changes
+-- across chunk boundaries, as the Python stream loop does.
 nextProcessedChunk ::
   Text ->
   OutputVersion ->
   Maybe Text ->
+  (Int, Text) ->
   [ChatGenerationChunk] ->
-  IO (Maybe (ChatGenerationChunk, Maybe Text, [ChatGenerationChunk]))
-nextProcessedChunk _ _ _ [] = pure Nothing
-nextProcessedChunk runIdentifier version providerIdentifier (chunk : rest) = do
-  let (processedChunk, nextProviderIdentifier) =
-        processOneChunk runIdentifier version providerIdentifier chunk
+  IO
+    ( Maybe
+        ( ChatGenerationChunk
+        , Maybe Text
+        , (Int, Text)
+        , [ChatGenerationChunk]
+        )
+    )
+nextProcessedChunk _ _ _ _ [] = pure Nothing
+nextProcessedChunk runIdentifier version providerIdentifier indexState (chunk : rest) = do
+  let (processedChunk, nextProviderIdentifier, nextIndexState) =
+        processOneChunk runIdentifier version providerIdentifier indexState chunk
   _ <- evaluate processedChunk
-  pure (Just (processedChunk, nextProviderIdentifier, rest))
+  pure (Just (processedChunk, nextProviderIdentifier, nextIndexState, rest))
 
 -- | Process one provider chunk with the identifier and output-version rules.
 processOneChunk ::
   Text ->
   OutputVersion ->
   Maybe Text ->
+  (Int, Text) ->
   ChatGenerationChunk ->
-  (ChatGenerationChunk, Maybe Text)
-processOneChunk runIdentifier version providerIdentifier chunk =
+  (ChatGenerationChunk, Maybe Text, (Int, Text))
+processOneChunk runIdentifier version providerIdentifier indexState chunk =
   let message = chatGenerationChunkMessage chunk
       providerId = case providerIdentifier of
         Just existing -> Just existing
@@ -549,9 +567,10 @@ processOneChunk runIdentifier version providerIdentifier chunk =
         Nothing ->
           setMessageChunkIdentifier (maybe runIdentifier id providerId) message
       withMetadata = copyGenerationInfo chunk identifiedMessage
-      withVersion = applyOutputVersion version withMetadata
+      (withVersion, nextIndexState) =
+        applyOutputVersion version indexState withMetadata
       processedChunk = chunk {chatGenerationChunkMessage = withVersion}
-   in (processedChunk, providerId)
+   in (processedChunk, providerId, nextIndexState)
 
 -- | The identifier of a message chunk, when it has one.
 messageChunkIdentifier :: MessageChunk -> Maybe Text
@@ -636,21 +655,68 @@ mapMessageChunkBase apply (HumanChunk chunk) =
 -- The provider version is the identity. The standard version replaces the
 -- content with its standard blocks, records @output_version = v1@ in the
 -- response metadata and gives every block an index that increases each time
--- the block type changes.
-applyOutputVersion :: OutputVersion -> MessageChunk -> MessageChunk
-applyOutputVersion ContentProviderVersion = id
-applyOutputVersion ContentStandardVersion =
-  mapMessageChunkBase $ \base ->
-    base
-      { baseMessageContent =
-          BlockContent
-            (indexContentBlocks (contentToStandardBlocks (baseMessageContent base)))
-      , baseMessageResponseMetadata =
-          Map.insert
-            "output_version"
-            (String "v1")
-            (baseMessageResponseMetadata base)
-      }
+-- the block type changes. The running index and block type are threaded
+-- through the stream so a type change is seen across chunk boundaries; an
+-- existing index is left alone. The returned state is the state after the
+-- chunk.
+applyOutputVersion ::
+  OutputVersion ->
+  (Int, Text) ->
+  MessageChunk ->
+  (MessageChunk, (Int, Text))
+applyOutputVersion ContentProviderVersion state message = (message, state)
+applyOutputVersion ContentStandardVersion state (AIChunk chunk) =
+  let (base, nextState) =
+        indexedStandardContent state (aiMessageBase (aiChunkMessage chunk))
+   in ( AIChunk
+          chunk
+            { aiChunkMessage =
+                (aiChunkMessage chunk) {aiMessageBase = base}
+            }
+      , nextState
+      )
+applyOutputVersion ContentStandardVersion state (HumanChunk chunk) =
+  let (base, nextState) =
+        indexedStandardContent state (humanMessageBase (humanChunkMessage chunk))
+   in ( HumanChunk
+          chunk
+            { humanChunkMessage =
+                (humanChunkMessage chunk) {humanMessageBase = base}
+            }
+      , nextState
+      )
+
+-- | Rewrite the common fields of a message for the standard output version and
+-- index its blocks with the running state.
+indexedStandardContent ::
+  (Int, Text) ->
+  BaseMessage ->
+  (BaseMessage, (Int, Text))
+indexedStandardContent state base =
+  let (blocks, nextState) =
+        indexContentBlocks
+          state
+          (contentToStandardBlocks (baseMessageContent base))
+   in ( (standardContentBase base) {baseMessageContent = BlockContent blocks}
+      , nextState
+      )
+
+-- | Rewrite the common fields of a message for the standard output version.
+--
+-- The content becomes its standard content blocks and the response metadata
+-- records @output_version = v1@. No block index is added, following the
+-- non-streaming invoke path of the Python model.
+standardContentBase :: BaseMessage -> BaseMessage
+standardContentBase base =
+  base
+    { baseMessageContent =
+        BlockContent (contentToStandardBlocks (baseMessageContent base))
+    , baseMessageResponseMetadata =
+        Map.insert
+          "output_version"
+          (String "v1")
+          (baseMessageResponseMetadata base)
+    }
 
 -- | Convert content to the standard content blocks of the @v1@ version.
 contentToStandardBlocks :: Content -> [Value]
@@ -715,14 +781,15 @@ knownBlockTypes =
 
 -- | Give every streamed content block an index.
 --
--- The index starts at zero, increases each time the block type changes and is
--- only written when the block has none, following the Python stream loop.
-indexContentBlocks :: [Value] -> [Value]
-indexContentBlocks = go (-1) ""
+-- The index starts at minus one with an empty block type. It increases each
+-- time the block type changes and is only written when the block has none,
+-- following the Python stream loop. The block type that was seen last and the
+-- current index are returned so the caller can thread them through the stream.
+indexContentBlocks :: (Int, Text) -> [Value] -> ([Value], (Int, Text))
+indexContentBlocks = go
   where
-    go :: Int -> Text -> [Value] -> [Value]
-    go _ _ [] = []
-    go index indexType (block : rest) =
+    go state [] = ([], state)
+    go state@(index, indexType) (block : rest) =
       case block of
         Object object ->
           let blockType = maybe "" id (lookupString "type" object)
@@ -733,8 +800,11 @@ indexContentBlocks = go (-1) ""
                 if KeyMap.member "index" object
                   then block
                   else Object (KeyMap.insert "index" (toJSON nextIndex) object)
-           in indexed : go nextIndex nextType rest
-        _ -> block : go index indexType rest
+              (indexedRest, finalState) = go (nextIndex, nextType) rest
+           in (indexed : indexedRest, finalState)
+        _ ->
+          let (indexedRest, finalState) = go state rest
+           in (block : indexedRest, finalState)
 
 -- | Append the final empty chunk of a stream when the provider did not mark a
 -- last chunk.
@@ -890,6 +960,7 @@ generateResults ::
   IO [ChatResult]
 generateResults model options runManagers messageLists = go [] (zip runManagers messageLists)
   where
+    version = outputVersionOf model
     go completed [] = pure (reverse completed)
     go completed ((runManager, messages) : rest) = do
       let request =
@@ -905,7 +976,36 @@ generateResults model options runManagers messageLists = go [] (zip runManagers 
         Left failure -> do
           llmError runManager failure (Just (partialResponse (reverse completed)))
           throwIO failure
-        Right result -> go (result : completed) rest
+        Right result -> go (rewriteChatResult version result : completed) rest
+
+-- | Rewrite the generated messages of a result for the output version.
+--
+-- The provider version is the identity. The standard version replaces the
+-- content of every generated message with its standard content blocks and
+-- records @output_version = v1@ in its response metadata, following the
+-- non-streaming branch of the Python model. The generation text is derived
+-- again from the rewritten message.
+rewriteChatResult :: OutputVersion -> ChatResult -> ChatResult
+rewriteChatResult ContentProviderVersion result = result
+rewriteChatResult ContentStandardVersion result =
+  result
+    { chatResultGenerations =
+        map rewriteGeneration (chatResultGenerations result)
+    }
+  where
+    rewriteGeneration generation =
+      chatGeneration
+        (mapMessageBase standardContentBase (chatGenerationMessage generation))
+        (chatGenerationInfo generation)
+
+-- | Apply a function to the common fields of a message.
+mapMessageBase :: (BaseMessage -> BaseMessage) -> Message -> Message
+mapMessageBase apply (AI message) =
+  AI (message {aiMessageBase = apply (aiMessageBase message)})
+mapMessageBase apply (Human message) =
+  Human (message {humanMessageBase = apply (humanMessageBase message)})
+mapMessageBase apply (System message) =
+  System (message {systemMessageBase = apply (systemMessageBase message)})
 
 -- | The invocation parameters of a call.
 --
