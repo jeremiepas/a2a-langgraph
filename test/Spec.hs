@@ -3,6 +3,7 @@ module Main (main) where
 import LangChain.Core.CachesSpec qualified as CachesSpec
 import LangChain.Core.GlobalsSpec qualified as GlobalsSpec
 import LangChain.Core.LanguageModels.BaseSpec qualified as LanguageModelsBaseSpec
+import LangChain.Core.LanguageModels.ModelProfileSpec qualified as LanguageModelsModelProfileSpec
 import LangChain.Core.OutputsSpec qualified as OutputsSpec
 import LangChain.Core.RateLimitersSpec qualified as RateLimitersSpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
@@ -58,6 +59,7 @@ main = hspec $ do
   CachesSpec.spec
   GlobalsSpec.spec
   LanguageModelsBaseSpec.spec
+  LanguageModelsModelProfileSpec.spec
   OutputsSpec.spec
   RateLimitersSpec.spec
   MemoryCacheSpec.spec
