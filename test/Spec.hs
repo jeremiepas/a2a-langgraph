@@ -1,10 +1,20 @@
 module Main (main) where
 
+import LangChain.Core.CachesSpec qualified as CachesSpec
 import LangChain.Core.Embeddings.FakeSpec qualified as EmbeddingsFakeSpec
 import LangChain.Core.Embeddings.LicenseSpec qualified as EmbeddingsLicenseSpec
 import LangChain.Core.Embeddings.VectorStore.InMemorySpec qualified as EmbeddingsInMemorySpec
 import LangChain.Core.Embeddings.VectorStore.UtilsSpec qualified as EmbeddingsUtilsSpec
 import LangChain.Core.EmbeddingsSpec qualified as EmbeddingsSpec
+import LangChain.Core.GlobalsSpec qualified as GlobalsSpec
+import LangChain.Core.LanguageModels.BaseSpec qualified as LanguageModelsBaseSpec
+import LangChain.Core.LanguageModels.ChatModelsSpec qualified as LanguageModelsChatModelsSpec
+import LangChain.Core.LanguageModels.FakeSpec qualified as LanguageModelsFakeSpec
+import LangChain.Core.LanguageModels.ModelProfileSpec qualified as LanguageModelsModelProfileSpec
+import LangChain.Core.LanguageModels.StructuredSpec qualified as LanguageModelsStructuredSpec
+import LangChain.Core.LanguageModelsSpec qualified as LanguageModelsSpec
+import LangChain.Core.OutputsSpec qualified as OutputsSpec
+import LangChain.Core.RateLimitersSpec qualified as RateLimitersSpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
 import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
@@ -55,11 +65,21 @@ import Test.Hspec (hspec)
 
 main :: IO ()
 main = hspec $ do
+  CachesSpec.spec
   EmbeddingsLicenseSpec.spec
   EmbeddingsSpec.spec
   EmbeddingsFakeSpec.spec
   EmbeddingsUtilsSpec.spec
   EmbeddingsInMemorySpec.spec
+  GlobalsSpec.spec
+  LanguageModelsBaseSpec.spec
+  LanguageModelsChatModelsSpec.spec
+  LanguageModelsFakeSpec.spec
+  LanguageModelsModelProfileSpec.spec
+  LanguageModelsStructuredSpec.spec
+  LanguageModelsSpec.spec
+  OutputsSpec.spec
+  RateLimitersSpec.spec
   MemoryCacheSpec.spec
   SqliteCacheSpec.spec
   BaseSpec.spec

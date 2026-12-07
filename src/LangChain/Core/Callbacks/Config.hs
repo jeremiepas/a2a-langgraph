@@ -1,0 +1,227 @@
+-- Copyright (c) 2024 LangChain, Inc.
+-- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
+-- Licensed under the MIT License; see LICENSE.
+--
+
+-- | The run configuration a model call reads.
+--
+-- This is the part of @LangChain.Core.Callbacks.Config@ that
+-- @LangChain.Core.LanguageModels.ChatModels@ reads: the tags, metadata,
+-- callbacks and run identifier of a call, and the helpers that turn them into
+-- a callback manager. The callbacks layer is ported by
+-- @a2a-langgraph-core-callbacks-config@; this module keeps the chat model
+-- compilable until that change is merged and matches the names that change
+-- exposes.
+module LangChain.Core.Callbacks.Config
+  ( RunnableConfig (..)
+  , defaultRunnableConfig
+  , ensureConfig
+  , mergeConfigs
+  , configCallbackManager
+  , configRunId
+  , configurableValue
+  , configRecursionLimit
+  , configsForBatch
+  ) where
+
+import Data.Aeson (Value)
+import Data.List (nub)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
+import Data.Text (Text)
+import LangChain.Core.Callbacks.Base
+  ( CallbackManager (..)
+  , CallbackSpec (..)
+  , RunId (..)
+  , emptyManager
+  )
+import LangChain.Core.Callbacks.Manager (freshRunId)
+import System.IO.Unsafe (unsafePerformIO)
+
+-- | The configuration of one run.
+--
+-- The eight keys of the Python @RunnableConfig@ are kept as fields; a key the
+-- library does not declare lives in 'rcExtra'. A 'Nothing' recursion limit is
+-- the default of twenty-five.
+data RunnableConfig = RunnableConfig
+  { rcTags :: ![Text]
+  -- ^ The tags applied to the run.
+  , rcMetadata :: !(Map Text Value)
+  -- ^ The metadata applied to the run.
+  , rcCallbacks :: !CallbackSpec
+  -- ^ The callback handlers of the run.
+  , rcRunName :: !(Maybe Text)
+  -- ^ The name of the run.
+  , rcMaxConcurrency :: !(Maybe Int)
+  -- ^ The maximum concurrency of the run, when set.
+  , rcRecursionLimit :: !(Maybe Int)
+  -- ^ The recursion limit; 'Nothing' means the default of twenty-five.
+  , rcConfigurable :: !(Map Text Value)
+  -- ^ The configurable values of the run.
+  , rcRunId :: !(Maybe RunId)
+  -- ^ The identifier of the run, when the caller supplied one.
+  , rcExtra :: !(Map Text Value)
+  -- ^ The keys outside the eight declared ones.
+  }
+
+-- | Compare two configurations by every key except the callbacks, which hold
+-- functions.
+instance Eq RunnableConfig where
+  left == right =
+    rcTags left == rcTags right
+      && rcMetadata left == rcMetadata right
+      && rcRunName left == rcRunName right
+      && rcMaxConcurrency left == rcMaxConcurrency right
+      && rcRecursionLimit left == rcRecursionLimit right
+      && rcConfigurable left == rcConfigurable right
+      && rcRunId left == rcRunId right
+      && rcExtra left == rcExtra right
+
+-- | Show a configuration without its callbacks.
+instance Show RunnableConfig where
+  show config =
+    "RunnableConfig {rcTags = "
+      <> show (rcTags config)
+      <> ", rcMetadata = "
+      <> show (rcMetadata config)
+      <> ", rcRunName = "
+      <> show (rcRunName config)
+      <> ", rcMaxConcurrency = "
+      <> show (rcMaxConcurrency config)
+      <> ", rcRecursionLimit = "
+      <> show (rcRecursionLimit config)
+      <> ", rcConfigurable = "
+      <> show (rcConfigurable config)
+      <> ", rcRunId = "
+      <> show (rcRunId config)
+      <> ", rcExtra = "
+      <> show (rcExtra config)
+      <> "}"
+
+-- | The default configuration: no tags, metadata, callbacks or run identifier.
+defaultRunnableConfig :: RunnableConfig
+defaultRunnableConfig =
+  RunnableConfig
+    { rcTags = []
+    , rcMetadata = Map.empty
+    , rcCallbacks = NoCallbacks
+    , rcRunName = Nothing
+    , rcMaxConcurrency = Nothing
+    , rcRecursionLimit = Nothing
+    , rcConfigurable = Map.empty
+    , rcRunId = Nothing
+    , rcExtra = Map.empty
+    }
+
+-- | Fill a missing configuration with the configuration of the parent call.
+--
+-- The parent tags are prepended and the parent metadata fills the keys the
+-- child does not set; the child wins on a shared key.
+ensureConfig :: RunnableConfig -> Maybe RunnableConfig -> RunnableConfig
+ensureConfig parent Nothing = parent
+ensureConfig parent (Just config) =
+  config
+    { rcTags = rcTags parent <> rcTags config
+    , rcMetadata = Map.union (rcMetadata config) (rcMetadata parent)
+    }
+
+-- | Merge several configurations from left to right.
+--
+-- Later values win on a shared key, tags are deduplicated and a callbacks list
+-- is combined with the later list.
+mergeConfigs :: [RunnableConfig] -> RunnableConfig
+mergeConfigs [] = defaultRunnableConfig
+mergeConfigs (first : rest) = foldl mergeOne first rest
+  where
+    mergeOne left right =
+      left
+        { rcTags = nub (rcTags left <> rcTags right)
+        , rcMetadata = Map.union (rcMetadata right) (rcMetadata left)
+        , rcCallbacks = mergeCallbacks (rcCallbacks left) (rcCallbacks right)
+        , rcRunName = later (rcRunName left) (rcRunName right)
+        , rcMaxConcurrency = later (rcMaxConcurrency left) (rcMaxConcurrency right)
+        , rcRecursionLimit = later (rcRecursionLimit left) (rcRecursionLimit right)
+        , rcConfigurable = Map.union (rcConfigurable right) (rcConfigurable left)
+        , rcRunId = later (rcRunId left) (rcRunId right)
+        , rcExtra = Map.union (rcExtra right) (rcExtra left)
+        }
+    later _ (Just value) = Just value
+    later value Nothing = value
+
+-- | Merge two callback specifications.
+--
+-- A plain handler list is added to the later manager, and two lists
+-- concatenate. An empty specification leaves the other side unchanged.
+mergeCallbacks :: CallbackSpec -> CallbackSpec -> CallbackSpec
+mergeCallbacks NoCallbacks right = right
+mergeCallbacks left NoCallbacks = left
+mergeCallbacks (HandlerList left) (HandlerList right) =
+  HandlerList (left <> right)
+mergeCallbacks (HandlerList left) (ManagerCallbacks manager) =
+  ManagerCallbacks
+    manager {managerHandlers = left <> managerHandlers manager}
+mergeCallbacks (ManagerCallbacks manager) (HandlerList right) =
+  ManagerCallbacks
+    manager {managerHandlers = managerHandlers manager <> right}
+mergeCallbacks (ManagerCallbacks left) (ManagerCallbacks right) =
+  ManagerCallbacks
+    left
+      { managerHandlers = managerHandlers left <> managerHandlers right
+      , managerMetadata = Map.union (managerMetadata right) (managerMetadata left)
+      , managerTags = nub (managerTags left <> managerTags right)
+      }
+
+-- | The callback manager of a configuration.
+--
+-- The manager carries the configuration tags and metadata, and its parent is
+-- the run identifier of the configuration or the parent of a supplied manager.
+configCallbackManager :: RunnableConfig -> CallbackManager
+configCallbackManager config =
+  base
+    { managerParentRunId = parent
+    , managerTags = managerTags base <> rcTags config
+    , managerMetadata = Map.union (rcMetadata config) (managerMetadata base)
+    }
+  where
+    base = case rcCallbacks config of
+      NoCallbacks -> emptyManager
+      HandlerList handlers ->
+        emptyManager
+          { managerHandlers = handlers
+          , managerInheritableHandlers = handlers
+          }
+      ManagerCallbacks manager -> manager
+    parent = case rcCallbacks config of
+      ManagerCallbacks manager -> managerParentRunId manager
+      _ -> rcRunId config
+
+-- | The identifier of a configuration's run.
+--
+-- The supplied identifier is returned unchanged; a configuration without one
+-- receives a fresh identifier.
+configRunId :: RunnableConfig -> RunId
+configRunId config = case rcRunId config of
+  Just identifier -> identifier
+  Nothing -> unsafePerformIO freshRunId
+{-# NOINLINE configRunId #-}
+
+-- | Read a configurable value.
+configurableValue :: Text -> RunnableConfig -> Maybe Value
+configurableValue key config = Map.lookup key (rcConfigurable config)
+
+-- | The recursion limit of a configuration, twenty-five when unset.
+configRecursionLimit :: RunnableConfig -> Int
+configRecursionLimit config = fromMaybe 25 (rcRecursionLimit config)
+
+-- | The configurations of a batch.
+--
+-- The first input keeps the run identifier of the given configuration and the
+-- other inputs receive a copy without one, following the Python
+-- @get_config_list@.
+configsForBatch :: RunnableConfig -> Int -> [RunnableConfig]
+configsForBatch config count
+  | count <= 0 = []
+  | otherwise = case rcRunId config of
+      Nothing -> replicate count config
+      Just _ -> config : replicate (count - 1) (config {rcRunId = Nothing})

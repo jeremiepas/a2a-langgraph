@@ -36,12 +36,33 @@ common shared
 library
   import:           shared
   hs-source-dirs:   src
-  exposed-modules:  LangChain.Core.Embeddings
+  exposed-modules:  LangChain.Core.Caches
+                  , LangChain.Core.Callbacks.Base
+                  , LangChain.Core.Callbacks.Config
+                  , LangChain.Core.Callbacks.FakeModels
+                  , LangChain.Core.Callbacks.Manager
+                  , LangChain.Core.Embeddings
                   , LangChain.Core.Embeddings.Fake
                   , LangChain.Core.Embeddings.VectorStore
                   , LangChain.Core.Embeddings.VectorStore.InMemory
                   , LangChain.Core.Embeddings.VectorStore.Types
                   , LangChain.Core.Embeddings.VectorStore.Utils
+                  , LangChain.Core.Globals
+                  , LangChain.Core.LanguageModels
+                  , LangChain.Core.LanguageModels.Base
+                  , LangChain.Core.LanguageModels.ChatModels
+                  , LangChain.Core.LanguageModels.Fake
+                  , LangChain.Core.LanguageModels.ModelProfile
+                  , LangChain.Core.LanguageModels.Structured
+                  , LangChain.Core.Load.Serializable
+                  , LangChain.Core.Messages
+                  , LangChain.Core.Outputs
+                  , LangChain.Core.Outputs.ChatGeneration
+                  , LangChain.Core.Outputs.ChatResult
+                  , LangChain.Core.Outputs.Generation
+                  , LangChain.Core.Outputs.LLMResult
+                  , LangChain.Core.Outputs.RunInfo
+                  , LangChain.Core.RateLimiters
                   , LangGraph
                   , LangGraph.Cache.Base
                   , LangGraph.Cache.Memory
@@ -118,11 +139,21 @@ test-suite spec
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Spec.hs
-  other-modules:    LangChain.Core.Embeddings.FakeSpec
+  other-modules:    LangChain.Core.CachesSpec
+                  , LangChain.Core.Embeddings.FakeSpec
                   , LangChain.Core.Embeddings.LicenseSpec
                   , LangChain.Core.Embeddings.VectorStore.InMemorySpec
                   , LangChain.Core.Embeddings.VectorStore.UtilsSpec
                   , LangChain.Core.EmbeddingsSpec
+                  , LangChain.Core.GlobalsSpec
+                  , LangChain.Core.LanguageModels.BaseSpec
+                  , LangChain.Core.LanguageModels.ChatModelsSpec
+                  , LangChain.Core.LanguageModels.FakeSpec
+                  , LangChain.Core.LanguageModels.ModelProfileSpec
+                  , LangChain.Core.LanguageModels.StructuredSpec
+                  , LangChain.Core.LanguageModelsSpec
+                  , LangChain.Core.OutputsSpec
+                  , LangChain.Core.RateLimitersSpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
                   , LangGraph.Checkpoint.BaseSpec
