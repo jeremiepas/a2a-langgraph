@@ -5,29 +5,417 @@
 
 -- | The compatibility bridge from provider chunks to protocol events.
 --
--- This module ports the start skeleton of
--- @libs/core/langchain_core/language_models/_compat_bridge.py@ of
+-- This module ports the start skeleton, the block ledger and the chunk
+-- stream of @libs/core/langchain_core/language_models/_compat_bridge.py@ of
 -- @langchain-core@ 1.8.6. A content block start carries the correlation and
 -- small metadata of its block, but not its heavy payload: inline media, parsed
 -- tool call arguments, arbitrary non-standard values and the other fields that
 -- the finish carries in full. The bridge builds a start with 'startSkeleton'
 -- and finishes the block with the complete payload.
+--
+-- 'chunksToEvents' groups the pieces of a block by its source index, or by its
+-- type and position when it has none, and renumbers every block to a sequential
+-- wire index from @0@ in first-seen order. It emits the message start, a block
+-- start and its deltas as the block is first seen, the finish of every open
+-- block in first-seen order at the end of the chunks, and the message finish.
 module LangChain.Core.LanguageModels.Stream.Bridge
-  ( startSkeleton
+  ( MessageChunk (..)
+  , startSkeleton
   , finalizeBlock
+  , chunksToEvents
   ) where
 
+import Control.Applicative ((<|>))
 import Data.Aeson (Value (..), decodeStrict')
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (encodeUtf8)
+import LangChain.Core.LanguageModels.Stream.Finish (finishFields)
 import LangChain.Core.LanguageModels.Stream.Types
-  ( ContentBlock (..)
+  ( BlockIndex (..)
+  , ContentBlock (..)
+  , Delta (..)
   , NonStandardContentBlock (..)
+  , StreamEvent (..)
   , TextContentBlock (..)
+  , UsageMetadata (..)
   )
+
+-- | One chunk of a streamed assistant message.
+--
+-- A chunk carries the content blocks seen in one pull, the identifier the
+-- producer set on the message, and the response metadata, usage and additional
+-- keyword arguments that accumulate across the chunks of a call. The source
+-- index of a block lives on the block itself, so the bridge can group the
+-- pieces of a block without a separate side table.
+data MessageChunk = MessageChunk
+  { messageChunkContent :: ![ContentBlock]
+  -- ^ The content blocks of the chunk, in provider order.
+  , messageChunkId :: !(Maybe Text)
+  -- ^ The identifier of the message, when the producer set one.
+  , messageChunkResponseMetadata :: !(Map Text Value)
+  -- ^ The response metadata the provider set on the chunk.
+  , messageChunkUsageMetadata :: !(Maybe UsageMetadata)
+  -- ^ The token usage of the chunk, when the provider reported one.
+  , messageChunkAdditionalKwargs :: !(Map Text Value)
+  -- ^ The additional keyword arguments the provider set on the chunk.
+  }
+  deriving stock (Eq, Show)
+
+-- | The identity of a block across the chunks of a call.
+--
+-- The explicit source index wins when the block carries one; an integer and a
+-- string index stay distinct so a provider value such as @rs_a@ never collides
+-- with a block at integer position @0@. A block without an index is keyed by
+-- its type and its position in the chunk.
+data BlockKey
+  = BlockKeyIndex !BlockIndex
+  -- ^ The explicit source index of the block.
+  | BlockKeyPosition !Text !Int
+  -- ^ The type and position of a block without an index.
+  deriving stock (Eq, Ord, Show)
+
+-- | The block ledger of one call.
+--
+-- The ledger assigns the next integer wire index to a new key and reuses the
+-- index of a repeated key. It also keeps the keys in first-seen order, which is
+-- the order in which the open blocks finish.
+data BlockKeyLedger = BlockKeyLedger
+  { ledgerNext :: !Int
+  -- ^ The next fresh wire index.
+  , ledgerEntries :: !(Map BlockKey (BlockIndex, ContentBlock))
+  -- ^ The wire index and accumulated block of every key seen so far.
+  , ledgerOrder :: ![BlockKey]
+  -- ^ The keys in first-seen order.
+  }
+
+-- | The empty ledger of a call.
+emptyLedger :: BlockKeyLedger
+emptyLedger = BlockKeyLedger 0 Map.empty []
+
+-- | The accumulating state of the chunk stream.
+data BridgeState = BridgeState
+  { bridgeEvents :: ![StreamEvent]
+  -- ^ The block events emitted so far, in reverse order.
+  , bridgeLedger :: !BlockKeyLedger
+  -- ^ The block ledger of the call.
+  , bridgeResponseMetadata :: !(Map Text Value)
+  -- ^ The response metadata merged across the chunks.
+  , bridgeUsage :: !(Maybe UsageMetadata)
+  -- ^ The token usage accumulated across the chunks.
+  , bridgeAdditionalKwargs :: !(Map Text Value)
+  -- ^ The additional keyword arguments merged across the chunks.
+  }
+
+-- | The empty state of the chunk stream.
+emptyBridgeState :: BridgeState
+emptyBridgeState = BridgeState [] emptyLedger Map.empty Nothing Map.empty
+
+-- | Turn a list of chunks into the ordered events of a call.
+--
+-- An empty stream produces no event. Otherwise the first chunk supplies the
+-- message start: the producer identifier when it set one, the given identifier
+-- otherwise, and only the @model_provider@ to @provider@ and @model_name@ to
+-- @model@ hints of its response metadata. Every block is started the first time
+-- its source key is seen, with the skeleton of 'startSkeleton', and a text,
+-- reasoning, tool call argument or data slice becomes a delta on the same wire
+-- index. At the end of the chunks every open block finishes in first-seen order
+-- with 'finalizeBlock', and the message finishes with the merged response
+-- metadata, the accumulated usage, the finish fields and the additional keyword
+-- arguments.
+chunksToEvents :: Maybe Text -> [MessageChunk] -> [StreamEvent]
+chunksToEvents messageId chunks = case chunks of
+  [] -> []
+  (firstChunk : _) ->
+    let finalState = foldl' stepChunk emptyBridgeState chunks
+        ledger = bridgeLedger finalState
+        accumulatedBlocks = map snd (Map.elems (ledgerEntries ledger))
+    in messageStartFor messageId firstChunk
+         : ( reverse (bridgeEvents finalState)
+               <> finishedBlocks ledger
+               <> [messageFinishFor finalState accumulatedBlocks]
+           )
+
+-- | The message start of a chunk stream.
+messageStartFor :: Maybe Text -> MessageChunk -> StreamEvent
+messageStartFor streamId chunk =
+  MessageStart
+    { messageStartId = messageChunkId chunk <|> streamId
+    , messageStartRole = Just "assistant"
+    , messageStartMetadata = startMetadata (messageChunkResponseMetadata chunk)
+    }
+
+-- | The provider and model hints of a chunk metadata, renamed for the start.
+startMetadata :: Map Text Value -> Map Text Value
+startMetadata metadata =
+  Map.fromList $
+    maybe
+      []
+      (\provider -> [("provider", String provider)])
+      (mapTextMetadataField "model_provider" metadata)
+      <> maybe
+        []
+        (\model -> [("model", String model)])
+        (mapTextMetadataField "model_name" metadata)
+
+-- | Read a text value of a response metadata map.
+mapTextMetadataField :: Text -> Map Text Value -> Maybe Text
+mapTextMetadataField key metadata = case Map.lookup key metadata of
+  Just (String value) -> Just value
+  _ -> Nothing
+
+-- | The message finish of a chunk stream.
+messageFinishFor :: BridgeState -> [ContentBlock] -> StreamEvent
+messageFinishFor state blocks =
+  MessageFinish
+    { messageFinishMetadata = metadata
+    , messageFinishUsage = bridgeUsage state
+    , messageFinishFields =
+        finishFields (Just metadata) hasToolCalls hasRefusal
+    , messageFinishAdditionalKwargs = bridgeAdditionalKwargs state
+    }
+  where
+    metadata = bridgeResponseMetadata state
+    hasToolCalls = any isToolCallBlock blocks
+    hasRefusal = any ((== "refusal") . contentBlockType) blocks
+
+-- | Whether a block is a client tool call.
+isToolCallBlock :: ContentBlock -> Bool
+isToolCallBlock block =
+  contentBlockType block `elem` ["tool_call", "tool_call_chunk"]
+
+-- | Advance the stream state by one chunk.
+stepChunk :: BridgeState -> MessageChunk -> BridgeState
+stepChunk state chunk =
+  let (blockEvents, ledger) =
+        foldl'
+          stepBlock
+          ([], bridgeLedger state)
+          (zip [0 ..] (messageChunkContent chunk))
+  in BridgeState
+       { bridgeEvents = reverse blockEvents <> bridgeEvents state
+       , bridgeLedger = ledger
+       , bridgeResponseMetadata =
+           Map.union
+             (messageChunkResponseMetadata chunk)
+             (bridgeResponseMetadata state)
+       , bridgeUsage =
+           accumulateUsage
+             (bridgeUsage state)
+             (messageChunkUsageMetadata chunk)
+       , bridgeAdditionalKwargs =
+           Map.union
+             (messageChunkAdditionalKwargs chunk)
+             (bridgeAdditionalKwargs state)
+       }
+
+-- | Advance the ledger and the block events by one block of a chunk.
+stepBlock ::
+  ([StreamEvent], BlockKeyLedger) ->
+  (Int, ContentBlock) ->
+  ([StreamEvent], BlockKeyLedger)
+stepBlock (events, ledger) (position, block) =
+  case Map.lookup key (ledgerEntries ledger) of
+    Nothing ->
+      let wireIndex = BlockIndexInt (ledgerNext ledger)
+          ledger' =
+            ledger
+              { ledgerNext = ledgerNext ledger + 1
+              , ledgerEntries =
+                  Map.insert key (wireIndex, block) (ledgerEntries ledger)
+              , ledgerOrder = ledgerOrder ledger <> [key]
+              }
+          newEvents =
+            ContentBlockStart wireIndex (startSkeleton block)
+              : blockDeltaEvents wireIndex block
+      in (events <> newEvents, ledger')
+    Just (wireIndex, existing) ->
+      let accumulated = accumulateBlock existing block
+          ledger' =
+            ledger
+              { ledgerEntries =
+                  Map.insert
+                    key
+                    (wireIndex, accumulated)
+                    (ledgerEntries ledger)
+              }
+      in (events <> blockDeltaEvents wireIndex block, ledger')
+  where
+    key = blockKey position block
+
+-- | The delta event of a block, when the block carries one.
+blockDeltaEvents :: BlockIndex -> ContentBlock -> [StreamEvent]
+blockDeltaEvents wireIndex block =
+  maybe
+    []
+    (\delta -> [ContentBlockDelta wireIndex delta])
+    (blockDelta block)
+
+-- | The finish event of every open block, in first-seen order.
+finishedBlocks :: BlockKeyLedger -> [StreamEvent]
+finishedBlocks ledger =
+  [ ContentBlockFinish wireIndex (finalizeBlock block)
+  | key <- ledgerOrder ledger
+  , Just (wireIndex, block) <- [Map.lookup key (ledgerEntries ledger)]
+  ]
+
+-- | The source key of a block at a position in its chunk.
+blockKey :: Int -> ContentBlock -> BlockKey
+blockKey position block = case contentBlockIndex block of
+  Just index -> BlockKeyIndex index
+  Nothing -> BlockKeyPosition (contentBlockType block) position
+
+-- | The explicit source index of a block, when its type carries one.
+contentBlockIndex :: ContentBlock -> Maybe BlockIndex
+contentBlockIndex (TextBlock block) = textBlockIndex block
+contentBlockIndex (NonStandardBlock block) = nonStandardBlockIndex block
+
+-- | The protocol type name of a content block.
+contentBlockType :: ContentBlock -> Text
+contentBlockType (TextBlock _) = "text"
+contentBlockType (NonStandardBlock block) =
+  case nonStandardBlockValue block of
+    Object objectValue -> maybe "non_standard" id (mapTextField "type" objectValue)
+    _ -> "non_standard"
+
+-- | The incremental delta of a block, when it has one.
+--
+-- A text block yields its text slice, a reasoning block its reasoning, a tool
+-- call chunk only its new argument slice, and a block with data its data item.
+-- A self-contained block, an empty text or reasoning slice and a block without
+-- fresh content yield no delta.
+blockDelta :: ContentBlock -> Maybe Delta
+blockDelta (TextBlock block)
+  | Text.null (textBlockText block) = Nothing
+  | otherwise = Just (TextDelta (textBlockText block))
+blockDelta (NonStandardBlock block) =
+  case nonStandardBlockValue block of
+    Object objectValue -> case mapTextField "type" objectValue of
+      Just "reasoning" ->
+        case mapTextField "reasoning" objectValue of
+          Just reasoning
+            | not (Text.null reasoning) -> Just (ReasoningDelta reasoning)
+          _ -> Nothing
+      Just "tool_call_chunk" -> toolCallArgsDelta objectValue
+      Just "server_tool_call_chunk" -> toolCallArgsDelta objectValue
+      _ -> case KeyMap.lookup "data" objectValue of
+        Just value
+          | value /= Null -> Just (DataDelta value)
+        _ -> Nothing
+    _ -> Nothing
+  where
+    toolCallArgsDelta objectValue = case mapTextField "args" objectValue of
+      Just arguments
+        | not (Text.null arguments) -> Just (ToolCallArgsDelta arguments)
+      _ -> Nothing
+
+-- | Merge the next piece of a block into the accumulated block.
+--
+-- Text and reasoning append their text; same-type tool call chunks append
+-- their argument slices and pick up a late identifier or name; a data slice
+-- appends its data. Every other piece replaces the accumulated block, which is
+-- the rule for a self-contained block that arrives in its terminal shape.
+accumulateBlock :: ContentBlock -> ContentBlock -> ContentBlock
+accumulateBlock (TextBlock left) (TextBlock right) =
+  TextBlock
+    left
+      { textBlockText = textBlockText left <> textBlockText right
+      , textBlockAnnotations =
+          textBlockAnnotations left <> textBlockAnnotations right
+      , textBlockId = textBlockId right <|> textBlockId left
+      , textBlockExtras =
+          Map.union (textBlockExtras right) (textBlockExtras left)
+      }
+accumulateBlock (NonStandardBlock left) (NonStandardBlock right) =
+  NonStandardBlock
+    left
+      { nonStandardBlockValue =
+          accumulateNonStandardValue
+            (nonStandardBlockValue left)
+            (nonStandardBlockValue right)
+      , nonStandardBlockId = nonStandardBlockId right <|> nonStandardBlockId left
+      , nonStandardBlockIndex =
+          nonStandardBlockIndex left <|> nonStandardBlockIndex right
+      }
+accumulateBlock _ right = right
+
+-- | Merge two non-standard block values.
+accumulateNonStandardValue :: Value -> Value -> Value
+accumulateNonStandardValue (Object left) (Object right) =
+  Object $ case (mapTextField "type" left, mapTextField "type" right) of
+    (Just "reasoning", Just "reasoning") ->
+      let merged = KeyMap.union right left
+          reasoning =
+            textFieldOrEmpty "reasoning" left
+              <> textFieldOrEmpty "reasoning" right
+      in KeyMap.insert "reasoning" (String reasoning) merged
+    (Just "tool_call_chunk", Just "tool_call_chunk") ->
+      appendToolCallArguments left right
+    (Just "server_tool_call_chunk", Just "server_tool_call_chunk") ->
+      appendToolCallArguments left right
+    (leftType, rightType)
+      | leftType == rightType
+          && KeyMap.member "data" right ->
+          let merged = KeyMap.union right left
+              dataValue =
+                case
+                  ( KeyMap.lookup "data" left
+                  , KeyMap.lookup "data" right
+                  )
+                of
+                  (Just (String leftData), Just (String rightData)) ->
+                    String (leftData <> rightData)
+                  (_, Just rightData) -> rightData
+                  _ -> String Text.empty
+          in KeyMap.insert "data" dataValue merged
+    _ -> right
+accumulateNonStandardValue _ right = right
+
+-- | Append the argument slices of two same-type tool call chunks.
+appendToolCallArguments ::
+  KeyMap.KeyMap Value ->
+  KeyMap.KeyMap Value ->
+  KeyMap.KeyMap Value
+appendToolCallArguments left right =
+  KeyMap.insert
+    "args"
+    (String arguments)
+    (KeyMap.union right left)
+  where
+    arguments =
+      textFieldOrEmpty "args" left <> textFieldOrEmpty "args" right
+
+-- | Read a text field, using the empty text when it is absent.
+textFieldOrEmpty :: Text -> KeyMap.KeyMap Value -> Text
+textFieldOrEmpty key objectValue =
+  maybe Text.empty id (mapTextField key objectValue)
+
+-- | Sum the usage of two chunks.
+accumulateUsage ::
+  Maybe UsageMetadata ->
+  Maybe UsageMetadata ->
+  Maybe UsageMetadata
+accumulateUsage Nothing delta = delta
+accumulateUsage current Nothing = current
+accumulateUsage (Just current) (Just delta) =
+  Just
+    current
+      { usageInputTokens = usageInputTokens current + usageInputTokens delta
+      , usageOutputTokens = usageOutputTokens current + usageOutputTokens delta
+      , usageTotalTokens = usageTotalTokens current + usageTotalTokens delta
+      , usageInputTokenDetails =
+          Map.union
+            (usageInputTokenDetails delta)
+            (usageInputTokenDetails current)
+      , usageOutputTokenDetails =
+          Map.union
+            (usageOutputTokenDetails delta)
+            (usageOutputTokenDetails current)
+      }
 
 -- | Replace the heavy payload of a block with the skeleton of its start.
 --

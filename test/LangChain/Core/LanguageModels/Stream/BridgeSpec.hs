@@ -1,14 +1,23 @@
 module LangChain.Core.LanguageModels.Stream.BridgeSpec (spec) where
 
 import Data.Aeson (Value (..), object, (.=))
+import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as Text
-import LangChain.Core.LanguageModels.Stream.Bridge (finalizeBlock, startSkeleton)
+import LangChain.Core.LanguageModels.Stream.Bridge
+  ( MessageChunk (..)
+  , chunksToEvents
+  , finalizeBlock
+  , startSkeleton
+  )
+import LangChain.Core.LanguageModels.Stream.Finish (FinishFields (..))
 import LangChain.Core.LanguageModels.Stream.Types
   ( BlockIndex (..)
   , ContentBlock (..)
+  , Delta (..)
   , NonStandardContentBlock (..)
+  , StreamEvent (..)
   , TextContentBlock (..)
   )
 import Test.Hspec (Spec, describe, it, shouldBe)
@@ -93,7 +102,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
         , "text" .= ("" :: Text)
         , "phase" .= ("commentary" :: Text)
         ]
-    let textBlock =
+    let textBlockRecord =
           TextContentBlock
             { textBlockText = "Hi"
             , textBlockAnnotations = []
@@ -101,7 +110,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
             , textBlockIndex = Just (BlockIndexInt 1)
             , textBlockExtras = Map.singleton "phase" (String "commentary")
             }
-    case startSkeleton (TextBlock textBlock) of
+    case startSkeleton (TextBlock textBlockRecord) of
       TextBlock started -> do
         textBlockText started `shouldBe` ""
         textBlockAnnotations started `shouldBe` []
@@ -198,6 +207,139 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
         , "index" .= (0 :: Int)
         ]
 
+  it "emits message start, block start, two deltas, block finish and message finish with no finish_reason" $ do
+    let chunks =
+          [ chunkOf [textBlockAt Nothing "Hello"]
+          , chunkOf [textBlockAt Nothing " world"]
+          ]
+        events = chunksToEvents (Just "msg-1") chunks
+    map eventName events
+      `shouldBe` [ "message-start"
+                 , "content-block-start"
+                 , "content-block-delta"
+                 , "content-block-delta"
+                 , "content-block-finish"
+                 , "message-finish"
+                 ]
+    case events of
+      [ MessageStart identifier _ metadata
+        , ContentBlockStart startIndex start
+        , ContentBlockDelta firstIndex (TextDelta firstText)
+        , ContentBlockDelta secondIndex (TextDelta secondText)
+        , ContentBlockFinish finishIndex finished
+        , MessageFinish finishMetadata _ finishFieldsValue _
+        ] -> do
+          identifier `shouldBe` Just "msg-1"
+          metadata `shouldBe` Map.empty
+          startIndex `shouldBe` BlockIndexInt 0
+          blockTextValue start `shouldBe` ""
+          firstIndex `shouldBe` BlockIndexInt 0
+          firstText `shouldBe` "Hello"
+          secondIndex `shouldBe` BlockIndexInt 0
+          secondText `shouldBe` " world"
+          finishIndex `shouldBe` BlockIndexInt 0
+          blockTextValue finished `shouldBe` "Hello world"
+          finishMetadata `shouldBe` Map.empty
+          finishFieldsValue `shouldBe` FinishFields Nothing Nothing Nothing
+      other -> fail ("unexpected text events: " <> show other)
+
+  it "assigns wire indices 0, 1, 2 to rs_a, rs_b and txt_1, emits all starts before all finishes and finishes with reasoning hmm then, reasoning different and text answer: 42" $ do
+    let chunks =
+          [ chunkOf [reasoningBlock (Just (BlockIndexText "rs_a")) "hmm "]
+          , chunkOf [reasoningBlock (Just (BlockIndexText "rs_a")) "then"]
+          , chunkOf [reasoningBlock (Just (BlockIndexText "rs_b")) "different"]
+          , chunkOf [textBlockAt (Just (BlockIndexText "txt_1")) "answer: "]
+          , chunkOf [textBlockAt (Just (BlockIndexText "txt_1")) "42"]
+          ]
+        events = chunksToEvents (Just "msg-1") chunks
+        starts =
+          [ (index, blockTypeName block)
+          | ContentBlockStart index block <- events
+          ]
+        finishes =
+          [ (index, blockTextValue block)
+          | ContentBlockFinish index block <- events
+          ]
+        startPositions =
+          [ position
+          | (position, ContentBlockStart _ _) <- zip [0 :: Int ..] events
+          ]
+        finishPositions =
+          [ position
+          | (position, ContentBlockFinish _ _) <- zip [0 :: Int ..] events
+          ]
+    starts
+      `shouldBe` [ (BlockIndexInt 0, "reasoning")
+                 , (BlockIndexInt 1, "reasoning")
+                 , (BlockIndexInt 2, "text")
+                 ]
+    finishes
+      `shouldBe` [ (BlockIndexInt 0, "hmm then")
+                 , (BlockIndexInt 1, "different")
+                 , (BlockIndexInt 2, "answer: 42")
+                 ]
+    (maximum startPositions < minimum finishPositions) `shouldBe` True
+
+  it "maps model_name to model on the start and leaves finish_reason and stop_sequence on the message finish" $ do
+    let responseMetadata =
+          Map.fromList
+            [ ("finish_reason", String "length")
+            , ("model_name", String "test-model")
+            , ("stop_sequence", String "</end>")
+            ]
+        chunk =
+          (chunkOf [textBlockAt Nothing "hi"])
+            { messageChunkId = Just "msg-4"
+            , messageChunkResponseMetadata = responseMetadata
+            }
+        events = chunksToEvents Nothing [chunk]
+    case events of
+      (MessageStart identifier _ metadata : _) -> do
+        identifier `shouldBe` Just "msg-4"
+        metadata `shouldBe` Map.singleton "model" (String "test-model")
+      other -> fail ("unexpected start events: " <> show other)
+    case reverse events of
+      (MessageFinish metadata _ finishFieldsValue _ : _) -> do
+        metadata `shouldBe` responseMetadata
+        finishFieldsValue `shouldBe` FinishFields (Just "length") Nothing Nothing
+      other -> fail ("unexpected finish events: " <> show other)
+
+  it "produces zero events for an empty chunk stream" $
+    chunksToEvents Nothing [] `shouldBe` []
+
+  it "reuses the wire index of an explicit integer index and assigns fresh indices in first-seen order" $ do
+    let chunks =
+          [ chunkOf [textBlockAt (Just (BlockIndexInt 5)) "ab"]
+          , chunkOf [textBlockAt (Just (BlockIndexInt 5)) "cd"]
+          , chunkOf [textBlockAt (Just (BlockIndexInt 7)) "ef"]
+          ]
+        events = chunksToEvents Nothing chunks
+        starts = [index | ContentBlockStart index _ <- events]
+        finishes =
+          [ (index, blockTextValue block)
+          | ContentBlockFinish index block <- events
+          ]
+    starts `shouldBe` [BlockIndexInt 0, BlockIndexInt 1]
+    finishes
+      `shouldBe` [ (BlockIndexInt 0, "abcd")
+                 , (BlockIndexInt 1, "ef")
+                 ]
+
+  it "keys unindexed blocks by type and position so two types stay apart" $ do
+    let chunks =
+          [ chunkOf [textBlockAt Nothing "a"]
+          , chunkOf [reasoningBlock Nothing "b"]
+          ]
+        events = chunksToEvents Nothing chunks
+        starts =
+          [ (index, blockTypeName block)
+          | ContentBlockStart index block <- events
+          ]
+    starts
+      `shouldBe` [ (BlockIndexInt 0, "text")
+                 , (BlockIndexInt 1, "reasoning")
+                 ]
+
 -- | Build the non-standard carrier of a provider block object.
 nonStandardBlock :: Value -> Maybe Text -> ContentBlock
 nonStandardBlock value identifier =
@@ -217,3 +359,69 @@ startedValue other = error ("expected a non-standard start, got " <> show other)
 finalizedValue :: ContentBlock -> Value
 finalizedValue (NonStandardBlock block) = nonStandardBlockValue block
 finalizedValue other = error ("expected a non-standard block, got " <> show other)
+
+-- | One chunk of a streamed assistant message with no metadata.
+chunkOf :: [ContentBlock] -> MessageChunk
+chunkOf content =
+  MessageChunk
+    { messageChunkContent = content
+    , messageChunkId = Nothing
+    , messageChunkResponseMetadata = Map.empty
+    , messageChunkUsageMetadata = Nothing
+    , messageChunkAdditionalKwargs = Map.empty
+    }
+
+-- | A text block at an optional source index.
+textBlockAt :: Maybe BlockIndex -> Text -> ContentBlock
+textBlockAt index text =
+  TextBlock
+    TextContentBlock
+      { textBlockText = text
+      , textBlockAnnotations = []
+      , textBlockId = Nothing
+      , textBlockIndex = index
+      , textBlockExtras = Map.empty
+      }
+
+-- | A reasoning block at an optional source index.
+reasoningBlock :: Maybe BlockIndex -> Text -> ContentBlock
+reasoningBlock index reasoning =
+  NonStandardBlock
+    NonStandardContentBlock
+      { nonStandardBlockValue =
+          object
+            [ "type" .= ("reasoning" :: Text)
+            , "reasoning" .= reasoning
+            ]
+      , nonStandardBlockId = Nothing
+      , nonStandardBlockIndex = index
+      }
+
+-- | The protocol type name of a content block.
+blockTypeName :: ContentBlock -> Text
+blockTypeName (TextBlock _) = "text"
+blockTypeName (NonStandardBlock block) =
+  case nonStandardBlockValue block of
+    Object objectValue -> case KeyMap.lookup "type" objectValue of
+      Just (String blockType) -> blockType
+      _ -> "non_standard"
+    _ -> "non_standard"
+
+-- | The text or reasoning value carried by a content block.
+blockTextValue :: ContentBlock -> Text
+blockTextValue (TextBlock block) = textBlockText block
+blockTextValue (NonStandardBlock block) =
+  case nonStandardBlockValue block of
+    Object objectValue -> case KeyMap.lookup "reasoning" objectValue of
+      Just (String reasoning) -> reasoning
+      _ -> ""
+    _ -> ""
+
+-- | The protocol name of a stream event.
+eventName :: StreamEvent -> Text
+eventName event = case event of
+  MessageStart {} -> "message-start"
+  ContentBlockStart {} -> "content-block-start"
+  ContentBlockDelta {} -> "content-block-delta"
+  ContentBlockFinish {} -> "content-block-finish"
+  MessageFinish {} -> "message-finish"
