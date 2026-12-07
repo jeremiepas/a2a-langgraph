@@ -5,8 +5,9 @@
 -- | The conversation utilities: conversion, filtering, merging, trimming, the
 -- buffer string, the OpenAI format and the approximate token counter.
 --
--- This module currently ports the accepted message-like input forms and their
--- conversion to messages. The other utilities are added by later tasks.
+-- This module currently ports the accepted message-like input forms, their
+-- conversion to messages and the buffer string. The other utilities are added
+-- by later tasks.
 module LangChain.Core.Messages.Utils
   ( MessageLike (..)
   , convertToMessage
@@ -14,27 +15,39 @@ module LangChain.Core.Messages.Utils
   , messageFromJson
   , messagesFromJson
   , messageChunkToMessage
+  , BufferFormat (..)
+  , BufferOptions (..)
+  , defaultBufferOptions
+  , bufferFormatFromText
+  , getBufferString
   ) where
 
-import Data.Aeson (Value (..), eitherDecodeStrict', fromJSON)
+import Data.Aeson (Value (..), eitherDecodeStrict', encode, fromJSON, object, toJSON, (.=))
 import Data.Aeson.Key (Key)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Aeson.Types (Result (..))
+import qualified Data.ByteString.Lazy as Lazy
 import Data.Foldable (toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
-import Data.Text.Encoding (encodeUtf8)
+import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import qualified LangChain.Core.Messages.AI as AI
 import LangChain.Core.Messages.Base
   ( BaseMessage (..)
   , Content (..)
   , MessageError (..)
   , contentFromValue
+  , messageText
   )
 import qualified LangChain.Core.Messages.Chat as Chat
+import LangChain.Core.Messages.Content
+  ( ContentBlock (..)
+  , NonStandardContentBlock (..)
+  , TextContentBlock (..)
+  )
 import qualified LangChain.Core.Messages.Function as Function
 import qualified LangChain.Core.Messages.Human as Human
 import qualified LangChain.Core.Messages.Modifier as Modifier
@@ -120,6 +133,504 @@ messageChunkToMessage (ChatChunk chunk) =
   MessageChat (Chat.chatChunkMessage chunk)
 messageChunkToMessage (FunctionChunk chunk) =
   MessageFunction (Function.functionChunkMessage chunk)
+
+-- | The output form of 'getBufferString'.
+data BufferFormat
+  = PrefixFormat
+  -- ^ Render each message as a @Role: content@ line.
+  | XmlFormat
+  -- ^ Render each message as a @\<message type="role"\>@ element.
+  deriving stock (Eq, Show)
+
+-- | The options of 'getBufferString'.
+--
+-- The five prefixes and the separator default to the Python values through
+-- 'defaultBufferOptions'; every field is configurable. The format selects the
+-- prefix or the XML renderer.
+data BufferOptions = BufferOptions
+  { bufferHumanPrefix :: !Text
+  -- ^ The prefix or type name of a human message.
+  , bufferAiPrefix :: !Text
+  -- ^ The prefix or type name of an AI message.
+  , bufferSystemPrefix :: !Text
+  -- ^ The prefix or type name of a system message.
+  , bufferFunctionPrefix :: !Text
+  -- ^ The prefix or type name of a function message.
+  , bufferToolPrefix :: !Text
+  -- ^ The prefix or type name of a tool message.
+  , bufferSeparator :: !Text
+  -- ^ The separator between two rendered messages.
+  , bufferFormat :: !BufferFormat
+  -- ^ The output form, prefix or XML.
+  }
+  deriving stock (Eq, Show)
+
+-- | The Python defaults of the buffer string.
+--
+-- The prefixes are @Human@, @AI@, @System@, @Function@ and @Tool@, the
+-- separator is a newline and the format is the prefix form.
+defaultBufferOptions :: BufferOptions
+defaultBufferOptions =
+  BufferOptions
+    { bufferHumanPrefix = "Human"
+    , bufferAiPrefix = "AI"
+    , bufferSystemPrefix = "System"
+    , bufferFunctionPrefix = "Function"
+    , bufferToolPrefix = "Tool"
+    , bufferSeparator = "\n"
+    , bufferFormat = PrefixFormat
+    }
+
+-- | Read a buffer format from its Python text.
+--
+-- The two supported names are @prefix@ and @xml@; any other name is a
+-- 'MessageError' naming both, following the Python @ValueError@.
+bufferFormatFromText :: Text -> Either MessageError BufferFormat
+bufferFormatFromText "prefix" = Right PrefixFormat
+bufferFormatFromText "xml" = Right XmlFormat
+bufferFormatFromText other =
+  Left
+    ( MessageError
+        ( "Unrecognized format="
+            <> bufferPythonRepr (String other)
+            <> ". Supported formats are 'prefix' and 'xml'."
+        )
+    )
+
+-- | Render a list of messages as one text.
+--
+-- The prefix form writes @prefix: text@ for every message and joins them with
+-- the separator; an AI message appends its tool calls, or its legacy function
+-- call when it has no tool calls. The XML form wraps every message in a
+-- @\<message type="role"\>@ element, escapes the content and the attribute
+-- values, and abbreviates a call identifier longer than 64 characters. A
+-- remove message has no speaker and is refused in both forms.
+getBufferString :: BufferOptions -> [Message] -> Either MessageError Text
+getBufferString options messages =
+  Text.intercalate (bufferSeparator options)
+    <$> traverse (renderMessage options) messages
+
+-- | Render one message in the selected format.
+renderMessage :: BufferOptions -> Message -> Either MessageError Text
+renderMessage options message =
+  case bufferFormat options of
+    PrefixFormat -> renderPrefix options message
+    XmlFormat -> renderXml options message
+
+-- | Render one message in the prefix form.
+renderPrefix :: BufferOptions -> Message -> Either MessageError Text
+renderPrefix options message = do
+  role <- prefixRole options message
+  let content = messageText (messageContentOf message)
+      toolInfo = prefixToolInfo message
+  pure (role <> ": " <> content <> toolInfo)
+
+-- | Read the prefix of a message in the prefix form.
+prefixRole :: BufferOptions -> Message -> Either MessageError Text
+prefixRole options message =
+  case message of
+    MessageHuman _ -> Right (bufferHumanPrefix options)
+    MessageAI _ -> Right (bufferAiPrefix options)
+    MessageSystem _ -> Right (bufferSystemPrefix options)
+    MessageFunction _ -> Right (bufferFunctionPrefix options)
+    MessageTool _ -> Right (bufferToolPrefix options)
+    MessageChat chat -> Right (Chat.chatMessageRole chat)
+    MessageRemove _ -> Left (unsupportedBufferMessage message)
+
+-- | The tool information the prefix form appends to an AI message.
+--
+-- The Python function appends @str(tool_calls)@ when the message has tool
+-- calls and, only when it has none, @str(additional_kwargs["function_call"])@.
+prefixToolInfo :: Message -> Text
+prefixToolInfo (MessageAI message) =
+  case AI.aiToolCalls message of
+    [] ->
+      case Map.lookup "function_call" (messageAdditionalKwargs (AI.aiMessageBase message)) of
+        Just functionCall -> bufferPythonRepr functionCall
+        Nothing -> ""
+    calls -> bufferPythonRepr (toJSON (map toolCallValue calls))
+prefixToolInfo _ = ""
+
+-- | Write a tool call as the Python dictionary the prefix form prints.
+--
+-- The keys follow the Python @tool_call@ factory order so that the printed
+-- text keeps the same shape as @str(message.tool_calls)@.
+toolCallValue :: Tool.ToolCall -> Value
+toolCallValue call =
+  object
+    ( [ "name" .= Tool.toolCallName call
+      , "args" .= Tool.toolCallArgs call
+      , "id" .= Tool.toolCallId call
+      ]
+        <> maybe [] (\marker -> ["type" .= marker]) (Tool.toolCallType call)
+    )
+
+-- | Render one message in the XML form.
+renderXml :: BufferOptions -> Message -> Either MessageError Text
+renderXml options message = do
+  messageType <- xmlRole options message
+  let contentParts = xmlContentParts (messageContentOf message)
+  case message of
+    MessageAI ai ->
+      let toolCalls = AI.aiToolCalls ai
+          hasToolCalls = not (null toolCalls)
+          hasFunctionCall =
+            null toolCalls
+              && Map.member
+                "function_call"
+                (messageAdditionalKwargs (AI.aiMessageBase ai))
+       in if hasToolCalls || hasFunctionCall
+            then pure (renderXmlNested messageType contentParts toolCalls hasFunctionCall ai)
+            else pure (renderXmlSimple messageType contentParts)
+    _ -> pure (renderXmlSimple messageType contentParts)
+
+-- | Read the XML type attribute of a message.
+--
+-- The five standard prefixes are lowercased; a chat message keeps its own role
+-- unchanged, following the Python @_get_message_type_str@.
+xmlRole :: BufferOptions -> Message -> Either MessageError Text
+xmlRole options message =
+  case message of
+    MessageHuman _ -> Right (Text.toLower (bufferHumanPrefix options))
+    MessageAI _ -> Right (Text.toLower (bufferAiPrefix options))
+    MessageSystem _ -> Right (Text.toLower (bufferSystemPrefix options))
+    MessageFunction _ -> Right (Text.toLower (bufferFunctionPrefix options))
+    MessageTool _ -> Right (Text.toLower (bufferToolPrefix options))
+    MessageChat chat -> Right (Chat.chatMessageRole chat)
+    MessageRemove _ -> Left (unsupportedBufferMessage message)
+
+-- | Render a message without tool calls as a flat XML element.
+renderXmlSimple :: Text -> [Text] -> Text
+renderXmlSimple messageType contentParts =
+  "<message type="
+    <> quoteAttribute messageType
+    <> ">"
+    <> Text.intercalate " " contentParts
+    <> "</message>"
+
+-- | Render an AI message with tool calls or a legacy function call.
+renderXmlNested :: Text -> [Text] -> [Tool.ToolCall] -> Bool -> AI.AIMessage -> Text
+renderXmlNested messageType contentParts toolCalls hasFunctionCall message =
+  Text.intercalate
+    "\n"
+    ( ["<message type=" <> quoteAttribute messageType <> ">"]
+        <> contentElement
+        <> toolCallElements
+        <> ["</message>"]
+    )
+  where
+    contentElement
+      | null contentParts = []
+      | otherwise =
+          ["  <content>" <> Text.intercalate " " contentParts <> "</content>"]
+
+    toolCallElements
+      | not (null toolCalls) = map renderToolCall toolCalls
+      | hasFunctionCall = [renderFunctionCall message]
+      | otherwise = []
+
+-- | Render one tool call as a nested XML element.
+renderToolCall :: Tool.ToolCall -> Text
+renderToolCall call =
+  "  <tool_call id="
+    <> quoteAttribute (abbreviateToolCallId (maybe "" id (Tool.toolCallId call)))
+    <> " name="
+    <> quoteAttribute (Tool.toolCallName call)
+    <> ">"
+    <> escapeXml (pythonJson (Tool.toolCallArgs call))
+    <> "</tool_call>"
+
+-- | Render the legacy function call of an AI message.
+renderFunctionCall :: AI.AIMessage -> Text
+renderFunctionCall message =
+  "  <function_call name="
+    <> quoteAttribute functionName
+    <> ">"
+    <> escapeXml functionArguments
+    <> "</function_call>"
+  where
+    (functionName, functionArguments) =
+      case Map.lookup "function_call" (messageAdditionalKwargs (AI.aiMessageBase message)) of
+        Just (Object fields) ->
+          ( pythonStr (orEmpty (KeyMap.lookup "name" fields))
+          , pythonStr (orDefault (String "{}") (KeyMap.lookup "arguments" fields))
+          )
+        _ -> ("", "{}")
+
+-- | Read the content of a message.
+messageContentOf :: Message -> Content
+messageContentOf (MessageHuman message) = messageContent (Human.humanMessageBase message)
+messageContentOf (MessageSystem message) = messageContent (System.systemMessageBase message)
+messageContentOf (MessageAI message) = messageContent (AI.aiMessageBase message)
+messageContentOf (MessageTool message) = messageContent (Tool.toolMessageBase message)
+messageContentOf (MessageChat message) = messageContent (Chat.chatMessageBase message)
+messageContentOf (MessageFunction message) = messageContent (Function.functionMessageBase message)
+messageContentOf (MessageRemove _) = TextContent ""
+
+-- | The error raised for a message type the buffer string does not support.
+unsupportedBufferMessage :: Message -> MessageError
+unsupportedBufferMessage message =
+  MessageError ("Got unsupported message type: " <> Text.pack (show message))
+
+-- | Format the content blocks of a message for the XML form.
+--
+-- A text block contributes its escaped text when non-empty. A non-standard
+-- block is formatted by 'formatContentBlockXml' when the block type is one of
+-- the supported multimodal or server-tool arms, and skipped otherwise.
+xmlContentParts :: Content -> [Text]
+xmlContentParts (TextContent text)
+  | Text.null text = []
+  | otherwise = [escapeXml text]
+xmlContentParts (BlockContent blocks) = concatMap blockParts blocks
+  where
+    blockParts (TextBlock block)
+      | Text.null (textBlockText block) = []
+      | otherwise = [escapeXml (textBlockText block)]
+    blockParts (NonStandardBlock block) =
+      maybe [] pure (formatContentBlockXml (nonStandardBlockValue block))
+
+-- | Format one non-standard content block as XML.
+--
+-- The port follows the Python @_format_content_block_xml@: base64 payloads are
+-- skipped, text, reasoning, image, audio and video blocks render their payload
+-- or URL, a plain-text document and the server tool call and result truncate
+-- their payload to 500 characters, and an unknown block is skipped.
+formatContentBlockXml :: Value -> Maybe Text
+formatContentBlockXml (Object fields)
+  | hasBase64Data fields = Nothing
+  | otherwise =
+      case blockType fields of
+        "text" -> nonEmptyText (KeyMap.lookup "text" fields) escapeXml
+        "reasoning" ->
+          case KeyMap.lookup "reasoning" fields of
+            Just (String reasoning)
+              | not (Text.null reasoning) ->
+                  Just ("<reasoning>" <> escapeXml reasoning <> "</reasoning>")
+            _ -> Nothing
+        "image" -> mediaElement "image" fields
+        "audio" -> mediaElement "audio" fields
+        "video" -> mediaElement "video" fields
+        "image_url" -> openAIImageElement fields
+        "text-plain" ->
+          nonEmptyText
+            (KeyMap.lookup "text" fields)
+            (escapeXml . truncateXmlPayload)
+        "server_tool_call" -> serverToolCallElement fields
+        "server_tool_result" -> serverToolResultElement fields
+        _ -> Nothing
+formatContentBlockXml _ = Nothing
+
+-- | Render a text field, escaping it, when it is a non-empty string.
+nonEmptyText :: Maybe Value -> (Text -> Text) -> Maybe Text
+nonEmptyText (Just (String text)) renderer
+  | not (Text.null text) = Just (renderer text)
+nonEmptyText _ _ = Nothing
+
+-- | Render an image, audio or video block whose payload is a URL or a file id.
+mediaElement :: Text -> KeyMap.KeyMap Value -> Maybe Text
+mediaElement elementName fields =
+  case KeyMap.lookup "url" fields of
+    Just (String url)
+      | not (Text.null url) ->
+          Just
+            ( "<"
+                <> elementName
+                <> " url="
+                <> quoteAttribute url
+                <> " />"
+            )
+    _ ->
+      case KeyMap.lookup "file_id" fields of
+        Just (String fileId)
+          | not (Text.null fileId) ->
+              Just
+                ( "<"
+                    <> elementName
+                    <> " file_id="
+                    <> quoteAttribute fileId
+                    <> " />"
+                )
+        _ -> Nothing
+
+-- | Render an OpenAI-style @image_url@ block when its URL is not inline data.
+openAIImageElement :: KeyMap.KeyMap Value -> Maybe Text
+openAIImageElement fields =
+  case KeyMap.lookup "image_url" fields of
+    Just (Object imageUrl) ->
+      case KeyMap.lookup "url" imageUrl of
+        Just (String url)
+          | not (Text.null url)
+          , not ("data:" `Text.isPrefixOf` url) ->
+              Just ("<image url=" <> quoteAttribute url <> " />")
+        _ -> Nothing
+    _ -> Nothing
+
+-- | Render a server tool call block, truncating its argument JSON.
+serverToolCallElement :: KeyMap.KeyMap Value -> Maybe Text
+serverToolCallElement fields =
+  Just
+    ( "<server_tool_call id="
+        <> quoteAttribute (pythonStr (orEmpty (KeyMap.lookup "id" fields)))
+        <> " name="
+        <> quoteAttribute (pythonStr (orEmpty (KeyMap.lookup "name" fields)))
+        <> ">"
+        <> escapeXml (truncateXmlPayload argumentText)
+        <> "</server_tool_call>"
+    )
+  where
+    argumentText =
+      pythonJson (orDefault (Object mempty) (KeyMap.lookup "args" fields))
+
+-- | Render a server tool result block, truncating its output JSON.
+serverToolResultElement :: KeyMap.KeyMap Value -> Maybe Text
+serverToolResultElement fields =
+  Just
+    ( "<server_tool_result tool_call_id="
+        <> quoteAttribute (pythonStr (orEmpty (KeyMap.lookup "tool_call_id" fields)))
+        <> " status="
+        <> quoteAttribute (pythonStr (orEmpty (KeyMap.lookup "status" fields)))
+        <> ">"
+        <> outputText
+        <> "</server_tool_result>"
+    )
+  where
+    outputText =
+      case KeyMap.lookup "output" fields of
+        Just output
+          | isTruthy output ->
+              escapeXml (truncateXmlPayload (pythonJson output))
+        _ -> ""
+
+-- | Read the type of a content block, defaulting to the empty text.
+blockType :: KeyMap.KeyMap Value -> Text
+blockType fields =
+  case KeyMap.lookup "type" fields of
+    Just (String text) -> text
+    _ -> ""
+
+-- | Whether a content block carries base64-encoded data.
+hasBase64Data :: KeyMap.KeyMap Value -> Bool
+hasBase64Data fields =
+  isTruthy (orDefault Null (KeyMap.lookup "base64" fields))
+    || isDataUrl (KeyMap.lookup "url" fields)
+    || case KeyMap.lookup "image_url" fields of
+      Just (Object imageUrl) -> isDataUrl (KeyMap.lookup "url" imageUrl)
+      _ -> False
+
+-- | Whether a value is a @data:@ URL.
+isDataUrl :: Maybe Value -> Bool
+isDataUrl (Just (String url)) = "data:" `Text.isPrefixOf` url
+isDataUrl _ = False
+
+-- | The maximum length of a truncated XML payload.
+xmlPayloadLimit :: Int
+xmlPayloadLimit = 500
+
+-- | Truncate a payload to 500 characters, appending an ellipsis when cut.
+truncateXmlPayload :: Text -> Text
+truncateXmlPayload text
+  | Text.length text <= xmlPayloadLimit = text
+  | otherwise = Text.take xmlPayloadLimit text <> "..."
+
+-- | The display limit of a tool call identifier in the XML form.
+toolCallIdDisplayLimit :: Int
+toolCallIdDisplayLimit = 64
+
+-- | Abbreviate a tool call identifier longer than 64 characters.
+abbreviateToolCallId :: Text -> Text
+abbreviateToolCallId toolCallId
+  | Text.length toolCallId > toolCallIdDisplayLimit =
+      Text.take toolCallIdDisplayLimit toolCallId <> "..."
+  | otherwise = toolCallId
+
+-- | Escape the text content of an XML element.
+escapeXml :: Text -> Text
+escapeXml =
+  Text.replace ">" "&gt;"
+    . Text.replace "<" "&lt;"
+    . Text.replace "&" "&amp;"
+
+-- | Quote and escape an XML attribute value, following Python's @quoteattr@.
+quoteAttribute :: Text -> Text
+quoteAttribute value
+  | Text.any (== '"') escaped =
+      if Text.any (== '\'') escaped
+        then "\"" <> Text.replace "\"" "&quot;" escaped <> "\""
+        else "'" <> escaped <> "'"
+  | otherwise = "\"" <> escaped <> "\""
+  where
+    escaped = escapeXml value
+
+-- | Render a JSON value as Python's @json.dumps@ does by default.
+pythonJson :: Value -> Text
+pythonJson (Object fields) =
+  "{"
+    <> Text.intercalate
+      ", "
+      [ jsonString (Key.toText key) <> ": " <> pythonJson value
+      | (key, value) <- KeyMap.toList fields
+      ]
+    <> "}"
+pythonJson (Array values) =
+  "[" <> Text.intercalate ", " (map pythonJson (toList values)) <> "]"
+pythonJson (String text) = jsonString text
+pythonJson value@(Number _) = decodeUtf8 (Lazy.toStrict (encode value))
+pythonJson (Bool True) = "true"
+pythonJson (Bool False) = "false"
+pythonJson Null = "null"
+
+-- | Render a text as a JSON string, keeping non-ASCII characters.
+jsonString :: Text -> Text
+jsonString = decodeUtf8 . Lazy.toStrict . encode
+
+-- | Render a value as Python's @str@ does.
+pythonStr :: Value -> Text
+pythonStr (String text) = text
+pythonStr value = bufferPythonRepr value
+
+-- | Render a value as Python's @repr@ does.
+bufferPythonRepr :: Value -> Text
+bufferPythonRepr (String text) =
+  "'" <> Text.replace "'" "\\'" (Text.replace "\\" "\\\\" text) <> "'"
+bufferPythonRepr Null = "None"
+bufferPythonRepr (Bool True) = "True"
+bufferPythonRepr (Bool False) = "False"
+bufferPythonRepr value@(Number _) = pythonJson value
+bufferPythonRepr (Array values) =
+  "[" <> Text.intercalate ", " (map bufferPythonRepr (toList values)) <> "]"
+bufferPythonRepr (Object fields) =
+  "{"
+    <> Text.intercalate
+      ", "
+      [ bufferPythonRepr (String (Key.toText key))
+          <> ": "
+          <> bufferPythonRepr value
+      | (key, value) <- KeyMap.toList fields
+      ]
+    <> "}"
+
+-- | The Python @value or ""@ default.
+orEmpty :: Maybe Value -> Value
+orEmpty Nothing = String ""
+orEmpty (Just value)
+  | isTruthy value = value
+  | otherwise = String ""
+
+-- | The Python @value or default@ default.
+orDefault :: Value -> Maybe Value -> Value
+orDefault fallback Nothing = fallback
+orDefault fallback (Just value)
+  | isTruthy value = value
+  | otherwise = fallback
+
+-- | Test whether a JSON value is truthy in the Python sense.
+isTruthy :: Value -> Bool
+isTruthy Null = False
+isTruthy (Bool value) = value
+isTruthy (Number number) = number /= 0
+isTruthy (String text) = not (Text.null text)
+isTruthy (Array values) = not (null values)
+isTruthy (Object values) = not (KeyMap.null values)
 
 -- | Read a message chunk from its Python @{type, data}@ envelope.
 --

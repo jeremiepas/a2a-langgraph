@@ -4,9 +4,14 @@ import Data.Aeson (Value (..), object, (.=))
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
+import qualified LangChain.Core.Messages.AI as AI
 import qualified LangChain.Core.Messages.Base as Base
+import LangChain.Core.Messages.Content
+  ( ContentBlock (..)
+  , NonStandardContentBlock (..)
+  )
 import qualified LangChain.Core.Messages.Human as Human
-import LangChain.Core.Messages.Tool (ToolCall (..), toolCallTypeName)
+import LangChain.Core.Messages.Tool (ToolCall (..), toolCall, toolCallTypeName)
 import LangChain.Core.Messages.Types
   ( Message (..)
   , messageAdditionalKwargs
@@ -17,7 +22,12 @@ import LangChain.Core.Messages.Types
   , messageType
   )
 import LangChain.Core.Messages.Utils
-  ( MessageLike (..)
+  ( BufferFormat (..)
+  , BufferOptions (..)
+  , MessageLike (..)
+  , bufferFormatFromText
+  , defaultBufferOptions
+  , getBufferString
   , messagesFromJson
   , toMessages
   )
@@ -167,3 +177,120 @@ spec = describe "LangChain.Core.Messages.Utils" $ do
         Right messages ->
           expectationFailure
             ("expected the unknown type to fail, got " <> show (map messageType messages))
+
+  describe "getBufferString" $ do
+    it "renders Human: Hi, how are you? then AI: Good, how are you?" $ do
+      getBufferString
+        defaultBufferOptions
+        [ humanMessageWith (Base.TextContent "Hi, how are you?")
+        , aiMessageWith (Base.TextContent "Good, how are you?") []
+        ]
+        `shouldBe` Right "Human: Hi, how are you?\nAI: Good, how are you?"
+
+    it "renders Is 5 &lt; 10 &amp; 10 &gt; 5? in the message element" $ do
+      getBufferString
+        (defaultBufferOptions {bufferFormat = XmlFormat})
+        [humanMessageWith (Base.TextContent "Is 5 < 10 & 10 > 5?")]
+        `shouldBe` Right
+          "<message type=\"human\">Is 5 &lt; 10 &amp; 10 &gt; 5?</message>"
+
+    it "abbreviates a 65-character call identifier in XML only" $ do
+      let longId = "call_" <> Text.replicate 60 "x"
+          expectedAbbreviation = Text.take 64 longId <> "..."
+          messages =
+            [ aiMessageWith
+                (Base.TextContent "calling")
+                [ toolCall
+                    (Just longId)
+                    "search"
+                    (object ["query" .= ("weather" :: Text)])
+                ]
+            ]
+          xmlResult =
+            getBufferString
+              (defaultBufferOptions {bufferFormat = XmlFormat})
+              messages
+          prefixResult = getBufferString defaultBufferOptions messages
+      fmap (Text.isInfixOf expectedAbbreviation) xmlResult
+        `shouldBe` Right True
+      fmap (Text.isInfixOf longId) xmlResult `shouldBe` Right False
+      fmap (Text.isInfixOf longId) prefixResult `shouldBe` Right True
+
+    it "renders an AI tool call as a nested content and tool_call" $ do
+      let messages =
+            [ aiMessageWith
+                (Base.TextContent "Let me check that")
+                [ toolCall
+                    (Just "call_1")
+                    "get_weather"
+                    (object ["city" .= ("NYC" :: Text)])
+                ]
+            ]
+      getBufferString
+        (defaultBufferOptions {bufferFormat = XmlFormat})
+        messages
+        `shouldBe` Right
+          ( "<message type=\"ai\">\n"
+              <> "  <content>Let me check that</content>\n"
+              <> "  <tool_call id=\"call_1\" name=\"get_weather\">{\"city\": \"NYC\"}</tool_call>\n"
+              <> "</message>"
+          )
+
+    it "truncates a plain-text document block to 500 characters" $ do
+      let longText = Text.replicate 510 "a"
+          block =
+            NonStandardBlock
+              NonStandardContentBlock
+                { nonStandardBlockValue =
+                    object
+                      [ "type" .= ("text-plain" :: Text)
+                      , "text" .= longText
+                      ]
+                , nonStandardBlockId = Nothing
+                , nonStandardBlockIndex = Nothing
+                }
+          expected =
+            "<message type=\"human\">"
+              <> Text.replicate 500 "a"
+              <> "...</message>"
+      getBufferString
+        (defaultBufferOptions {bufferFormat = XmlFormat})
+        [humanMessageWithBlocks [block]]
+        `shouldBe` Right expected
+
+    it "refuses an unrecognised format naming prefix and xml" $ do
+      case bufferFormatFromText "xm" of
+        Left err -> do
+          Base.messageErrorText err
+            `shouldSatisfy` Text.isInfixOf "Unrecognized format"
+          Base.messageErrorText err
+            `shouldSatisfy` Text.isInfixOf "prefix"
+          Base.messageErrorText err
+            `shouldSatisfy` Text.isInfixOf "xml"
+        Right _ ->
+          expectationFailure "expected the unrecognised format to fail"
+
+-- | Build a human message with the given content.
+humanMessageWith :: Base.Content -> Message
+humanMessageWith content =
+  MessageHuman (Human.HumanMessage (baseMessage content))
+
+-- | Build a human message with the given content blocks.
+humanMessageWithBlocks :: [ContentBlock] -> Message
+humanMessageWithBlocks = humanMessageWith . Base.BlockContent
+
+-- | Build an AI message with the given content and tool calls.
+aiMessageWith :: Base.Content -> [ToolCall] -> Message
+aiMessageWith content calls =
+  MessageAI (AI.newAIMessage (baseMessage content) calls [] Nothing)
+
+-- | Build a message's common fields with no additional data.
+baseMessage :: Base.Content -> Base.BaseMessage
+baseMessage content =
+  Base.BaseMessage
+    { Base.messageContent = content
+    , Base.messageAdditionalKwargs = Map.empty
+    , Base.messageResponseMetadata = Map.empty
+    , Base.messageName = Nothing
+    , Base.messageId = Nothing
+    }
