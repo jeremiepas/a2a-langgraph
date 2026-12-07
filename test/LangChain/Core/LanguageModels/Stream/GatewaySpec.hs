@@ -9,6 +9,7 @@ import LangChain.Core.LanguageModels.Stream.Gateway
   , GatewayContext (..)
   , GatewayOptions (..)
   , resolveGatewayConfig
+  , sameOrigin
   )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -64,6 +65,148 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Gateway" $ do
     gatewayBaseUrlFromGateway (resolve Map.empty defaultOptions)
       `shouldBe` False
 
+  it "keeps an explicit key unchanged" $ do
+    let explicitOptions = options {gatewayExplicitApiKey = Just "explicit-key"}
+        environment =
+          gatewayEnvironment
+            [ ("LANGSMITH_GATEWAY", "true")
+            , ("LANGSMITH_GATEWAY_API_KEY", "gateway-key")
+            , ("LANGSMITH_API_KEY", "langsmith-key")
+            , ("OPENAI_API_KEY", "provider-key")
+            ]
+    gatewayApiKey (resolve environment explicitOptions)
+      `shouldBe` Just "explicit-key"
+
+  it "resolves gateway-key when the gateway, LangSmith and provider keys are all set and the gateway is on" $ do
+    let environment =
+          gatewayEnvironment
+            [ ("LANGSMITH_GATEWAY", "true")
+            , ("LANGSMITH_GATEWAY_API_KEY", "gateway-key")
+            , ("LANGSMITH_API_KEY", "langsmith-key")
+            , ("OPENAI_API_KEY", "provider-key")
+            ]
+    gatewayApiKey (resolve environment options)
+      `shouldBe` Just "gateway-key"
+
+  it "falls back to the LangSmith key and then the provider key on the gateway" $ do
+    let withLangsmith =
+          gatewayEnvironment
+            [ ("LANGSMITH_GATEWAY", "true")
+            , ("LANGSMITH_API_KEY", "langsmith-key")
+            , ("OPENAI_API_KEY", "provider-key")
+            ]
+        withProvider =
+          gatewayEnvironment
+            [ ("LANGSMITH_GATEWAY", "true")
+            , ("OPENAI_API_KEY", "provider-key")
+            ]
+    gatewayApiKey (resolve withLangsmith options)
+      `shouldBe` Just "langsmith-key"
+    gatewayApiKey (resolve withProvider options)
+      `shouldBe` Just "provider-key"
+
+  it "uses the gateway key for https://EU.gateway.example.com:443/openai/v1 against https://eu.gateway.example.com" $ do
+    let explicitBaseUrl = "https://EU.gateway.example.com:443/openai/v1"
+        explicitOptions = options {gatewayExplicitBaseUrl = Just explicitBaseUrl}
+        environment =
+          gatewayEnvironment
+            [ ("LANGSMITH_GATEWAY", "https://eu.gateway.example.com")
+            , ("LANGSMITH_GATEWAY_API_KEY", "gateway-key")
+            ]
+        config = resolve environment explicitOptions
+    gatewayBaseUrl config `shouldBe` Just explicitBaseUrl
+    gatewayBaseUrlFromGateway config `shouldBe` False
+    gatewayApiKey config `shouldBe` Just "gateway-key"
+
+  it "prefers the provider key over the gateway key on the same origin" $ do
+    let explicitOptions =
+          options
+            { gatewayExplicitBaseUrl =
+                Just "https://eu.gateway.example.com/openai/v1"
+            }
+        environment =
+          gatewayEnvironment
+            [ ("LANGSMITH_GATEWAY", "https://eu.gateway.example.com")
+            , ("LANGSMITH_GATEWAY_API_KEY", "gateway-key")
+            , ("OPENAI_API_KEY", "provider-key")
+            ]
+    gatewayApiKey (resolve environment explicitOptions)
+      `shouldBe` Just "provider-key"
+
+  it "keeps https://eu.gateway.example.com.attacker.example and https://eu.gateway.example.com@evil.com/v1 and uses no gateway key" $ do
+    let environment =
+          gatewayEnvironment
+            [ ("LANGSMITH_GATEWAY", "https://eu.gateway.example.com")
+            , ("LANGSMITH_GATEWAY_API_KEY", "gateway-key")
+            ]
+        lookalike = "https://eu.gateway.example.com.attacker.example"
+        userInformation = "https://eu.gateway.example.com@evil.com/v1"
+    forM_ [lookalike, userInformation] $ \explicitBaseUrl -> do
+      let explicitOptions =
+            options {gatewayExplicitBaseUrl = Just explicitBaseUrl}
+          config = resolve environment explicitOptions
+      gatewayBaseUrl config `shouldBe` Just explicitBaseUrl
+      gatewayBaseUrlFromGateway config `shouldBe` False
+      gatewayApiKey config `shouldBe` Nothing
+
+  it "resolves provider-key when the gateway is unset and the gateway key is set" $ do
+    let environment =
+          gatewayEnvironment
+            [ ("LANGSMITH_GATEWAY_API_KEY", "gateway-key")
+            , ("OPENAI_API_KEY", "provider-key")
+            ]
+    gatewayApiKey (resolve environment options)
+      `shouldBe` Just "provider-key"
+
+  it "ignores the gateway key when the gateway is off" $ do
+    let environment =
+          gatewayEnvironment
+            [("LANGSMITH_GATEWAY_API_KEY", "gateway-key")]
+        explicitOptions =
+          options
+            { gatewayExplicitBaseUrl =
+                Just "https://eu.gateway.example.com/openai/v1"
+            }
+    gatewayApiKey (resolve environment explicitOptions)
+      `shouldBe` Nothing
+
+  describe "sameOrigin" $ do
+    it "compares the scheme, host and effective port" $ do
+      sameOrigin
+        "https://EU.gateway.example.com:443/openai/v1"
+        "https://eu.gateway.example.com"
+        `shouldBe` True
+      sameOrigin
+        "http://gateway.example.com:80/v1"
+        "http://gateway.example.com"
+        `shouldBe` True
+      sameOrigin
+        "https://eu.gateway.example.com:8443/openai/v1"
+        "https://eu.gateway.example.com"
+        `shouldBe` False
+      sameOrigin
+        "http://eu.gateway.example.com/openai/v1"
+        "https://eu.gateway.example.com"
+        `shouldBe` False
+
+    it "rejects lookalike hosts, user information and other schemes" $ do
+      sameOrigin
+        "https://eu.gateway.example.com.attacker.example"
+        "https://eu.gateway.example.com"
+        `shouldBe` False
+      sameOrigin
+        "https://eu.gateway.example.com@evil.com/v1"
+        "https://eu.gateway.example.com"
+        `shouldBe` False
+      sameOrigin
+        "ftp://gw.example.com"
+        "https://gw.example.com"
+        `shouldBe` False
+      sameOrigin
+        "gateway.example.com"
+        "https://gateway.example.com"
+        `shouldBe` False
+
 -- | Resolve a gateway configuration with no request-scoped override.
 resolve :: Map Text Text -> GatewayOptions -> GatewayConfig
 resolve environment gatewayOptions =
@@ -72,6 +215,10 @@ resolve environment gatewayOptions =
 -- | An environment snapshot in which @LANGSMITH_GATEWAY@ has the given value.
 withSwitch :: Text -> Map Text Text
 withSwitch value = Map.singleton "LANGSMITH_GATEWAY" value
+
+-- | An environment snapshot assembled from the given variables.
+gatewayEnvironment :: [(Text, Text)] -> Map Text Text
+gatewayEnvironment = Map.fromList
 
 -- | The provider options shared by the scenarios, with no explicit values and
 -- no provider default, so only the gateway can supply a base URL.

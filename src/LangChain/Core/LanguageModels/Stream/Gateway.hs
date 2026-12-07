@@ -5,7 +5,7 @@
 
 -- | The LangSmith gateway configuration of a chat model.
 --
--- This module ports the base URL resolution of
+-- This module ports the base URL and API key resolution of
 -- @libs/core/langchain_core/utils/_gateway.py@ of @langchain-core@ 1.8.6. A
 -- provider resolves its base URL in a fixed order: the explicit base URL, the
 -- provider's base URL environment variable, the @LANGSMITH_GATEWAY@ switch and
@@ -14,16 +14,23 @@
 -- unset variable as disabled, and treats any other value as a custom gateway
 -- whose trailing slash is removed before the provider path is appended.
 --
--- The resolution is pure in an environment snapshot, so a caller reads the
--- process environment once and a test passes a hand-written map.
+-- The API key follows the origin of the resolved base URL: an explicit key is
+-- kept, the gateway supplies its own key, the LangSmith key or the provider key,
+-- and off the gateway only a provider key or, on the gateway's origin, a
+-- fallback to the gateway key is used. The resolution is pure in an environment
+-- snapshot, so a caller reads the process environment once and a test passes a
+-- hand-written map.
 module LangChain.Core.LanguageModels.Stream.Gateway
   ( GatewayOptions (..)
   , GatewayConfig (..)
   , GatewayOverride (..)
   , GatewayContext (..)
   , resolveGatewayConfig
+  , sameOrigin
   ) where
 
+import Control.Monad (guard)
+import Data.Char (isDigit)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -97,6 +104,14 @@ defaultGatewayBaseUrl = "https://gateway.smith.langchain.com"
 gatewaySwitchEnv :: Text
 gatewaySwitchEnv = "LANGSMITH_GATEWAY"
 
+-- | The environment variable that holds the gateway's own API key.
+gatewayApiKeyEnvName :: Text
+gatewayApiKeyEnvName = "LANGSMITH_GATEWAY_API_KEY"
+
+-- | The environment variable that holds the LangSmith API key.
+langsmithApiKeyEnvName :: Text
+langsmithApiKeyEnvName = "LANGSMITH_API_KEY"
+
 -- | The classification of the @LANGSMITH_GATEWAY@ value.
 data GatewaySwitch
   = GatewaySwitchEnabled
@@ -115,10 +130,16 @@ data GatewaySwitch
 -- supplied the URL: an explicit base URL, an environment variable and the
 -- provider default keep it 'False'.
 --
--- This step resolves the base URL of the call. The request-scoped override in
--- the context takes precedence over the environment and the options once an
--- override is active; the key selection and header replacement are resolved by
--- the surrounding gateway layer.
+-- The key follows the origin of the resolved base URL. An explicit key is kept
+-- unchanged. When the gateway supplied the base URL, its key wins, then the
+-- LangSmith key, then the provider key. Otherwise the provider key wins, and a
+-- base URL on the gateway's origin falls back to the gateway key only after the
+-- provider key. The gateway key is never read when the gateway is off.
+--
+-- This step resolves the base URL, the API key and the headers of the call.
+-- The request-scoped override in the context takes precedence over the
+-- environment and the options once an override is active; the override key and
+-- header replacement are resolved by the surrounding gateway layer.
 resolveGatewayConfig ::
   GatewayContext ->
   Map Text Text ->
@@ -127,30 +148,107 @@ resolveGatewayConfig ::
 resolveGatewayConfig _context environment options =
   GatewayConfig
     { gatewayBaseUrl = resolvedBaseUrl
-    , gatewayApiKey = gatewayExplicitApiKey options
+    , gatewayApiKey =
+        resolveGatewayApiKey
+          environment
+          options
+          resolvedBaseUrl
+          baseUrlFromGateway
+          gatewayOrigin
     , gatewayBaseUrlFromGateway = baseUrlFromGateway
     , gatewayHeaders = Map.empty
     }
   where
-    (resolvedBaseUrl, baseUrlFromGateway) = resolveGatewayBaseUrl environment options
+    GatewayBaseResolution resolvedBaseUrl baseUrlFromGateway gatewayOrigin =
+      resolveGatewayBaseUrl environment options
+
+-- | The result of resolving the base URL of a call: the resolved base URL,
+-- whether the gateway switch supplied it, and the gateway's own base URL when
+-- the switch enables it.
+data GatewayBaseResolution = GatewayBaseResolution
+  !(Maybe Text)
+  !Bool
+  !(Maybe Text)
+  deriving stock (Eq, Show)
 
 -- | Resolve the base URL of a call from the environment snapshot and options.
 resolveGatewayBaseUrl ::
   Map Text Text ->
   GatewayOptions ->
-  (Maybe Text, Bool)
+  GatewayBaseResolution
 resolveGatewayBaseUrl environment options =
   case gatewayExplicitBaseUrl options of
-    Just explicitUrl -> (Just explicitUrl, False)
+    Just explicitUrl ->
+      GatewayBaseResolution (Just explicitUrl) False gatewayOrigin
     Nothing ->
       case nonEmptyLookup (gatewayBaseUrlEnv options) environment of
-        Just providerUrl -> (Just providerUrl, False)
+        Just providerUrl ->
+          GatewayBaseResolution (Just providerUrl) False gatewayOrigin
         Nothing ->
           case gatewaySwitch environment of
-            GatewaySwitchEnabled -> (Just defaultGatewayBaseUrl, True)
-            GatewaySwitchDisabled -> (gatewayDefaultBaseUrl options, False)
+            GatewaySwitchEnabled ->
+              GatewayBaseResolution
+                (Just defaultGatewayBaseUrl)
+                True
+                (Just defaultGatewayBaseUrl)
+            GatewaySwitchDisabled ->
+              GatewayBaseResolution
+                (gatewayDefaultBaseUrl options)
+                False
+                Nothing
             GatewaySwitchCustom customGateway ->
-              (Just (appendPath customGateway (gatewayProviderPath options)), True)
+              let customBaseUrl = appendPath customGateway (gatewayProviderPath options)
+               in GatewayBaseResolution
+                    (Just customBaseUrl)
+                    True
+                    (Just customBaseUrl)
+  where
+    gatewayOrigin =
+      case gatewaySwitch environment of
+        GatewaySwitchEnabled -> Just defaultGatewayBaseUrl
+        GatewaySwitchDisabled -> Nothing
+        GatewaySwitchCustom customGateway ->
+          Just (appendPath customGateway (gatewayProviderPath options))
+
+-- | Choose the API key of a call from the resolved base URL and the origin of
+-- the gateway.
+--
+-- An explicit key is kept unchanged. On the gateway the gateway key wins, then
+-- the LangSmith key, then the provider key. Off the gateway the provider key
+-- wins, and an explicit or provider base URL on the gateway's origin may fall
+-- back to the gateway key after the provider key. A missing gateway origin
+-- means the gateway is off, so its key is never read.
+resolveGatewayApiKey ::
+  Map Text Text ->
+  GatewayOptions ->
+  Maybe Text ->
+  Bool ->
+  Maybe Text ->
+  Maybe Text
+resolveGatewayApiKey environment options resolvedBaseUrl baseUrlFromGateway gatewayOrigin =
+  case gatewayExplicitApiKey options of
+    Just explicitKey -> Just explicitKey
+    Nothing
+      | baseUrlFromGateway ->
+          firstPresent [gatewayKey, langsmithKey, providerKey]
+      | otherwise ->
+          case providerKey of
+            Just key -> Just key
+            Nothing -> do
+              origin <- gatewayOrigin
+              baseUrl <- resolvedBaseUrl
+              guard (sameOrigin baseUrl origin)
+              gatewayKey
+  where
+    providerKey = nonEmptyLookup (gatewayApiKeyEnv options) environment
+    gatewayKey = nonEmptyLookup gatewayApiKeyEnvName environment
+    langsmithKey = nonEmptyLookup langsmithApiKeyEnvName environment
+
+-- | The first present value of a preference list.
+firstPresent :: [Maybe Text] -> Maybe Text
+firstPresent [] = Nothing
+firstPresent (Just value : _) = Just value
+firstPresent (Nothing : rest) = firstPresent rest
 
 -- | Classify the @LANGSMITH_GATEWAY@ value of an environment snapshot.
 gatewaySwitch :: Map Text Text -> GatewaySwitch
@@ -175,3 +273,80 @@ nonEmptyLookup name environment = do
 -- slashes first so the join has exactly one slash.
 appendPath :: Text -> Text -> Text
 appendPath base path = Text.dropWhileEnd (== '/') base <> "/" <> path
+
+-- | Whether two URLs share an origin: the same scheme, host and effective port.
+--
+-- The scheme and host are compared case-insensitively, and an omitted port is
+-- the default of its scheme (@443@ for https and @80@ for http). Only @http@
+-- and @https@ URLs have an origin; a relative URL, another scheme or a URL with
+-- user information never shares the origin of a gateway.
+sameOrigin :: Text -> Text -> Bool
+sameOrigin left right =
+  case (parseOrigin left, parseOrigin right) of
+    (Just leftOrigin, Just rightOrigin) -> leftOrigin == rightOrigin
+    _ -> False
+
+-- | The origin of an absolute URL.
+data Origin = Origin
+  { originScheme :: !Text
+  , originHost :: !Text
+  , originPort :: !Int
+  }
+  deriving stock (Eq, Show)
+
+-- | Parse the scheme, host and effective port of a URL.
+parseOrigin :: Text -> Maybe Origin
+parseOrigin url = do
+  let (scheme, rest) = Text.breakOn "://" url
+  guard (not (Text.null rest))
+  let loweredScheme = Text.toLower scheme
+  guard (loweredScheme == "http" || loweredScheme == "https")
+  let authority =
+        Text.takeWhile
+          (\character -> character /= '/' && character /= '?' && character /= '#')
+          (Text.drop 3 rest)
+  guard (not (Text.null authority))
+  guard (not (Text.any (== '@') authority))
+  let (host, maybePort) = splitAuthority authority
+  guard (not (Text.null host))
+  port <- case maybePort of
+    Nothing -> Just (defaultPort loweredScheme)
+    Just portText -> parsePort portText
+  pure
+    Origin
+      { originScheme = loweredScheme
+      , originHost = Text.toLower host
+      , originPort = port
+      }
+
+-- | Split an authority into its host and optional port, keeping an IPv6
+-- literal's brackets so the host stays unambiguous.
+splitAuthority :: Text -> (Text, Maybe Text)
+splitAuthority authority
+  | Text.isPrefixOf "[" authority =
+      let (host, afterHost) = Text.breakOn "]" authority
+          portText = Text.drop 1 (Text.drop 1 afterHost)
+       in ( host <> "]"
+          , if Text.null portText then Nothing else Just portText
+          )
+  | otherwise =
+      case Text.breakOn ":" authority of
+        (host, portText)
+          | Text.null portText -> (host, Nothing)
+          | otherwise -> (host, Just (Text.drop 1 portText))
+
+-- | The default port of a scheme.
+defaultPort :: Text -> Int
+defaultPort scheme
+  | scheme == "https" = 443
+  | otherwise = 80
+
+-- | Parse a decimal port number within the valid range.
+parsePort :: Text -> Maybe Int
+parsePort text = do
+  guard (not (Text.null text))
+  guard (Text.all isDigit text)
+  case reads (Text.unpack text) of
+    [(port, "")]
+      | port >= 0 && port <= 65535 -> Just port
+    _ -> Nothing
