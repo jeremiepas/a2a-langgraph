@@ -1,9 +1,11 @@
 module LangGraph.Checkpoint.Sqlite.SchemaSpec (spec) where
 
-import Control.Concurrent.MVar (isEmptyMVar)
+import Control.Concurrent.MVar (isEmptyMVar, withMVar)
 import Control.Exception (SomeException, evaluate, try)
+import Data.ByteString (ByteString)
 import Data.Either (isLeft)
 import Data.Int (Int64)
+import Data.IORef (newIORef, readIORef)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import Data.Text (Text)
@@ -18,16 +20,28 @@ import Test.Hspec
   , shouldBe
   )
 
-import Database.SQLite.Simple (Only (..), Query (..), close, execute_, open, query_)
+import Database.SQLite.Simple
+  ( Only (..)
+  , Query (..)
+  , close
+  , execute_
+  , open
+  , query
+  , query_
+  )
+import Database.SQLite.Simple.Internal (Connection (Connection))
+import Database.SQLite3 (SQLOpenFlag (SQLOpenReadOnly), SQLVFS (SQLVFSDefault), open2)
 import LangGraph.Checkpoint.Base (checkpointSerdeConfig)
 import LangGraph.Checkpoint.Sqlite
-  ( SqliteSaver (sqliteConnection, sqliteSerde)
+  ( SqliteSaver (sqliteConnection, sqliteHasTaskPath, sqliteSerde)
   , closeSqliteSaver
   , newSqliteSaver
   , newSqliteSaverFromConnection
   , sqliteSetup
   , withSqliteSaver
   )
+import LangGraph.Checkpoint.Sqlite.Delta (stage2Sql)
+import LangGraph.Checkpoint.Sqlite.Utils (pendingWritesSql)
 
 -- | The sqlite-simple column layout of a single row from @PRAGMA table_info@.
 type PragmaRow = (Int64, Text, Text, Int, Maybe Text, Int64)
@@ -107,6 +121,8 @@ spec = describe "LangGraph.Checkpoint.Sqlite" $ do
     path <- tempDbPath
     saver <- newSqliteSaver checkpointSerdeConfig path
     sqliteSerde saver `shouldBe` checkpointSerdeConfig
+    hasTaskPath <- readIORef (sqliteHasTaskPath saver)
+    hasTaskPath `shouldBe` True
     checkpoints <- tableColumns path "checkpoints"
     writes <- tableColumns path "writes"
     checkpoints `shouldSatisfy` hasCheckpointColumns
@@ -199,6 +215,40 @@ spec = describe "LangGraph.Checkpoint.Sqlite" $ do
     close connection
     removeDb path
 
+  it "reads a read-only legacy database and its delta history with an empty task path" $ do
+    path <- tempDbPath
+    writable <- open path
+    execute_ writable checkpointsCreateTable
+    execute_ writable legacyWritesCreateTable
+    execute_
+      writable
+      "INSERT INTO writes VALUES ('t', '', 'c', 'old-task', 0, 'ch', 'null', X'')"
+    execute_ writable "PRAGMA journal_mode = WAL"
+    close writable
+
+    readOnly <- openReadOnly path
+    saver <- newSqliteSaverFromConnection checkpointSerdeConfig readOnly
+    hasTaskPath <- readIORef (sqliteHasTaskPath saver)
+    hasTaskPath `shouldBe` False
+
+    pending <-
+      withMVar (sqliteConnection saver) $ \connection ->
+        query connection (pendingWritesSql False) (("t", "", "c") :: (Text, Text, Text)) ::
+          IO [(Text, Text, Maybe Text, Maybe ByteString, Text, Int64)]
+    pending `shouldBe` [("old-task", "ch", Just "null", Just "", "", 0)]
+
+    history <-
+      withMVar (sqliteConnection saver) $ \connection ->
+        query
+          connection
+          (Query (stage2Sql [1] False))
+          (("t", "", "ch", "c") :: (Text, Text, Text, Text)) ::
+          IO [(Text, Text, Text, Int64, Maybe Text, Maybe ByteString, Text)]
+    history `shouldBe` [("c", "ch", "old-task", 0, Just "null", Just "", "")]
+
+    closeSqliteSaver saver
+    removeDb path
+
   it "withSqliteSaver closes the connection when the action raises" $ do
     path <- tempDbPath
     result <-
@@ -271,6 +321,15 @@ hasWritesColumns cols =
         , "type"
         , "value"
         ]
+
+-- | Open a database file read-only, mirroring the @mode=ro@ URI of the Python
+-- legacy test. The internal constructor is used because sqlite-simple only
+-- exposes a read-write 'open'.
+openReadOnly :: FilePath -> IO Connection
+openReadOnly path = do
+  database <- open2 (T.pack path) [SQLOpenReadOnly] SQLVFSDefault
+  counter <- newIORef 0
+  pure (Connection database counter)
 
 -- | A unique database file path in the temporary directory, so tests never
 -- collide on the same file.

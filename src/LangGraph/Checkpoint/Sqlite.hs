@@ -18,21 +18,37 @@ module LangGraph.Checkpoint.Sqlite
   ) where
 
 import Control.Concurrent.MVar (MVar, newMVar, takeMVar)
-import Control.Exception (bracket)
+import Control.Exception (bracket, throwIO, try)
 import Data.Int (Int64)
+import Data.IORef (IORef, newIORef)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Database.SQLite.Simple (Connection, Only (..), Query, close, execute_, open, query_)
+import Database.SQLite.Simple
+  ( Connection
+  , Error (ErrorReadOnly)
+  , Only (..)
+  , Query
+  , SQLError (sqlError)
+  , close
+  , execute_
+  , open
+  , query_
+  )
 import LangGraph.Checkpoint.Serde.Base (SerdeConfig)
 
--- | The state of the SQLite checkpoint saver: its serializer configuration and
--- the single connection, held behind an 'MVar' so that every operation shares
--- one handle.
+-- | The state of the SQLite checkpoint saver: its serializer configuration, the
+-- single connection, held behind an 'MVar' so that every operation shares one
+-- handle, and the record of whether the @writes@ table carries the
+-- @task_path@ column.
 data SqliteSaver = SqliteSaver
   { -- | The serializer configuration the stored checkpoints and writes use.
     sqliteSerde :: !SerdeConfig
   , -- | The single database connection, so all operations serialize on it.
     sqliteConnection :: !(MVar Connection)
+  , -- | Whether the @writes@ table had a @task_path@ column when set-up ran.
+    -- This is 'False' for a legacy database opened read-only, whose
+    -- migration cannot run; reads then select the empty string in its place.
+    sqliteHasTaskPath :: !(IORef Bool)
   }
 
 -- | The statement that creates the table holding every checkpoint.
@@ -125,6 +141,50 @@ schemaPlan schema =
       ]
     ]
 
+-- | Execute the schema plan on the connection and report whether the
+-- @task_path@ column is present afterwards.
+--
+-- A read-only database refuses the @ALTER TABLE@ migration. That refusal is
+-- not an error: the returned 'False' records that reads must select the empty
+-- string in place of the absent column, so a legacy database can still be
+-- read. Every other SQLite error is rethrown.
+applySchemaPlan :: Connection -> SchemaState -> IO Bool
+applySchemaPlan connection schema = do
+  let plan = schemaPlan schema
+  runIgnoringReadOnly $
+    mapM_ (execute_ connection) (filter (/= writesAddTaskPath) plan)
+  if writesAddTaskPath `elem` plan
+    then do
+      result <- try (execute_ connection writesAddTaskPath) :: IO (Either SQLError ())
+      case result of
+        Right () -> pure True
+        Left err
+          | isReadOnlyError err -> pure False
+          | otherwise -> throwIO err
+    else pure True
+
+-- | Run a statement sequence, swallowing only the read-only refusal that a
+-- legacy database without the @task_path@ column can produce.
+runIgnoringReadOnly :: IO () -> IO ()
+runIgnoringReadOnly action = do
+  result <- try action :: IO (Either SQLError ())
+  case result of
+    Right () -> pure ()
+    Left err
+      | isReadOnlyError err -> pure ()
+      | otherwise -> throwIO err
+
+-- | Whether a SQLite error is the refusal to write a read-only database.
+isReadOnlyError :: SQLError -> Bool
+isReadOnlyError err = case sqlError err of
+  ErrorReadOnly -> True
+  _ -> False
+
+-- | Observe the database and apply its schema plan, returning whether the
+-- @writes@ table carries the @task_path@ column.
+setupSchema :: Connection -> IO Bool
+setupSchema connection = observeSchema connection >>= applySchemaPlan connection
+
 -- | Set up the checkpoint schema on the connection: enable write-ahead logging
 -- when it is not already active, create only the 'checkpoints' and 'writes'
 -- tables that are missing and add the @task_path@ column to a legacy @writes@
@@ -132,12 +192,13 @@ schemaPlan schema =
 --
 -- Set-up inspects the journal mode, @sqlite_master@ and the @writes@ columns
 -- before it executes anything, so running it again on the same database writes
--- nothing. The two tables store, in a persistent file, exactly what the
--- in-memory saver keeps in memory.
+-- nothing. On a read-only database the migration is skipped: the column stays
+-- absent and reads select the empty string in its place. The two tables store,
+-- in a persistent file, exactly what the in-memory saver keeps in memory.
 sqliteSetup :: Connection -> IO ()
 sqliteSetup connection = do
-  schema <- observeSchema connection
-  mapM_ (execute_ connection) (schemaPlan schema)
+  _ <- setupSchema connection
+  pure ()
 
 -- | Create the SQLite saver over a database file, setting up its schema before
 -- the handle is returned.
@@ -148,12 +209,14 @@ sqliteSetup connection = do
 newSqliteSaver :: SerdeConfig -> FilePath -> IO SqliteSaver
 newSqliteSaver serdeConfig path = do
   connection <- open path
-  sqliteSetup connection
+  hasTaskPath <- setupSchema connection
   connectionVar <- newMVar connection
+  taskPathVar <- newIORef hasTaskPath
   pure
     SqliteSaver
       { sqliteSerde = serdeConfig
       , sqliteConnection = connectionVar
+      , sqliteHasTaskPath = taskPathVar
       }
 
 -- | Create the SQLite saver over an existing connection, setting up its schema
@@ -163,12 +226,14 @@ newSqliteSaver serdeConfig path = do
 -- closing it with 'closeSqliteSaver'.
 newSqliteSaverFromConnection :: SerdeConfig -> Connection -> IO SqliteSaver
 newSqliteSaverFromConnection serdeConfig connection = do
-  sqliteSetup connection
+  hasTaskPath <- setupSchema connection
   connectionVar <- newMVar connection
+  taskPathVar <- newIORef hasTaskPath
   pure
     SqliteSaver
       { sqliteSerde = serdeConfig
       , sqliteConnection = connectionVar
+      , sqliteHasTaskPath = taskPathVar
       }
 
 -- | Open a database file, set up its schema, run an action with the saver and

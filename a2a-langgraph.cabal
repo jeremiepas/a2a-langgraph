@@ -85,6 +85,7 @@ test-suite spec
                    , LangGraph.Checkpoint.IdSpec
                    , LangGraph.Checkpoint.MemorySpec
                    , LangGraph.Checkpoint.PutWritesSpec
+                   , LangGraph.Checkpoint.Sqlite.DeltaSpec
                    , LangGraph.Checkpoint.Sqlite.SchemaSpec
                    , LangGraph.Checkpoint.ConformanceSpec
                    , LangGraph.Checkpoint.Conformance.CapabilitiesSpec
@@ -109,6 +110,7 @@ test-suite spec
                    , aeson >=2.2 && <2.4
                    , bytestring >=0.11 && <0.13
                    , containers >=0.6 && <0.8
+                   , direct-sqlite >=2.3 && <2.4
                    , directory
                    , filepath
                    , hspec >=2.10 && <3
