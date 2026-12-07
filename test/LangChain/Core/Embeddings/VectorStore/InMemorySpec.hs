@@ -583,3 +583,21 @@ spec = do
         actual <- similaritySearch loaded "foo" 1 Nothing
         actual `shouldBe` expected
         map documentContent actual `shouldBe` ["foo"]
+
+    it "loads a saved store with a failing document operation and reads a document by identifier" $
+      withTempDirectory $ \directory -> do
+        let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 6)
+            failingModel =
+              Embeddings
+                { embedDocuments = \_ -> throwIO (userError "the document operation must not be called")
+                , embedQuery = \_ -> throwIO (userError "the query operation must not be called")
+                }
+            path = directory <> "/store.json"
+        store <- fromTexts model ["foo", "bar", "baz"] Nothing (Just ["1", "2", "3"])
+        dumpStore path store
+        loaded <- loadStore path failingModel
+        documents <- getByIds loaded ["1", "3"]
+        documents
+          `shouldBe` [ Document (Just "1") "foo" Map.empty
+                     , Document (Just "3") "baz" Map.empty
+                     ]
