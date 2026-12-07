@@ -51,6 +51,22 @@ checkpointsCreateTable =
     <> "  PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)"
     <> ")"
 
+-- | The statement that creates a @writes@ table as it looked before the
+-- @task_path@ column existed, for the migration test.
+legacyWritesCreateTable :: Query
+legacyWritesCreateTable =
+  "CREATE TABLE writes ("
+    <> "  thread_id TEXT NOT NULL,"
+    <> "  checkpoint_ns TEXT NOT NULL DEFAULT '',"
+    <> "  checkpoint_id TEXT NOT NULL,"
+    <> "  task_id TEXT NOT NULL,"
+    <> "  idx INTEGER NOT NULL,"
+    <> "  channel TEXT NOT NULL,"
+    <> "  type TEXT,"
+    <> "  value BLOB,"
+    <> "  PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)"
+    <> ")"
+
 -- | The complete definition of the @checkpoints@ table.
 expectedCheckpointDefinition :: [ColumnDefinition]
 expectedCheckpointDefinition =
@@ -159,6 +175,27 @@ spec = describe "LangGraph.Checkpoint.Sqlite" $ do
     sqliteSetup connection
     after <- query_ connection "PRAGMA schema_version" :: IO [Only Int64]
     after `shouldBe` before
+    close connection
+    removeDb path
+
+  it "migrates a legacy writes table twice and reads the row with an empty task path" $ do
+    path <- tempDbPath
+    connection <- open path
+    execute_ connection legacyWritesCreateTable
+    execute_
+      connection
+      "INSERT INTO writes VALUES ('t', '', 'c', 'old-task', 0, 'ch', 'null', X'')"
+    sqliteSetup connection
+    before <- query_ connection "PRAGMA schema_version" :: IO [Only Int64]
+    sqliteSetup connection
+    after <- query_ connection "PRAGMA schema_version" :: IO [Only Int64]
+    after `shouldBe` before
+    rows <-
+      query_ connection "SELECT task_id, task_path FROM writes WHERE checkpoint_id = 'c'" ::
+        IO [(Text, Text)]
+    rows `shouldBe` [("old-task", "")]
+    columns <- tableColumns path "writes"
+    length (filter (== "task_path") (map T.toLower columns)) `shouldBe` 1
     close connection
     removeDb path
 

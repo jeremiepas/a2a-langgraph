@@ -65,6 +65,12 @@ writesCreateTable =
     <> "  PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)"
     <> ")"
 
+-- | The statement that adds the @task_path@ column to a @writes@ table written
+-- before that column existed.
+writesAddTaskPath :: Query
+writesAddTaskPath =
+  "ALTER TABLE writes ADD COLUMN task_path TEXT NOT NULL DEFAULT ''"
+
 -- | What set-up observes of a database before it decides what to create: the
 -- journal mode, the names of the tables that already exist and the columns of
 -- the @writes@ table.
@@ -98,7 +104,9 @@ observeSchema connection = do
 --
 -- Write-ahead logging is enabled only when it is not already active, and each
 -- table is created only when it is absent, so a second set-up emits no
--- statement and writes nothing.
+-- statement and writes nothing. A @writes@ table written before the
+-- @task_path@ column existed gains it through a single @ALTER TABLE@, and a
+-- second set-up leaves the column and the table untouched.
 schemaPlan :: SchemaState -> [Query]
 schemaPlan schema =
   concat
@@ -111,11 +119,16 @@ schemaPlan schema =
     , [ writesCreateTable
       | "writes" `notElem` schemaTables schema
       ]
+    , [ writesAddTaskPath
+      | "writes" `elem` schemaTables schema
+      , "task_path" `notElem` schemaWritesColumns schema
+      ]
     ]
 
 -- | Set up the checkpoint schema on the connection: enable write-ahead logging
--- when it is not already active and create only the 'checkpoints' and 'writes'
--- tables that are missing.
+-- when it is not already active, create only the 'checkpoints' and 'writes'
+-- tables that are missing and add the @task_path@ column to a legacy @writes@
+-- table that lacks it.
 --
 -- Set-up inspects the journal mode, @sqlite_master@ and the @writes@ columns
 -- before it executes anything, so running it again on the same database writes
