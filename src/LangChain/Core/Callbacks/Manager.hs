@@ -107,7 +107,7 @@ runCounter = unsafePerformIO (newIORef 0)
 freshRunId :: IO RunId
 freshRunId = do
   number <- atomicModifyIORef' runCounter (\current -> (current + 1, current + 1))
-  pure (RunId ("lc_run-" <> Text.pack (show number)))
+  pure (RunId (Text.pack (show number)))
 
 -- | Open one run per prompt and report the chat-model start event.
 --

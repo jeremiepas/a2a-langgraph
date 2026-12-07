@@ -13,22 +13,6 @@ import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
 import GHC.Clock (getMonotonicTime)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
-import LangChain.Core.Callbacks.Base
-  ( CallbackEvent (..)
-  , CallbackHandler (..)
-  , CallbackManager (..)
-  , CallbackSpec (..)
-  , EventMeta (..)
-  , LlmResponse (..)
-  , RunId (..)
-  , addHandler
-  , defaultHandlerIgnore
-  , emptyManager
-  )
-import LangChain.Core.Callbacks.Config
-  ( RunnableConfig (..)
-  , defaultRunnableConfig
-  )
 import LangChain.Core.Caches
   ( Cache (..)
   , CacheSetting (..)
@@ -66,13 +50,19 @@ import LangChain.Core.LanguageModels.ChatModels
   , requireStructuredStrategy
   , simpleChatModel
   , streamChatModel
-  )
-import LangChain.Core.LanguageModels.ModelProfile
-  ( ModelProfile (..)
-  , modelProfileWarning
-  )
-import LangChain.Core.Messages
-  ( AIMessage (..)
+  , CallbackEvent (..)
+  , CallbackHandler (..)
+  , CallbackManager (..)
+  , CallbackSpec (..)
+  , EventMeta (..)
+  , LlmResponse (..)
+  , RunId (..)
+  , addHandler
+  , defaultHandlerIgnore
+  , emptyManager
+  , RunnableConfig (..)
+  , defaultRunnableConfig
+  , AIMessage (..)
   , AIMessageChunk (..)
   , BaseMessage (..)
   , ChunkPosition (..)
@@ -81,12 +71,19 @@ import LangChain.Core.Messages
   , HumanMessageChunk (..)
   , Message (..)
   , MessageChunk (..)
+  , MessageLike (..)
+  , UsageMetadata (..)
   , aiMessage
   , aiMessageChunk
   , humanMessage
   , messageBase
   , messageContent
+  , messageUsageMetadata
   , systemMessage
+  )
+import LangChain.Core.LanguageModels.ModelProfile
+  ( ModelProfile (..)
+  , modelProfileWarning
   )
 import LangChain.Core.Outputs.ChatGeneration
   ( ChatGeneration (..)
@@ -120,6 +117,20 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     modelInputMessages (ModelMessages testMessages)
       `shouldBe` testMessages
 
+  it "converts a ModelMessageLikes with messages, texts and role pairs" $ do
+    let assistant = AI (aiMessage (TextContent "answer"))
+    modelInputMessages
+      ( ModelMessageLikes
+          [ MessageLikeText "hello"
+          , MessageLikeMessage assistant
+          , MessageLikeTuple "system" "rules"
+          ]
+      )
+      `shouldBe` [ Human (humanMessage (TextContent "hello"))
+                 , assistant
+                 , System (systemMessage (TextContent "rules"))
+                 ]
+
   it "builds a record with simpleChatModel and generates the expected ChatResult" $ do
     let message = AI (aiMessage (TextContent "hello"))
         model = simpleChatModel "simple" (\_ -> pure message)
@@ -136,7 +147,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
 
   it "defaults the call and generation requests to empty values" $ do
     defaultCallOptions
-      `shouldBe` CallOptions defaultRunnableConfig [] Map.empty []
+      `shouldBe` CallOptions defaultRunnableConfig [] Map.empty [] Nothing
     defaultGenerateRequest
       `shouldBe` GenerateRequest [] [] Map.empty [] Nothing
 
@@ -286,6 +297,23 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     length (nub (map fst starts)) `shouldBe` 2
     length ends `shouldBe` 2
 
+  it "reports batch size one for every prompt of a multi-prompt generate" $ do
+    eventsRef <- newIORef []
+    let model =
+          simpleChatModel
+            "test"
+            (\_ -> pure (AI (aiMessage (TextContent "reply"))))
+        config =
+          defaultRunnableConfig
+            { rcCallbacks = HandlerList [recordingHandler eventsRef]
+            }
+        options = defaultCallOptions {callConfig = config}
+        prompt = [Human (humanMessage (TextContent "hello"))]
+    _ <- generateChatModel model [prompt, prompt] options
+    events <- reverse <$> readIORef eventsRef
+    [batchSize | EvChatModelStart _ _ _ _ _ _ batchSize <- events]
+      `shouldBe` [1, 1]
+
   it "A model with no stream operation falls back to one chunk: streams one chunk whose content is invoke for a model that only generates" $ do
     let model =
           simpleChatModel
@@ -406,6 +434,25 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     map messageChunkIdentifier runResult
       `shouldBe` [Just "lc_run-run-1", Just "lc_run-run-1"]
 
+  it "gives a default streamed message exactly one lc_run- prefix" $ do
+    let streamed =
+          ChatGenerationChunk
+            (AIChunk (aiMessageChunk (TextContent "hello")))
+            Nothing
+        model =
+          ( simpleChatModel
+              "test"
+              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+          )
+            { chatModelStream = Just (\_ -> pure [streamed])
+            }
+    chunks <- streamChatModel model (ModelText "hello") defaultCallOptions
+    case map messageChunkIdentifier chunks of
+      (Just identifier : _) -> do
+        identifier `shouldSatisfy` Text.isPrefixOf "lc_run-"
+        Text.count "lc_run-" identifier `shouldBe` 1
+      _ -> expectationFailure "expected a run-derived identifier"
+
   it "reports llmError with the chunks received so far and rethrows" $ do
     eventsRef <- newIORef []
     let chunk =
@@ -436,6 +483,36 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         map (map messageContent) (llmResponseGenerations response)
           `shouldBe` [[TextContent "hello"]]
       _ -> expectationFailure "expected one llmError with the partial response"
+
+  it "reports the new-token event of a chunk before a later chunk fails" $ do
+    eventsRef <- newIORef []
+    let chunk =
+          ChatGenerationChunk
+            (AIChunk (aiMessageChunk (TextContent "hello")))
+            Nothing
+        model =
+          ( simpleChatModel
+              "test"
+              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+          )
+            { chatModelStream =
+                Just (\_ -> pure (chunk : error "provider failure"))
+            }
+        config =
+          defaultRunnableConfig
+            { rcCallbacks = HandlerList [recordingHandler eventsRef]
+            }
+    streamChatModel model (ModelText "hello") defaultCallOptions
+      { callConfig = config
+      }
+      `shouldThrow` \failure ->
+        "provider failure"
+          `Text.isInfixOf` Text.pack (displayException (failure :: SomeException))
+    events <- reverse <$> readIORef eventsRef
+    [token | EvLlmNewToken _ token _ <- events] `shouldBe` ["hello"]
+    case [event | event <- events, isTokenOrError event] of
+      [EvLlmNewToken _ token _, EvLlmError {}] -> token `shouldBe` "hello"
+      _ -> expectationFailure "expected the new token before the error"
 
   it "fails with NoGenerationChunks after llmError for an empty provider stream" $ do
     eventsRef <- newIORef []
@@ -491,7 +568,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
             }
         withTool =
           defaultCallOptions
-            { callTools = [toJSON ("bound-tool" :: Text)]
+            { callTools = [DefinitionFunction "bound-tool" Nothing []]
             }
     neverChunks <-
       streamChatModel (model StreamingDisabled) (ModelText "hello") defaultCallOptions
@@ -515,6 +592,50 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         withTool
     map messageChunkContent toolChunks
       `shouldBe` [TextContent "invoke"]
+
+  it "treats tools bound with bindTools like call tools in the streaming switch" $ do
+    let streamed =
+          ChatGenerationChunk
+            (AIChunk (aiMessageChunk (TextContent "stream")))
+            Nothing
+        model =
+          ( simpleChatModel
+              "test"
+              (\_ -> pure (AI (aiMessage (TextContent "invoke"))))
+          )
+            { chatModelStream = Just (\_ -> pure [streamed])
+            , chatModelDisableStreaming = StreamingDisabledWithTools
+            , chatModelSupportsTools = True
+            }
+    case bindTools model [DefinitionFunction "bound-tool" Nothing []] ChoiceAny of
+      Left failure -> expectationFailure ("unexpected binding failure: " <> show failure)
+      Right bound -> do
+        chunks <- streamChatModel bound (ModelText "hello") defaultCallOptions
+        map messageChunkContent chunks `shouldBe` [TextContent "invoke"]
+
+  it "passes the call tools to the stream operation" $ do
+    toolsRef <- newIORef []
+    let streamed =
+          ChatGenerationChunk
+            (AIChunk (aiMessageChunk (TextContent "stream")))
+            Nothing
+        model =
+          ( simpleChatModel
+              "test"
+              (\_ -> pure (AI (aiMessage (TextContent "invoke"))))
+          )
+            { chatModelStream =
+                Just $ \request -> do
+                  modifyIORef' toolsRef (const (generateTools request))
+                  pure [streamed]
+            }
+        tool = DefinitionFunction "call-tool" (Just "a tool") []
+    _ <-
+      streamChatModel
+        model
+        (ModelText "hello")
+        defaultCallOptions {callTools = [tool]}
+    readIORef toolsRef `shouldReturn` [tool]
 
   it "serves an invocation by generate unless the call asks for streaming" $ do
     let streamed =
@@ -959,6 +1080,59 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
             ]
         )
 
+  it "A cache hit zeroes the typed usage total cost" $ do
+    local <- newInMemoryCache Nothing
+    let usage = UsageMetadata 5 10 15 Nothing Nothing (Just 0.25)
+        message =
+          AI
+            ( (aiMessage (TextContent "hello"))
+                { aiMessageBase =
+                    (aiMessageBase (aiMessage (TextContent "hello")))
+                      { baseMessageUsageMetadata = Just usage
+                      }
+                }
+            )
+        model =
+          (simpleChatModel "test" (\_ -> pure message))
+            { chatModelBase =
+                (chatModelBase (defaultChatModel "test" emptyGeneration))
+                  { baseCache = CacheCustom local
+                  }
+            }
+    first <- invokeChatModel model (ModelText "Hello") defaultCallOptions
+    second <- invokeChatModel model (ModelText "Hello") defaultCallOptions
+    messageUsageMetadata first `shouldBe` Just usage
+    fmap usageTotalCost (messageUsageMetadata second)
+      `shouldBe` Just (Just 0)
+
+  it "Bound tools are part of the cache key" $ do
+    local <- newInMemoryCache Nothing
+    responsesRef <- newIORef (0 :: Int)
+    let model =
+          ( simpleChatModel "test" $ \_ -> do
+              index <-
+                atomicModifyIORef' responsesRef (\current -> (current + 1, current))
+              pure (AI (aiMessage (TextContent (Text.pack (show index)))))
+          )
+            { chatModelBase =
+                (chatModelBase (defaultChatModel "test" emptyGeneration))
+                  { baseCache = CacheCustom local
+                  }
+            , chatModelSupportsTools = True
+            }
+    case
+        ( bindTools model [DefinitionFunction "first" Nothing []] ChoiceAny
+        , bindTools model [DefinitionFunction "second" Nothing []] ChoiceAny
+        )
+      of
+        (Right firstModel, Right secondModel) -> do
+          first <- invokeChatModel firstModel (ModelText "hello") defaultCallOptions
+          second <- invokeChatModel secondModel (ModelText "hello") defaultCallOptions
+          messageContent first `shouldBe` TextContent "0"
+          messageContent second `shouldBe` TextContent "1"
+          readIORef responsesRef `shouldReturn` 2
+        _ -> expectationFailure "expected both tool bindings to succeed"
+
   it "Message identifiers do not change the cache key: returns the same first response for unique-id-1, unique-id-2 and no id and leaves one entry" $ do
     local <- newInMemoryCache Nothing
     updatesRef <- newIORef (0 :: Int)
@@ -1238,6 +1412,12 @@ withMessageIdentifier identifier (HumanChunk chunk) =
 -- | A generation operation that produces no candidate.
 emptyGeneration :: GenerateRequest -> IO ChatResult
 emptyGeneration _ = pure (ChatResult [] Nothing)
+
+-- | Whether an event is a new-token or an error event.
+isTokenOrError :: CallbackEvent -> Bool
+isTokenOrError EvLlmNewToken {} = True
+isTokenOrError EvLlmError {} = True
+isTokenOrError _ = False
 
 -- | A handler that records every event it receives.
 recordingHandler :: IORef [CallbackEvent] -> CallbackHandler

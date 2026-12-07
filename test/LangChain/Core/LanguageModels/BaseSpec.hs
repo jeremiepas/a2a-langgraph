@@ -13,7 +13,7 @@ import LangChain.Core.LanguageModels.Base
   , getNumTokensFromMessages
   , getTokenIds
   )
-import LangChain.Core.Messages
+import LangChain.Core.LanguageModels.ChatModels
   ( Content (..)
   , Message (..)
   , humanMessage

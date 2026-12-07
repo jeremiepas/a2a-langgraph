@@ -57,19 +57,66 @@ module LangChain.Core.LanguageModels.ChatModels
   , bindTools
   , requireStructuredStrategy
   , formatForTracing
+  , CallbackError (..)
+  , CallbackEvent (..)
+  , CallbackHandler (..)
+  , CallbackManager (..)
+  , CallbackSpec (..)
+  , EventMeta (..)
+  , HandlerIgnore (..)
+  , LlmResponse (..)
+  , RunId (..)
+  , RunnableConfig (..)
+  , addHandler
+  , defaultHandlerIgnore
+  , defaultRunnableConfig
+  , emptyManager
+  , noopHandler
+  , AIMessage (..)
+  , AIMessageChunk (..)
+  , BaseMessage (..)
+  , ChunkPosition (..)
+  , Content (..)
+  , HumanMessage (..)
+  , HumanMessageChunk (..)
+  , Message (..)
+  , MessageChunk (..)
+  , MessageError (..)
+  , MessageLike (..)
+  , SystemMessage (..)
+  , ToolCallChunk (..)
+  , UsageMetadata (..)
+  , aiMessage
+  , aiMessageChunk
+  , humanMessage
+  , humanMessageChunk
+  , messageAdditionalKwargs
+  , messageBase
+  , messageContent
+  , messageFromValue
+  , messageId
+  , messageName
+  , messageResponseMetadata
+  , messageText
+  , messageToValue
+  , messageUsageMetadata
+  , mergeDicts
+  , systemMessage
+  , toMessages
   ) where
 
-import Control.Exception (Exception, SomeException, evaluate, throwIO, toException, try)
+import Control.Applicative ((<|>))
+import Control.Exception (Exception, SomeException, evaluate, throw, throwIO, toException, try)
 import Control.Monad (forM, forM_)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), encode, toJSON)
 import Data.Aeson.Key (Key)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
-import Data.Aeson.Types (Parser)
+import Data.Aeson.Types (Parser, parseMaybe)
 import Data.Foldable (toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Lazy as TextLazy
@@ -77,16 +124,7 @@ import qualified Data.Text.Lazy.Encoding as TextLazyEncoding
 import LangChain.Core.Caches (Cache (..), CacheSetting (..))
 import LangChain.Core.Globals (getLlmCache)
 import LangChain.Core.Callbacks.Base
-  ( CallbackManager (..)
-  , LlmResponse (..)
-  , RunId (..)
-  )
 import LangChain.Core.Callbacks.Config
-  ( RunnableConfig (..)
-  , configCallbackManager
-  , configsForBatch
-  , defaultRunnableConfig
-  )
 import LangChain.Core.Callbacks.Manager
   ( RunManager (..)
   , StartOptions (..)
@@ -102,25 +140,6 @@ import LangChain.Core.LanguageModels.Base
   )
 import LangChain.Core.LanguageModels.ModelProfile (ModelProfile, warnModelProfile)
 import LangChain.Core.Messages
-  ( AIMessage (..)
-  , AIMessageChunk (..)
-  , BaseMessage (..)
-  , ChunkPosition (..)
-  , Content (..)
-  , HumanMessage (..)
-  , HumanMessageChunk (..)
-  , Message (..)
-  , MessageChunk (..)
-  , SystemMessage (..)
-  , aiMessage
-  , contentFromValue
-  , contentToValue
-  , getBufferString
-  , humanMessage
-  , messageBase
-  , messageContent
-  , messageText
-  )
 import LangChain.Core.Outputs.ChatGeneration
   ( ChatGeneration (..)
   , ChatGenerationChunk (..)
@@ -194,6 +213,41 @@ data ToolChoice
   | ChoiceNamed !Text
   -- ^ Require a call to the tool with the given name.
   deriving stock (Eq, Show)
+
+-- | Write a tool definition in its JSON form.
+instance ToJSON ToolDefinition where
+  toJSON (DefinitionTool value) = value
+  toJSON (DefinitionSchema value) = value
+  toJSON (DefinitionFunction name description arguments) =
+    Object
+      ( KeyMap.fromList
+          [ ("type", String "function")
+          , ( "function"
+            , Object
+                ( KeyMap.fromList
+                    [ ("name", String name)
+                    , ("description", maybe Null String description)
+                    , ("parameters", toJSON arguments)
+                    ]
+                )
+            )
+          ]
+      )
+
+-- | Write a tool choice in its JSON form.
+instance ToJSON ToolChoice where
+  toJSON ChoiceModel = String "auto"
+  toJSON ChoiceAny = String "any"
+  toJSON ChoiceNone = String "none"
+  toJSON (ChoiceNamed name) =
+    Object
+      ( KeyMap.fromList
+          [ ("type", String "function")
+          , ( "function"
+            , Object (KeyMap.fromList [("name", String name)])
+            )
+          ]
+      )
 
 -- | The strategy a structured-output request asks a model to use.
 --
@@ -325,44 +379,46 @@ instance Exception ChatModelError
 -- | The input of a model call.
 --
 -- This replaces the Python @LanguageModelInput@. A text becomes one human
--- message, a message list is used as is, and the message-like arm is added by
--- the messages layer when it is available.
+-- message, a message list is used as is, and a message-like list is converted
+-- with 'toMessages'.
 data ModelInput
   = ModelText !Text
   -- ^ A text that becomes one human message.
   | ModelMessages ![Message]
   -- ^ A message list used unchanged.
+  | ModelMessageLikes ![MessageLike]
+  -- ^ Message-like values converted with 'toMessages'.
   deriving stock (Eq, Show)
 
 -- | Write a model input in the JSON form of the runnable boundary.
 --
--- A text is written as a JSON string and a message list as an array of
--- message values, which is the Python @LanguageModelInput@ encoding.
+-- A text is written as a JSON string, a message list as an array of message
+-- values and a message-like list as an array of message-like values, which is
+-- the Python @LanguageModelInput@ encoding.
 instance ToJSON ModelInput where
   toJSON (ModelText text) = String text
   toJSON (ModelMessages messages) = toJSON (map messageToValue messages)
+  toJSON (ModelMessageLikes likes) = toJSON likes
 
 -- | Read a model input from the JSON form of the runnable boundary.
 --
--- A JSON string becomes a 'ModelText' and a JSON array of messages becomes a
--- 'ModelMessages'; any other value is refused.
+-- A JSON string becomes a 'ModelText'. A JSON array whose elements are all
+-- messages becomes a 'ModelMessages'; any other array becomes a
+-- 'ModelMessageLikes'. Any other value is refused.
 instance FromJSON ModelInput where
   parseJSON (String text) = pure (ModelText text)
   parseJSON (Array values) =
-    ModelMessages <$> traverse parseMessageValue (toList values)
+    case traverse (parseMaybe (parseJSON :: Value -> Parser MessageLike)) (toList values) of
+      Just likes
+        | Just messages <- traverse messageFromValue (toList values) ->
+            pure (ModelMessages messages)
+        | otherwise -> pure (ModelMessageLikes likes)
+      Nothing -> fail "ModelInput array contains an invalid message-like value"
   parseJSON invalid =
     fail
       ( "ModelInput must be a string or an array of messages, got "
           <> show invalid
       )
-
--- | Parse one message value inside a model input.
-parseMessageValue :: Value -> Parser Message
-parseMessageValue value =
-  maybe
-    (fail "ModelInput message is not a valid message object")
-    pure
-    (messageFromValue value)
 
 -- | A runnable value over an input and an output type.
 --
@@ -397,21 +453,23 @@ data CallOptions = CallOptions
   -- ^ The stop words that cut the output at the first occurrence.
   , callParams :: !(Map Text Value)
   -- ^ The call parameters passed to the provider.
-  , callTools :: ![Value]
-  -- ^ The tool definitions bound to the call, as JSON values.
+  , callTools :: ![ToolDefinition]
+  -- ^ The tool definitions passed to the call.
+  , callToolChoice :: !(Maybe ToolChoice)
+  -- ^ The tool choice passed to the call, when one is set.
   }
   deriving stock (Eq, Show)
 
 -- | The default call options: the default configuration, no stop words, no
--- call parameters and no tools.
+-- call parameters, no tools and no tool choice.
 defaultCallOptions :: CallOptions
-defaultCallOptions = CallOptions defaultRunnableConfig [] Map.empty []
+defaultCallOptions =
+  CallOptions defaultRunnableConfig [] Map.empty [] Nothing
 
 -- | The input one generation operation receives.
 --
--- A provider reads the messages, the stop words and the call parameters. The
--- optional run manager and the bound tools are added when the callbacks and
--- tools layers are available.
+-- A provider reads the messages, the stop words, the call parameters and the
+-- effective tools and tool choice of the call.
 data GenerateRequest = GenerateRequest
   { generateMessages :: ![Message]
   -- ^ The messages of the prompt.
@@ -420,9 +478,9 @@ data GenerateRequest = GenerateRequest
   , generateParams :: !(Map Text Value)
   -- ^ The call parameters passed to the provider.
   , generateTools :: ![ToolDefinition]
-  -- ^ The tool definitions bound to every call of the model.
+  -- ^ The tool definitions passed to the provider.
   , generateToolChoice :: !(Maybe ToolChoice)
-  -- ^ The tool choice bound to every call of the model, when one is set.
+  -- ^ The tool choice passed to the provider, when one is set.
   }
   deriving stock (Eq, Show)
 
@@ -468,6 +526,10 @@ data ChatModel = ChatModel
   -- strategies are offered only when the hook is present.
   , chatModelCombineOutputs :: [Maybe Value] -> Value
   -- ^ The combination of the provider outputs of a batch.
+  , chatModelBoundTools :: ![ToolDefinition]
+  -- ^ The tools bound to every call by 'bindTools'.
+  , chatModelBoundToolChoice :: !(Maybe ToolChoice)
+  -- ^ The tool choice bound by 'bindTools', when one is set.
   }
 
 -- | Build a chat model with the default settings.
@@ -494,6 +556,8 @@ defaultChatModel modelType generateOperation =
     , chatModelStructuredStrategies = []
     , chatModelStructuredCall = Nothing
     , chatModelCombineOutputs = const (Object KeyMap.empty)
+    , chatModelBoundTools = []
+    , chatModelBoundToolChoice = Nothing
     }
 
 -- | Build a chat model whose generation operation returns one message.
@@ -535,11 +599,14 @@ outputVersionOf model = case chatModelOutputVersion model of
 -- | Convert the input of a call into a message list.
 --
 -- A text becomes one human message whose content is the text. A message list
--- is returned unchanged.
+-- is returned unchanged. A message-like list goes through 'toMessages'; an
+-- invalid value raises its 'MessageError'.
 modelInputMessages :: ModelInput -> [Message]
 modelInputMessages (ModelText text) =
   [Human (humanMessage (TextContent text))]
 modelInputMessages (ModelMessages messages) = messages
+modelInputMessages (ModelMessageLikes likes) =
+  either throw id (toMessages likes)
 
 -- | Invoke a chat model over one input and return its first candidate message.
 --
@@ -584,7 +651,7 @@ batchChatModel model inputs options =
 -- Streaming needs a stream operation and a switch that allows it.
 -- 'StreamingAllowed' uses the operation whenever the model has one,
 -- 'StreamingDisabled' never uses it, and 'StreamingDisabledWithTools' uses it
--- only when the call passes no tools.
+-- only when the call and the model carry no tools.
 shouldStream :: ChatModel -> CallOptions -> Bool
 shouldStream model options =
   case chatModelStream model of
@@ -593,7 +660,22 @@ shouldStream model options =
       case chatModelDisableStreaming model of
         StreamingAllowed -> True
         StreamingDisabled -> False
-        StreamingDisabledWithTools -> null (callTools options)
+        StreamingDisabledWithTools -> null (effectiveTools model options)
+
+-- | The tools a call passes to the provider.
+--
+-- Call-level tools take precedence over tools bound with 'bindTools'.
+effectiveTools :: ChatModel -> CallOptions -> [ToolDefinition]
+effectiveTools model options
+  | null (callTools options) = chatModelBoundTools model
+  | otherwise = callTools options
+
+-- | The tool choice a call passes to the provider.
+--
+-- A call-level choice takes precedence over the choice bound with 'bindTools'.
+effectiveToolChoice :: ChatModel -> CallOptions -> Maybe ToolChoice
+effectiveToolChoice model options =
+  callToolChoice options <|> chatModelBoundToolChoice model
 
 -- | Stream one chat model call and yield its message chunks.
 --
@@ -627,10 +709,10 @@ streamChatModel model input options =
 -- | Bind a list of tool definitions and a tool choice to a model.
 --
 -- A model whose provider does not implement tool binding is refused with
--- 'BindToolsNotImplemented'. Otherwise every call of the returned model
--- carries the definitions and the choice in its 'GenerateRequest', before the
--- provider operation runs; the messages and the result types are unchanged.
--- Binding a model again replaces the definitions of the earlier binding.
+-- 'BindToolsNotImplemented'. Otherwise every call of the returned model carries
+-- the definitions and the choice in its 'GenerateRequest' and in its cache key;
+-- the messages and the result types are unchanged. Binding a model again
+-- replaces the definitions of the earlier binding.
 bindTools ::
   ChatModel ->
   [ToolDefinition] ->
@@ -641,7 +723,9 @@ bindTools model tools choice
   | otherwise =
       Right
         model
-          { chatModelGenerate =
+          { chatModelBoundTools = tools
+          , chatModelBoundToolChoice = Just choice
+          , chatModelGenerate =
               \request -> chatModelGenerate model (withTools request)
           , chatModelStream =
               fmap
@@ -749,7 +833,8 @@ streamWithCallbacks model stream input options = do
             else do
               let generationChunks =
                     appendLastChunk providerIdentifier runIdentifier processedChunks
-              forM_ generationChunks $ \generationChunk ->
+                  appendedChunks = drop (length processedChunks) generationChunks
+              forM_ appendedChunks $ \generationChunk ->
                 let chunk = chatGenerationChunkMessage generationChunk
                  in llmNewToken runManager (messageChunkText chunk) (Just chunk)
               llmEnd runManager (streamLlmResponse generationChunks)
@@ -757,13 +842,13 @@ streamWithCallbacks model stream input options = do
 
 -- | The generation request of a streaming call.
 streamRequest :: ChatModel -> ModelInput -> CallOptions -> GenerateRequest
-streamRequest _ input options =
+streamRequest model input options =
   GenerateRequest
     { generateMessages = modelInputMessages input
     , generateStop = callStop options
     , generateParams = callParams options
-    , generateTools = []
-    , generateToolChoice = Nothing
+    , generateTools = effectiveTools model options
+    , generateToolChoice = effectiveToolChoice model options
     }
 
 -- | Turn a generated assistant message into one assistant message chunk.
@@ -822,7 +907,9 @@ collectStreamChunks model runIdentifier runManager = go Nothing (-1, "") []
             (Just (streamLlmResponse (reverse completed)))
           throwIO failure
         Right Nothing -> pure (reverse completed, providerIdentifier)
-        Right (Just (processedChunk, nextProviderIdentifier, nextIndexState, rest)) ->
+        Right (Just (processedChunk, nextProviderIdentifier, nextIndexState, rest)) -> do
+          let chunk = chatGenerationChunkMessage processedChunk
+          llmNewToken runManager (messageChunkText chunk) (Just chunk)
           go nextProviderIdentifier nextIndexState (processedChunk : completed) rest
 
 -- | Force and process the next provider chunk of a stream.
@@ -1249,8 +1336,8 @@ generateWithCache model messages options = do
         { generateMessages = messages
         , generateStop = callStop options
         , generateParams = callParams options
-        , generateTools = []
-        , generateToolChoice = Nothing
+        , generateTools = effectiveTools model options
+        , generateToolChoice = effectiveToolChoice model options
         }
 
 -- | Resolve the cache a call reads and writes.
@@ -1329,6 +1416,8 @@ zeroBaseCost base =
         zeroCostMap (baseMessageResponseMetadata base)
     , baseMessageAdditionalKwargs =
         zeroCostMap (baseMessageAdditionalKwargs base)
+    , baseMessageUsageMetadata =
+        fmap (\usage -> usage {usageTotalCost = Just 0}) (baseMessageUsageMetadata base)
     }
 
 -- | Zero the total cost in one usage map.
@@ -1384,81 +1473,25 @@ cacheModelKey model options =
 --
 -- The identifier is left out so that a message and its copy with another
 -- identifier share a key. The role, content, additional data, response
--- metadata and name are kept.
+-- metadata, name and usage metadata are kept.
 messageCacheJson :: Message -> Value
 messageCacheJson message =
   Object
     ( KeyMap.fromList
-        [ ("type", String (messageTypeName message))
-        , ("content", contentToValue (messageContent message))
-        , ("additional_kwargs", toJSON (baseMessageAdditionalKwargs base))
-        , ("response_metadata", toJSON (baseMessageResponseMetadata base))
-        , ("name", toJSON (baseMessageName base))
-        ]
+        ( [ ("type", String (messageTypeName message))
+          , ("content", contentToValue (messageContent message))
+          , ("additional_kwargs", toJSON (baseMessageAdditionalKwargs base))
+          , ("response_metadata", toJSON (baseMessageResponseMetadata base))
+          , ("name", toJSON (baseMessageName base))
+          ]
+            <> maybe
+              []
+              (\usage -> [("usage_metadata", usageMetadataToValue usage)])
+              (baseMessageUsageMetadata base)
+        )
     )
   where
     base = messageBase message
-
--- | The JSON form of one message at the runnable boundary.
---
--- The shape is the Python message JSON: a type, the content, the additional
--- data, the response metadata, the name and the identifier. It is the inverse
--- of 'messageFromValue' for every message the port can build.
-messageToValue :: Message -> Value
-messageToValue message =
-  Object
-    ( KeyMap.fromList
-        [ ("type", String (messageTypeName message))
-        , ("content", contentToValue (messageContent message))
-        , ("additional_kwargs", toJSON (baseMessageAdditionalKwargs base))
-        , ("response_metadata", toJSON (baseMessageResponseMetadata base))
-        , ("name", toJSON (baseMessageName base))
-        , ("id", toJSON (baseMessageId base))
-        ]
-    )
-  where
-    base = messageBase message
-
--- | Read one message from the runnable-boundary JSON form.
---
--- An object whose @type@ is @ai@, @human@ or @system@ becomes that message;
--- any other value is not a message.
-messageFromValue :: Value -> Maybe Message
-messageFromValue (Object object) = do
-  messageType <- lookupString "type" object
-  let base =
-        BaseMessage
-          { baseMessageContent =
-              contentFromValue
-                (fromMaybe (String "") (KeyMap.lookup "content" object))
-          , baseMessageAdditionalKwargs =
-              objectMap
-                (fromMaybe (Object KeyMap.empty) (KeyMap.lookup "additional_kwargs" object))
-          , baseMessageResponseMetadata =
-              objectMap
-                (fromMaybe (Object KeyMap.empty) (KeyMap.lookup "response_metadata" object))
-          , baseMessageName = lookupString "name" object
-          , baseMessageId = lookupString "id" object
-          }
-  case messageType of
-    "ai" -> Just (AI (AIMessage base))
-    "human" -> Just (Human (HumanMessage base))
-    "system" -> Just (System (SystemMessage base))
-    _ -> Nothing
-messageFromValue _ = Nothing
-
--- | Read a JSON object as a text-keyed map.
-objectMap :: Value -> Map Text Value
-objectMap (Object object) =
-  Map.fromList
-    [(Key.toText key, value) | (key, value) <- KeyMap.toList object]
-objectMap _ = Map.empty
-
--- | The Python type name of a message, used in a cache key.
-messageTypeName :: Message -> Text
-messageTypeName (AI _) = "ai"
-messageTypeName (Human _) = "human"
-messageTypeName (System _) = "system"
 
 -- | Run one chat model call over one or more message lists.
 --
@@ -1487,7 +1520,7 @@ generateChatModel model messageLists options = do
           { startRunId = rcRunId config
           , startInvocationParams = invocationParameters model options
           , startOptions = callOptionValues options
-          , startBatchSize = length messageLists
+          , startBatchSize = 1
           }
       formattedMessageLists = map formatForTracing messageLists
   runManagers <-
@@ -1565,15 +1598,25 @@ mapMessageBase apply (System message) =
 -- | The invocation parameters of a call.
 --
 -- The parameters are the identifying parameters of the model, its type, the
--- stop words and the call parameters; a later value overrides an earlier one.
+-- stop words, the call parameters and the effective tools and tool choice; a
+-- later value overrides an earlier one. The tools and the choice are part of
+-- the cache key, so two models bound to different tools cannot share an entry.
 invocationParameters :: ChatModel -> CallOptions -> Map Text Value
 invocationParameters model options =
   Map.unionsWith (\_ later -> later)
-    [ chatModelIdentifyingParams model
-    , Map.singleton "_type" (String (chatModelType model))
-    , Map.singleton "stop" (toJSON (callStop options))
-    , callParams options
-    ]
+    ( [ chatModelIdentifyingParams model
+      , Map.singleton "_type" (String (chatModelType model))
+      , Map.singleton "stop" (toJSON (callStop options))
+      , callParams options
+      ]
+        <> toolsParameters
+    )
+  where
+    tools = effectiveTools model options
+    choice = effectiveToolChoice model options
+    toolsParameters =
+      (if null tools then [] else [Map.singleton "tools" (toJSON tools)])
+        <> maybe [] (\value -> [Map.singleton "tool_choice" (toJSON value)]) choice
 
 -- | The options map of a call.
 callOptionValues :: CallOptions -> Map Text Value
