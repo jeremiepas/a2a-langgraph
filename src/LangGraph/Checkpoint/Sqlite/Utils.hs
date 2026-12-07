@@ -4,7 +4,8 @@
 --
 -- | Shared helpers for the SQLite checkpoint saver.
 module LangGraph.Checkpoint.Sqlite.Utils
-  ( pendingWritesSql
+  ( searchWhere
+  , pendingWritesSql
   , loadPendingWrites
   ) where
 
@@ -13,10 +14,15 @@ import Data.ByteString (ByteString)
 import Data.Int (Int64)
 import qualified Data.List as List
 import Data.Text (Text)
-import Database.SQLite.Simple (Query (..))
+import qualified Data.Text as T
+import Database.SQLite.Simple (Query (..), SQLData (..))
 import LangGraph.Checkpoint.Base
-  ( PendingWrite (..)
+  ( CheckpointConfig (..)
+  , CheckpointId (..)
+  , CheckpointNamespace (..)
+  , PendingWrite (..)
   , SaverError (..)
+  , ThreadId (..)
   , writesSortKey
   )
 import LangGraph.Checkpoint.Serde.Base
@@ -27,6 +33,47 @@ import LangGraph.Checkpoint.Serde.Base
   , TypedValue (..)
   , loadsTyped
   )
+
+-- | The select that lists the checkpoint rows a base configuration addresses,
+-- newest first by descending checkpoint identifier.
+--
+-- A base configuration always filters by thread; its namespace and checkpoint
+-- identifier filter the result only when they are present. With no base
+-- configuration the select has no predicate, so every thread and namespace is
+-- listed. The returned parameters are the bound values of those predicates, in
+-- the order the predicates appear, so no caller interpolates a filter value
+-- into the statement.
+searchWhere :: Maybe CheckpointConfig -> (Query, [SQLData])
+searchWhere baseConfig =
+  ( Query (selectColumns <> whereClause <> " ORDER BY checkpoint_id DESC")
+  , parameters
+  )
+  where
+    conditions =
+      case baseConfig of
+        Nothing -> []
+        Just base ->
+          ["thread_id = ?"]
+            <> ["checkpoint_ns = ?" | Just _ <- [configNamespace base]]
+            <> ["checkpoint_id = ?" | Just _ <- [configCheckpoint base]]
+    whereClause =
+      case conditions of
+        [] -> ""
+        _ -> " WHERE " <> T.intercalate " AND " conditions
+    parameters =
+      case baseConfig of
+        Nothing -> []
+        Just base ->
+          [SQLText (unThreadId (configThreadId base))]
+            <> maybe [] (pure . SQLText . unCheckpointNamespace) (configNamespace base)
+            <> maybe [] (pure . SQLText . unCheckpointId) (configCheckpoint base)
+
+-- | The checkpoint columns 'searchWhere' selects, in the order the saver reads
+-- a checkpoint row.
+selectColumns :: Text
+selectColumns =
+  "SELECT thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, "
+    <> "type, checkpoint, metadata FROM checkpoints"
 
 -- | The select that reads a checkpoint's pending writes, in the column order
 -- @(task_id, channel, type, value, task_path, idx)@.

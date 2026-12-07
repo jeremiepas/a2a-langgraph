@@ -78,6 +78,7 @@ import LangGraph.Checkpoint.Serde.Base
 import LangGraph.Checkpoint.Sqlite.Utils
   ( loadPendingWrites
   , pendingWritesSql
+  , searchWhere
   )
 
 -- | The state of the SQLite checkpoint saver: its serializer configuration, the
@@ -352,10 +353,10 @@ withSqliteSaver serdeConfig path action =
 -- the 'MVar' around it, so two operations from different threads never
 -- interleave. A write is committed by SQLite before the operation returns.
 --
--- Only 'saverPut', 'saverGetTuple', 'saverPutWrites' and 'saverDeleteThread'
--- are implemented so far; the other operations return a 'SaverUnsupported'
--- result until they are added. The three operations the Python saver inherits
--- from its base class stay unsupported for good.
+-- Only 'saverPut', 'saverGetTuple', 'saverPutWrites', 'saverList' and
+-- 'saverDeleteThread' are implemented so far; the other operations return a
+-- 'SaverUnsupported' result until they are added. The three operations the
+-- Python saver inherits from its base class stay unsupported for good.
 sqliteCheckpointSaver :: forall v. SerdeType v => SqliteSaver -> CheckpointSaver v
 sqliteCheckpointSaver saver =
   CheckpointSaver
@@ -364,7 +365,8 @@ sqliteCheckpointSaver saver =
         sqliteCheckpointSaver
           saver {sqliteSerde = withAllowedTags extraTags (sqliteSerde saver)}
     , saverGetTuple = getCheckpointTuple saver
-    , saverList = \_ _ _ _ -> pure (notYetImplemented "list")
+    , saverList = \config _metadataFilter _before _limit ->
+        listCheckpoints saver config
     , saverPut = \config checkpoint metadata _newVersions -> do
         result <- putCheckpoint saver config checkpoint metadata
         pure (storedConfig config checkpoint <$ result)
@@ -538,52 +540,79 @@ getCheckpointTuple ::
 getCheckpointTuple saver config =
   withMVar (sqliteConnection saver) $ \connection ->
     catch
-      ( selectCheckpointRow connection config >>= buildTuple connection )
+      ( do
+          row <- selectCheckpointRow connection config
+          case row of
+            Nothing -> pure (Right Nothing)
+            Just found -> do
+              built <- buildCheckpointTuple saver connection found
+              pure (Just <$> built)
+      )
       (pure . Left . backendFailure)
-  where
-    buildTuple connection row =
-      case row of
-        Nothing -> pure (Right Nothing)
-        Just (threadText, namespaceText, checkpointText, parentText, storedType, storedCheckpoint, storedMetadata) ->
-          let decoded =
-                decodeCheckpointRow
-                  (sqliteSerde saver)
-                  storedType
-                  storedCheckpoint
-                  storedMetadata
-           in case decoded of
-                Left failure -> pure (Left failure)
-                Right (checkpoint, metadata) -> do
-                  hasTaskPath <- readIORef (sqliteHasTaskPath saver)
-                  writeRows <-
-                    query
-                      connection
-                      (pendingWritesSql hasTaskPath)
-                      (threadText, namespaceText, checkpointText) ::
-                      IO [(Text, Text, Maybe Text, Maybe ByteString, Text, Int64)]
-                  case loadPendingWrites (sqliteSerde saver) writeRows of
-                    Left failure -> pure (Left failure)
-                    Right pendingWrites ->
-                      pure
-                        ( Right
-                            ( Just
-                                CheckpointTuple
-                                  { tupleConfig =
-                                      namedConfig
-                                        (ThreadId threadText)
-                                        (CheckpointNamespace namespaceText)
-                                        (Just (CheckpointId checkpointText))
-                                  , tupleCheckpoint = checkpoint
-                                  , tupleMetadata = metadata
-                                  , tupleParentConfig =
-                                      parentConfig
-                                        (ThreadId threadText)
-                                        (CheckpointNamespace namespaceText)
-                                        parentText
-                                  , tuplePendingWrites = Just pendingWrites
-                                  }
-                            )
-                        )
+
+-- | List the checkpoint tuples a base configuration addresses, newest first by
+-- descending checkpoint identifier.
+--
+-- A base configuration filters by thread and, when it names them, by namespace
+-- and checkpoint identifier; no base configuration lists every thread and
+-- namespace. Every returned tuple carries the pending writes of its checkpoint
+-- in task-path, task-identifier and index order. A SQLite failure becomes a
+-- 'SaverBackend' result rather than an exception.
+listCheckpoints ::
+  forall v.
+  SerdeType v =>
+  SqliteSaver ->
+  Maybe CheckpointConfig ->
+  IO (Either SaverError [CheckpointTuple v])
+listCheckpoints saver baseConfig =
+  withMVar (sqliteConnection saver) $ \connection ->
+    catch
+      ( do
+          let (statement, parameters) = searchWhere baseConfig
+          rows <- query connection statement parameters :: IO [CheckpointRow]
+          built <- traverse (buildCheckpointTuple saver connection) rows
+          pure (sequence built)
+      )
+      (pure . Left . backendFailure)
+
+-- | Decode one checkpoint row and attach the configuration it names, its
+-- pending writes and, when the row carries one, its parent configuration.
+buildCheckpointTuple ::
+  forall v.
+  SerdeType v =>
+  SqliteSaver ->
+  Connection ->
+  CheckpointRow ->
+  IO (Either SaverError (CheckpointTuple v))
+buildCheckpointTuple saver connection (threadText, namespaceText, checkpointText, parentText, storedType, storedCheckpoint, storedMetadata) =
+  case decodeCheckpointRow (sqliteSerde saver) storedType storedCheckpoint storedMetadata of
+    Left failure -> pure (Left failure)
+    Right (checkpoint, metadata) -> do
+      hasTaskPath <- readIORef (sqliteHasTaskPath saver)
+      writeRows <-
+        query
+          connection
+          (pendingWritesSql hasTaskPath)
+          (threadText, namespaceText, checkpointText) ::
+          IO [(Text, Text, Maybe Text, Maybe ByteString, Text, Int64)]
+      pure $ do
+        pendingWrites <- loadPendingWrites (sqliteSerde saver) writeRows
+        Right
+          CheckpointTuple
+            { tupleConfig =
+                namedConfig
+                  (ThreadId threadText)
+                  (CheckpointNamespace namespaceText)
+                  (Just (CheckpointId checkpointText))
+            , tupleCheckpoint = checkpoint
+            , tupleMetadata = metadata
+            , tupleParentConfig =
+                parentConfig
+                  (ThreadId threadText)
+                  (CheckpointNamespace namespaceText)
+                  parentText
+            , tuplePendingWrites = Just pendingWrites
+            }
 
 -- | Select the checkpoint row a configuration addresses, either by its exact
 -- identifier or by the greatest identifier in the thread and namespace.
