@@ -25,13 +25,19 @@ module LangChain.Core.Messages.Utils
   , FilterOptions (..)
   , defaultFilterOptions
   , filterMessages
+  , TextFormat (..)
+  , textFormatFromText
+  , OpenAIOptions (..)
+  , defaultOpenAIOptions
+  , convertToOpenAIMessages
+  , convertToOpenAIMessagesList
   ) where
 
 import Data.Aeson (Value (..), eitherDecodeStrict', encode, fromJSON, object, toJSON, (.=))
 import Data.Aeson.Key (Key)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
-import Data.Aeson.Types (Result (..))
+import Data.Aeson.Types (Pair, Result (..))
 import qualified Data.ByteString.Lazy as Lazy
 import Data.Foldable (toList)
 import Data.Map.Strict (Map)
@@ -53,6 +59,7 @@ import LangChain.Core.Messages.Content
   ( ContentBlock (..)
   , NonStandardContentBlock (..)
   , TextContentBlock (..)
+  , blocksToValue
   )
 import qualified LangChain.Core.Messages.Function as Function
 import qualified LangChain.Core.Messages.Human as Human
@@ -1331,3 +1338,232 @@ isExcludedToolUseBlock excluded block =
       case objectValue >>= KeyMap.lookup "id" of
         Just (String text) -> Just text
         _ -> nonStandardBlockId block
+
+-- | The format of a text content in the OpenAI projection.
+--
+-- The Python @text_format@ has two values: @string@ keeps a text and joins a
+-- list of text blocks with a newline, while @block@ wraps a text in one text
+-- block and keeps a list of blocks as it is.
+data TextFormat
+  = TextFormatString
+  -- ^ Keep a text as a string and join all-text blocks with a newline.
+  | TextFormatBlock
+  -- ^ Wrap a text in one text block and keep a block list unchanged.
+  deriving stock (Eq, Show)
+
+-- | The options of 'convertToOpenAIMessages'.
+--
+-- The text format selects the content shape, the identifier flag copies the
+-- message identifier when requested, and the pass-through flag mirrors the
+-- Python @convert_to_openai_messages@ argument. The projection keeps the
+-- content blocks as the message layer stores them, so the pass-through flag
+-- does not refuse a block here.
+data OpenAIOptions = OpenAIOptions
+  { openAITextFormat :: !TextFormat
+  -- ^ How a text or a block list is written as content.
+  , openAIIncludeId :: !Bool
+  -- ^ Whether to copy the message identifier when present.
+  , openAIPassThroughUnknownBlocks :: !Bool
+  -- ^ The Python pass-through flag, kept for argument parity.
+  }
+  deriving stock (Eq, Show)
+
+-- | The Python defaults of the OpenAI conversion.
+--
+-- The text format is @string@, the identifier is not copied and unknown content
+-- blocks pass through.
+defaultOpenAIOptions :: OpenAIOptions
+defaultOpenAIOptions =
+  OpenAIOptions
+    { openAITextFormat = TextFormatString
+    , openAIIncludeId = False
+    , openAIPassThroughUnknownBlocks = True
+    }
+
+-- | Read a text format from its Python text.
+--
+-- The two supported names are @string@ and @block@; any other name is a
+-- 'MessageError' naming both, following the Python @ValueError@.
+textFormatFromText :: Text -> Either MessageError TextFormat
+textFormatFromText "string" = Right TextFormatString
+textFormatFromText "block" = Right TextFormatBlock
+textFormatFromText other =
+  Left
+    ( MessageError
+        ( "Unrecognized text_format="
+            <> bufferPythonRepr (String other)
+            <> ", expected one of 'string' or 'block'."
+        )
+    )
+
+-- | Convert one message-like input to an OpenAI message object.
+--
+-- The input is first converted with 'convertToMessage' and then projected with
+-- the role table, the optional name, the AI tool calls, the tool call
+-- identifier, the refusal, the identifier flag and the selected text format.
+convertToOpenAIMessages ::
+  OpenAIOptions ->
+  MessageLike ->
+  Either MessageError Value
+convertToOpenAIMessages options messageLike = do
+  message <- convertToMessage messageLike
+  openAIMessageValue options message
+
+-- | Convert a sequence of message-like inputs to OpenAI message objects.
+--
+-- Every input is converted with 'convertToOpenAIMessages'; the first failure
+-- aborts the conversion.
+convertToOpenAIMessagesList ::
+  OpenAIOptions ->
+  [MessageLike] ->
+  Either MessageError [Value]
+convertToOpenAIMessagesList options =
+  traverse (convertToOpenAIMessages options)
+
+-- | Project one message onto the OpenAI message object.
+openAIMessageValue :: OpenAIOptions -> Message -> Either MessageError Value
+openAIMessageValue options message = do
+  role <- openAIRole message
+  content <- openAIContentValue (openAITextFormat options) (messageContentOf message)
+  pure
+    ( object
+        ( [ "role" .= role
+          , "content" .= content
+          ]
+            <> openAINameField message
+            <> openAIToolCallsField message
+            <> openAIRefusalField message
+            <> openAIToolCallIdField message
+            <> openAIIdField options message
+        )
+    )
+
+-- | Read the OpenAI role of a message.
+--
+-- An AI message is @assistant@, a human one @user@, a tool one @tool@, a
+-- function one @function@ and a chat one its own role. A system message is its
+-- @__openai_role__@ when that additional data holds a string, and @system@
+-- otherwise. A remove message has no OpenAI role and is refused.
+openAIRole :: Message -> Either MessageError Text
+openAIRole message =
+  case message of
+    MessageAI _ -> Right "assistant"
+    MessageHuman _ -> Right "user"
+    MessageTool _ -> Right "tool"
+    MessageFunction _ -> Right "function"
+    MessageChat chat -> Right (Chat.chatMessageRole chat)
+    MessageSystem system ->
+      case
+          Map.lookup
+            "__openai_role__"
+            (messageAdditionalKwargs (System.systemMessageBase system))
+        of
+          Nothing -> Right "system"
+          Just (String role) -> Right role
+          Just _ ->
+            Left
+              ( MessageError
+                  "Expected '__openai_role__' to be a str, got a non-string value"
+              )
+    MessageRemove _ ->
+      Left (MessageError "Unknown BaseMessage type RemoveMessage.")
+
+-- | Write the optional name of a message.
+openAINameField :: Message -> [Pair]
+openAINameField message =
+  case Types.messageName message of
+    Nothing -> []
+    Just name -> ["name" .= name]
+
+-- | Write the OpenAI @tool_calls@ array of an AI message.
+--
+-- Every tool call becomes a @function@ object whose @arguments@ are the JSON
+-- text of the call arguments.
+openAIToolCallsField :: Message -> [Pair]
+openAIToolCallsField (MessageAI message)
+  | not (null calls) = ["tool_calls" .= map openAIToolCall calls]
+  where
+    calls = AI.aiToolCalls message
+openAIToolCallsField _ = []
+
+-- | Write one tool call as an OpenAI @function@ object.
+openAIToolCall :: Tool.ToolCall -> Value
+openAIToolCall call =
+  object
+    [ "type" .= ("function" :: Text)
+    , "id" .= Tool.toolCallId call
+    , "function"
+        .= object
+          [ "name" .= Tool.toolCallName call
+          , "arguments" .= pythonJson (Tool.toolCallArgs call)
+          ]
+    ]
+
+-- | Write the refusal held in the additional data of a message.
+--
+-- The Python conversion copies a truthy @refusal@ and ignores an absent or
+-- falsy one.
+openAIRefusalField :: Message -> [Pair]
+openAIRefusalField message =
+  case Map.lookup "refusal" (Types.messageAdditionalKwargs message) of
+    Just refusal
+      | isTruthy refusal -> ["refusal" .= refusal]
+    _ -> []
+
+-- | Write the call identifier of a tool message.
+openAIToolCallIdField :: Message -> [Pair]
+openAIToolCallIdField (MessageTool message) =
+  ["tool_call_id" .= Tool.toolMessageCallId message]
+openAIToolCallIdField _ = []
+
+-- | Write the identifier of a message when the option requests it.
+openAIIdField :: OpenAIOptions -> Message -> [Pair]
+openAIIdField options message
+  | openAIIncludeId options =
+      case Types.messageId message of
+        Nothing -> []
+        Just identifier -> ["id" .= identifier]
+  | otherwise = []
+
+-- | Write a content in the selected OpenAI format.
+--
+-- A text is kept as a string under @string@ and wrapped in one text block under
+-- @block@. A block list is joined with a newline under @string@ when every
+-- block is a text block, and kept as a block array otherwise. An empty content
+-- is an empty text under @string@ and an empty array under @block@.
+openAIContentValue :: TextFormat -> Content -> Either MessageError Value
+openAIContentValue format content =
+  case content of
+    TextContent text ->
+      case format of
+        TextFormatString -> Right (String text)
+        TextFormatBlock
+          | Text.null text -> Right (Array mempty)
+          | otherwise ->
+              Right
+                ( toJSON
+                    [ object
+                        [ "type" .= ("text" :: Text)
+                        , "text" .= text
+                        ]
+                    ]
+                )
+    BlockContent blocks
+      | null blocks -> openAIContentValue format (TextContent "")
+      | otherwise ->
+          case format of
+            TextFormatBlock -> Right (blocksToValue blocks)
+            TextFormatString
+              | all isTextBlock blocks ->
+                  Right (String (Text.intercalate "\n" (map textBlockContent blocks)))
+              | otherwise -> Right (blocksToValue blocks)
+
+-- | Whether a content block is a text block.
+isTextBlock :: ContentBlock -> Bool
+isTextBlock (TextBlock _) = True
+isTextBlock (NonStandardBlock _) = False
+
+-- | Read the text of a text block.
+textBlockContent :: ContentBlock -> Text
+textBlockContent (TextBlock block) = textBlockText block
+textBlockContent (NonStandardBlock _) = ""

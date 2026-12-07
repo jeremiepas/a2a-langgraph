@@ -9,6 +9,7 @@ import qualified LangChain.Core.Messages.Base as Base
 import LangChain.Core.Messages.Content
   ( ContentBlock (..)
   , NonStandardContentBlock (..)
+  , TextContentBlock (..)
   )
 import qualified LangChain.Core.Messages.Human as Human
 import qualified LangChain.Core.Messages.System as System
@@ -34,13 +35,19 @@ import LangChain.Core.Messages.Utils
   , FilterOptions (..)
   , MessageLike (..)
   , MessageType (..)
+  , OpenAIOptions (..)
+  , TextFormat (..)
   , ToolCallFilter (..)
   , bufferFormatFromText
+  , convertToOpenAIMessages
+  , convertToOpenAIMessagesList
   , defaultBufferOptions
   , defaultFilterOptions
+  , defaultOpenAIOptions
   , filterMessages
   , getBufferString
   , messagesFromJson
+  , textFormatFromText
   , toMessages
   )
 import Test.Hspec
@@ -369,10 +376,171 @@ spec = describe "LangChain.Core.Messages.Utils" $ do
       filterMessages options original `shouldBe` []
       original `shouldBe` snapshot
 
+  describe "convertToOpenAIMessages" $ do
+    it "converts Hello to role user content Hello" $ do
+      convertToOpenAIMessages defaultOpenAIOptions (LikeText "Hello")
+        `shouldBe` Right
+          ( object
+              [ "role" .= ("user" :: Text)
+              , "content" .= ("Hello" :: Text)
+              ]
+          )
+
+    it "joins two text blocks with a newline under string" $ do
+      let message =
+            humanMessageWith
+              ( Base.BlockContent
+                  [ plainTextBlock "Hello"
+                  , plainTextBlock "World"
+                  ]
+              )
+      convertToOpenAIMessagesList defaultOpenAIOptions [LikeMessage message]
+        `shouldBe` Right
+          [ object
+              [ "role" .= ("user" :: Text)
+              , "content" .= ("Hello\nWorld" :: Text)
+              ]
+          ]
+
+    it "writes the analyze call as a function with arguments text {baz:buz}" $ do
+      let call =
+            toolCall
+              (Just "1")
+              "analyze"
+              (object ["baz" .= ("buz" :: Text)])
+          message =
+            MessageAI
+              ( AI.newAIMessage
+                  ( (baseMessage (Base.TextContent ""))
+                      { Base.messageName = Just "helper"
+                      }
+                  )
+                  [call]
+                  []
+                  Nothing
+              )
+      convertToOpenAIMessages defaultOpenAIOptions (LikeMessage message)
+        `shouldBe` Right
+          ( object
+              [ "role" .= ("assistant" :: Text)
+              , "name" .= ("helper" :: Text)
+              , "content" .= ("" :: Text)
+              , "tool_calls"
+                  .= [ object
+                        [ "type" .= ("function" :: Text)
+                        , "id" .= ("1" :: Text)
+                        , "function"
+                            .= object
+                              [ "name" .= ("analyze" :: Text)
+                              , "arguments" .= ("{\"baz\": \"buz\"}" :: Text)
+                              ]
+                        ]
+                     ]
+              ]
+          )
+
+    it "wraps a text in one text block under block and keeps an empty content empty" $ do
+      let options = defaultOpenAIOptions {openAITextFormat = TextFormatBlock}
+          wrapped =
+            convertToOpenAIMessages
+              options
+              (LikeMessage (humanMessageWith (Base.TextContent "Hello")))
+          empty =
+            convertToOpenAIMessages
+              options
+              (LikeMessage (humanMessageWith (Base.TextContent "")))
+      wrapped
+        `shouldBe` Right
+          ( object
+              [ "role" .= ("user" :: Text)
+              , "content"
+                  .= [ object
+                        [ "type" .= ("text" :: Text)
+                        , "text" .= ("Hello" :: Text)
+                        ]
+                     ]
+              ]
+          )
+      empty
+        `shouldBe` Right
+          ( object
+              [ "role" .= ("user" :: Text)
+              , "content" .= ([] :: [Value])
+              ]
+          )
+
+    it "copies the identifier only under include_id and copies a refusal" $ do
+      let base =
+            (baseMessage (Base.TextContent "done"))
+              { Base.messageId = Just "m1"
+              , Base.messageAdditionalKwargs =
+                  Map.fromList [("refusal", String "I cannot help")]
+              }
+          message = MessageHuman (Human.HumanMessage base)
+          plain =
+            convertToOpenAIMessages defaultOpenAIOptions (LikeMessage message)
+          withId =
+            convertToOpenAIMessages
+              (defaultOpenAIOptions {openAIIncludeId = True})
+              (LikeMessage message)
+      plain
+        `shouldBe` Right
+          ( object
+              [ "role" .= ("user" :: Text)
+              , "content" .= ("done" :: Text)
+              , "refusal" .= ("I cannot help" :: Text)
+              ]
+          )
+      withId
+        `shouldBe` Right
+          ( object
+              [ "role" .= ("user" :: Text)
+              , "content" .= ("done" :: Text)
+              , "refusal" .= ("I cannot help" :: Text)
+              , "id" .= ("m1" :: Text)
+              ]
+          )
+
+    it "copies the call identifier of a tool message" $ do
+      convertToOpenAIMessages
+        defaultOpenAIOptions
+        (LikeMessage (toolAnswerWith (Base.TextContent "one") "call_1"))
+        `shouldBe` Right
+          ( object
+              [ "role" .= ("tool" :: Text)
+              , "content" .= ("one" :: Text)
+              , "tool_call_id" .= ("call_1" :: Text)
+              ]
+          )
+
+    it "refuses an unknown text format naming string and block" $ do
+      case textFormatFromText "xml" of
+        Left err -> do
+          Base.messageErrorText err
+            `shouldSatisfy` Text.isInfixOf "Unrecognized text_format"
+          Base.messageErrorText err
+            `shouldSatisfy` Text.isInfixOf "string"
+          Base.messageErrorText err
+            `shouldSatisfy` Text.isInfixOf "block"
+        Right _ ->
+          expectationFailure "expected the unknown text format to fail"
+
 -- | Build a human message with the given content.
 humanMessageWith :: Base.Content -> Message
 humanMessageWith content =
   MessageHuman (Human.HumanMessage (baseMessage content))
+
+-- | Build a plain text content block.
+plainTextBlock :: Text -> ContentBlock
+plainTextBlock text =
+  TextBlock
+    TextContentBlock
+      { textBlockText = text
+      , textBlockAnnotations = []
+      , textBlockId = Nothing
+      , textBlockIndex = Nothing
+      , textBlockExtras = Map.empty
+      }
 
 -- | Build a human message with the given name and identifier.
 humanMessageNamed :: Base.Content -> Maybe Text -> Maybe Text -> Message
