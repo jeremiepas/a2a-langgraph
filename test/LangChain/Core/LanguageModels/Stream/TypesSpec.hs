@@ -1,6 +1,6 @@
 module LangChain.Core.LanguageModels.Stream.TypesSpec (spec) where
 
-import Data.Aeson (toJSON)
+import Data.Aeson (decode, encode, object, toJSON, (.=))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes)
 import Data.Text (Text)
@@ -11,6 +11,7 @@ import LangChain.Core.LanguageModels.Stream.Types
   , Delta (..)
   , StreamEvent (..)
   , TextContentBlock (..)
+  , UsageMetadata (..)
   , streamEventDelta
   , streamEventIndex
   )
@@ -100,6 +101,57 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Types" $ do
       Just (ReasoningDelta value) -> unexpected (ReasoningDelta value)
       Just (DataDelta value) -> value `shouldBe` toJSON ("payload" :: Text)
       other -> unexpected other
+
+  it "round-trips a text delta event with the event name, index and delta kind" $ do
+    let event = ContentBlockDelta (BlockIndexInt 0) (TextDelta "Hi")
+        document =
+          object
+            [ "event" .= ("content-block-delta" :: Text)
+            , "index" .= (0 :: Int)
+            , "delta"
+                .= object
+                  [ "type" .= ("text-delta" :: Text)
+                  , "text" .= ("Hi" :: Text)
+                  ]
+            ]
+        documentText =
+          "{\"event\":\"content-block-delta\",\"index\":0,\"delta\":{\"type\":\"text-delta\",\"text\":\"Hi\"}}"
+    toJSON event `shouldBe` document
+    decode documentText `shouldBe` Just event
+    decode (encode event) `shouldBe` Just event
+
+  it "round-trips a message finish with usage and finish fields" $ do
+    let usage =
+          UsageMetadata
+            { usageInputTokens = 10
+            , usageOutputTokens = 5
+            , usageTotalTokens = 15
+            , usageInputTokenDetails = Map.empty
+            , usageOutputTokenDetails = Map.empty
+            }
+        event =
+          MessageFinish
+            { messageFinishMetadata =
+                Map.fromList [("model_provider", toJSON ("anthropic" :: Text))]
+            , messageFinishUsage = Just usage
+            , messageFinishFields = FinishFields (Just "stop") (Just "stop") Nothing
+            , messageFinishAdditionalKwargs = Map.empty
+            }
+        document =
+          object
+            [ "event" .= ("message-finish" :: Text)
+            , "usage"
+                .= object
+                  [ "input_tokens" .= (10 :: Int)
+                  , "output_tokens" .= (5 :: Int)
+                  , "total_tokens" .= (15 :: Int)
+                  ]
+            , "metadata" .= object ["model_provider" .= ("anthropic" :: Text)]
+            , "finish_reason" .= ("stop" :: Text)
+            , "normalized_finish_reason" .= ("stop" :: Text)
+            ]
+    toJSON event `shouldBe` document
+    decode (encode event) `shouldBe` Just event
 
 -- | The text carried by an event, when the event is a text delta.
 textOf :: StreamEvent -> Maybe Text
