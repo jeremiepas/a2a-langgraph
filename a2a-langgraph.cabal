@@ -134,6 +134,7 @@ test-suite spec
                   , LangChain.Core.Messages.ToolSpec
                   , LangChain.Core.Messages.TypesSpec
                   , LangChain.Core.Messages.UsageSpec
+                  , LangChain.Core.Messages.UtilsSpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
                   , LangGraph.Checkpoint.BaseSpec
