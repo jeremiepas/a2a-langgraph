@@ -1,6 +1,7 @@
 module Main (main) where
 
 import LangChain.Core.CachesSpec qualified as CachesSpec
+import LangChain.Core.GlobalsSpec qualified as GlobalsSpec
 import LangChain.Core.LanguageModels.BaseSpec qualified as LanguageModelsBaseSpec
 import LangChain.Core.OutputsSpec qualified as OutputsSpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
@@ -54,6 +55,7 @@ import Test.Hspec (hspec)
 main :: IO ()
 main = hspec $ do
   CachesSpec.spec
+  GlobalsSpec.spec
   LanguageModelsBaseSpec.spec
   OutputsSpec.spec
   MemoryCacheSpec.spec
