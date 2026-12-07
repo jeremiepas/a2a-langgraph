@@ -5,6 +5,7 @@ import LangChain.Core.LanguageModels.Stream.FinishSpec qualified as FinishSpec
 import LangChain.Core.LanguageModels.Stream.GatewaySpec qualified as GatewaySpec
 import LangChain.Core.LanguageModels.Stream.ModelSpec qualified as StreamModelSpec
 import LangChain.Core.LanguageModels.Stream.TypesSpec qualified as StreamTypesSpec
+import LangChain.Core.LanguageModels.StreamSpec qualified as StreamUmbrellaSpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
 import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
@@ -60,6 +61,7 @@ main = hspec $ do
   GatewaySpec.spec
   StreamTypesSpec.spec
   StreamModelSpec.spec
+  StreamUmbrellaSpec.spec
   MemoryCacheSpec.spec
   SqliteCacheSpec.spec
   BaseSpec.spec
