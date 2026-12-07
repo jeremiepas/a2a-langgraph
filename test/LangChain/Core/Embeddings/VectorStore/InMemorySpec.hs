@@ -1,7 +1,8 @@
 module LangChain.Core.Embeddings.VectorStore.InMemorySpec (spec) where
 
+import Control.Exception (throwIO)
 import Data.Aeson qualified as Aeson
-import Data.IORef (readIORef, writeIORef)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
 import LangChain.Core.Embeddings (Embeddings (..))
@@ -17,6 +18,9 @@ import LangChain.Core.Embeddings.VectorStore.InMemory
   , fromTexts
   , getByIds
   , newInMemoryVectorStore
+  , similaritySearch
+  , similaritySearchByVector
+  , similaritySearchWithScore
   , similaritySearchWithScoreByVector
   , storeEmbeddingModel
   , storeEntries
@@ -218,7 +222,35 @@ spec = do
                    , Document (Just "1") "foo" Map.empty
                    ]
   describe "Similarity search" $ do
-    pure ()
+    it "calls the query operation exactly once for a text search" $ do
+      calls <- newIORef (0 :: Int)
+      let model =
+            Embeddings
+              { embedDocuments = \texts -> pure (replicate (length texts) [1, 0])
+              , embedQuery = \_ -> do
+                  atomicModifyIORef' calls (\count -> (count + 1, ()))
+                  pure [1, 0]
+              }
+      store <- newInMemoryVectorStore model
+      _ <- addTexts store ["foo", "bar"] Nothing (Just ["1", "2"])
+      _ <- similaritySearch store "foo" 1 Nothing
+      readIORef calls >>= \count -> count `shouldBe` 1
+      writeIORef calls 0
+      _ <- similaritySearchWithScore store "foo" 1 Nothing
+      readIORef calls >>= \count -> count `shouldBe` 1
+
+    it "searches by vector and returns foo when the query operation throws" $ do
+      let documentModel = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+          failingModel =
+            Embeddings
+              { embedDocuments = embedDocuments documentModel
+              , embedQuery = \_ -> throwIO (userError "the query operation must not be called")
+              }
+      store <-
+        fromTexts failingModel ["foo", "bar", "baz"] Nothing (Just ["1", "2", "3"])
+      queryVector <- embedQuery documentModel "foo"
+      results <- similaritySearchByVector store queryVector 1 Nothing
+      map documentContent results `shouldBe` ["foo"]
   describe "Similarity search with scores" $ do
     it "filters before scoring, sorts by descending score and breaks a tie by ascending identifier" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 2)

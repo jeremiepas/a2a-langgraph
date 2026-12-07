@@ -16,6 +16,9 @@ module LangChain.Core.Embeddings.VectorStore.InMemory
   , deleteByIds
   , DocumentFilter
   , similaritySearchWithScoreByVector
+  , similaritySearchByVector
+  , similaritySearchWithScore
+  , similaritySearch
   ) where
 
 import Control.Exception (Exception, throwIO)
@@ -197,6 +200,52 @@ similaritySearchWithScoreByVector store query k maybeFilter = do
             | ((_, document), score) <- zip matching scores
             ]
       pure (take (max 0 k) (sortBy descendingScoreThenIdentifier scored))
+
+-- | Search by a query vector and return the matching documents.
+--
+-- This is 'similaritySearchWithScoreByVector' with the scores dropped, so the
+-- filter, the ordering and the @k@ cut follow the same rules. The given vector
+-- is used as it is and the embedding model is not called.
+similaritySearchByVector
+  :: InMemoryVectorStore
+  -> [Double]
+  -> Int
+  -> Maybe DocumentFilter
+  -> IO [Document]
+similaritySearchByVector store query k maybeFilter =
+  map fst <$> similaritySearchWithScoreByVector store query k maybeFilter
+
+-- | Search by a query text and return each matching document with its score.
+--
+-- The query is embedded exactly once with the query operation of the store's
+-- model, then the search is the one of 'similaritySearchWithScoreByVector'.
+-- The score is the cosine similarity between the query vector and the vector of
+-- the document, so the results are in descending score order.
+similaritySearchWithScore
+  :: InMemoryVectorStore
+  -> Text
+  -> Int
+  -> Maybe DocumentFilter
+  -> IO [(Document, Double)]
+similaritySearchWithScore store query k maybeFilter = do
+  queryVector <- embedQuery (storeEmbeddingModel store) query
+  similaritySearchWithScoreByVector store queryVector k maybeFilter
+
+-- | Search by a query text and return the matching documents.
+--
+-- The query is embedded exactly once with the query operation of the store's
+-- model, then the search is the one of 'similaritySearchByVector'. The result
+-- holds the documents in the same order as 'similaritySearchWithScore', without
+-- the scores.
+similaritySearch
+  :: InMemoryVectorStore
+  -> Text
+  -> Int
+  -> Maybe DocumentFilter
+  -> IO [Document]
+similaritySearch store query k maybeFilter = do
+  scored <- similaritySearchWithScore store query k maybeFilter
+  pure (map fst scored)
 
 -- | Whether a document satisfies an optional search filter.
 satisfiesFilter :: Maybe DocumentFilter -> Document -> Bool
