@@ -42,7 +42,7 @@ module LangChain.Core.LanguageModels.ChatModels
   , formatForTracing
   ) where
 
-import Control.Exception (Exception, SomeException, throwIO, toException, try)
+import Control.Exception (Exception, SomeException, evaluate, throwIO, toException, try)
 import Control.Monad (forM, forM_)
 import Data.Aeson (Value (..), toJSON)
 import Data.Aeson.Key (Key)
@@ -424,17 +424,17 @@ streamWithCallbacks model stream input options = do
   case runManagers of
     [] -> throwIO (userError "streamChatModel: the callbacks layer opened no run")
     (runManager : _) -> do
-      outcome <-
+      let runIdentifier = deriveRunMessageId (runManagerId runManager)
+      providerOutcome <-
         try (stream (streamRequest model input options)) ::
           IO (Either SomeException [ChatGenerationChunk])
-      case outcome of
+      case providerOutcome of
         Left failure -> do
           llmError runManager failure (Just (streamLlmResponse []))
           throwIO failure
         Right providerChunks -> do
-          let runIdentifier = deriveRunMessageId (runManagerId runManager)
-              (processedChunks, providerIdentifier) =
-                processStreamChunks model runIdentifier providerChunks
+          (processedChunks, providerIdentifier) <-
+            collectStreamChunks model runIdentifier runManager providerChunks
           if null processedChunks
             then do
               let failure = NoGenerationChunks
@@ -474,28 +474,80 @@ chunkOfMessage message =
 -- receives the carried provider identifier or the run-derived identifier; a
 -- chunk that already carries one keeps it. The generation info of each chunk
 -- is copied into its response metadata and the standard output version
--- rewrites the content.
-processStreamChunks ::
+-- rewrites the content. A provider failure while a chunk is forced is reported
+-- with 'llmError' together with the chunks received so far, then is rethrown.
+collectStreamChunks ::
   ChatModel ->
   Text ->
+  RunManager ->
   [ChatGenerationChunk] ->
-  ([ChatGenerationChunk], Maybe Text)
-processStreamChunks model runIdentifier = go Nothing []
+  IO ([ChatGenerationChunk], Maybe Text)
+collectStreamChunks model runIdentifier runManager = go Nothing []
   where
     version = outputVersionOf model
-    go providerIdentifier completed [] = (reverse completed, providerIdentifier)
-    go providerIdentifier completed (chunk : rest) =
-      let message = chatGenerationChunkMessage chunk
-          providerId = case providerIdentifier of
-            Just existing -> Just existing
-            Nothing -> providerIdentifierOf message
-          identifiedMessage = case messageChunkIdentifier message of
-            Just _ -> message
-            Nothing -> setMessageChunkIdentifier (maybe runIdentifier id providerId) message
-          withMetadata = copyGenerationInfo chunk identifiedMessage
-          withVersion = applyOutputVersion version withMetadata
-          processedChunk = chunk {chatGenerationChunkMessage = withVersion}
-       in go providerId (processedChunk : completed) rest
+    go providerIdentifier completed chunks = do
+      outcome <-
+        try
+          ( nextProcessedChunk
+              runIdentifier
+              version
+              providerIdentifier
+              chunks
+          ) ::
+          IO
+            ( Either
+                SomeException
+                (Maybe (ChatGenerationChunk, Maybe Text, [ChatGenerationChunk]))
+            )
+      case outcome of
+        Left failure -> do
+          llmError
+            runManager
+            failure
+            (Just (streamLlmResponse (reverse completed)))
+          throwIO failure
+        Right Nothing -> pure (reverse completed, providerIdentifier)
+        Right (Just (processedChunk, nextProviderIdentifier, rest)) ->
+          go nextProviderIdentifier (processedChunk : completed) rest
+
+-- | Force and process the next provider chunk of a stream.
+--
+-- The list spine and the processed chunk are forced inside the caller's
+-- exception handler, so a provider that yields one chunk and then raises
+-- reports only the chunks it delivered.
+nextProcessedChunk ::
+  Text ->
+  OutputVersion ->
+  Maybe Text ->
+  [ChatGenerationChunk] ->
+  IO (Maybe (ChatGenerationChunk, Maybe Text, [ChatGenerationChunk]))
+nextProcessedChunk _ _ _ [] = pure Nothing
+nextProcessedChunk runIdentifier version providerIdentifier (chunk : rest) = do
+  let (processedChunk, nextProviderIdentifier) =
+        processOneChunk runIdentifier version providerIdentifier chunk
+  _ <- evaluate processedChunk
+  pure (Just (processedChunk, nextProviderIdentifier, rest))
+
+-- | Process one provider chunk with the identifier and output-version rules.
+processOneChunk ::
+  Text ->
+  OutputVersion ->
+  Maybe Text ->
+  ChatGenerationChunk ->
+  (ChatGenerationChunk, Maybe Text)
+processOneChunk runIdentifier version providerIdentifier chunk =
+  let message = chatGenerationChunkMessage chunk
+      providerId = case providerIdentifier of
+        Just existing -> Just existing
+        Nothing -> providerIdentifierOf message
+      identifiedMessage = case messageChunkIdentifier message of
+        Just _ -> message
+        Nothing ->
+          setMessageChunkIdentifier (maybe runIdentifier id providerId) message
+      withMetadata = copyGenerationInfo chunk identifiedMessage
+      withVersion = applyOutputVersion version withMetadata
+      processedChunk = chunk {chatGenerationChunkMessage = withVersion}
+   in (processedChunk, providerId)
 
 -- | The identifier of a message chunk, when it has one.
 messageChunkIdentifier :: MessageChunk -> Maybe Text

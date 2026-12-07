@@ -1,6 +1,6 @@
 module LangChain.Core.LanguageModels.ChatModelsSpec (spec) where
 
-import Control.Exception (finally)
+import Control.Exception (SomeException, displayException, finally)
 import Data.Aeson (toJSON)
 import qualified Data.ByteString as ByteString
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
@@ -335,6 +335,60 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         defaultCallOptions {callConfig = config}
     map messageChunkIdentifier runResult
       `shouldBe` [Just "lc_run-run-1", Just "lc_run-run-1"]
+
+  it "reports llmError with the chunks received so far and rethrows" $ do
+    eventsRef <- newIORef []
+    let chunk =
+          ChatGenerationChunk
+            (AIChunk (aiMessageChunk (TextContent "hello")))
+            Nothing
+        model =
+          ( simpleChatModel
+              "test"
+              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+          )
+            { chatModelStream =
+                Just (\_ -> pure (chunk : error "provider failure"))
+            }
+        config =
+          defaultRunnableConfig
+            { rcCallbacks = HandlerList [recordingHandler eventsRef]
+            }
+    streamChatModel model (ModelText "hello") defaultCallOptions
+      { callConfig = config
+      }
+      `shouldThrow` \failure ->
+        "provider failure"
+          `Text.isInfixOf` Text.pack (displayException (failure :: SomeException))
+    events <- reverse <$> readIORef eventsRef
+    case [response | EvLlmError _ _ response <- events] of
+      [Just response] ->
+        map (map messageContent) (llmResponseGenerations response)
+          `shouldBe` [[TextContent "hello"]]
+      _ -> expectationFailure "expected one llmError with the partial response"
+
+  it "fails with NoGenerationChunks after llmError for an empty provider stream" $ do
+    eventsRef <- newIORef []
+    let model =
+          ( simpleChatModel
+              "test"
+              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+          )
+            { chatModelStream = Just (\_ -> pure [])
+            }
+        config =
+          defaultRunnableConfig
+            { rcCallbacks = HandlerList [recordingHandler eventsRef]
+            }
+    streamChatModel model (ModelText "hello") defaultCallOptions
+      { callConfig = config
+      }
+      `shouldThrow` (== NoGenerationChunks)
+    events <- reverse <$> readIORef eventsRef
+    case [response | EvLlmError _ _ response <- events] of
+      [Just response] ->
+        llmResponseGenerations response `shouldBe` []
+      _ -> expectationFailure "expected one llmError for the empty stream"
 
   it "falls back to invoke when the streaming switch is disabled" $ do
     let streamed =
