@@ -6,12 +6,14 @@ import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.List (nub)
 import Data.Map qualified as Map
 import Data.Text (Text)
+import Data.Text qualified as Text
 import Data.Time.Clock (getCurrentTime)
 import System.Directory (doesFileExist, getTemporaryDirectory, removeFile)
 import System.FilePath ((</>))
 import Test.Hspec
   ( Spec
   , describe
+  , expectationFailure
   , it
   , shouldBe
   )
@@ -47,6 +49,7 @@ import LangGraph.Checkpoint.Conformance.Report
   ( CapabilityReport (..)
   , CapabilityResult (..)
   , conformanceLevel
+  , renderReport
   )
 import LangGraph.Checkpoint.Sqlite
   ( SqliteSaver
@@ -59,7 +62,7 @@ import LangGraph.Checkpoint.Sqlite
 -- capabilities and proves the report marks them all passed and at level
 -- @FULL@ with 69 passing checks.
 spec :: Spec
-spec = describe "LangGraph.Checkpoint.Sqlite conformance" $
+spec = describe "LangGraph.Checkpoint.Sqlite conformance" $ do
   it "declares six capabilities, passes 69 checks and reports FULL for SqliteSaver" $ do
     databases <- newIORef []
     let registration = sqliteRegistration databases
@@ -90,6 +93,20 @@ spec = describe "LangGraph.Checkpoint.Sqlite conformance" $
         exists <- doesFileExist path
         exists `shouldBe` False)
       created
+
+  it "runs the registration and fails with the report text when a check fails" $ do
+    databases <- newIORef []
+    report <- validate (sqliteRegistration databases) defaultValidateOptions
+    expectNoFailures report
+    conformanceLevel report `shouldBe` "FULL"
+
+-- | Fail with the full rendered report when any check of the run failed, so a
+-- regression is diagnosed from the report text rather than a bare boolean.
+expectNoFailures :: CapabilityReport -> IO ()
+expectNoFailures report =
+  case concatMap resultFailures (Map.elems (reportResults report)) of
+    [] -> pure ()
+    _ -> expectationFailure (Text.unpack (renderReport report))
 
 -- | The registration of the SQLite saver. Each capability group asks for a
 -- fresh temporary database, and the lifespan removes every database file the
