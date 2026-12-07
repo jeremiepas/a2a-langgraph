@@ -26,6 +26,8 @@ module LangChain.Core.LanguageModels.Stream.Model
   , ModelStreamError (..)
   , ToolCallChunk (..)
   , ToolCall (..)
+  , InvalidToolCall (..)
+  , MessageContent (..)
   , Message (..)
   , BlockSlot (..)
   , accumulateBlocks
@@ -47,6 +49,7 @@ import qualified Data.Sequence as Seq
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (encodeUtf8)
+import LangChain.Core.LanguageModels.Stream.Finish (FinishFields (..))
 import LangChain.Core.LanguageModels.Stream.Types
   ( BlockIndex
   , ContentBlock (..)
@@ -160,6 +163,10 @@ data ToolCallChunk = ToolCallChunk
   deriving stock (Eq, Show)
 
 -- | One assembled tool call.
+--
+-- The shape is the minimal protocol tool call: the identifier, the name, the
+-- parsed arguments and the @tool_call@ discriminator. A server tool call and
+-- a tool call chunk stay on the content blocks and are not projected here.
 data ToolCall = ToolCall
   { toolCallId :: !Text
   -- ^ The identifier of the call.
@@ -167,21 +174,65 @@ data ToolCall = ToolCall
   -- ^ The name of the call.
   , toolCallArgs :: !Value
   -- ^ The parsed arguments of the call.
+  , toolCallType :: !Text
+  -- ^ The protocol discriminator, always @tool_call@.
   }
   deriving stock (Eq, Show)
 
+-- | One invalid tool call carried by an assembled message.
+--
+-- A provider that streams arguments which are not JSON produces an invalid
+-- call instead of a tool call. The raw argument text and the failure message
+-- are kept so a consumer can surface them.
+data InvalidToolCall = InvalidToolCall
+  { invalidToolCallType :: !Text
+  -- ^ The protocol discriminator, always @invalid_tool_call@.
+  , invalidToolCallId :: !(Maybe Text)
+  -- ^ The identifier of the call, when one was seen.
+  , invalidToolCallName :: !(Maybe Text)
+  -- ^ The name of the call, when one was seen.
+  , invalidToolCallArgs :: !(Maybe Text)
+  -- ^ The raw argument text of the call.
+  , invalidToolCallError :: !(Maybe Text)
+  -- ^ The parse failure of the call.
+  }
+  deriving stock (Eq, Show)
+
+-- | The content of an assembled message.
+--
+-- When at least one content block finished, the content is the list of
+-- finished blocks in wire index order. When no block finished, the content is
+-- the accumulated text of the call.
+data MessageContent
+  = MessageBlocks ![ContentBlock]
+  -- ^ The finished blocks of the message, in wire index order.
+  | MessageText !Text
+  -- ^ The accumulated text of a call that finished no block.
+  deriving stock (Eq, Show)
+
 -- | The message assembled from the events of a call.
+--
+-- The message keeps its identifier, the finished blocks with their wire
+-- index, the text, the minimal tool calls, the invalid tool calls, the
+-- response metadata, the usage and the additional keyword arguments of the
+-- call.
 data Message = Message
   { messageId :: !(Maybe Text)
   -- ^ The identifier of the message.
-  , messageContent :: ![ContentBlock]
-  -- ^ The finished content blocks of the message.
+  , messageContent :: !MessageContent
+  -- ^ The finished content blocks of the message, or its accumulated text.
   , messageText :: !Text
   -- ^ The authoritative text of the text blocks in wire index order.
+  , messageToolCalls :: ![ToolCall]
+  -- ^ The minimal client tool calls of the message.
+  , messageInvalidToolCalls :: ![InvalidToolCall]
+  -- ^ The invalid tool calls of the message.
   , messageResponseMetadata :: !(Map Text Value)
-  -- ^ The metadata of the message start and finish.
+  -- ^ The response metadata of the message start and finish.
   , messageUsageMetadata :: !(Maybe UsageMetadata)
   -- ^ The token usage reported on the message finish.
+  , messageAdditionalKwargs :: !(Map Text Value)
+  -- ^ The additional keyword arguments of the message finish.
   }
   deriving stock (Eq, Show)
 
@@ -671,6 +722,7 @@ finishedToolCall block = do
               { toolCallId = identifier
               , toolCallName = name
               , toolCallArgs = arguments
+              , toolCallType = "tool_call"
               }
         else Nothing
 
@@ -692,7 +744,38 @@ unfinishedToolCall slot = do
           { toolCallId = identifier
           , toolCallName = name
           , toolCallArgs = arguments
+          , toolCallType = "tool_call"
           }
+
+-- | Assemble the invalid tool calls of a finished call.
+--
+-- A finished invalid tool call block keeps its identifier, its name, the raw
+-- argument text and the parse failure. Only finished blocks are projected;
+-- an unfinished call stays on the arguments of its tool call slot.
+assembleInvalidToolCalls :: [StreamEvent] -> [InvalidToolCall]
+assembleInvalidToolCalls events =
+  [ invalidToolCall
+  | (_, slot) <- Map.toAscList (accumulateBlocks events)
+  , Just block <- [slotFinished slot]
+  , Just invalidToolCall <- [finishedInvalidToolCall block]
+  ]
+
+-- | Read an invalid tool call from a finished block.
+finishedInvalidToolCall :: ContentBlock -> Maybe InvalidToolCall
+finishedInvalidToolCall block = do
+  blockType <- mapTextField "type" (contentBlockFields block)
+  case blockType of
+    "invalid_tool_call" -> do
+      let fields = contentBlockFields block
+      pure
+        InvalidToolCall
+          { invalidToolCallType = "invalid_tool_call"
+          , invalidToolCallId = mapTextField "id" fields
+          , invalidToolCallName = mapTextField "name" fields
+          , invalidToolCallArgs = mapTextField "args" fields
+          , invalidToolCallError = mapTextField "error" fields
+          }
+    _ -> Nothing
 
 -- | Parse the arguments of a finished tool call block.
 parseArgumentsValue :: Maybe Value -> Maybe Value
@@ -794,26 +877,35 @@ closeStream stateVar source =
 -- | Build the message from the events of a finished call.
 --
 -- The content is the finished blocks in ascending wire index order, each
--- carrying its index. The text is derived from the per-block slots, not from
--- the arrival order of the deltas, so a corrected or out-of-order finish lands
--- on its own block.
+-- carrying its index, or the accumulated text when no block finished. The
+-- text is derived from the per-block slots, not from the arrival order of the
+-- deltas, so a corrected or out-of-order finish lands on its own block. The
+-- response metadata merges the start hints, the finish metadata, the finish
+-- fields and the pinned @output_version@, in that order, so the last layer
+-- wins. The message also keeps its minimal tool calls, invalid tool calls,
+-- usage and additional keyword arguments.
 assembleMessage :: Maybe Text -> [StreamEvent] -> Message
 assembleMessage constructorId events =
-  Message
-    { messageId = messageStartIdOf events <|> constructorId
-    , messageContent =
+  let finishedBlocks =
         [ withBlockIndex index block
         | (index, slot) <- Map.toAscList (accumulateBlocks events)
         , Just block <- [slotFinished slot]
         ]
-    , messageText = messageTextOf events
-    , messageResponseMetadata =
-        Map.unions
-          [ messageStartMetadataOf events
-          , messageFinishMetadataOf events
-          ]
-    , messageUsageMetadata = messageFinishUsageOf events
-    }
+      text = messageTextOf events
+      content =
+        if null finishedBlocks
+          then MessageText text
+          else MessageBlocks finishedBlocks
+  in Message
+       { messageId = messageStartIdOf events <|> constructorId
+       , messageContent = content
+       , messageText = text
+       , messageToolCalls = assembleToolCalls events
+       , messageInvalidToolCalls = assembleInvalidToolCalls events
+       , messageResponseMetadata = assembleResponseMetadata events
+       , messageUsageMetadata = messageFinishUsageOf events
+       , messageAdditionalKwargs = messageFinishAdditionalKwargsOf events
+       }
 
 -- | Accumulate the block state of a call from its event log.
 --
@@ -970,3 +1062,61 @@ messageFinishUsageOf events =
   case [usage | MessageFinish _ usage _ _ <- events] of
     (usage : _) -> usage
     [] -> Nothing
+
+-- | The finish fields of the first message finish.
+messageFinishFieldsOf :: [StreamEvent] -> FinishFields
+messageFinishFieldsOf events =
+  case [fields | MessageFinish _ _ fields _ <- events] of
+    (fields : _) -> fields
+    [] -> FinishFields Nothing Nothing Nothing
+
+-- | The additional keyword arguments of the first message finish.
+messageFinishAdditionalKwargsOf :: [StreamEvent] -> Map Text Value
+messageFinishAdditionalKwargsOf events =
+  case [kwargs | MessageFinish _ _ _ kwargs <- events] of
+    (kwargs : _) -> kwargs
+    [] -> Map.empty
+
+-- | The response metadata of an assembled message.
+--
+-- The start contributes only its @provider@ and @model@ hints, renamed to
+-- @model_provider@ and @model_name@. The finish metadata follows, then the
+-- three finish fields, then the pinned @output_version@ @v1@ last. The merge
+-- is left-biased, so the list is written from the highest precedence to the
+-- lowest; in particular the pinned version replaces whatever version the
+-- provider advertised.
+assembleResponseMetadata :: [StreamEvent] -> Map Text Value
+assembleResponseMetadata events =
+  Map.unions
+    [ Map.singleton "output_version" (String "v1")
+    , finishFieldsMetadataOf events
+    , messageFinishMetadataOf events
+    , startResponseMetadataOf events
+    ]
+
+-- | The provider and model hints of the message start, as response metadata.
+startResponseMetadataOf :: [StreamEvent] -> Map Text Value
+startResponseMetadataOf events =
+  Map.fromList $
+    maybe
+      []
+      (\provider -> [("model_provider", String provider)])
+      (mapTextField "provider" metadata)
+      <> maybe
+        []
+        (\model -> [("model_name", String model)])
+        (mapTextField "model" metadata)
+  where
+    metadata = messageStartMetadataOf events
+
+-- | The three finish fields as response metadata, each only when present.
+finishFieldsMetadataOf :: [StreamEvent] -> Map Text Value
+finishFieldsMetadataOf events =
+  let FinishFields raw normalized state = messageFinishFieldsOf events
+  in Map.fromList $
+       maybe [] (\reason -> [("finish_reason", String reason)]) raw
+         <> maybe
+           []
+           (\reason -> [("normalized_finish_reason", String reason)])
+           normalized
+         <> maybe [] (\value -> [("finish_state", String value)]) state

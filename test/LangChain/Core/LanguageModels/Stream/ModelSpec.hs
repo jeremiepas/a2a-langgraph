@@ -9,7 +9,9 @@ import LangChain.Core.LanguageModels.Stream.Finish (FinishFields (..))
 import LangChain.Core.LanguageModels.Stream.Model
   ( ChatModelStream (..)
   , EventSource (..)
+  , InvalidToolCall (..)
   , Message (..)
+  , MessageContent (..)
   , Stream (..)
   , TextProjection (..)
   , ToolCall (..)
@@ -24,6 +26,7 @@ import LangChain.Core.LanguageModels.Stream.Types
   , NonStandardContentBlock (..)
   , StreamEvent (..)
   , TextContentBlock (..)
+  , UsageMetadata (..)
   )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -54,7 +57,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Model" $ do
     output <- modelStreamOutput stream
     messageId output `shouldBe` Just "msg-1"
     messageText output `shouldBe` "Hello world"
-    messageContent output `shouldBe` [textBlockAt 0 "Hello world"]
+    messageContent output `shouldBe` MessageBlocks [textBlockAt 0 "Hello world"]
     pulled <- readIORef pulls
     pulled `shouldBe` length textEvents
 
@@ -117,7 +120,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Model" $ do
     final <- textProjectionFinal (modelStreamText stream)
     final `shouldBe` "AB"
     output <- modelStreamOutput stream
-    messageContent output `shouldBe` [textBlockAt 0 "A", textBlockAt 1 "B"]
+    messageContent output `shouldBe` MessageBlocks [textBlockAt 0 "A", textBlockAt 1 "B"]
     messageText output `shouldBe` "AB"
 
   it "yields hel then lo and ends at hello instead of helhello" $ do
@@ -134,7 +137,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Model" $ do
     final `shouldBe` "hello"
     output <- modelStreamOutput stream
     messageText output `shouldBe` "hello"
-    messageContent output `shouldBe` [textBlockAt 0 "hello"]
+    messageContent output `shouldBe` MessageBlocks [textBlockAt 0 "hello"]
 
   it "iterates Hi then ' there' and ends at Hi there" $ do
     pulls <- newIORef 0
@@ -150,7 +153,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Model" $ do
     final `shouldBe` "Hi there"
     output <- modelStreamOutput stream
     messageText output `shouldBe` "Hi there"
-    messageContent output `shouldBe` [textBlockAt 0 "Hi there"]
+    messageContent output `shouldBe` MessageBlocks [textBlockAt 0 "Hi there"]
 
   it "yields no text and an empty final text for a data delta at index 1" $ do
     pulls <- newIORef 0
@@ -202,6 +205,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Model" $ do
                      { toolCallId = "call_1"
                      , toolCallName = "write_file"
                      , toolCallArgs = object ["path" .= ("a.py" :: Text)]
+                     , toolCallType = "tool_call"
                      }
                  ]
 
@@ -230,6 +234,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Model" $ do
                            [ "path" .= ("a.py" :: Text)
                            , "content" .= ("hi" :: Text)
                            ]
+                     , toolCallType = "tool_call"
                      }
                  ]
 
@@ -286,7 +291,89 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Model" $ do
     final `shouldBe` "XXXbb"
     output <- modelStreamOutput stream
     messageText output `shouldBe` "XXXbb"
-    messageContent output `shouldBe` [textBlockAt 0 "XXX", textBlockAt 1 "bb"]
+    messageContent output `shouldBe` MessageBlocks [textBlockAt 0 "XXX", textBlockAt 1 "bb"]
+
+  it "assembles a text block, finish_reason stop, model_provider anthropic and usage input 10, output 5, total 15" $ do
+    pulls <- newIORef 0
+    source <- sourceOf pulls finishedCallEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    output <- modelStreamOutput stream
+    messageId output `shouldBe` Just "msg-1"
+    messageContent output `shouldBe` MessageBlocks [textBlockAt 0 "Hello"]
+    messageText output `shouldBe` "Hello"
+    Map.lookup "finish_reason" (messageResponseMetadata output)
+      `shouldBe` Just (toJSON ("stop" :: Text))
+    Map.lookup "model_provider" (messageResponseMetadata output)
+      `shouldBe` Just (toJSON ("anthropic" :: Text))
+    Map.lookup "model_name" (messageResponseMetadata output)
+      `shouldBe` Just (toJSON ("claude-4" :: Text))
+    Map.lookup "output_version" (messageResponseMetadata output)
+      `shouldBe` Just (toJSON ("v1" :: Text))
+    messageUsageMetadata output `shouldBe` Just reportedUsage
+
+  it "replaces a provider responses/v1 output_version with v1" $ do
+    pulls <- newIORef 0
+    source <- sourceOf pulls providerVersionEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    output <- modelStreamOutput stream
+    Map.lookup "output_version" (messageResponseMetadata output)
+      `shouldBe` Just (toJSON ("v1" :: Text))
+    Map.lookup "finish_reason" (messageResponseMetadata output)
+      `shouldBe` Just (toJSON ("length" :: Text))
+
+  it "orders the response metadata as start, finish, finish fields and output version" $ do
+    pulls <- newIORef 0
+    source <- sourceOf pulls metadataOrderEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    output <- modelStreamOutput stream
+    Map.lookup "model_provider" (messageResponseMetadata output)
+      `shouldBe` Just (toJSON ("anthropic" :: Text))
+    Map.lookup "model_name" (messageResponseMetadata output)
+      `shouldBe` Just (toJSON ("finish-model" :: Text))
+    Map.lookup "finish_reason" (messageResponseMetadata output)
+      `shouldBe` Just (toJSON ("stop" :: Text))
+    Map.lookup "output_version" (messageResponseMetadata output)
+      `shouldBe` Just (toJSON ("v1" :: Text))
+
+  it "keeps the minimal {id, name, args, type} tool call shape" $ do
+    pulls <- newIORef 0
+    source <- sourceOf pulls minimalToolCallEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    output <- modelStreamOutput stream
+    messageToolCalls output
+      `shouldBe` [ ToolCall
+                     { toolCallId = "tc1"
+                     , toolCallName = "search"
+                     , toolCallArgs = object ["q" .= ("hi" :: Text)]
+                     , toolCallType = "tool_call"
+                     }
+                 ]
+
+  it "keeps the invalid tool calls and the additional keyword arguments" $ do
+    pulls <- newIORef 0
+    source <- sourceOf pulls invalidToolCallEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    output <- modelStreamOutput stream
+    messageInvalidToolCalls output
+      `shouldBe` [ InvalidToolCall
+                     { invalidToolCallType = "invalid_tool_call"
+                     , invalidToolCallId = Just "bad_1"
+                     , invalidToolCallName = Just "search"
+                     , invalidToolCallArgs = Just "not json"
+                     , invalidToolCallError =
+                         Just "Failed to parse tool call arguments as JSON"
+                     }
+                 ]
+    Map.lookup "signature" (messageAdditionalKwargs output)
+      `shouldBe` Just (toJSON ("abc" :: Text))
+
+  it "uses the accumulated text as content when no block finished" $ do
+    pulls <- newIORef 0
+    source <- sourceOf pulls unfinishedTextEvents
+    stream <- newChatModelStream (Just "msg-1") source
+    output <- modelStreamOutput stream
+    messageContent output `shouldBe` MessageText "partial"
+    messageText output `shouldBe` "partial"
 
 -- | The three events read by the two raw cursors.
 threeEvents :: [StreamEvent]
@@ -450,6 +537,126 @@ outOfOrderFinishEvents =
   , ContentBlockFinish (BlockIndexInt 1) (textBlock "bb")
   , messageFinish
   ]
+
+-- | The token usage of the finished-call scenario.
+reportedUsage :: UsageMetadata
+reportedUsage =
+  UsageMetadata
+    { usageInputTokens = 10
+    , usageOutputTokens = 5
+    , usageTotalTokens = 15
+    , usageInputTokenDetails = Map.empty
+    , usageOutputTokenDetails = Map.empty
+    }
+
+-- | A finished call with a text block, a stop reason and usage.
+finishedCallEvents :: [StreamEvent]
+finishedCallEvents =
+  [ MessageStart
+      { messageStartId = Just "msg-1"
+      , messageStartRole = Just "assistant"
+      , messageStartMetadata = providerMetadata
+      }
+  , ContentBlockStart (BlockIndexInt 0) (textBlock "")
+  , ContentBlockDelta (BlockIndexInt 0) (TextDelta "Hello")
+  , ContentBlockFinish (BlockIndexInt 0) (textBlock "Hello")
+  , MessageFinish
+      { messageFinishMetadata =
+          Map.fromList [("finish_reason", toJSON ("stop" :: Text))]
+      , messageFinishUsage = Just reportedUsage
+      , messageFinishFields = FinishFields (Just "stop") Nothing Nothing
+      , messageFinishAdditionalKwargs = Map.empty
+      }
+  ]
+
+-- | A call whose finish advertises the provider output version @responses/v1@.
+providerVersionEvents :: [StreamEvent]
+providerVersionEvents =
+  [ messageStart
+  , ContentBlockStart (BlockIndexInt 0) (textBlock "")
+  , ContentBlockDelta (BlockIndexInt 0) (TextDelta "hi")
+  , ContentBlockFinish (BlockIndexInt 0) (textBlock "hi")
+  , MessageFinish
+      { messageFinishMetadata =
+          Map.fromList
+            [ ("finish_reason", toJSON ("length" :: Text))
+            , ("output_version", toJSON ("responses/v1" :: Text))
+            ]
+      , messageFinishUsage = Nothing
+      , messageFinishFields = FinishFields (Just "length") Nothing Nothing
+      , messageFinishAdditionalKwargs = Map.empty
+      }
+  ]
+
+-- | A call whose start, finish and finish fields disagree, to prove the merge
+-- order of the response metadata.
+metadataOrderEvents :: [StreamEvent]
+metadataOrderEvents =
+  [ MessageStart
+      { messageStartId = Just "msg-1"
+      , messageStartRole = Just "assistant"
+      , messageStartMetadata = providerMetadata
+      }
+  , ContentBlockFinish (BlockIndexInt 0) (textBlock "Hi")
+  , MessageFinish
+      { messageFinishMetadata =
+          Map.fromList
+            [ ("model_name", toJSON ("finish-model" :: Text))
+            , ("finish_reason", toJSON ("length" :: Text))
+            , ("output_version", toJSON ("responses/v1" :: Text))
+            ]
+      , messageFinishUsage = Nothing
+      , messageFinishFields = FinishFields (Just "stop") Nothing Nothing
+      , messageFinishAdditionalKwargs = Map.empty
+      }
+  ]
+
+-- | A message that finishes one client tool call.
+minimalToolCallEvents :: [StreamEvent]
+minimalToolCallEvents =
+  [ messageStart
+  , ContentBlockFinish
+      (BlockIndexInt 0)
+      (toolCallBlock "tc1" "search" (object ["q" .= ("hi" :: Text)]))
+  , messageFinish
+  ]
+
+-- | A message that finishes an invalid tool call and carries additional
+-- keyword arguments.
+invalidToolCallEvents :: [StreamEvent]
+invalidToolCallEvents =
+  [ messageStart
+  , ContentBlockFinish (BlockIndexInt 0) invalidToolCallBlock
+  , MessageFinish
+      { messageFinishMetadata = Map.empty
+      , messageFinishUsage = Nothing
+      , messageFinishFields = FinishFields Nothing Nothing Nothing
+      , messageFinishAdditionalKwargs =
+          Map.fromList [("signature", toJSON ("abc" :: Text))]
+      }
+  ]
+
+-- | A call that streams text but finishes no block.
+unfinishedTextEvents :: [StreamEvent]
+unfinishedTextEvents =
+  [ messageStart
+  , ContentBlockStart (BlockIndexInt 0) (textBlock "")
+  , ContentBlockDelta (BlockIndexInt 0) (TextDelta "partial")
+  , messageFinish
+  ]
+
+-- | An invalid tool call block with its raw arguments and parse failure.
+invalidToolCallBlock :: ContentBlock
+invalidToolCallBlock =
+  nonStandardBlock
+    ( object
+        [ "type" .= ("invalid_tool_call" :: Text)
+        , "id" .= ("bad_1" :: Text)
+        , "name" .= ("search" :: Text)
+        , "args" .= ("not json" :: Text)
+        , "error" .= ("Failed to parse tool call arguments as JSON" :: Text)
+        ]
+    )
 
 -- | The message start used by the accumulation scenarios.
 messageStart :: StreamEvent
