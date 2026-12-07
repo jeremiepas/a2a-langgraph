@@ -493,6 +493,123 @@ then applies the filter, the offset and the limit and sets the score on each res
 vector of 32-bit floats per indexed text, stores no vector for an item put with the index disabled,
 and deletes the vectors of an item when the item is deleted. Only items that have at least one vector
 appear in a search with a query.
+
+## Runnables
+
+The runnable layer builds graphs of composable steps, invokes and batches them, streams and transforms
+their outputs, and renders their structure to diagrams. It lives in twenty modules under the
+`LangChain.Core.Runnables` umbrella:
+
+- `LangChain.Core.Runnables.Types`: the `Runnable` record, its `invoke`, `batch`, `stream` and `transform`
+  operations, the configuration, the `AddableDict` accumulator and `addValues`, and the recursion and
+  concurrency limits.
+- `LangChain.Core.Runnables.Utils`: the helpers the combinators build on.
+- `LangChain.Core.Runnables.Lambda`: a Runnable from a function, recursing through generators.
+- `LangChain.Core.Runnables.Sequence`: joining steps with `.|.`.
+- `LangChain.Core.Runnables.Parallel`: running steps together.
+- `LangChain.Core.Runnables.Binding`: binding configuration and values into a Runnable.
+- `LangChain.Core.Runnables.Passthrough`: passing values through, `assign`-ing and `pick`-ing fields.
+- `LangChain.Core.Runnables.Branch`: the first matching branch.
+- `LangChain.Core.Runnables.Router`: routing a value by a key.
+- `LangChain.Core.Runnables.Retry`: retrying a step and tagging its attempts.
+- `LangChain.Core.Runnables.Fallbacks`: falling back on an error.
+- `LangChain.Core.Runnables.Listeners`: the listener registry.
+- `LangChain.Core.Runnables.History`: a message history.
+- `LangChain.Core.Runnables.Graph.Types`: the graph types.
+- `LangChain.Core.Runnables.Graph`: the graph, its nodes and edges.
+- `LangChain.Core.Runnables.Graph.Mermaid`: a Mermaid diagram of a graph.
+- `LangChain.Core.Runnables.Graph.Ascii`: an ASCII diagram of a graph.
+- `LangChain.Core.Runnables.Iter`: iterator helpers.
+- `LangChain.Core.Runnables.Node`: a graph node.
+
+### The Runnable
+
+A `Runnable` is one step of a graph: it takes a value, or a stream of them, and produces a value, or a
+stream. It is one record of four operations — `invoke` over a single value, `batch` over a list, and
+`stream` and `transform` over a stream — plus the combinators that build other Runnables from it. A call
+passes an optional configuration and `ensureConfig` fills in a default one, so the common case needs
+none.
+
+A Runnable's recursion is bounded to stop a runaway graph: a chain that goes deeper than the limit of
+`25` fails. A batch or a stream also has a concurrency limit; the default is no limit, and a Runnable
+lowers it to bound its parallel work.
+
+### Invoking and batching
+
+`invoke` takes a value and returns its result, or an error. `batch` takes a list of values and returns
+one result per value in the same order, so the caller can rely on position even when the work runs
+concurrently. One Runnable failing leaves its slot failed and does not stop the others.
+
+Batches take a size that bounds the concurrent work; a size below one fails with
+`Batch size must be a positive integer, got <size>.`
+
+### Streaming and transforming
+
+`stream` and `transform` process a stream of values rather than one. Each output is a value merged with
+a partial update through `addValues`, which writes into an `AddableDict`: the existing entries win and
+the new ones are added, so a step sees the whole value together with what it changed.
+
+### Combinators
+
+`LangChain.Core.Runnables.Sequence` joins two Runnables with `.|.`: the first runs, its output is flattened,
+and the second runs once per piece. `LangChain.Core.Runnables.Parallel` runs several Runnables at once, and a
+stream split across them comes back in one-key chunks grouped by the key each one wrote.
+`LangChain.Core.Runnables.Lambda` wraps a function as a Runnable, and a function or generator that calls
+other Runnables recurses up to the limit.
+
+`each` runs a Runnable once per element of a list input. `bind` and `withConfig` attach a configuration,
+and `withConfig` merges the new one over the old, so nested calls add to rather than replace it.
+
+### Passthrough, branch and router
+
+`LangChain.Core.Runnables.Passthrough` passes a value through unchanged, `assign` adds or overrides the fields
+of a dictionary and `pick` keeps only named fields. `assign` needs a dictionary as its input; anything
+else fails with `The input to RunnablePassthrough.assign() must be a dict.`
+
+`LangChain.Core.Runnables.Branch` runs the first of its branches whose condition matches, reading the input
+once. It needs at least two branches, and one or fewer fails with
+`RunnableBranch requires at least two branches`; the first truthy match wins.
+
+`LangChain.Core.Runnables.Router` sends a value to a Runnable by a key. A value whose key has no Runnable
+associated with it fails with `No runnable associated with key '<key>'`.
+
+### Retrying and falling back
+
+`LangChain.Core.Runnables.Retry` runs a step again until it succeeds, tagging each attempt with
+`retry:attempt:<n>` so a step can see how far along it is.
+
+`LangChain.Core.Runnables.Fallbacks` runs a fallback when a step raises a listed exception, trying the
+fallbacks in order and returning the first error one handles.
+
+### Listeners and history
+
+`LangChain.Core.Runnables.Listeners` holds the listener registry: registering a listener returns an action
+that unregisters it, and the events a run emits go to every listener.
+
+`LangChain.Core.Runnables.History` carries a message history through a run, so a Runnable can read and append
+the messages it has seen.
+
+### The graph
+
+`LangChain.Core.Runnables.Graph.Types` and `LangChain.Core.Runnables.Graph` build a graph from nodes and edges. A
+`Node` is a node id paired with its Runnable; adding a node whose id already exists fails with
+`Node with id <id> already exists`. `firstNode` and `lastNode` find the entry and exit of a graph, and
+trimming removes the nodes and edges that are not on a path between them. `extend` adds the nodes of
+another graph and `reid` renames its ids.
+
+### Diagrams
+
+`LangChain.Core.Runnables.Graph.Mermaid` renders a graph as a Mermaid flowchart. A node's kind is a
+`classDef` of `default`, `first` or `last`, so the entry and exit nodes style differently.
+
+`LangChain.Core.Runnables.Graph.Ascii` renders a graph as text; a forward edge is drawn with `*` and a
+backward edge with `.`.
+
+### Iterators
+
+`LangChain.Core.Runnables.Iter` provides iterator helpers. `tee` splits one iterator into independent copies,
+and `batchIterate` groups an iterator into batches.
+
 ## Agent2Agent protocol
 
 The library also speaks version 1.0 of the [Agent2Agent](https://a2a-protocol.org) (A2A) protocol
