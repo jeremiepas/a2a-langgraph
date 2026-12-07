@@ -5,6 +5,7 @@ import LangGraph.Checkpoint.DeltaFixtures qualified as DeltaFixtures
 import LangGraph.Checkpoint.DeltaHistorySpec qualified as DeltaHistorySpec
 import LangGraph.Checkpoint.IdSpec qualified as IdSpec
 import LangGraph.Checkpoint.MemorySpec qualified as MemorySpec
+import LangGraph.Checkpoint.Sqlite.ConcurrencySpec qualified as SqliteConcurrencySpec
 import LangGraph.Checkpoint.Sqlite.DeltaSpec qualified as SqliteDeltaSpec
 import LangGraph.Checkpoint.Sqlite.ListSpec qualified as SqliteListSpec
 import LangGraph.Checkpoint.Sqlite.OperationsSpec qualified as SqliteOperationsSpec
@@ -37,6 +38,7 @@ main = hspec $ do
   IdSpec.spec
   MemorySpec.spec
   SchemaSpec.spec
+  SqliteConcurrencySpec.spec
   SqliteDeltaSpec.spec
   SqliteListSpec.spec
   SqliteOperationsSpec.spec

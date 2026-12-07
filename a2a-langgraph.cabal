@@ -85,6 +85,7 @@ test-suite spec
                    , LangGraph.Checkpoint.IdSpec
                    , LangGraph.Checkpoint.MemorySpec
                    , LangGraph.Checkpoint.PutWritesSpec
+                   , LangGraph.Checkpoint.Sqlite.ConcurrencySpec
                    , LangGraph.Checkpoint.Sqlite.DeltaSpec
                    , LangGraph.Checkpoint.Sqlite.ListSpec
                    , LangGraph.Checkpoint.Sqlite.OperationsSpec

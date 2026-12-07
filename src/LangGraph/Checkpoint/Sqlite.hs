@@ -447,17 +447,18 @@ putCheckpoint saver config checkpoint metadata =
       ( do
           let typed = dumpsTyped checkpoint
               merged = checkpointMetadataJson (getCheckpointMetadata config metadata)
-          execute
-            connection
-            checkpointInsert
-            ( unThreadId (configThreadId config)
-            , unCheckpointNamespace (checkpointNamespace config)
-            , unCheckpointId (checkpointId checkpoint)
-            , fmap unCheckpointId (configCheckpoint config)
-            , unTypeTag (typedTag typed)
-            , typedPayload typed
-            , merged
-            )
+          withTransaction connection $
+            execute
+              connection
+              checkpointInsert
+              ( unThreadId (configThreadId config)
+              , unCheckpointNamespace (checkpointNamespace config)
+              , unCheckpointId (checkpointId checkpoint)
+              , fmap unCheckpointId (configCheckpoint config)
+              , unTypeTag (typedTag typed)
+              , typedPayload typed
+              , merged
+              )
           pure (Right ())
       )
       (pure . Left . backendFailure)
@@ -498,9 +499,10 @@ putWrites saver config writes taskId taskPath =
           ( do
               let statement =
                     writesInsertStatement (all (isSpecialChannel . fst) writes)
-              mapM_
-                (execute connection statement . writeRow checkpoint)
-                (zip [0 ..] writes)
+              withTransaction connection $
+                mapM_
+                  (execute connection statement . writeRow checkpoint)
+                  (zip [0 ..] writes)
               pure (Right ())
           )
           (pure . Left . backendFailure)
