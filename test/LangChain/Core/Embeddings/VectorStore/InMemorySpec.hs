@@ -13,6 +13,7 @@ import LangChain.Core.Embeddings.VectorStore.InMemory
   ( StoreError (..)
   , addDocuments
   , addTexts
+  , deleteByIds
   , fromTexts
   , newInMemoryVectorStore
   , storeEmbeddingModel
@@ -161,7 +162,31 @@ spec = do
       after `shouldBe` before
 
   describe "Delete by identifier" $ do
-    pure ()
+    it "deletes 3 and leaves 1 and 2, and ignores 999" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+      store <- newInMemoryVectorStore model
+      _ <- addTexts store ["foo", "bar", "baz"] Nothing (Just ["1", "2", "3"])
+      deleteByIds store (Just ["3"])
+      entries <- readIORef (storeEntries store)
+      Map.keys entries `shouldBe` ["1", "2"]
+      fmap entryText (Map.lookup "1" entries) `shouldBe` Just "foo"
+      fmap entryText (Map.lookup "2" entries) `shouldBe` Just "bar"
+      before <- readIORef (storeEntries store)
+      deleteByIds store (Just ["999"])
+      after <- readIORef (storeEntries store)
+      after `shouldBe` before
+
+    it "leaves the store unchanged for no identifier list and for an empty list" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+      store <- newInMemoryVectorStore model
+      _ <- addTexts store ["foo", "bar", "baz"] Nothing (Just ["1", "2", "3"])
+      before <- readIORef (storeEntries store)
+      deleteByIds store Nothing
+      afterNoList <- readIORef (storeEntries store)
+      afterNoList `shouldBe` before
+      deleteByIds store (Just [])
+      afterEmptyList <- readIORef (storeEntries store)
+      afterEmptyList `shouldBe` before
   describe "Get documents by identifier" $ do
     pure ()
   describe "Similarity search" $ do

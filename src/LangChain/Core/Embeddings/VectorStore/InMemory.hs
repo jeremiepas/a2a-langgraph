@@ -12,6 +12,7 @@ module LangChain.Core.Embeddings.VectorStore.InMemory
   , addDocuments
   , addTexts
   , fromTexts
+  , deleteByIds
   ) where
 
 import Control.Exception (Exception, throwIO)
@@ -116,6 +117,19 @@ fromTexts model texts maybeMetadata maybeIdentifiers = do
   store <- newInMemoryVectorStore model
   _ <- addTexts store texts maybeMetadata maybeIdentifiers
   pure store
+
+-- | Delete the entries at the given identifiers.
+--
+-- Every requested identifier that exists is removed and an identifier that
+-- does not exist is ignored. An absent or empty list leaves the store
+-- unchanged.
+deleteByIds :: InMemoryVectorStore -> Maybe [Text] -> IO ()
+deleteByIds store maybeIdentifiers =
+  case maybeIdentifiers of
+    Just identifiers | not (null identifiers) ->
+      atomicModifyIORef' (storeEntries store) $ \current ->
+        (foldr Map.delete current identifiers, ())
+    _ -> pure ()
 
 -- | Refuse a model result that does not hold one vector per document, which
 -- would otherwise silently drop documents when zipping the vectors with the
