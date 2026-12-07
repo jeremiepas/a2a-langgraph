@@ -37,13 +37,16 @@ import LangChain.Core.Messages.Utils
   , MessageType (..)
   , OpenAIOptions (..)
   , TextFormat (..)
+  , TokenCountOptions (..)
   , ToolCallFilter (..)
   , bufferFormatFromText
   , convertToOpenAIMessages
   , convertToOpenAIMessagesList
+  , countTokensApproximately
   , defaultBufferOptions
   , defaultFilterOptions
   , defaultOpenAIOptions
+  , defaultTokenCountOptions
   , filterMessages
   , getBufferString
   , messagesFromJson
@@ -525,6 +528,102 @@ spec = describe "LangChain.Core.Messages.Utils" $ do
         Right _ ->
           expectationFailure "expected the unknown text format to fail"
 
+  describe "countTokensApproximately" $ do
+    it "counts 0 for an empty list" $ do
+      countTokensApproximately defaultTokenCountOptions []
+        `shouldBe` 0
+
+    it "counts 4 for one empty human" $ do
+      countTokensApproximately
+        defaultTokenCountOptions
+        [LikeMessage (humanMessageWith (Base.TextContent ""))]
+        `shouldBe` 4
+
+    it "counts 21 for Hello, Hi there and How are you?" $ do
+      let messages =
+            [ LikeMessage (humanMessageWith (Base.TextContent "Hello"))
+            , LikeMessage (aiMessageWith (Base.TextContent "Hi there") [])
+            , LikeMessage
+                (humanMessageWith (Base.TextContent "How are you?"))
+            ]
+      countTokensApproximately defaultTokenCountOptions messages
+        `shouldBe` 21
+
+    it "counts 17 with names and 14 without" $ do
+      let messages =
+            [ LikeMessage
+                (humanMessageNamed
+                  (Base.TextContent "Hello")
+                  (Just "user")
+                  Nothing)
+            , LikeMessage
+                (aiMessageNamed
+                  (Base.TextContent "Hi there")
+                  (Just "assistant"))
+            ]
+      countTokensApproximately defaultTokenCountOptions messages
+        `shouldBe` 17
+      countTokensApproximately
+        (defaultTokenCountOptions {tokenCountName = False})
+        messages
+        `shouldBe` 14
+
+    it "counts the tool calls of an AI message with a text content" $ do
+      let call =
+            toolCall
+              (Just "1")
+              "test_tool"
+              (object ["foo" .= ("bar" :: Text)])
+          messages =
+            [ LikeMessage (aiMessageWith (Base.TextContent "") [call])
+            , LikeMessage
+                (humanMessageWith (Base.TextContent "Regular message"))
+            ]
+      countTokensApproximately defaultTokenCountOptions messages
+        `shouldBe` 33
+
+    it "counts one image block as 85 and not by its characters" $ do
+      let hugeUrl = "data:image/png;base64," <> Text.replicate 10000 "a"
+          image =
+            NonStandardBlock
+              NonStandardContentBlock
+                { nonStandardBlockValue =
+                    object
+                      [ "type" .= ("image" :: Text)
+                      , "url" .= hugeUrl
+                      ]
+                , nonStandardBlockId = Nothing
+                , nonStandardBlockIndex = Nothing
+                }
+      countTokensApproximately
+        defaultTokenCountOptions
+        [LikeMessage (humanMessageWithBlocks [image])]
+        `shouldBe` 89
+
+    it "scales by total_tokens over the approximate count and clamps to [1.0, 1.25]" $ do
+      let messages =
+            [ LikeMessage (humanMessageWith (Base.TextContent "text"))
+            , LikeMessage
+                (aiMessageWithUsage
+                  (Base.TextContent "text")
+                  "openai"
+                  100)
+            , LikeMessage (humanMessageWith (Base.TextContent "text"))
+            , LikeMessage
+                (aiMessageWithUsage
+                  (Base.TextContent "text")
+                  "openai"
+                  200)
+            ]
+          unscaled =
+            countTokensApproximately defaultTokenCountOptions messages
+          scaled =
+            countTokensApproximately
+              (defaultTokenCountOptions {tokenUseUsageScaling = True})
+              messages
+      unscaled `shouldBe` 24
+      scaled `shouldBe` 30
+
 -- | Build a human message with the given content.
 humanMessageWith :: Base.Content -> Message
 humanMessageWith content =
@@ -599,6 +698,40 @@ humanMessageWithBlocks = humanMessageWith . Base.BlockContent
 aiMessageWith :: Base.Content -> [ToolCall] -> Message
 aiMessageWith content calls =
   MessageAI (AI.newAIMessage (baseMessage content) calls [] Nothing)
+
+-- | Build an AI message with the given name.
+aiMessageNamed :: Base.Content -> Maybe Text -> Message
+aiMessageNamed content name =
+  MessageAI
+    ( AI.newAIMessage
+        ((baseMessage content) {Base.messageName = name})
+        []
+        []
+        Nothing
+    )
+
+-- | Build an AI message with a provider and a total token usage.
+aiMessageWithUsage :: Base.Content -> Text -> Int -> Message
+aiMessageWithUsage content provider total =
+  MessageAI
+    ( AI.newAIMessage
+        ( (baseMessage content)
+            { Base.messageResponseMetadata =
+                Map.fromList [("model_provider", String provider)]
+            }
+        )
+        []
+        []
+        ( Just
+            AI.UsageMetadata
+              { AI.usageInputTokens = 0
+              , AI.usageOutputTokens = 0
+              , AI.usageTotalTokens = total
+              , AI.usageInputTokenDetails = Map.empty
+              , AI.usageOutputTokenDetails = Map.empty
+              }
+        )
+    )
 
 -- | Build a message's common fields with no additional data.
 baseMessage :: Base.Content -> Base.BaseMessage

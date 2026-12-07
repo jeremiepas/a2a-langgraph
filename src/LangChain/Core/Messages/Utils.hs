@@ -31,6 +31,9 @@ module LangChain.Core.Messages.Utils
   , defaultOpenAIOptions
   , convertToOpenAIMessages
   , convertToOpenAIMessagesList
+  , TokenCountOptions (..)
+  , defaultTokenCountOptions
+  , countTokensApproximately
   ) where
 
 import Data.Aeson (Value (..), eitherDecodeStrict', encode, fromJSON, object, toJSON, (.=))
@@ -1567,3 +1570,216 @@ isTextBlock (NonStandardBlock _) = False
 textBlockContent :: ContentBlock -> Text
 textBlockContent (TextBlock block) = textBlockText block
 textBlockContent (NonStandardBlock _) = ""
+
+-- | The options of 'countTokensApproximately'.
+--
+-- The defaults follow the Python @count_tokens_approximately@: four characters
+-- per token, three extra tokens per message, names counted, 85 tokens per
+-- image, no usage scaling and no tools.
+data TokenCountOptions = TokenCountOptions
+  { tokenCharsPerToken :: !Double
+  -- ^ The number of characters one token approximates.
+  , tokenExtraPerMessage :: !Double
+  -- ^ The number of extra tokens added for every message.
+  , tokenCountName :: !Bool
+  -- ^ Whether a message name is counted.
+  , tokenTokensPerImage :: !Int
+  -- ^ The fixed token cost of an image block.
+  , tokenUseUsageScaling :: !Bool
+  -- ^ Whether to scale by the most recent provider total token count.
+  , tokenTools :: ![Value]
+  -- ^ The tool schemas whose JSON encoding is counted.
+  }
+  deriving stock (Eq, Show)
+
+-- | The Python defaults of the approximate token counter.
+defaultTokenCountOptions :: TokenCountOptions
+defaultTokenCountOptions =
+  TokenCountOptions
+    { tokenCharsPerToken = 4.0
+    , tokenExtraPerMessage = 3.0
+    , tokenCountName = True
+    , tokenTokensPerImage = 85
+    , tokenUseUsageScaling = False
+    , tokenTools = []
+    }
+
+-- | Approximate the token count of a conversation.
+--
+-- Every message contributes the characters of its content, its OpenAI role and
+-- optionally its name. An AI message with a text content also contributes the
+-- repr of its tool calls, and a tool message contributes its call identifier.
+-- In a block content an image block costs 'tokenTokensPerImage' instead of its
+-- characters, a text block counts its text, and any other block counts its
+-- value. The character total is divided by 'tokenCharsPerToken' and rounded up
+-- per message, then 'tokenExtraPerMessage' is added. The JSON encoding of every
+-- tool schema is counted once. When 'tokenUseUsageScaling' is set and every AI
+-- message names the same model provider, the count up to the most recent AI
+-- message with usage metadata is scaled by its total over the approximate
+-- count, clamped to @[1.0, 1.25]@. The result is a whole number.
+countTokensApproximately :: TokenCountOptions -> [MessageLike] -> Int
+countTokensApproximately options messages =
+  ceiling (scale finalState)
+  where
+    converted = either (const []) id (toMessages messages)
+    charsPerToken = tokenCharsPerToken options
+    extras = tokenExtraPerMessage options
+    perImage = tokenTokensPerImage options
+    toolsTokens = countToolsTokens options charsPerToken
+
+    finalState =
+      foldl
+        (countMessages options charsPerToken extras perImage)
+        (toolsTokens, Nothing, False, Nothing, Nothing)
+        converted
+
+    scale (count, provider, invalid, lastTotal, approxAtLast)
+      | tokenUseUsageScaling options
+      , length converted > 1
+      , not invalid
+      , Just (Just _) <- provider
+      , Just total <- lastTotal
+      , Just approx <- approxAtLast
+      , approx > 0 =
+          count
+            * min 1.25 (max 1.0 (fromIntegral total / approx))
+      | otherwise = count
+
+-- | The token count contributed by the tool schemas.
+--
+-- The Python function counts the JSON encoding of every tool and divides the
+-- total by the characters per token, rounding up once.
+countToolsTokens :: TokenCountOptions -> Double -> Double
+countToolsTokens options charsPerToken =
+  case tokenTools options of
+    [] -> 0
+    tools ->
+      fromIntegral
+        ( ceiling
+            ( fromIntegral (sum (map (Text.length . pythonJson) tools))
+                / charsPerToken
+            )
+            :: Int
+        )
+
+-- | Fold one message into the approximate token counter state.
+--
+-- The state carries the running count, the model provider of the first AI
+-- message, whether a later AI message disagreed with it, the total token count
+-- of the most recent AI message with usage metadata, and the approximate count
+-- at that message.
+countMessages ::
+  TokenCountOptions ->
+  Double ->
+  Double ->
+  Int ->
+  (Double, Maybe (Maybe Value), Bool, Maybe Int, Maybe Double) ->
+  Message ->
+  (Double, Maybe (Maybe Value), Bool, Maybe Int, Maybe Double)
+countMessages options charsPerToken extras perImage
+  (count, provider, invalid, lastTotal, approxAtLast) message =
+    (countAfterMessage, providerAfter, invalidAfter, lastTotalAfter, approxAfter)
+  where
+    (contentChars, imageTokens) =
+      contentCharacterCount perImage (messageContentOf message)
+
+    toolCallChars =
+      case (message, messageContentOf message) of
+        (MessageAI ai, TextContent _) ->
+          Text.length (toolCallsPythonRepr (AI.aiToolCalls ai))
+        _ -> 0
+
+    callIdChars =
+      maybe 0 Text.length (Types.messageToolCallId message)
+
+    roleChars =
+      either (const 0) Text.length (openAIRole message)
+
+    nameChars
+      | tokenCountName options = maybe 0 Text.length (Types.messageName message)
+      | otherwise = 0
+
+    messageChars =
+      contentChars + toolCallChars + callIdChars + roleChars + nameChars
+
+    countAfterMessage =
+      count
+        + fromIntegral imageTokens
+        + fromIntegral
+          (ceiling (fromIntegral messageChars / charsPerToken) :: Int)
+        + extras
+
+    (providerAfter, invalidAfter) =
+      case message of
+        MessageAI _ ->
+          let thisProvider =
+                Map.lookup
+                  "model_provider"
+                  (Types.messageResponseMetadata message)
+           in case provider of
+                Nothing -> (Just thisProvider, invalid)
+                Just existing ->
+                  (Just existing, invalid || thisProvider /= existing)
+        _ -> (provider, invalid)
+
+    (lastTotalAfter, approxAfter) =
+      case message of
+        MessageAI ai ->
+          case AI.aiUsageMetadata ai of
+            Just usage ->
+              (Just (AI.usageTotalTokens usage), Just countAfterMessage)
+            Nothing -> (lastTotal, approxAtLast)
+        _ -> (lastTotal, approxAtLast)
+
+-- | Render tool calls as Python's @repr@ does.
+--
+-- The keys are written in the order of the Python @tool_call@ factory, which
+-- keeps the character count of @repr(message.tool_calls)@ stable.
+toolCallsPythonRepr :: [Tool.ToolCall] -> Text
+toolCallsPythonRepr calls =
+  "[" <> Text.intercalate ", " (map toolCallPythonRepr calls) <> "]"
+
+-- | Render one tool call as Python's @repr@ does.
+toolCallPythonRepr :: Tool.ToolCall -> Text
+toolCallPythonRepr call =
+  "{'name': "
+    <> bufferPythonRepr (String (Tool.toolCallName call))
+    <> ", 'args': "
+    <> bufferPythonRepr (Tool.toolCallArgs call)
+    <> ", 'id': "
+    <> maybe "None" (bufferPythonRepr . String) (Tool.toolCallId call)
+    <> ( case Tool.toolCallType call of
+           Nothing -> ""
+           Just marker -> ", 'type': " <> bufferPythonRepr (String marker)
+       )
+    <> "}"
+
+-- | Count the characters and image penalties of a content.
+--
+-- A text content contributes its characters. In a block content a text block
+-- contributes its text, an image or image URL block contributes one image
+-- penalty, and any other block contributes the length of its JSON encoding.
+contentCharacterCount :: Int -> Content -> (Int, Int)
+contentCharacterCount _perImage (TextContent text) = (Text.length text, 0)
+contentCharacterCount perImage (BlockContent blocks) =
+  foldl step (0, 0) blocks
+  where
+    step (chars, images) (TextBlock block) =
+      (chars + Text.length (textBlockText block), images)
+    step (chars, images) (NonStandardBlock block) =
+      case nonStandardBlockValue block of
+        Object fields ->
+          case blockType fields of
+            "image" -> (chars, images + perImage)
+            "image_url" -> (chars, images + perImage)
+            "text" -> (chars + textFieldLength fields, images)
+            _ -> (chars + blockValueLength block, images)
+        _ -> (chars + blockValueLength block, images)
+
+    textFieldLength fields =
+      case KeyMap.lookup "text" fields of
+        Just (String text) -> Text.length text
+        _ -> 0
+
+    blockValueLength block =
+      Text.length (pythonJson (nonStandardBlockValue block))
