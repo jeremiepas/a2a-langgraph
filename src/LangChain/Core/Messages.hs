@@ -1,0 +1,36 @@
+{-# OPTIONS_GHC -Wno-dodgy-exports -Wno-unused-imports #-}
+-- | The message layer of the library.
+--
+-- This umbrella module re-exports the common message record, the message and
+-- chunk types, tool calls and usage metadata, the notification metadata, the
+-- nested merge rules and the conversation utilities. The umbrella only
+-- re-exports; the definitions live in the modules below it.
+module LangChain.Core.Messages
+  ( module LangChain.Core.Messages.AI
+  , module LangChain.Core.Messages.Base
+  , module LangChain.Core.Messages.Chat
+  , module LangChain.Core.Messages.Function
+  , module LangChain.Core.Messages.Human
+  , module LangChain.Core.Messages.Merge
+  , module LangChain.Core.Messages.Modifier
+  , module LangChain.Core.Messages.Notification
+  , module LangChain.Core.Messages.System
+  , module LangChain.Core.Messages.Tool
+  , module LangChain.Core.Messages.Types
+  , module LangChain.Core.Messages.Usage
+  , module LangChain.Core.Messages.Utils
+  ) where
+
+import LangChain.Core.Messages.AI
+import LangChain.Core.Messages.Base
+import LangChain.Core.Messages.Chat
+import LangChain.Core.Messages.Function
+import LangChain.Core.Messages.Human
+import LangChain.Core.Messages.Merge
+import LangChain.Core.Messages.Modifier
+import LangChain.Core.Messages.Notification
+import LangChain.Core.Messages.System
+import LangChain.Core.Messages.Tool
+import LangChain.Core.Messages.Types
+import LangChain.Core.Messages.Usage
+import LangChain.Core.Messages.Utils

@@ -36,7 +36,21 @@ common shared
 library
   import:           shared
   hs-source-dirs:   src
-  exposed-modules:  LangGraph
+  exposed-modules:  LangChain.Core.Messages
+                  , LangChain.Core.Messages.AI
+                  , LangChain.Core.Messages.Base
+                  , LangChain.Core.Messages.Chat
+                  , LangChain.Core.Messages.Function
+                  , LangChain.Core.Messages.Human
+                  , LangChain.Core.Messages.Merge
+                  , LangChain.Core.Messages.Modifier
+                  , LangChain.Core.Messages.Notification
+                  , LangChain.Core.Messages.System
+                  , LangChain.Core.Messages.Tool
+                  , LangChain.Core.Messages.Types
+                  , LangChain.Core.Messages.Usage
+                  , LangChain.Core.Messages.Utils
+                  , LangGraph
                   , LangGraph.Cache.Base
                   , LangGraph.Cache.Memory
                   , LangGraph.Cache.Sqlite
