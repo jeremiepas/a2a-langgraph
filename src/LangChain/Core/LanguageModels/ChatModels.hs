@@ -27,6 +27,7 @@ module LangChain.Core.LanguageModels.ChatModels
   , defaultGenerateRequest
   , OutputVersion (..)
   , StreamingSwitch (..)
+  , ChatModelStreamError (..)
   , defaultChatModel
   , simpleChatModel
   , newChatModel
@@ -36,10 +37,12 @@ module LangChain.Core.LanguageModels.ChatModels
   , batchChatModel
   , generatePromptChatModel
   , generateChatModel
+  , shouldStream
+  , streamChatModel
   , formatForTracing
   ) where
 
-import Control.Exception (SomeException, throwIO, try)
+import Control.Exception (Exception, SomeException, throwIO, try)
 import Control.Monad (forM, forM_)
 import Data.Aeson (Value (..), toJSON)
 import Data.Aeson.Key (Key)
@@ -74,10 +77,12 @@ import LangChain.Core.LanguageModels.Base
 import LangChain.Core.LanguageModels.ModelProfile (ModelProfile, warnModelProfile)
 import LangChain.Core.Messages
   ( AIMessage (..)
+  , AIMessageChunk (..)
   , BaseMessage (..)
   , Content (..)
   , HumanMessage (..)
   , Message (..)
+  , MessageChunk (..)
   , SystemMessage (..)
   , aiMessage
   , getBufferString
@@ -85,7 +90,7 @@ import LangChain.Core.Messages
   )
 import LangChain.Core.Outputs.ChatGeneration
   ( ChatGeneration (..)
-  , ChatGenerationChunk
+  , ChatGenerationChunk (..)
   , chatGeneration
   )
 import LangChain.Core.Outputs.ChatResult
@@ -124,6 +129,27 @@ data StreamingSwitch
   | StreamingDisabledWithTools
   -- ^ Use the stream operation only when the call passes no tools.
   deriving stock (Eq, Show)
+
+-- | A failure of a streaming chat model call.
+--
+-- The stream operation may yield no chunk, and the fallback of a model without
+-- a stream operation may generate a message that cannot become an assistant
+-- message chunk.
+data ChatModelStreamError
+  = -- | The stream operation returned no generation chunk.
+    NoGenerationChunks
+  | -- | The generated message that the fallback received is not an assistant
+    -- message.
+    StreamChunkNotAssistant
+  deriving stock (Eq)
+
+-- | Show the Python message of a streaming chat model failure.
+instance Show ChatModelStreamError where
+  show NoGenerationChunks = "No generation chunks were returned"
+  show StreamChunkNotAssistant = "Stream chunk is not an assistant message"
+
+-- | A streaming chat model failure can abort a call.
+instance Exception ChatModelStreamError
 
 -- | The input of a model call.
 --
@@ -302,6 +328,60 @@ batchChatModel model inputs options =
     (\(config, input) ->
       invokeChatModel model input options {callConfig = config}
     )
+
+-- | Whether a streaming call uses the stream operation of a model.
+--
+-- Streaming needs a stream operation and a switch that allows it. A disabled
+-- switch never uses the operation; a switch that skips it when tools are bound
+-- currently allows it, because the call options do not carry tools yet.
+shouldStream :: ChatModel -> CallOptions -> Bool
+shouldStream model _options =
+  case chatModelStream model of
+    Nothing -> False
+    Just _ ->
+      case chatModelDisableStreaming model of
+        StreamingAllowed -> True
+        StreamingDisabled -> False
+        StreamingDisabledWithTools -> True
+
+-- | Stream one chat model call and yield its message chunks.
+--
+-- When the model supplies a stream operation and 'shouldStream' allows it, the
+-- call yields one message chunk per provider chunk. Otherwise it falls back to
+-- the non-streaming call: exactly one chunk holds the result of
+-- 'invokeChatModel'. A fallback result that is not an assistant message fails
+-- with 'StreamChunkNotAssistant'.
+streamChatModel :: ChatModel -> ModelInput -> CallOptions -> IO [MessageChunk]
+streamChatModel model input options =
+  case chatModelStream model of
+    Just stream
+      | shouldStream model options ->
+          map chatGenerationChunkMessage <$> stream (streamRequest model input options)
+    _ -> fallbackChunk
+  where
+    fallbackChunk = do
+      message <- invokeChatModel model input options
+      case message of
+        AI assistant -> pure [AIChunk (chunkOfMessage assistant)]
+        _ -> throwIO StreamChunkNotAssistant
+
+-- | The generation request of a streaming call.
+streamRequest :: ChatModel -> ModelInput -> CallOptions -> GenerateRequest
+streamRequest _ input options =
+  GenerateRequest
+    { generateMessages = modelInputMessages input
+    , generateStop = callStop options
+    , generateParams = callParams options
+    }
+
+-- | Turn a generated assistant message into one assistant message chunk.
+chunkOfMessage :: AIMessage -> AIMessageChunk
+chunkOfMessage message =
+  AIMessageChunk
+    { aiChunkMessage = message
+    , aiChunkToolCallChunks = []
+    , aiChunkPosition = Nothing
+    }
 
 -- | The message of one candidate generation.
 candidateMessage :: GenerationValue -> Message

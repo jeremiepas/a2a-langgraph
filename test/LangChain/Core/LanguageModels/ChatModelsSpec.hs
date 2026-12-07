@@ -31,6 +31,7 @@ import LangChain.Core.LanguageModels.Base (BaseLanguageModel (..))
 import LangChain.Core.LanguageModels.ChatModels
   ( CallOptions (..)
   , ChatModel (..)
+  , ChatModelStreamError (..)
   , GenerateRequest (..)
   , ModelInput (..)
   , OutputVersion (..)
@@ -46,17 +47,24 @@ import LangChain.Core.LanguageModels.ChatModels
   , newChatModel
   , outputVersionOf
   , simpleChatModel
+  , streamChatModel
   )
 import LangChain.Core.LanguageModels.ModelProfile (ModelProfile (..))
 import LangChain.Core.Messages
   ( Content (..)
   , Message (..)
+  , MessageChunk (..)
   , aiMessage
+  , aiMessageChunk
   , humanMessage
   , messageContent
   , systemMessage
   )
-import LangChain.Core.Outputs.ChatGeneration (ChatGeneration (..), chatGeneration)
+import LangChain.Core.Outputs.ChatGeneration
+  ( ChatGeneration (..)
+  , ChatGenerationChunk (..)
+  , chatGeneration
+  )
 import LangChain.Core.Outputs.ChatResult (ChatResult (..), GenerationValue (..))
 import LangChain.Core.Outputs.LLMResult (LLMResult (..))
 import System.Directory (getTemporaryDirectory, removeFile)
@@ -69,6 +77,7 @@ import Test.Hspec
   , it
   , shouldBe
   , shouldSatisfy
+  , shouldThrow
   )
 
 -- | The tests of the chat model record and its constructors.
@@ -200,6 +209,46 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     map snd starts `shouldBe` [1, 1]
     length (nub (map fst starts)) `shouldBe` 2
     length ends `shouldBe` 2
+
+  it "streams one chunk whose content is invoke for a model that only generates" $ do
+    let model =
+          simpleChatModel
+            "test"
+            (\_ -> pure (AI (aiMessage (TextContent "invoke"))))
+    chunks <- streamChatModel model (ModelText "hello") defaultCallOptions
+    chunks `shouldBe` [AIChunk (aiMessageChunk (TextContent "invoke"))]
+
+  it "yields one chunk whose content is invoke when the model has no stream operation" $ do
+    let model =
+          simpleChatModel
+            "test"
+            (\_ -> pure (AI (aiMessage (TextContent "invoke"))))
+    chunks <- streamChatModel model (ModelMessages []) defaultCallOptions
+    chunks `shouldBe` [AIChunk (aiMessageChunk (TextContent "invoke"))]
+
+  it "falls back to invoke when the streaming switch is disabled" $ do
+    let streamed =
+          ChatGenerationChunk
+            (AIChunk (aiMessageChunk (TextContent "stream")))
+            Nothing
+        model =
+          ( simpleChatModel
+              "test"
+              (\_ -> pure (AI (aiMessage (TextContent "invoke"))))
+          )
+            { chatModelStream = Just (\_ -> pure [streamed])
+            , chatModelDisableStreaming = StreamingDisabled
+            }
+    chunks <- streamChatModel model (ModelText "hello") defaultCallOptions
+    chunks `shouldBe` [AIChunk (aiMessageChunk (TextContent "invoke"))]
+
+  it "fails with StreamChunkNotAssistant for a non-assistant generation" $ do
+    let model =
+          simpleChatModel
+            "test"
+            (\_ -> pure (Human (humanMessage (TextContent "invoke"))))
+    streamChatModel model (ModelText "hello") defaultCallOptions
+      `shouldThrow` (== StreamChunkNotAssistant)
 
   it "sees one start with batch size one, one end with one candidate, and no error" $ do
     eventsRef <- newIORef []
