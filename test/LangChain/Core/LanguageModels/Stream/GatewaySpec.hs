@@ -1,6 +1,7 @@
 module LangChain.Core.LanguageModels.Stream.GatewaySpec (spec) where
 
 import Control.Monad (forM_)
+import Data.Aeson (Value (..), object, (.=))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -10,9 +11,13 @@ import LangChain.Core.LanguageModels.Stream.Gateway
   , GatewayContext (..)
   , GatewayOptions (..)
   , GatewayOverride (..)
+  , applyGatewayHeaders
+  , gatewayRunMetadata
   , mkGatewayOverride
+  , parseGatewayMetadata
   , resolveGatewayConfig
   , sameOrigin
+  , stripGatewayMetadata
   , withGatewayOverride
   )
 import Test.Hspec (Spec, describe, it, shouldBe, shouldThrow)
@@ -324,6 +329,81 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Gateway" $ do
         "gateway.example.com"
         "https://gateway.example.com"
         `shouldBe` False
+
+  describe "applyGatewayHeaders" $ do
+    it "replaces a model header of the same name in another case" $ do
+      let modelHeaders =
+            Map.fromList
+              [ ("Authorization", "Bearer model")
+              , ("X-Trace", "yes")
+              ]
+          gatewayHeaders = Map.singleton "authorization" "Bearer gateway"
+      applyGatewayHeaders modelHeaders gatewayHeaders
+        `shouldBe` Map.fromList
+          [ ("authorization", "Bearer gateway")
+          , ("X-Trace", "yes")
+          ]
+
+    it "returns the model map unchanged for an empty gateway map" $ do
+      let modelHeaders =
+            Map.fromList
+              [ ("Authorization", "Bearer model")
+              , ("X-Trace", "yes")
+              ]
+      applyGatewayHeaders modelHeaders Map.empty `shouldBe` modelHeaders
+
+  describe "parseGatewayMetadata" $ do
+    it "parses the X-LangSmith-Gateway-Metadata header as a JSON object" $ do
+      parseGatewayMetadata
+        (Map.singleton "X-LangSmith-Gateway-Metadata" "{\"provider\": \"openai\"}")
+        `shouldBe` Just (object ["provider" .= ("openai" :: Text)])
+
+    it "matches the header name case-insensitively" $ do
+      parseGatewayMetadata
+        (Map.singleton "x-langsmith-gateway-metadata" "{\"provider\": \"openai\"}")
+        `shouldBe` Just (object ["provider" .= ("openai" :: Text)])
+
+    it "returns Nothing for an absent header" $ do
+      parseGatewayMetadata Map.empty `shouldBe` Nothing
+
+    it "returns Nothing for a value that is not JSON" $ do
+      parseGatewayMetadata
+        (Map.singleton "X-LangSmith-Gateway-Metadata" "not-json")
+        `shouldBe` Nothing
+
+  describe "gatewayRunMetadata" $ do
+    it "promotes the gateway metadata to ls_gateway_info, ls_model_name and ls_provider" $ do
+      let metadata =
+            object
+              [ "provider" .= ("openai" :: Text)
+              , "model" .= ("resolved" :: Text)
+              ]
+      gatewayRunMetadata metadata
+        `shouldBe` Map.fromList
+          [ ("ls_gateway_info", metadata)
+          , ("ls_model_name", String "resolved")
+          , ("ls_provider", String "openai")
+          ]
+
+  describe "stripGatewayMetadata" $ do
+    it "removes lc_gateway_metadata from a metadata map" $ do
+      let metadata =
+            Map.fromList
+              [ ( "lc_gateway_metadata"
+                , object ["provider" .= ("openai" :: Text)]
+                )
+              , ("finish_reason", String "stop")
+              ]
+      stripGatewayMetadata metadata
+        `shouldBe` Map.singleton "finish_reason" (String "stop")
+
+    it "leaves a map without gateway metadata unchanged" $ do
+      let metadata =
+            Map.fromList
+              [ ("finish_reason", String "stop")
+              , ("model_provider", String "openai")
+              ]
+      stripGatewayMetadata metadata `shouldBe` metadata
 
 -- | Resolve a gateway configuration with no request-scoped override.
 resolve :: Map Text Text -> GatewayOptions -> GatewayConfig

@@ -29,14 +29,25 @@ module LangChain.Core.LanguageModels.Stream.Gateway
   , withGatewayOverride
   , resolveGatewayConfig
   , sameOrigin
+  , gatewayMetadataHeader
+  , gatewayMetadataResponseKey
+  , applyGatewayHeaders
+  , parseGatewayMetadata
+  , gatewayRunMetadata
+  , stripGatewayMetadata
   ) where
 
 import Control.Monad (guard)
+import Data.Aeson (Value (..), decodeStrict')
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Char (isDigit)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
+import Data.Text.Encoding (encodeUtf8)
 
 -- | The inputs a provider gives to the gateway resolver.
 --
@@ -443,3 +454,91 @@ parsePort text = do
     [(port, "")]
       | port >= 0 && port <= 65535 -> Just port
     _ -> Nothing
+
+-- | The HTTP response header the LangSmith gateway uses to return the
+-- per-request metadata of a call.
+gatewayMetadataHeader :: Text
+gatewayMetadataHeader = "X-LangSmith-Gateway-Metadata"
+
+-- | The response metadata key under which a provider surfaces the parsed
+-- gateway metadata.
+--
+-- The key is also the one the message and the events must not show, because
+-- the metadata is traced on the run instead.
+gatewayMetadataResponseKey :: Text
+gatewayMetadataResponseKey = "lc_gateway_metadata"
+
+-- | Apply the gateway headers to the model headers.
+--
+-- A gateway header replaces every model header of the same name, compared
+-- case-insensitively, so a gateway @authorization@ replaces a model
+-- @Authorization@. The gateway entry keeps its own spelling of the name. An
+-- empty gateway map returns the model map unchanged.
+applyGatewayHeaders :: Map Text Text -> Map Text Text -> Map Text Text
+applyGatewayHeaders modelHeaders gatewayHeaders
+  | Map.null gatewayHeaders = modelHeaders
+  | otherwise =
+      Map.union gatewayHeaders $
+        Map.filterWithKey
+          (\name _ -> Text.toLower name `Set.notMember` gatewayNames)
+          modelHeaders
+  where
+    gatewayNames = Set.fromList (map Text.toLower (Map.keys gatewayHeaders))
+
+-- | Parse the gateway metadata of a response header map.
+--
+-- The @X-LangSmith-Gateway-Metadata@ header is matched case-insensitively and
+-- its value must be a JSON object. An absent header, a value that is not JSON
+-- and a JSON value that is not an object all yield 'Nothing'.
+parseGatewayMetadata :: Map Text Text -> Maybe Value
+parseGatewayMetadata headers = do
+  raw <- lookupHeaderCaseInsensitive gatewayMetadataHeader headers
+  case decodeStrict' (encodeUtf8 raw) of
+    Just value@Object {} -> Just value
+    _ -> Nothing
+
+-- | The run metadata a gateway response contributes to a call.
+--
+-- The whole gateway metadata object is kept under @ls_gateway_info@. Its
+-- @model@ and @provider@ strings are also promoted to @ls_model_name@ and
+-- @ls_provider@ when they are non-empty after trimming, so the resolved gateway
+-- identity takes precedence over the request-time metadata. A value that is not
+-- a JSON object yields only @ls_gateway_info@.
+gatewayRunMetadata :: Value -> Map Text Value
+gatewayRunMetadata gatewayMetadata =
+  Map.fromList $
+    [("ls_gateway_info", gatewayMetadata)]
+      <> maybe [] (\model -> [("ls_model_name", String model)]) (textField "model")
+      <> maybe
+        []
+        (\provider -> [("ls_provider", String provider)])
+        (textField "provider")
+  where
+    textField key =
+      case gatewayMetadata of
+        Object object ->
+          case KeyMap.lookup (Key.fromText key) object of
+            Just (String value)
+              | not (Text.null (Text.strip value)) -> Just (Text.strip value)
+            _ -> Nothing
+        _ -> Nothing
+
+-- | Remove the gateway metadata from a response metadata map.
+--
+-- The @lc_gateway_metadata@ key is tracing-only, so it must be absent from the
+-- message response metadata and from the events.
+stripGatewayMetadata :: Map Text Value -> Map Text Value
+stripGatewayMetadata = Map.delete gatewayMetadataResponseKey
+
+-- | Look a header up by name, ignoring the case of the name.
+lookupHeaderCaseInsensitive :: Text -> Map Text Text -> Maybe Text
+lookupHeaderCaseInsensitive name headers =
+  case
+      [ value
+      | (header, value) <- Map.toList headers
+      , Text.toLower header == loweredName
+      ] of
+    [] -> Nothing
+    value : _ -> Just value
+  where
+    loweredName = Text.toLower name
