@@ -3,12 +3,30 @@ module LangChain.Core.LanguageModels.ChatModelsSpec (spec) where
 import Control.Exception (finally)
 import Data.Aeson (toJSON)
 import qualified Data.ByteString as ByteString
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
+import LangChain.Core.Callbacks.Base
+  ( CallbackEvent (..)
+  , CallbackHandler (..)
+  , CallbackManager (..)
+  , CallbackSpec (..)
+  , EventMeta (..)
+  , LlmResponse (..)
+  , RunId (..)
+  , addHandler
+  , defaultHandlerIgnore
+  , emptyManager
+  )
+import LangChain.Core.Callbacks.Config
+  ( RunnableConfig (..)
+  , defaultRunnableConfig
+  )
+import LangChain.Core.LanguageModels.Base (BaseLanguageModel (..))
 import LangChain.Core.LanguageModels.ChatModels
   ( CallOptions (..)
   , ChatModel (..)
@@ -19,6 +37,7 @@ import LangChain.Core.LanguageModels.ChatModels
   , defaultCallOptions
   , defaultChatModel
   , defaultGenerateRequest
+  , generateChatModel
   , modelInputMessages
   , newChatModel
   , outputVersionOf
@@ -32,13 +51,15 @@ import LangChain.Core.Messages
   , humanMessage
   )
 import LangChain.Core.Outputs.ChatGeneration (chatGeneration)
-import LangChain.Core.Outputs.ChatResult (ChatResult (..))
+import LangChain.Core.Outputs.ChatResult (ChatResult (..), GenerationValue (..))
+import LangChain.Core.Outputs.LLMResult (LLMResult (..))
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.IO (hClose, hFlush, openBinaryTempFile, stderr)
 import Test.Hspec
   ( Spec
   , describe
+  , expectationFailure
   , it
   , shouldBe
   , shouldSatisfy
@@ -68,8 +89,79 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         }
 
   it "defaults the call and generation requests to empty values" $ do
-    defaultCallOptions `shouldBe` CallOptions [] Map.empty
+    defaultCallOptions
+      `shouldBe` CallOptions defaultRunnableConfig [] Map.empty
     defaultGenerateRequest `shouldBe` GenerateRequest [] [] Map.empty
+
+  it "sees one start with batch size one, one end with one candidate, and no error" $ do
+    eventsRef <- newIORef []
+    let config =
+          defaultRunnableConfig
+            { rcCallbacks = HandlerList [recordingHandler eventsRef]
+            , rcRunId = Just (RunId "run-1")
+            }
+        options = defaultCallOptions {callConfig = config}
+        message = AI (aiMessage (TextContent "hello"))
+        model = simpleChatModel "test" (\_ -> pure message)
+    result <-
+      generateChatModel model [[Human (humanMessage (TextContent "hi"))]] options
+    events <- reverse <$> readIORef eventsRef
+    let starts =
+          [ (batchSize, invocation, optionsMap)
+          | EvChatModelStart _ _ _ _ invocation optionsMap batchSize <- events
+          ]
+        ends = [response | EvLlmEnd _ response <- events]
+        failures = [failure | EvLlmError _ failure _ <- events]
+    length starts `shouldBe` 1
+    map (\(batchSize, _, _) -> batchSize) starts `shouldBe` [1]
+    map (\(_, invocation, _) -> Map.lookup "stop" invocation) starts
+      `shouldBe` [Just (toJSON ([] :: [Text]))]
+    map (\(_, _, optionsMap) -> Map.lookup "stop" optionsMap) starts
+      `shouldBe` [Just (toJSON ([] :: [Text]))]
+    length ends `shouldBe` 1
+    map llmResponseGenerations ends `shouldBe` [[[message]]]
+    length failures `shouldBe` 0
+    llmResultGenerations result
+      `shouldBe` [[ChatGenerationValue (chatGeneration message Nothing)]]
+
+  it "carries the run id, parent id, tags and metadata of the configuration on the run" $ do
+    eventsRef <- newIORef []
+    let manager =
+          emptyManager
+            { managerParentRunId = Just (RunId "parent-1")
+            , managerLog = \_ -> pure ()
+            }
+        config =
+          defaultRunnableConfig
+            { rcCallbacks =
+                ManagerCallbacks
+                  (addHandler False (recordingHandler eventsRef) manager)
+            , rcRunId = Just (RunId "run-1")
+            , rcTags = ["config-tag"]
+            , rcMetadata = Map.fromList [("config-key", toJSON True)]
+            }
+        options = defaultCallOptions {callConfig = config}
+        defaultBase = chatModelBase (defaultChatModel "test" emptyGeneration)
+        base =
+          (simpleChatModel "test" (\_ -> pure (AI (aiMessage (TextContent "hello")))))
+            { chatModelBase =
+                defaultBase
+                  { baseTags = ["model-tag"]
+                  , baseMetadata = Map.fromList [("model-key", toJSON False)]
+                  }
+            }
+    _ <- generateChatModel base [[Human (humanMessage (TextContent "hi"))]] options
+    events <- reverse <$> readIORef eventsRef
+    case [meta | EvChatModelStart meta _ _ _ _ _ _ <- events] of
+      [meta] -> do
+        eventRunId meta `shouldBe` RunId "run-1"
+        eventParentRunId meta `shouldBe` Just (RunId "parent-1")
+        eventTags meta `shouldBe` ["config-tag", "model-tag"]
+        Map.lookup "config-key" (eventMetadata meta)
+          `shouldBe` Just (toJSON True)
+        Map.lookup "model-key" (eventMetadata meta)
+          `shouldBe` Just (toJSON False)
+      _ -> expectationFailure "expected exactly one chat model start"
 
   it "reads LC_OUTPUT_VERSION v1 on a fresh model" $
     withEnvironment "LC_OUTPUT_VERSION" (Just "v1") $ do
@@ -122,6 +214,16 @@ testMessages =
 -- | A generation operation that produces no candidate.
 emptyGeneration :: GenerateRequest -> IO ChatResult
 emptyGeneration _ = pure (ChatResult [] Nothing)
+
+-- | A handler that records every event it receives.
+recordingHandler :: IORef [CallbackEvent] -> CallbackHandler
+recordingHandler eventsRef =
+  CallbackHandler
+    { handlerName = "recording"
+    , handlerIgnore = defaultHandlerIgnore
+    , handlerRaiseError = False
+    , handlerOn = \event -> modifyIORef' eventsRef (event :)
+    }
 
 -- | A profile with only declared keys.
 declaredProfile :: ModelProfile

@@ -38,6 +38,8 @@ library
   hs-source-dirs:   src
   exposed-modules:  LangChain.Core.Caches
                   , LangChain.Core.Callbacks.Base
+                  , LangChain.Core.Callbacks.Config
+                  , LangChain.Core.Callbacks.Manager
                   , LangChain.Core.Globals
                   , LangChain.Core.LanguageModels.Base
                   , LangChain.Core.LanguageModels.ChatModels

@@ -1,0 +1,228 @@
+-- Copyright (c) 2024 LangChain, Inc.
+-- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
+-- Licensed under the MIT License; see LICENSE.
+--
+
+-- | The run managers and the event dispatchers of a model call.
+--
+-- This is the part of @LangChain.Core.Callbacks.Manager@ that
+-- @LangChain.Core.LanguageModels.ChatModels@ reads: one run manager per prompt,
+-- the chat-model start dispatcher and the end, error and new-token reporters.
+-- The callbacks layer is ported by @a2a-langgraph-core-callbacks-config@; this
+-- module keeps the chat model compilable until that change is merged and
+-- matches the names that change exposes.
+module LangChain.Core.Callbacks.Manager
+  ( StartOptions (..)
+  , defaultStartOptions
+  , RunManager (..)
+  , freshRunId
+  , onChatModelStart
+  , llmNewToken
+  , llmEnd
+  , llmError
+  ) where
+
+import Control.Exception (SomeException, catch, fromException, throwIO)
+import Control.Monad (forM, forM_, replicateM)
+import Data.Aeson (Value)
+import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Data.Map.Strict (Map)
+import Data.Text (Text)
+import qualified Data.Text as Text
+import LangChain.Core.Callbacks.Base
+  ( CallbackError (..)
+  , CallbackEvent (..)
+  , CallbackHandler (..)
+  , CallbackManager (..)
+  , EventMeta (..)
+  , HandlerIgnore (..)
+  , LlmResponse
+  , RunId (..)
+  )
+import LangChain.Core.Messages (Message, MessageChunk)
+import System.IO.Unsafe (unsafePerformIO)
+
+-- | The options of a start event.
+--
+-- The optional run identifier is used for the first run; the other runs of a
+-- batch receive a fresh identifier. The invocation parameters, the call
+-- options and the batch size are reported to the handler.
+data StartOptions = StartOptions
+  { startRunId :: !(Maybe RunId)
+  -- ^ The identifier of the first run, when the caller supplied one.
+  , startInvocationParams :: !(Map Text Value)
+  -- ^ The invocation parameters of the call.
+  , startOptions :: !(Map Text Value)
+  -- ^ The options of the call.
+  , startBatchSize :: !Int
+  -- ^ The number of prompts the start event covers.
+  }
+  deriving stock (Eq, Show)
+
+-- | The default start options: no run identifier, no parameters, no options
+-- and a batch size of one.
+defaultStartOptions :: StartOptions
+defaultStartOptions =
+  StartOptions
+    { startRunId = Nothing
+    , startInvocationParams = mempty
+    , startOptions = mempty
+    , startBatchSize = 1
+    }
+
+-- | One run manager of a model call.
+--
+-- A run manager carries the identifier of its run, its parent identifier, the
+-- handlers, the tags and the metadata, and the log sink for handler failures.
+data RunManager = RunManager
+  { runManagerId :: !RunId
+  -- ^ The identifier of the run.
+  , runManagerParentId :: !(Maybe RunId)
+  -- ^ The identifier of the parent run, when there is one.
+  , runManagerHandlers :: ![CallbackHandler]
+  -- ^ The handlers of the run.
+  , runManagerInheritableHandlers :: ![CallbackHandler]
+  -- ^ The handlers inherited by a child run.
+  , runManagerTags :: ![Text]
+  -- ^ The tags of the run.
+  , runManagerInheritableTags :: ![Text]
+  -- ^ The tags inherited by a child run.
+  , runManagerMetadata :: !(Map Text Value)
+  -- ^ The metadata of the run.
+  , runManagerInheritableMetadata :: !(Map Text Value)
+  -- ^ The metadata inherited by a child run.
+  , runManagerLog :: Text -> IO ()
+  -- ^ The sink for a handler failure.
+  }
+
+-- | The counter behind the generated run identifiers.
+runCounter :: IORef Int
+runCounter = unsafePerformIO (newIORef 0)
+{-# NOINLINE runCounter #-}
+
+-- | Generate a fresh run identifier.
+--
+-- The callbacks layer of the final change takes its identifiers from the UUID
+-- package; this stub counts, which is enough for the chat-model tests.
+freshRunId :: IO RunId
+freshRunId = do
+  number <- atomicModifyIORef' runCounter (\current -> (current + 1, current + 1))
+  pure (RunId ("lc_run-" <> Text.pack (show number)))
+
+-- | Open one run per prompt and report the chat-model start event.
+--
+-- The first run uses the identifier of the start options when it carries one;
+-- every other run gets a fresh identifier. Each run receives its own event
+-- with the common tags and metadata of the manager.
+onChatModelStart ::
+  CallbackManager ->
+  StartOptions ->
+  Value ->
+  [[Message]] ->
+  [[Text]] ->
+  IO [RunManager]
+onChatModelStart manager options serialized messages prompts = do
+  identifiers <- promptRunIds (startRunId options) (length messages)
+  forM (zip3 identifiers messages prompts) $ \(identifier, promptMessages, promptTexts) -> do
+    let meta =
+          EventMeta
+            { eventRunId = identifier
+            , eventParentRunId = managerParentRunId manager
+            , eventTags = managerTags manager
+            , eventMetadata = managerMetadata manager
+            }
+        runManager =
+          RunManager
+            { runManagerId = identifier
+            , runManagerParentId = managerParentRunId manager
+            , runManagerHandlers = managerHandlers manager
+            , runManagerInheritableHandlers = managerInheritableHandlers manager
+            , runManagerTags = managerTags manager
+            , runManagerInheritableTags = managerInheritableTags manager
+            , runManagerMetadata = managerMetadata manager
+            , runManagerInheritableMetadata = managerInheritableMetadata manager
+            , runManagerLog = managerLog manager
+            }
+        -- One event per prompt, each carrying a batch of one, as the Python
+        -- @on_chat_model_start@ does with @[message_list]@.
+        event =
+          EvChatModelStart
+            meta
+            serialized
+            [promptMessages]
+            [promptTexts]
+            (startInvocationParams options)
+            (startOptions options)
+            (startBatchSize options)
+    dispatchEvent (managerLog manager) (managerHandlers manager) event
+    pure runManager
+
+-- | The identifiers of the runs of a start event.
+promptRunIds :: Maybe RunId -> Int -> IO [RunId]
+promptRunIds firstIdentifier count = case count of
+  0 -> pure []
+  _ -> case firstIdentifier of
+    Just identifier -> (identifier :) <$> replicateM (count - 1) freshRunId
+    Nothing -> replicateM count freshRunId
+
+-- | Report one streamed token.
+llmNewToken :: RunManager -> Text -> Maybe MessageChunk -> IO ()
+llmNewToken manager token chunk =
+  dispatchRunEvent manager (EvLlmNewToken (runMeta manager) token chunk)
+
+-- | Report the end of a run.
+llmEnd :: RunManager -> LlmResponse -> IO ()
+llmEnd manager response =
+  dispatchRunEvent manager (EvLlmEnd (runMeta manager) response)
+
+-- | Report the failure of a run together with the response received so far.
+llmError :: RunManager -> SomeException -> Maybe LlmResponse -> IO ()
+llmError manager failure partial =
+  dispatchRunEvent manager (EvLlmError (runMeta manager) failure partial)
+
+-- | The event metadata of a run manager.
+runMeta :: RunManager -> EventMeta
+runMeta manager =
+  EventMeta
+    { eventRunId = runManagerId manager
+    , eventParentRunId = runManagerParentId manager
+    , eventTags = runManagerTags manager
+    , eventMetadata = runManagerMetadata manager
+    }
+
+-- | Dispatch one event to the handlers of a run manager.
+dispatchRunEvent :: RunManager -> CallbackEvent -> IO ()
+dispatchRunEvent manager event =
+  dispatchEvent (runManagerLog manager) (runManagerHandlers manager) event
+
+-- | Dispatch one event to a handler list.
+--
+-- A handler that opts out of the event is skipped. A handler that raises
+-- 'EventNotImplemented' is skipped as well; any other failure is logged, or
+-- rethrown when the handler asks for it.
+dispatchEvent :: (Text -> IO ()) -> [CallbackHandler] -> CallbackEvent -> IO ()
+dispatchEvent logSink handlers event =
+  forM_ handlers $ \handler ->
+    if ignores (handlerIgnore handler) event
+      then pure ()
+      else handlerOn handler event `catch` handleFailure handler
+  where
+    handleFailure handler failure
+      | isNotImplemented failure = pure ()
+      | handlerRaiseError handler = throwIO failure
+      | otherwise =
+          logSink (handlerName handler <> ": " <> Text.pack (show failure))
+
+-- | Whether a handler opts out of an event.
+ignores :: HandlerIgnore -> CallbackEvent -> Bool
+ignores ignore (EvLlmStart {}) = ignoreLlm ignore
+ignores ignore (EvChatModelStart {}) = ignoreChatModel ignore
+ignores ignore (EvLlmNewToken {}) = ignoreLlm ignore
+ignores ignore (EvLlmEnd {}) = ignoreLlm ignore
+ignores ignore (EvLlmError {}) = ignoreLlm ignore
+
+-- | Whether a failure is the unimplemented-event marker.
+isNotImplemented :: SomeException -> Bool
+isNotImplemented failure = case fromException failure of
+  Just (EventNotImplemented _) -> True
+  _ -> False

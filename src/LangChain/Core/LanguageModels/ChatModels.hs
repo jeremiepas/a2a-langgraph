@@ -32,23 +32,63 @@ module LangChain.Core.LanguageModels.ChatModels
   , newChatModel
   , outputVersionOf
   , modelInputMessages
+  , generateChatModel
+  , formatForTracing
   ) where
 
-import Data.Aeson (Value (..))
+import Control.Exception (SomeException, throwIO, try)
+import Control.Monad (forM_)
+import Data.Aeson (Value (..), toJSON)
+import Data.Aeson.Key (Key)
+import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import LangChain.Core.Caches (CacheSetting (..))
-import LangChain.Core.LanguageModels.Base (BaseLanguageModel (..))
+import LangChain.Core.Callbacks.Base
+  ( CallbackManager (..)
+  , LlmResponse (..)
+  )
+import LangChain.Core.Callbacks.Config
+  ( RunnableConfig (..)
+  , configCallbackManager
+  , defaultRunnableConfig
+  )
+import LangChain.Core.Callbacks.Manager
+  ( RunManager (..)
+  , StartOptions (..)
+  , defaultStartOptions
+  , llmEnd
+  , llmError
+  , onChatModelStart
+  )
+import LangChain.Core.LanguageModels.Base
+  ( BaseLanguageModel (..)
+  , defaultBufferOptions
+  )
 import LangChain.Core.LanguageModels.ModelProfile (ModelProfile, warnModelProfile)
 import LangChain.Core.Messages
-  ( Content (..)
+  ( AIMessage (..)
+  , BaseMessage (..)
+  , Content (..)
+  , HumanMessage (..)
   , Message (..)
+  , SystemMessage (..)
+  , getBufferString
   , humanMessage
   )
-import LangChain.Core.Outputs.ChatGeneration (ChatGenerationChunk, chatGeneration)
-import LangChain.Core.Outputs.ChatResult (ChatResult (..))
+import LangChain.Core.Outputs.ChatGeneration
+  ( ChatGeneration (..)
+  , ChatGenerationChunk
+  , chatGeneration
+  )
+import LangChain.Core.Outputs.ChatResult
+  ( ChatResult (..)
+  , GenerationValue (..)
+  )
+import LangChain.Core.Outputs.LLMResult (LLMResult (..))
+import LangChain.Core.Outputs.RunInfo (RunInfo (..))
 import LangChain.Core.RateLimiters (RateLimiter)
 import System.Environment (lookupEnv)
 
@@ -93,20 +133,23 @@ data ModelInput
 
 -- | The options of one model call.
 --
--- The options carry the stop words that cut the provider output and the call
--- parameters the provider reads. The run configuration is added when the
--- callbacks layer is available.
+-- The options carry the configuration of the run, the stop words that cut the
+-- provider output and the call parameters the provider reads.
 data CallOptions = CallOptions
-  { callStop :: ![Text]
+  { callConfig :: !RunnableConfig
+  -- ^ The configuration of the call: its run identifier, tags, metadata and
+  -- callbacks.
+  , callStop :: ![Text]
   -- ^ The stop words that cut the output at the first occurrence.
   , callParams :: !(Map Text Value)
   -- ^ The call parameters passed to the provider.
   }
   deriving stock (Eq, Show)
 
--- | The default call options: no stop words and no call parameters.
+-- | The default call options: the default configuration, no stop words and no
+-- call parameters.
 defaultCallOptions :: CallOptions
-defaultCallOptions = CallOptions [] Map.empty
+defaultCallOptions = CallOptions defaultRunnableConfig [] Map.empty
 
 -- | The input one generation operation receives.
 --
@@ -225,6 +268,275 @@ modelInputMessages :: ModelInput -> [Message]
 modelInputMessages (ModelText text) =
   [Human (humanMessage (TextContent text))]
 modelInputMessages (ModelMessages messages) = messages
+
+-- | Run one chat model call over one or more message lists.
+--
+-- The call computes the invocation parameters and the options, formats the
+-- messages for tracing, builds one prompt string per list and reports a
+-- chat-model start event. It then opens one run manager per prompt and calls
+-- the generation operation of the model once per prompt. On success it reports
+-- one end event per prompt with the response of that prompt and returns an
+-- 'LLMResult' holding one generation list per prompt, the run information and
+-- the combined provider output. On a failure it reports the failure with the
+-- generations received so far and rethrows it.
+generateChatModel :: ChatModel -> [[Message]] -> CallOptions -> IO LLMResult
+generateChatModel model messageLists options = do
+  let config = callConfig options
+      configuredManager = configCallbackManager config
+      manager =
+        configuredManager
+          { managerTags = managerTags configuredManager <> baseTags (chatModelBase model)
+          , managerMetadata =
+              Map.union
+                (baseMetadata (chatModelBase model))
+                (managerMetadata configuredManager)
+          }
+      startOpts =
+        defaultStartOptions
+          { startRunId = rcRunId config
+          , startInvocationParams = invocationParameters model options
+          , startOptions = callOptionValues options
+          , startBatchSize = length messageLists
+          }
+      formattedMessageLists = map formatForTracing messageLists
+  runManagers <-
+    onChatModelStart
+      manager
+      startOpts
+      (modelDescription model)
+      formattedMessageLists
+      (map (\messages -> [bufferedPrompt messages]) formattedMessageLists)
+  results <- generateResults model options runManagers messageLists
+  forM_ (zip runManagers results) $ \(runManager, result) ->
+    llmEnd runManager (resultResponse result)
+  pure
+    LLMResult
+      { llmResultGenerations =
+          map (map ChatGenerationValue . chatResultGenerations) results
+      , llmResultOutput =
+          Just (chatModelCombineOutputs model (map chatResultOutput results))
+      , llmResultRun = Just (map (RunInfo . runManagerId) runManagers)
+      }
+
+-- | Run the generation operation once per prompt, in order.
+--
+-- A failure reports the error on the run of the failing prompt together with
+-- the results of the prompts that already completed, then is rethrown.
+generateResults ::
+  ChatModel ->
+  CallOptions ->
+  [RunManager] ->
+  [[Message]] ->
+  IO [ChatResult]
+generateResults model options runManagers messageLists = go [] (zip runManagers messageLists)
+  where
+    go completed [] = pure (reverse completed)
+    go completed ((runManager, messages) : rest) = do
+      let request =
+            GenerateRequest
+              { generateMessages = messages
+              , generateStop = callStop options
+              , generateParams = callParams options
+              }
+      outcome <-
+        try (chatModelGenerate model request) ::
+          IO (Either SomeException ChatResult)
+      case outcome of
+        Left failure -> do
+          llmError runManager failure (Just (partialResponse (reverse completed)))
+          throwIO failure
+        Right result -> go (result : completed) rest
+
+-- | The invocation parameters of a call.
+--
+-- The parameters are the identifying parameters of the model, its type, the
+-- stop words and the call parameters; a later value overrides an earlier one.
+invocationParameters :: ChatModel -> CallOptions -> Map Text Value
+invocationParameters model options =
+  Map.unionsWith (\_ later -> later)
+    [ chatModelIdentifyingParams model
+    , Map.singleton "_type" (String (chatModelType model))
+    , Map.singleton "stop" (toJSON (callStop options))
+    , callParams options
+    ]
+
+-- | The options map of a call.
+callOptionValues :: CallOptions -> Map Text Value
+callOptionValues options =
+  Map.singleton "stop" (toJSON (callStop options))
+
+-- | The serialized description of a model.
+--
+-- The description holds the type name and the identifying parameters, which
+-- is the information a tracer reads from the Python @_serialized@ value.
+modelDescription :: ChatModel -> Value
+modelDescription model =
+  Object
+    ( KeyMap.union
+        ( KeyMap.fromList
+            [ ("_type", String (chatModelType model))
+            , ("name", String (chatModelType model))
+            ]
+        )
+        ( KeyMap.fromList
+            [ (Key.fromText key, value)
+            | (key, value) <- Map.toList (chatModelIdentifyingParams model)
+            ]
+        )
+    )
+
+-- | The buffered form of one prompt.
+bufferedPrompt :: [Message] -> Text
+bufferedPrompt messages =
+  either (const "") id (getBufferString defaultBufferOptions messages)
+
+-- | The response reported at the end of one prompt.
+resultResponse :: ChatResult -> LlmResponse
+resultResponse result =
+  LlmResponse
+    { llmResponseGenerations =
+        [map chatGenerationMessage (chatResultGenerations result)]
+    , llmResponseLlmOutput = chatResultOutput result
+    , llmResponseRaw =
+        Object
+          ( KeyMap.insert
+              "llm_output"
+              (maybe Null id (chatResultOutput result))
+              KeyMap.empty
+          )
+    }
+
+-- | The partial response reported when a prompt fails.
+partialResponse :: [ChatResult] -> LlmResponse
+partialResponse results =
+  LlmResponse
+    { llmResponseGenerations =
+        map
+          (map chatGenerationMessage . chatResultGenerations)
+          results
+    , llmResponseLlmOutput = Nothing
+    , llmResponseRaw = Object KeyMap.empty
+    }
+
+-- | Format a message list for tracing.
+--
+-- An image data block becomes the OpenAI image form, a file data block with a
+-- @base64@ member becomes a @data@ member plus @source_type = base64@, and a
+-- block with a single key and no @type@ gains a @type@ key naming that key.
+formatForTracing :: [Message] -> [Message]
+formatForTracing = map formatMessage
+
+-- | Format one message for tracing.
+formatMessage :: Message -> Message
+formatMessage message = case message of
+  AI assistant ->
+    AI (assistant {aiMessageBase = formatBaseMessage (aiMessageBase assistant)})
+  Human human ->
+    Human (human {humanMessageBase = formatBaseMessage (humanMessageBase human)})
+  System system ->
+    System (system {systemMessageBase = formatBaseMessage (systemMessageBase system)})
+
+-- | Format the common fields of one message for tracing.
+formatBaseMessage :: BaseMessage -> BaseMessage
+formatBaseMessage base =
+  base {baseMessageContent = formatContent (baseMessageContent base)}
+
+-- | Format one content for tracing.
+formatContent :: Content -> Content
+formatContent content = case content of
+  TextContent _ -> content
+  BlockContent blocks -> BlockContent (map formatBlock blocks)
+
+-- | Format one content block for tracing.
+formatBlock :: Value -> Value
+formatBlock block@(Object object)
+  | lookupString "type" object == Just "image"
+  , isDataBlock object
+  , not (KeyMap.member "file_id" object)
+  , lookupString "source_type" object /= Just "id" =
+      Object (convertImageBlock object)
+  | lookupString "type" object == Just "file"
+  , isDataBlock object
+  , KeyMap.member "base64" object =
+      Object (convertFileBlock object)
+  | KeyMap.size object == 1
+  , not (KeyMap.member "type" object) =
+      case KeyMap.toList object of
+        [(key, value)] ->
+          Object
+            ( KeyMap.fromList
+                [ ("type", String (Key.toText key))
+                , (key, value)
+                ]
+            )
+        _ -> block
+  | otherwise = block
+formatBlock block = block
+
+-- | Whether a content block carries data.
+isDataBlock :: KeyMap.KeyMap Value -> Bool
+isDataBlock object =
+  (typeIsData && hasDataMember) || sourceTypeHasData
+  where
+    typeIsData =
+      lookupString "type" object
+        `elem` map Just ["image", "file", "audio", "video", "text"]
+    hasDataMember =
+      any (`KeyMap.member` object) ["url", "base64", "file_id", "text"]
+    sourceTypeHasData =
+      case lookupString "source_type" object of
+        Just "url" -> KeyMap.member "url" object
+        Just "base64" -> KeyMap.member "data" object
+        Just "id" -> KeyMap.member "id" object
+        _ -> False
+
+-- | Convert an image data block to the OpenAI form.
+convertImageBlock :: KeyMap.KeyMap Value -> KeyMap.KeyMap Value
+convertImageBlock object =
+  case lookupString "url" object of
+    Just url -> imageUrlBlock (String url)
+    Nothing ->
+      case lookupString "mime_type" object of
+        Just mimeType ->
+          imageUrlBlock
+            ( String
+                ( "data:"
+                    <> mimeType
+                    <> ";base64,"
+                    <> encodedData
+                )
+            )
+        Nothing -> object
+  where
+    encodedData =
+      case lookupString "data" object of
+        Just dataText -> dataText
+        Nothing -> maybe "" id (lookupString "base64" object)
+
+-- | Build the OpenAI image member of an image block.
+imageUrlBlock :: Value -> KeyMap.KeyMap Value
+imageUrlBlock url =
+  KeyMap.fromList
+    [ ("type", String "image_url")
+    , ("image_url", Object (KeyMap.singleton "url" url))
+    ]
+
+-- | Convert a file data block to the @data@ plus @base64@ form.
+convertFileBlock :: KeyMap.KeyMap Value -> KeyMap.KeyMap Value
+convertFileBlock object =
+  case KeyMap.lookup "base64" object of
+    Just encoded ->
+      KeyMap.insert
+        "source_type"
+        (String "base64")
+        (KeyMap.insert "data" encoded (KeyMap.delete "base64" object))
+    Nothing -> object
+
+-- | Look a string member up in a JSON object.
+lookupString :: Key -> KeyMap.KeyMap Value -> Maybe Text
+lookupString key object = case KeyMap.lookup key object of
+  Just (String value) -> Just value
+  _ -> Nothing
 
 -- | The base settings of a fresh model.
 defaultBaseLanguageModel :: BaseLanguageModel
