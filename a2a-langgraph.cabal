@@ -117,11 +117,11 @@ test-suite spec
   hs-source-dirs:   test
   main-is:          Spec.hs
   other-modules:    LangChain.Core.LanguageModels.Stream.BridgeSpec
-                  , LangChain.Core.LanguageModels.StreamSpec
                   , LangChain.Core.LanguageModels.Stream.FinishSpec
                   , LangChain.Core.LanguageModels.Stream.GatewaySpec
                   , LangChain.Core.LanguageModels.Stream.ModelSpec
                   , LangChain.Core.LanguageModels.Stream.TypesSpec
+                  , LangChain.Core.LanguageModels.StreamSpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
                   , LangGraph.Checkpoint.BaseSpec
