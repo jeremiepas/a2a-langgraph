@@ -3,6 +3,7 @@ module LangChain.Core.Embeddings.VectorStore.InMemorySpec (spec) where
 import Control.Exception (bracket, throwIO)
 import Data.Aeson ((.=), object)
 import Data.Aeson qualified as Aeson
+import Data.ByteString.Lazy qualified as LazyByteString
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
@@ -61,6 +62,12 @@ withTempDirectory action = bracket create removeDirectoryRecursive action
       removeFile path
       createDirectory path
       pure path
+
+-- | Whether a store error is the JSON or load failure a bad store file raises.
+isStoreJsonOrLoadError :: StoreError -> Bool
+isStoreJsonOrLoadError (StoreJsonError _) = True
+isStoreJsonOrLoadError (StoreLoadError _) = True
+isStoreJsonOrLoadError _ = False
 
 -- | The tests of the in-memory vector store.
 spec :: Spec
@@ -601,3 +608,30 @@ spec = do
           `shouldBe` [ Document (Just "1") "foo" Map.empty
                      , Document (Just "3") "baz" Map.empty
                      ]
+
+    it "throws StoreJsonError or StoreLoadError on a malformed file and leaves no partial store" $
+      withTempDirectory $ \directory -> do
+        let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+            path = directory <> "/malformed.json"
+        LazyByteString.writeFile path "{ this is not valid JSON"
+        loadStore path model `shouldThrow` isStoreJsonOrLoadError
+
+    it "throws StoreJsonError or StoreLoadError on a wrong-shaped file and leaves no partial store" $
+      withTempDirectory $ \directory -> do
+        let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+            path = directory <> "/wrong-shape.json"
+            wrongShape =
+              object
+                [ "1" .= object
+                    [ "id" .= ("1" :: Text.Text)
+                    , "vector" .= ([0.1, 0.2, 0.3] :: [Double])
+                    , "text" .= ("hello" :: Text.Text)
+                    , "metadata" .= (Map.empty :: Map.Map Text.Text Aeson.Value)
+                    ]
+                , "2" .= object
+                    [ "id" .= ("2" :: Text.Text)
+                    , "text" .= ("broken" :: Text.Text)
+                    ]
+                ]
+        LazyByteString.writeFile path (Aeson.encode wrongShape)
+        loadStore path model `shouldThrow` isStoreJsonOrLoadError

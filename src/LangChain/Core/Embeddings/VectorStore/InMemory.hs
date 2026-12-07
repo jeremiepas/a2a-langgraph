@@ -65,8 +65,11 @@ data StoreError
   | -- | A cosine similarity helper failed during a search, as when the query
     -- vector is the zero vector.
     StoreCosineError !CosineError
-  | -- | The store could not be turned into JSON and written to its file.
+  | -- | The store could not be turned into JSON and written to its file, or a
+    -- loaded value does not have the saved entry shape.
     StoreJsonError !Text
+  | -- | The store file could not be parsed as JSON, carrying the reason.
+    StoreLoadError !Text
   deriving stock (Eq, Show)
 
 -- | A store failure can be thrown and caught as an exception.
@@ -342,13 +345,15 @@ dumpStore path store = do
 -- The file is parsed as JSON and each entry object is restored from its @id@,
 -- @vector@, @text@ and @metadata@ fields. The stored vectors, texts and
 -- metadata come from the file, so the embedding model is kept for later
--- searches but is never called. A file that does not parse or does not have
--- the saved shape fails with 'StoreJsonError'.
+-- searches but is never called. A file that does not parse as JSON fails with
+-- 'StoreLoadError', and a value that does not have the saved shape fails with
+-- 'StoreJsonError'. The entry map is rebuilt completely before the store is
+-- returned, so a failed load leaves no partial store.
 loadStore :: FilePath -> Embeddings -> IO InMemoryVectorStore
 loadStore path model = do
   decoded <- Aeson.eitherDecodeFileStrict path
   case decoded of
-    Left err -> throwIO (StoreJsonError (Text.pack err))
+    Left err -> throwIO (StoreLoadError (Text.pack err))
     Right value ->
       case entriesFromValue value of
         Left err -> throwIO (StoreJsonError err)
