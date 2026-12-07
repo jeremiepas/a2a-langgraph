@@ -1,3 +1,5 @@
+{-# OPTIONS_GHC -Wno-orphans #-}
+
 -- Copyright (c) 2024 LangChain, Inc.
 -- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
@@ -17,6 +19,7 @@ module LangChain.Core.Outputs.LLMResult
 
 import Data.Aeson (Value (..))
 import qualified Data.Aeson.KeyMap as KeyMap
+import LangChain.Core.Load.Serializable (LCSerializable (..))
 import LangChain.Core.Outputs.ChatResult (GenerationValue)
 import LangChain.Core.Outputs.RunInfo (RunInfo)
 
@@ -73,3 +76,8 @@ withoutTokenUsage :: Value -> Value
 withoutTokenUsage (Object object) =
   Object (KeyMap.insert "token_usage" (Object KeyMap.empty) object)
 withoutTokenUsage value = value
+
+-- | The LangChain identifier of a result over several prompts.
+instance LCSerializable LLMResult where
+  lcId _ = ["langchain", "schema", "output", "LLMResult"]
+  lcIsSerializable _ = True

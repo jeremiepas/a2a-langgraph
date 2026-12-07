@@ -1,3 +1,5 @@
+{-# OPTIONS_GHC -Wno-orphans #-}
+
 -- Copyright (c) 2024 LangChain, Inc.
 -- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
@@ -19,6 +21,7 @@ import Data.Aeson (Value (..))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
+import LangChain.Core.Load.Serializable (LCSerializable (..))
 
 -- | A single text generation result.
 --
@@ -82,3 +85,13 @@ mergeValue left right = case (left, right) of
   (String leftText, String rightText) -> String (leftText <> rightText)
   (Number leftNumber, Number rightNumber) -> Number (leftNumber + rightNumber)
   _ -> right
+
+-- | The LangChain identifier of a plain generation.
+instance LCSerializable Generation where
+  lcId _ = ["langchain", "schema", "output", "Generation"]
+  lcIsSerializable _ = True
+
+-- | The LangChain identifier of a plain generation chunk.
+instance LCSerializable GenerationChunk where
+  lcId _ = ["langchain", "schema", "output", "GenerationChunk"]
+  lcIsSerializable _ = True

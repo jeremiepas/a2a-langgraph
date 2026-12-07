@@ -1,3 +1,5 @@
+{-# OPTIONS_GHC -Wno-orphans #-}
+
 -- Copyright (c) 2024 LangChain, Inc.
 -- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
@@ -25,6 +27,7 @@ import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Map.Strict (Map)
 import Data.Text (Text)
 import qualified Data.Text as Text
+import LangChain.Core.Load.Serializable (LCSerializable (..))
 import LangChain.Core.Messages
   ( Content (..)
   , Message
@@ -165,3 +168,13 @@ mergeChatGenerationChunks ::
 mergeChatGenerationChunks [] = Right Nothing
 mergeChatGenerationChunks (first : rest) =
   Just <$> foldM addChatGenerationChunk first rest
+
+-- | The LangChain identifier of a chat generation.
+instance LCSerializable ChatGeneration where
+  lcId _ = ["langchain", "schema", "output", "ChatGeneration"]
+  lcIsSerializable _ = True
+
+-- | The LangChain identifier of a chat generation chunk.
+instance LCSerializable ChatGenerationChunk where
+  lcId _ = ["langchain", "schema", "output", "ChatGenerationChunk"]
+  lcIsSerializable _ = True

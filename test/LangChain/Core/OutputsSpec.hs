@@ -4,7 +4,9 @@ import Data.Aeson (Value, object, toJSON, (.=))
 import Data.Aeson.Key (fromText)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Proxy (Proxy (..))
 import Data.Text (Text)
+import LangChain.Core.Load.Serializable (LCSerializable (..), lcNamespace)
 import LangChain.Core.Messages
   ( Content (..)
   , Message (..)
@@ -12,6 +14,7 @@ import LangChain.Core.Messages
   , aiMessage
   , humanMessageChunk
   )
+import LangChain.Core.Outputs qualified as Outputs
 import LangChain.Core.Outputs.ChatGeneration
   ( ChatGeneration (..)
   , ChatGenerationChunk (..)
@@ -32,7 +35,7 @@ import LangChain.Core.Outputs.LLMResult
   ( LLMResult (..)
   , flattenLLMResult
   )
-import LangChain.Core.Outputs.RunInfo (RunInfo (..))
+import LangChain.Core.Outputs.RunInfo (RunId (..), RunInfo (..))
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | The tests of the result types and their concatenation.
@@ -198,8 +201,62 @@ spec = do
               , llmResultOutput = Just (object [])
               , llmResultRun = run
               }
-      result (Just [RunInfo "run-1"])
-        `shouldBe` result (Just [RunInfo "run-2"])
+      result (Just [RunInfo (RunId "run-1")])
+        `shouldBe` result (Just [RunInfo (RunId "run-2")])
+
+  describe "LangChain.Core.Outputs" $ do
+    it "re-exports the result types and registers the langchain schema output namespace" $ do
+      let outputNamespace = ["langchain", "schema", "output"] :: [Text]
+          generation = Outputs.Generation "hello" Nothing
+          generationChunk = Outputs.GenerationChunk "hello" Nothing
+          assistantMessage = assistant (TextContent "hello")
+          chat = Outputs.chatGeneration assistantMessage Nothing
+          chatChunk = chunk "hello" []
+          chatResult = Outputs.ChatResult [chat] Nothing
+          runInfo = Outputs.RunInfo (RunId "run-1")
+          llmResult =
+            Outputs.LLMResult
+              [[Outputs.ChatGenerationValue chat]]
+              Nothing
+              (Just [runInfo])
+          typedValues =
+            ( generation :: Outputs.Generation
+            , generationChunk :: Outputs.GenerationChunk
+            , chat :: Outputs.ChatGeneration
+            , chatChunk :: Outputs.ChatGenerationChunk
+            , chatResult :: Outputs.ChatResult
+            , llmResult :: Outputs.LLMResult
+            , runInfo :: Outputs.RunInfo
+            )
+      Outputs.generationText generation `shouldBe` "hello"
+      Outputs.generationChunkText generationChunk `shouldBe` "hello"
+      Outputs.chatGenerationText chat `shouldBe` "hello"
+      Outputs.chatGenerationChunkMessage chatChunk
+        `shouldBe` HumanChunk (humanMessageChunk (TextContent "hello"))
+      Outputs.mergeGenerationInfo Nothing Nothing `shouldBe` Nothing
+      Outputs.flattenLLMResult llmResult `shouldBe` [llmResult]
+      Outputs.runInfoRunId runInfo `shouldBe` RunId "run-1"
+      seq typedValues (pure ())
+      lcNamespace (Proxy :: Proxy Outputs.Generation)
+        `shouldBe` outputNamespace
+      lcNamespace (Proxy :: Proxy Outputs.ChatGeneration)
+        `shouldBe` outputNamespace
+      lcNamespace (Proxy :: Proxy Outputs.ChatGenerationChunk)
+        `shouldBe` outputNamespace
+      lcNamespace (Proxy :: Proxy Outputs.LLMResult)
+        `shouldBe` outputNamespace
+      lcId (Proxy :: Proxy Outputs.Generation)
+        `shouldBe` outputNamespace <> ["Generation"]
+      lcId (Proxy :: Proxy Outputs.ChatGeneration)
+        `shouldBe` outputNamespace <> ["ChatGeneration"]
+      lcId (Proxy :: Proxy Outputs.ChatGenerationChunk)
+        `shouldBe` outputNamespace <> ["ChatGenerationChunk"]
+      lcId (Proxy :: Proxy Outputs.LLMResult)
+        `shouldBe` outputNamespace <> ["LLMResult"]
+      lcIsSerializable (Proxy :: Proxy Outputs.Generation) `shouldBe` True
+      lcIsSerializable (Proxy :: Proxy Outputs.ChatGeneration) `shouldBe` True
+      lcIsSerializable (Proxy :: Proxy Outputs.ChatGenerationChunk) `shouldBe` True
+      lcIsSerializable (Proxy :: Proxy Outputs.LLMResult) `shouldBe` True
 
 -- | Build a plain generation value from its text.
 plain :: Text -> GenerationValue

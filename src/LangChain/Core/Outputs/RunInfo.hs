@@ -9,21 +9,21 @@
 -- @langchain-core@ 1.8.6. A 'RunInfo' records the identifier of one run, the
 -- information an 'LangChain.Core.Outputs.LLMResult' keeps per input prompt.
 --
--- The callbacks layer owns the @RunId@ newtype. Until that module is merged
--- this module stores the identifier as text, matching the stand-in identifiers
--- of 'LangChain.Core.Messages'.
+-- The @RunId@ newtype is owned by the callbacks layer; it is re-exported here
+-- so a caller can build a 'RunInfo' from the module that documents it.
 module LangChain.Core.Outputs.RunInfo
-  ( RunInfo (..)
+  ( RunId (..)
+  , RunInfo (..)
   ) where
 
-import Data.Text (Text)
+import LangChain.Core.Callbacks.Base (RunId (..))
 
 -- | The metadata of one run.
 --
 -- The only field is the run identifier, following the Python @RunInfo@ whose
 -- @run_id@ is a UUID.
 newtype RunInfo = RunInfo
-  { runInfoRunId :: Text
+  { runInfoRunId :: RunId
   -- ^ The identifier of the run.
   }
   deriving stock (Eq, Ord, Show)
