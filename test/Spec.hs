@@ -1,5 +1,6 @@
 module Main (main) where
 
+import LangChain.Core.LanguageModels.Stream.BridgeSpec qualified as BridgeSpec
 import LangChain.Core.LanguageModels.Stream.FinishSpec qualified as FinishSpec
 import LangChain.Core.LanguageModels.Stream.ModelSpec qualified as StreamModelSpec
 import LangChain.Core.LanguageModels.Stream.TypesSpec qualified as StreamTypesSpec
@@ -53,6 +54,7 @@ import Test.Hspec (hspec)
 
 main :: IO ()
 main = hspec $ do
+  BridgeSpec.spec
   FinishSpec.spec
   StreamTypesSpec.spec
   StreamModelSpec.spec

@@ -36,7 +36,8 @@ common shared
 library
   import:           shared
   hs-source-dirs:   src
-  exposed-modules:  LangChain.Core.LanguageModels.Stream.Finish
+  exposed-modules:  LangChain.Core.LanguageModels.Stream.Bridge
+                  , LangChain.Core.LanguageModels.Stream.Finish
                   , LangChain.Core.LanguageModels.Stream.Model
                   , LangChain.Core.LanguageModels.Stream.Types
                   , LangGraph
@@ -111,7 +112,8 @@ test-suite spec
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Spec.hs
-  other-modules:    LangChain.Core.LanguageModels.Stream.FinishSpec
+  other-modules:    LangChain.Core.LanguageModels.Stream.BridgeSpec
+                  , LangChain.Core.LanguageModels.Stream.FinishSpec
                   , LangChain.Core.LanguageModels.Stream.ModelSpec
                   , LangChain.Core.LanguageModels.Stream.TypesSpec
                   , LangGraph.Cache.MemoryCacheSpec
