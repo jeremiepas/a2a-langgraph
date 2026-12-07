@@ -114,7 +114,7 @@ import LangChain.Core.Outputs.ChatResult
   ( ChatResult (..)
   , GenerationValue (..)
   )
-import LangChain.Core.Outputs.Generation (generationText)
+import LangChain.Core.Outputs.Generation (generationInfo, generationText)
 import LangChain.Core.Outputs.LLMResult (LLMResult (..))
 import LangChain.Core.Outputs.RunInfo (RunInfo (..))
 import LangChain.Core.RateLimiters (RateLimiter (..))
@@ -998,9 +998,11 @@ acquireRateLimit model =
 
 -- | Convert the generations stored in a cache into a chat result.
 --
--- A chat generation is returned unchanged and a plain generation becomes a
--- chat generation whose assistant message holds the generation text. A cache
--- hit carries no provider output.
+-- A chat generation is kept but has the total cost of its usage metadata set
+-- to zero, because a cache hit does not spend tokens. A plain generation
+-- becomes a chat generation whose assistant message holds the generation text
+-- and whose generation info is the info of the plain generation, following
+-- @_convert_cached_generations@. A cache hit carries no provider output.
 cachedChatResult :: [GenerationValue] -> ChatResult
 cachedChatResult generations =
   ChatResult
@@ -1008,11 +1010,66 @@ cachedChatResult generations =
     , chatResultOutput = Nothing
     }
   where
-    cachedGeneration (ChatGenerationValue generation) = generation
+    cachedGeneration (ChatGenerationValue generation) =
+      zeroCachedGenerationCost generation
     cachedGeneration (PlainGeneration generation) =
       chatGeneration
         (AI (aiMessage (TextContent (generationText generation))))
-        Nothing
+        (generationInfo generation)
+
+-- | Zero the total token cost of a cached chat generation.
+--
+-- A cached assistant message may carry usage metadata: either a
+-- @usage_metadata@ object in its response metadata or additional data, or the
+-- usage fields at the top level of those maps. The total cost of a cache hit
+-- is zero, so the @total_cost@ member is written as zero while the token counts
+-- are kept. A message without usage metadata is returned unchanged.
+zeroCachedGenerationCost :: ChatGeneration -> ChatGeneration
+zeroCachedGenerationCost generation =
+  case chatGenerationMessage generation of
+    AI message ->
+      generation
+        { chatGenerationMessage =
+            AI (message {aiMessageBase = zeroBaseCost (aiMessageBase message)})
+        }
+    _ -> generation
+
+-- | Zero the total cost in the usage maps of a base message.
+zeroBaseCost :: BaseMessage -> BaseMessage
+zeroBaseCost base =
+  base
+    { baseMessageResponseMetadata =
+        zeroCostMap (baseMessageResponseMetadata base)
+    , baseMessageAdditionalKwargs =
+        zeroCostMap (baseMessageAdditionalKwargs base)
+    }
+
+-- | Zero the total cost in one usage map.
+--
+-- A @usage_metadata@ member that is a JSON object receives a zero
+-- @total_cost@. A map that holds the usage fields directly receives a zero
+-- @total_cost@ as well. A map without usage information is returned unchanged.
+zeroCostMap :: Map Text Value -> Map Text Value
+zeroCostMap values =
+  case Map.lookup "usage_metadata" values of
+    Just (Object usage) ->
+      Map.insert
+        "usage_metadata"
+        (Object (KeyMap.insert "total_cost" (toJSON (0 :: Int)) usage))
+        values
+    _
+      | Map.member "total_cost" values ->
+          Map.insert "total_cost" (toJSON (0 :: Int)) values
+      | hasUsageFields values ->
+          Map.insert "total_cost" (toJSON (0 :: Int)) values
+      | otherwise -> values
+
+-- | Whether a map holds the token fields of a usage metadata value.
+hasUsageFields :: Map Text Value -> Bool
+hasUsageFields values =
+  any
+    (`Map.member` values)
+    ["input_tokens", "output_tokens", "total_tokens"]
 
 -- | The prompt part of a cache key.
 --

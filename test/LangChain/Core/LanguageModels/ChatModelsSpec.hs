@@ -82,6 +82,7 @@ import LangChain.Core.Outputs.ChatGeneration
   , chatGeneration
   )
 import LangChain.Core.Outputs.ChatResult (ChatResult (..), GenerationValue (..))
+import LangChain.Core.Outputs.Generation (Generation (..))
 import LangChain.Core.Outputs.LLMResult (LLMResult (..))
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
@@ -801,6 +802,69 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         `shouldBe` [TextContent "hello", TextContent "goodbye"]
       cacheLookup global promptKey modelKey `shouldReturn` Nothing
 
+  it "sets total_cost to 0 on the second response" $ do
+    local <- newInMemoryCache Nothing
+    let usage =
+          object
+            [ "input_tokens" .= (5 :: Int)
+            , "output_tokens" .= (10 :: Int)
+            , "total_tokens" .= (15 :: Int)
+            ]
+        message =
+          AI
+            ( (aiMessage (TextContent "hello"))
+                { aiMessageBase =
+                    (aiMessageBase (aiMessage (TextContent "hello")))
+                      { baseMessageResponseMetadata =
+                          Map.singleton "usage_metadata" usage
+                      }
+                }
+            )
+        model =
+          (simpleChatModel "test" (\_ -> pure message))
+            { chatModelBase =
+                (chatModelBase (defaultChatModel "test" emptyGeneration))
+                  { baseCache = CacheCustom local
+                  }
+            }
+    first <- invokeChatModel model (ModelText "Hello") defaultCallOptions
+    second <- invokeChatModel model (ModelText "Hello") defaultCallOptions
+    usageOf first `shouldBe` Just usage
+    usageOf second
+      `shouldBe` Just
+        ( object
+            [ "input_tokens" .= (5 :: Int)
+            , "output_tokens" .= (10 :: Int)
+            , "total_tokens" .= (15 :: Int)
+            , "total_cost" .= (0 :: Int)
+            ]
+        )
+
+  it "turns a cached plain generation hello into an assistant message" $ do
+    local <- newInMemoryCache Nothing
+    callsRef <- newIORef (0 :: Int)
+    let model =
+          ( simpleChatModel "test" $ \_ -> do
+              modifyIORef' callsRef (+ 1)
+              pure (AI (aiMessage (TextContent "goodbye")))
+          )
+            { chatModelBase =
+                (chatModelBase (defaultChatModel "test" emptyGeneration))
+                  { baseCache = CacheCustom local
+                  }
+            }
+        prompt = ModelText "hello"
+        promptKey = cachePromptKey (modelInputMessages prompt)
+        modelKey = cacheModelKey model defaultCallOptions
+    cacheUpdate
+      local
+      promptKey
+      modelKey
+      [PlainGeneration (Generation "hello" Nothing)]
+    message <- invokeChatModel model prompt defaultCallOptions
+    message `shouldBe` AI (aiMessage (TextContent "hello"))
+    readIORef callsRef `shouldReturn` 0
+
   it "fails with Asked to cache but no cache found for the global setting without a cache" $
     withGlobalCache Nothing $ do
       let model =
@@ -864,6 +928,11 @@ candidateContent (ChatGenerationValue generation) =
     TextContent text -> Just text
     BlockContent _ -> Nothing
 candidateContent (PlainGeneration _) = Nothing
+
+-- | The usage metadata value carried by a message, when it has one.
+usageOf :: Message -> Maybe Value
+usageOf message =
+  Map.lookup "usage_metadata" (baseMessageResponseMetadata (messageBase message))
 
 -- | The content of one message chunk.
 messageChunkContent :: MessageChunk -> Content
