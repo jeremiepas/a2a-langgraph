@@ -32,6 +32,8 @@ module LangChain.Core.LanguageModels.ChatModels
   , newChatModel
   , outputVersionOf
   , modelInputMessages
+  , invokeChatModel
+  , generatePromptChatModel
   , generateChatModel
   , formatForTracing
   ) where
@@ -75,6 +77,7 @@ import LangChain.Core.Messages
   , HumanMessage (..)
   , Message (..)
   , SystemMessage (..)
+  , aiMessage
   , getBufferString
   , humanMessage
   )
@@ -87,6 +90,7 @@ import LangChain.Core.Outputs.ChatResult
   ( ChatResult (..)
   , GenerationValue (..)
   )
+import LangChain.Core.Outputs.Generation (generationText)
 import LangChain.Core.Outputs.LLMResult (LLMResult (..))
 import LangChain.Core.Outputs.RunInfo (RunInfo (..))
 import LangChain.Core.RateLimiters (RateLimiter)
@@ -268,6 +272,35 @@ modelInputMessages :: ModelInput -> [Message]
 modelInputMessages (ModelText text) =
   [Human (humanMessage (TextContent text))]
 modelInputMessages (ModelMessages messages) = messages
+
+-- | Invoke a chat model over one input and return its first candidate message.
+--
+-- The input is converted to a message list with 'modelInputMessages' and the
+-- call runs through 'generatePromptChatModel'. The first candidate of the first
+-- prompt is returned as is; a cached plain generation is turned into an
+-- assistant message holding its text. A result that holds no candidate fails.
+invokeChatModel :: ChatModel -> ModelInput -> CallOptions -> IO Message
+invokeChatModel model input options = do
+  result <- generatePromptChatModel model [input] options
+  case llmResultGenerations result of
+    (candidate : _) : _ -> pure (candidateMessage candidate)
+    _ -> throwIO (userError "invokeChatModel: the model returned no generation")
+
+-- | The message of one candidate generation.
+candidateMessage :: GenerationValue -> Message
+candidateMessage (ChatGenerationValue generation) =
+  chatGenerationMessage generation
+candidateMessage (PlainGeneration generation) =
+  AI (aiMessage (TextContent (generationText generation)))
+
+-- | Run a chat model call over one or more model inputs.
+--
+-- Every input is converted to a message list with 'modelInputMessages' and the
+-- lists are passed to 'generateChatModel' in order, so a text becomes one human
+-- message and a message list is used unchanged.
+generatePromptChatModel :: ChatModel -> [ModelInput] -> CallOptions -> IO LLMResult
+generatePromptChatModel model inputs options =
+  generateChatModel model (map modelInputMessages inputs) options
 
 -- | Run one chat model call over one or more message lists.
 --

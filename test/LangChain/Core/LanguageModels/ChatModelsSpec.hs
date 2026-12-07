@@ -38,6 +38,8 @@ import LangChain.Core.LanguageModels.ChatModels
   , defaultChatModel
   , defaultGenerateRequest
   , generateChatModel
+  , generatePromptChatModel
+  , invokeChatModel
   , modelInputMessages
   , newChatModel
   , outputVersionOf
@@ -49,8 +51,9 @@ import LangChain.Core.Messages
   , Message (..)
   , aiMessage
   , humanMessage
+  , messageContent
   )
-import LangChain.Core.Outputs.ChatGeneration (chatGeneration)
+import LangChain.Core.Outputs.ChatGeneration (ChatGeneration (..), chatGeneration)
 import LangChain.Core.Outputs.ChatResult (ChatResult (..), GenerationValue (..))
 import LangChain.Core.Outputs.LLMResult (LLMResult (..))
 import System.Directory (getTemporaryDirectory, removeFile)
@@ -92,6 +95,63 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     defaultCallOptions
       `shouldBe` CallOptions defaultRunnableConfig [] Map.empty
     defaultGenerateRequest `shouldBe` GenerateRequest [] [] Map.empty
+
+  it "returns an assistant message hello when the text hello is invoked" $ do
+    let model =
+          simpleChatModel
+            "test"
+            (\_ -> pure (AI (aiMessage (TextContent "hello"))))
+    message <- invokeChatModel model (ModelText "hello") defaultCallOptions
+    message `shouldBe` AI (aiMessage (TextContent "hello"))
+
+  it "passes a text input as one human message to the provider" $ do
+    requestsRef <- newIORef []
+    let model =
+          simpleChatModel "test" $ \request -> do
+            modifyIORef' requestsRef (generateMessages request :)
+            pure (AI (aiMessage (TextContent "hello")))
+    _ <- invokeChatModel model (ModelText "hello") defaultCallOptions
+    requests <- reverse <$> readIORef requestsRef
+    requests
+      `shouldBe` [[Human (humanMessage (TextContent "hello"))]]
+
+  it "passes the stop words to the provider and cuts the output at the first one" $ do
+    stopsRef <- newIORef []
+    let model =
+          simpleChatModel "test" $ \request -> do
+            modifyIORef' stopsRef (generateStop request :)
+            pure
+              ( AI
+                  ( aiMessage
+                      ( TextContent
+                          (cutAtFirstStop (generateStop request) "hello world")
+                      )
+                  )
+              )
+        options = defaultCallOptions {callStop = [" world", " hello"]}
+    message <- invokeChatModel model (ModelText "hello world") options
+    message `shouldBe` AI (aiMessage (TextContent "hello"))
+    stops <- reverse <$> readIORef stopsRef
+    stops `shouldBe` [[" world", " hello"]]
+
+  it "generates one result list per input with generatePromptChatModel" $ do
+    requestsRef <- newIORef []
+    let model =
+          simpleChatModel "test" $ \request -> do
+            modifyIORef' requestsRef (generateMessages request :)
+            pure (AI (aiMessage (TextContent "reply")))
+    result <-
+      generatePromptChatModel
+        model
+        [ModelText "first", ModelText "second"]
+        defaultCallOptions
+    requests <- reverse <$> readIORef requestsRef
+    requests
+      `shouldBe` [ [Human (humanMessage (TextContent "first"))]
+                 , [Human (humanMessage (TextContent "second"))]
+                 ]
+    map (map candidateContent) (llmResultGenerations result)
+      `shouldBe` [[Just "reply"], [Just "reply"]]
 
   it "sees one start with batch size one, one end with one candidate, and no error" $ do
     eventsRef <- newIORef []
@@ -210,6 +270,27 @@ testMessages =
   [ Human (humanMessage (TextContent "hello"))
   , AI (aiMessage (TextContent "hi"))
   ]
+
+-- | Cut a text at the first occurrence of any stop word.
+cutAtFirstStop :: [Text] -> Text -> Text
+cutAtFirstStop stops text =
+  case
+    [ prefix
+    | stop <- stops
+    , not (Text.null stop)
+    , let (prefix, suffix) = Text.breakOn stop text
+    , not (Text.null suffix)
+    ] of
+    [] -> text
+    prefixes -> Text.take (minimum (map Text.length prefixes)) text
+
+-- | The text of one candidate generation.
+candidateContent :: GenerationValue -> Maybe Text
+candidateContent (ChatGenerationValue generation) =
+  case messageContent (chatGenerationMessage generation) of
+    TextContent text -> Just text
+    BlockContent _ -> Nothing
+candidateContent (PlainGeneration _) = Nothing
 
 -- | A generation operation that produces no candidate.
 emptyGeneration :: GenerateRequest -> IO ChatResult
