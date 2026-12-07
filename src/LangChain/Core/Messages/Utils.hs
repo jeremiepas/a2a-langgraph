@@ -11,6 +11,9 @@ module LangChain.Core.Messages.Utils
   ( MessageLike (..)
   , convertToMessage
   , toMessages
+  , messageFromJson
+  , messagesFromJson
+  , messageChunkToMessage
   ) where
 
 import Data.Aeson (Value (..), eitherDecodeStrict', fromJSON)
@@ -31,12 +34,13 @@ import LangChain.Core.Messages.Base
   , MessageError (..)
   , contentFromValue
   )
+import qualified LangChain.Core.Messages.Chat as Chat
 import qualified LangChain.Core.Messages.Function as Function
 import qualified LangChain.Core.Messages.Human as Human
 import qualified LangChain.Core.Messages.Modifier as Modifier
 import qualified LangChain.Core.Messages.System as System
 import qualified LangChain.Core.Messages.Tool as Tool
-import LangChain.Core.Messages.Types (Message (..))
+import LangChain.Core.Messages.Types (Message (..), MessageChunk (..))
 
 -- | The accepted message-like input forms.
 --
@@ -64,6 +68,116 @@ data MessageLike
 -- the conversion, following the Python @convert_to_messages@.
 toMessages :: [MessageLike] -> Either MessageError [Message]
 toMessages = traverse convertToMessage
+
+-- | Read a message from its Python @{type, data}@ envelope.
+--
+-- The reader dispatches on the @type@ key over the six message types, the
+-- remove message and the six chunk types. A chunk is converted to its parent
+-- message with 'messageChunkToMessage', so the result is always a 'Message'. A
+-- bare data object is accepted too, because it carries the same @type@ key. A
+-- serializable constructor envelope is read structurally through
+-- 'convertEnvelope'.
+messageFromJson :: Value -> Either MessageError Message
+messageFromJson value
+  | isEnvelope value = convertEnvelope value
+  | otherwise = do
+      typeName <- messageTypeField value
+      case typeName of
+        "human" -> MessageHuman <$> Human.humanMessageFromJson value
+        "system" -> MessageSystem <$> System.systemMessageFromJson value
+        "ai" -> MessageAI <$> AI.aiMessageFromJson value
+        "tool" -> MessageTool <$> Tool.toolMessageFromJson value
+        "chat" -> MessageChat <$> Chat.chatMessageFromJson value
+        "function" -> MessageFunction <$> Function.functionMessageFromJson value
+        "remove" -> MessageRemove <$> Modifier.removeMessageFromJson value
+        _
+          | isChunkTypeName typeName ->
+              messageChunkToMessage <$> messageChunkFromJson value
+          | otherwise -> Left (unexpectedMessageType typeName)
+
+-- | Read a list of messages from their Python dictionary forms.
+--
+-- Every value is read with 'messageFromJson'; the first failure aborts the
+-- conversion, following the Python @messages_from_dict@.
+messagesFromJson :: [Value] -> Either MessageError [Message]
+messagesFromJson = traverse messageFromJson
+
+-- | Convert a message chunk to its parent message.
+--
+-- The chunk's common fields, its parsed tool calls and its extra data are kept.
+-- The chunk type, the tool-call fragments and the chunk position are dropped,
+-- following the Python @message_chunk_to_message@.
+messageChunkToMessage :: MessageChunk -> Message
+messageChunkToMessage (HumanChunk chunk) =
+  MessageHuman (Human.humanChunkMessage chunk)
+messageChunkToMessage (SystemChunk chunk) =
+  MessageSystem (System.systemChunkMessage chunk)
+messageChunkToMessage (AIChunk chunk) =
+  MessageAI (AI.aiChunkMessage chunk)
+messageChunkToMessage (ToolChunk chunk) =
+  MessageTool (Tool.toolChunkMessage chunk)
+messageChunkToMessage (ChatChunk chunk) =
+  MessageChat (Chat.chatChunkMessage chunk)
+messageChunkToMessage (FunctionChunk chunk) =
+  MessageFunction (Function.functionChunkMessage chunk)
+
+-- | Read a message chunk from its Python @{type, data}@ envelope.
+--
+-- The reader dispatches on the chunk type name; an unexpected name is a
+-- 'MessageError' that names it. The chunk parsers keep the tool-call fragments
+-- and the chunk position.
+messageChunkFromJson :: Value -> Either MessageError MessageChunk
+messageChunkFromJson value = do
+  typeName <- messageTypeField value
+  case typeName of
+    "HumanMessageChunk" -> HumanChunk <$> Human.humanMessageChunkFromJson value
+    "SystemMessageChunk" -> SystemChunk <$> System.systemMessageChunkFromJson value
+    "AIMessageChunk" -> AIChunk <$> AI.aiMessageChunkFromJson value
+    "ToolMessageChunk" -> ToolChunk <$> Tool.toolMessageChunkFromJson value
+    "ChatMessageChunk" -> ChatChunk <$> Chat.chatMessageChunkFromJson value
+    "FunctionMessageChunk" ->
+      FunctionChunk <$> Function.functionMessageChunkFromJson value
+    _ -> Left (unexpectedMessageType typeName)
+
+-- | Read the Python type name of a message object.
+--
+-- The name is read from the top-level @type@ key of an envelope and, for a
+-- bare data object, from its own @type@ key.
+messageTypeField :: Value -> Either MessageError Text
+messageTypeField (Object envelope) =
+  case KeyMap.lookup "type" envelope of
+    Just (String typeName) -> Right typeName
+    _ ->
+      case KeyMap.lookup "data" envelope of
+        Just (Object dataObject) ->
+          case KeyMap.lookup "type" dataObject of
+            Just (String typeName) -> Right typeName
+            _ -> Left missingMessageType
+        _ -> Left missingMessageType
+messageTypeField _ = Left missingMessageType
+
+-- | The error raised when an object has no message type.
+missingMessageType :: MessageError
+missingMessageType =
+  MessageError
+    "messageFromJson: the message object has no type field"
+
+-- | The error raised for a type name outside the dispatch, copied from Python.
+unexpectedMessageType :: Text -> MessageError
+unexpectedMessageType typeName =
+  MessageError ("Got unexpected message type: " <> typeName)
+
+-- | Whether a Python type name is one of the six chunk type names.
+isChunkTypeName :: Text -> Bool
+isChunkTypeName typeName =
+  typeName
+    `elem` [ "HumanMessageChunk"
+           , "SystemMessageChunk"
+           , "AIMessageChunk"
+           , "ToolMessageChunk"
+           , "ChatMessageChunk"
+           , "FunctionMessageChunk"
+           ]
 
 -- | Convert one message-like input to a message.
 --

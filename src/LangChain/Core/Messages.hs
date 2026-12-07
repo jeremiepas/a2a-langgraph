@@ -36,6 +36,7 @@ import LangChain.Core.Messages.Base
     ( MessageError
     , messageAdditionalKwargs
     , messageContent
+    , messageFromJson
     , messageId
     , messageName
     , messageResponseMetadata

@@ -36,6 +36,8 @@ import LangChain.Core.Messages.Tool
   , toolCallChunk
   , toolCallTypeName
   )
+import LangChain.Core.Messages.Types (Message (..), MessageChunk (..))
+import LangChain.Core.Messages.Utils (messageChunkToMessage)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 spec :: Spec
@@ -162,6 +164,30 @@ spec = describe "LangChain.Core.Messages.AI" $ do
               Nothing
       aiInvalidToolCalls (aiChunkMessage message)
         `shouldBe` [invalidToolCall Nothing (Just "foo") (Just "[1]") Nothing]
+
+    it "converts an AI chunk x with identifier 1 to an AI message without chunks" $ do
+      let chunk =
+            newAIMessageChunk
+              ( newAIMessage
+                  ((baseMessage (TextContent "x")) {messageId = Just "1"})
+                  []
+                  []
+                  Nothing
+              )
+              [ toolCallChunk
+                  (Just "1")
+                  (Just "foo")
+                  (Just "{\"a\": 1}")
+                  (Just 0)
+              ]
+              (Just ChunkLast)
+          expected =
+            newAIMessage
+              ((baseMessage (TextContent "x")) {messageId = Just "1"})
+              [toolCall (Just "1") "foo" (object ["a" .= (1 :: Int)])]
+              []
+              Nothing
+      messageChunkToMessage (AIChunk chunk) `shouldBe` MessageAI expected
 
   describe "JSON" $ do
     it "writes and reads back an AI message with a tool call and usage" $ do

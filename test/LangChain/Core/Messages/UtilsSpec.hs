@@ -5,16 +5,22 @@ import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified LangChain.Core.Messages.Base as Base
+import qualified LangChain.Core.Messages.Human as Human
 import LangChain.Core.Messages.Tool (ToolCall (..), toolCallTypeName)
 import LangChain.Core.Messages.Types
-  ( messageAdditionalKwargs
+  ( Message (..)
+  , messageAdditionalKwargs
   , messageContent
   , messageId
   , messageName
   , messageToolCalls
   , messageType
   )
-import LangChain.Core.Messages.Utils (MessageLike (..), toMessages)
+import LangChain.Core.Messages.Utils
+  ( MessageLike (..)
+  , messagesFromJson
+  , toMessages
+  )
 import Test.Hspec
   ( Spec
   , describe
@@ -129,3 +135,35 @@ spec = describe "LangChain.Core.Messages.Utils" $ do
       fmap (map messageContent) result
         `shouldBe` Right [Base.TextContent "envelope"]
       fmap (map messageId) result `shouldBe` Right [Just "e1"]
+
+  describe "messagesFromJson" $ do
+    it "round-trips Hi with identifier 1 through messageToObject and messagesFromJson" $ do
+      let base =
+            Base.BaseMessage
+              { Base.messageContent = Base.TextContent "Hi"
+              , Base.messageAdditionalKwargs = Map.empty
+              , Base.messageResponseMetadata = Map.empty
+              , Base.messageName = Nothing
+              , Base.messageId = Just "1"
+              }
+          message = MessageHuman (Human.HumanMessage base)
+          dataObject = Base.messageToObject base "human"
+          envelope = Base.messageToJson base "human"
+      messagesFromJson [envelope] `shouldBe` Right [message]
+      messagesFromJson [dataObject] `shouldBe` Right [message]
+
+    it "refuses an unexpected type with an error naming it" $ do
+      let value =
+            object
+              [ "type" .= ("wizard" :: Text)
+              , "data" .= object []
+              ]
+      case messagesFromJson [value] of
+        Left err -> do
+          Base.messageErrorText err
+            `shouldSatisfy` Text.isInfixOf "wizard"
+          Base.messageErrorText err
+            `shouldSatisfy` Text.isInfixOf "unexpected message type"
+        Right messages ->
+          expectationFailure
+            ("expected the unknown type to fail, got " <> show (map messageType messages))
