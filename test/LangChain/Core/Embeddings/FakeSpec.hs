@@ -52,3 +52,13 @@ spec = do
       documents `shouldBe` [query, query]
       changed <- embedDocuments model ["Hello world!", "Goodbye world!"]
       changed `shouldNotBe` documents
+
+    it "embeds a two-text list deterministically and changes it only at the changed text" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 10)
+      first <- embedDocuments model ["Hello world!", "Hello world!"]
+      second <- embedDocuments model ["Hello world!", "Hello world!"]
+      changed <- embedDocuments model ["Hello world!", "Goodbye world!"]
+      second `shouldBe` first
+      changed `shouldNotBe` first
+      take 1 changed `shouldBe` take 1 first
+      drop 1 changed `shouldNotBe` drop 1 first
