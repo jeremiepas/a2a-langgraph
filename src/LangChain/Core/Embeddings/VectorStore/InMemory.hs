@@ -5,6 +5,16 @@
 
 -- | The in-memory vector store: add, delete and get documents, search by
 -- similarity, search with maximal marginal relevance, and save or load.
+--
+-- This module ports @libs/core/langchain_core/vectorstores/in_memory.py@ of
+-- @langchain-core@ 1.8.6.
+--
+-- A similarity search compares the query vector with the vector of every
+-- matching document by cosine similarity. A zero vector has no direction, so a
+-- zero query vector, or a store whose every matching document holds the zero
+-- vector, leaves every score not a number and makes the search fail with
+-- 'StoreCosineError' wrapping @CosineAllNaN@: a model must not return a zero
+-- vector for a search to succeed.
 module LangChain.Core.Embeddings.VectorStore.InMemory
   ( InMemoryVectorStore (..)
   , newInMemoryVectorStore

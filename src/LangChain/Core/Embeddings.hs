@@ -5,6 +5,16 @@
 
 -- | The embedding model interface: embedding a list of texts and embedding a
 -- query.
+--
+-- This module ports @libs/core/langchain_core/embeddings/embeddings.py@ and the
+-- re-exports of @libs/core/langchain_core/embeddings/__init__.py@ of
+-- @langchain-core@ 1.8.6.
+--
+-- A similarity search scores vectors by cosine similarity, and a zero vector has
+-- no direction. A zero query vector, or a store whose every candidate vector is
+-- zero, therefore leaves every score not a number and makes the search fail with
+-- @CosineAllNaN@; a model must not return the zero vector for a search to
+-- succeed.
 module LangChain.Core.Embeddings
   ( Embeddings (..)
   , embeddingFunction

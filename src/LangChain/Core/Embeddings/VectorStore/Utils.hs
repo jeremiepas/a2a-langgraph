@@ -5,6 +5,15 @@
 
 -- | The vector helpers of the store: cosine similarity of matrices and the
 -- maximal marginal relevance selection.
+--
+-- This module ports @libs/core/langchain_core/vectorstores/utils.py@ of
+-- @langchain-core@ 1.8.6.
+--
+-- The cosine similarity of a row with the zero vector is not a number. When
+-- every computed score is not a number, as when the only row compared is the
+-- zero vector, the helper fails with 'CosineAllNaN' rather than return a score.
+-- A search therefore fails on a zero vector whenever no score is finite, and a
+-- model must not return one for a search to succeed.
 module LangChain.Core.Embeddings.VectorStore.Utils
   ( CosineError (..)
   , cosineSimilarityMatrix

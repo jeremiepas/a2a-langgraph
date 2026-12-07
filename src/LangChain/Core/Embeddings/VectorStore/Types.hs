@@ -4,6 +4,15 @@
 --
 
 -- | The document and vector entry types of a vector store.
+--
+-- This module ports the @Document@ and @VectorEntry@ parts of
+-- @libs/core/langchain_core/vectorstores/in_memory.py@ of @langchain-core@
+-- 1.8.6.
+--
+-- A stored entry whose vector is the zero vector has no direction: it scores
+-- zero against a non-zero query and makes a search fail when it is the only
+-- candidate or the query is also zero. A model must return a non-zero vector for
+-- a search to succeed.
 module LangChain.Core.Embeddings.VectorStore.Types
   ( Document (..)
   , VectorEntry (..)

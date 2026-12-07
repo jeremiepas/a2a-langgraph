@@ -5,6 +5,19 @@
 
 -- | Fake embedding models for tests: a pseudo-random model and a deterministic
 -- model seeded from the text.
+--
+-- This module ports @libs/core/langchain_core/embeddings/fake.py@ of
+-- @langchain-core@ 1.8.6.
+--
+-- The pseudo-random model draws a new vector on every call, so it promises
+-- nothing about the vector of a text across calls; the deterministic model
+-- derives its seed from the SHA-256 digest of the text and gives the same vector
+-- every time.
+--
+-- A similarity search compares vectors by cosine similarity and fails when every
+-- score is not a number, as with the zero vector. A fake draw is a non-zero
+-- vector in practice, but a test that needs a controlled search uses a fixed
+-- non-zero vector rather than relying on a draw.
 module LangChain.Core.Embeddings.Fake
   ( FakeEmbeddings (..)
   , fakeEmbeddingModel
@@ -27,7 +40,7 @@ data FakeEmbeddings = FakeEmbeddings
     fakeEmbeddingsSize :: !Int
   }
 
--- | Build the embedding model of a 'FakeEmbeddings'.
+-- | Build the embedding model of a @FakeEmbeddings@.
 --
 -- The document and query operations both draw @fakeEmbeddingsSize@ new
 -- standard-normal coordinates per call, so the same text does not necessarily
@@ -46,7 +59,7 @@ data DeterministicFakeEmbedding = DeterministicFakeEmbedding
     deterministicFakeSize :: !Int
   }
 
--- | Build the embedding model of a 'DeterministicFakeEmbedding'.
+-- | Build the embedding model of a @DeterministicFakeEmbedding@.
 --
 -- The document and query operations both derive a seed from the text with
 -- 'deterministicSeed' and draw @deterministicFakeSize@ standard-normal
