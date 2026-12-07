@@ -11,7 +11,14 @@ import LangChain.Core.Messages.Content
   , NonStandardContentBlock (..)
   )
 import qualified LangChain.Core.Messages.Human as Human
-import LangChain.Core.Messages.Tool (ToolCall (..), toolCall, toolCallTypeName)
+import qualified LangChain.Core.Messages.System as System
+import LangChain.Core.Messages.Tool
+  ( MessageStatus (..)
+  , ToolCall (..)
+  , ToolMessage (..)
+  , toolCall
+  , toolCallTypeName
+  )
 import LangChain.Core.Messages.Types
   ( Message (..)
   , messageAdditionalKwargs
@@ -24,9 +31,14 @@ import LangChain.Core.Messages.Types
 import LangChain.Core.Messages.Utils
   ( BufferFormat (..)
   , BufferOptions (..)
+  , FilterOptions (..)
   , MessageLike (..)
+  , MessageType (..)
+  , ToolCallFilter (..)
   , bufferFormatFromText
   , defaultBufferOptions
+  , defaultFilterOptions
+  , filterMessages
   , getBufferString
   , messagesFromJson
   , toMessages
@@ -270,10 +282,146 @@ spec = describe "LangChain.Core.Messages.Utils" $ do
         Right _ ->
           expectationFailure "expected the unrecognised format to fail"
 
+  describe "filterMessages" $ do
+    it "keeps only the human blur" $ do
+      let system =
+            systemMessageNamed
+              (Base.TextContent "foo")
+              (Just "blah")
+              (Just "1")
+          human =
+            humanMessageNamed
+              (Base.TextContent "bar")
+              (Just "blur")
+              (Just "2")
+          options = defaultFilterOptions {filterIncludeNames = ["blur"]}
+      filterMessages options [system, human] `shouldBe` [human]
+
+    it "keeps call 1 and removes call 2 with its tool answer" $ do
+      let call1 = toolCall (Just "1") "first" (object [])
+          call2 = toolCall (Just "2") "second" (object [])
+          ai = aiMessageWith (Base.TextContent "") [call1, call2]
+          answer1 = toolAnswerWith (Base.TextContent "one") "1"
+          answer2 = toolAnswerWith (Base.TextContent "two") "2"
+          options = defaultFilterOptions {filterToolCalls = DropToolCalls ["2"]}
+      filterMessages options [ai, answer1, answer2]
+        `shouldBe` [aiMessageWith (Base.TextContent "") [call1], answer1]
+
+    it "removes the matching tool_use block from the AI content" $ do
+      let call1 = toolCall (Just "1") "first" (object [])
+          call2 = toolCall (Just "2") "second" (object [])
+          firstBlock = toolUseBlock "1"
+          secondBlock = toolUseBlock "2"
+          ai =
+            aiMessageWith
+              (Base.BlockContent [firstBlock, secondBlock])
+              [call1, call2]
+          expected =
+            aiMessageWith (Base.BlockContent [firstBlock]) [call1]
+          options = defaultFilterOptions {filterToolCalls = DropToolCalls ["2"]}
+      filterMessages options [ai] `shouldBe` [expected]
+
+    it "drops every AI message with tool calls and every tool message for all" $ do
+      let aiWithCalls =
+            aiMessageWith
+              (Base.TextContent "")
+              [toolCall (Just "1") "search" (object [])]
+          aiWithoutCalls = aiMessageWith (Base.TextContent "plain") []
+          answer = toolAnswerWith (Base.TextContent "one") "1"
+          human = humanMessageWith (Base.TextContent "hi")
+          options = defaultFilterOptions {filterToolCalls = DropAllToolCalls}
+      filterMessages options [aiWithCalls, aiWithoutCalls, answer, human]
+        `shouldBe` [aiWithoutCalls, human]
+
+    it "includes and excludes by type name, concrete type and identifier" $ do
+      let human =
+            humanMessageNamed
+              (Base.TextContent "hi")
+              Nothing
+              (Just "h1")
+          system = systemMessageNamed (Base.TextContent "sys") Nothing Nothing
+          ai = aiMessageWith (Base.TextContent "ai") []
+      filterMessages
+        (defaultFilterOptions {filterIncludeTypes = [NamedMessageType "human"]})
+        [human, ai]
+        `shouldBe` [human]
+      filterMessages
+        (defaultFilterOptions {filterIncludeTypes = [AIMessageType]})
+        [human, ai]
+        `shouldBe` [ai]
+      filterMessages
+        (defaultFilterOptions {filterExcludeTypes = [SystemMessageType]})
+        [human, system]
+        `shouldBe` [human]
+      filterMessages
+        (defaultFilterOptions {filterExcludeIds = ["h1"]})
+        [human, system]
+        `shouldBe` [system]
+
+    it "does not change the input messages" $ do
+      let call1 = toolCall (Just "1") "first" (object [])
+          ai = aiMessageWith (Base.TextContent "") [call1]
+          answer = toolAnswerWith (Base.TextContent "one") "1"
+          original = [ai, answer]
+          snapshot = original
+          options = defaultFilterOptions {filterToolCalls = DropAllToolCalls}
+      filterMessages defaultFilterOptions original `shouldBe` original
+      filterMessages options original `shouldBe` []
+      original `shouldBe` snapshot
+
 -- | Build a human message with the given content.
 humanMessageWith :: Base.Content -> Message
 humanMessageWith content =
   MessageHuman (Human.HumanMessage (baseMessage content))
+
+-- | Build a human message with the given name and identifier.
+humanMessageNamed :: Base.Content -> Maybe Text -> Maybe Text -> Message
+humanMessageNamed content name identifier =
+  MessageHuman
+    ( Human.HumanMessage
+        ( (baseMessage content)
+            { Base.messageName = name
+            , Base.messageId = identifier
+            }
+        )
+    )
+
+-- | Build a system message with the given name and identifier.
+systemMessageNamed :: Base.Content -> Maybe Text -> Maybe Text -> Message
+systemMessageNamed content name identifier =
+  MessageSystem
+    ( System.SystemMessage
+        ( (baseMessage content)
+            { Base.messageName = name
+            , Base.messageId = identifier
+            }
+        )
+    )
+
+-- | Build a tool message that answers the given call identifier.
+toolAnswerWith :: Base.Content -> Text -> Message
+toolAnswerWith content callId =
+  MessageTool
+    ToolMessage
+      { toolMessageBase = baseMessage content
+      , toolMessageCallId = callId
+      , toolMessageArtifact = Nothing
+      , toolMessageStatus = MessageSuccess
+      }
+
+-- | Build a provider @tool_use@ content block for the given call identifier.
+toolUseBlock :: Text -> ContentBlock
+toolUseBlock callId =
+  NonStandardBlock
+    NonStandardContentBlock
+      { nonStandardBlockValue =
+          object
+            [ "type" .= ("tool_use" :: Text)
+            , "id" .= callId
+            ]
+      , nonStandardBlockId = Just callId
+      , nonStandardBlockIndex = Nothing
+      }
 
 -- | Build a human message with the given content blocks.
 humanMessageWithBlocks :: [ContentBlock] -> Message

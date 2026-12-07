@@ -6,8 +6,8 @@
 -- buffer string, the OpenAI format and the approximate token counter.
 --
 -- This module currently ports the accepted message-like input forms, their
--- conversion to messages and the buffer string. The other utilities are added
--- by later tasks.
+-- conversion to messages, the buffer string and message filtering. The other
+-- utilities are added by later tasks.
 module LangChain.Core.Messages.Utils
   ( MessageLike (..)
   , convertToMessage
@@ -20,6 +20,11 @@ module LangChain.Core.Messages.Utils
   , defaultBufferOptions
   , bufferFormatFromText
   , getBufferString
+  , MessageType (..)
+  , ToolCallFilter (..)
+  , FilterOptions (..)
+  , defaultFilterOptions
+  , filterMessages
   ) where
 
 import Data.Aeson (Value (..), eitherDecodeStrict', encode, fromJSON, object, toJSON, (.=))
@@ -31,6 +36,7 @@ import qualified Data.ByteString.Lazy as Lazy
 import Data.Foldable (toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
@@ -54,6 +60,7 @@ import qualified LangChain.Core.Messages.Modifier as Modifier
 import qualified LangChain.Core.Messages.System as System
 import qualified LangChain.Core.Messages.Tool as Tool
 import LangChain.Core.Messages.Types (Message (..), MessageChunk (..))
+import qualified LangChain.Core.Messages.Types as Types
 
 -- | The accepted message-like input forms.
 --
@@ -1106,3 +1113,221 @@ numberText value =
       case (fromJSON value :: Result Double) of
         Success doubleValue -> Just (Text.pack (show doubleValue))
         Error _ -> Nothing
+
+-- | A message type accepted by 'filterMessages'.
+--
+-- Python accepts either a type name such as @ai@ or a message class such as
+-- @AIMessage@. The seven concrete constructors name the message classes and
+-- 'NamedMessageType' carries any Python type name.
+data MessageType
+  = HumanMessageType
+  -- ^ A human message.
+  | SystemMessageType
+  -- ^ A system message.
+  | AIMessageType
+  -- ^ An AI message.
+  | ToolMessageType
+  -- ^ A tool message.
+  | ChatMessageType
+  -- ^ A chat message.
+  | FunctionMessageType
+  -- ^ A function message.
+  | RemoveMessageType
+  -- ^ A remove message.
+  | NamedMessageType !Text
+  -- ^ A message type named by its Python type name.
+  deriving stock (Eq, Ord, Show)
+
+-- | How 'filterMessages' treats tool calls.
+data ToolCallFilter
+  = KeepToolCalls
+  -- ^ Keep every tool call and every tool message.
+  | DropAllToolCalls
+  -- ^ Remove every AI message that has tool calls and every tool message.
+  | DropToolCalls ![Text]
+  -- ^ Remove the listed calls and the tool messages that answer them.
+  deriving stock (Eq, Show)
+
+-- | The include and exclude conditions of 'filterMessages'.
+--
+-- An empty list is no condition. With no include condition a message is
+-- included unless it is excluded; with an include condition it is included
+-- only when it matches one of the include lists.
+data FilterOptions = FilterOptions
+  { filterIncludeNames :: ![Text]
+  -- ^ The message names to include.
+  , filterExcludeNames :: ![Text]
+  -- ^ The message names to exclude.
+  , filterIncludeTypes :: ![MessageType]
+  -- ^ The message types to include.
+  , filterExcludeTypes :: ![MessageType]
+  -- ^ The message types to exclude.
+  , filterIncludeIds :: ![Text]
+  -- ^ The message identifiers to include.
+  , filterExcludeIds :: ![Text]
+  -- ^ The message identifiers to exclude.
+  , filterToolCalls :: !ToolCallFilter
+  -- ^ How to treat tool calls and the messages that answer them.
+  }
+  deriving stock (Eq, Show)
+
+-- | The empty filter: every message is kept and every tool call is kept.
+defaultFilterOptions :: FilterOptions
+defaultFilterOptions =
+  FilterOptions
+    { filterIncludeNames = []
+    , filterExcludeNames = []
+    , filterIncludeTypes = []
+    , filterExcludeTypes = []
+    , filterIncludeIds = []
+    , filterExcludeIds = []
+    , filterToolCalls = KeepToolCalls
+    }
+
+-- | Filter messages by name, type, identifier and tool call.
+--
+-- A message is excluded when it matches an exclude name, type or identifier.
+-- With no include condition it is included unless excluded; with an include
+-- condition it is included only when it matches one. The tool-call filter
+-- removes whole AI and tool messages, or the listed calls together with the
+-- tool messages that answer them and the matching provider @tool_use@ blocks.
+-- The input messages are never changed.
+filterMessages :: FilterOptions -> [Message] -> [Message]
+filterMessages options = mapMaybe (filterMessage options)
+
+-- | Filter one message, returning 'Nothing' when it is removed.
+filterMessage :: FilterOptions -> Message -> Maybe Message
+filterMessage options message
+  | isExcluded options message = Nothing
+  | otherwise = do
+      kept <- applyToolCallFilter (filterToolCalls options) message
+      if isIncluded options kept then Just kept else Nothing
+
+-- | Whether a message matches an exclude name, type or identifier.
+isExcluded :: FilterOptions -> Message -> Bool
+isExcluded options message =
+  matchesName (filterExcludeNames options) message
+    || any (`messageMatchesType` message) (filterExcludeTypes options)
+    || matchesId (filterExcludeIds options) message
+
+-- | Whether a message satisfies the include conditions.
+isIncluded :: FilterOptions -> Message -> Bool
+isIncluded options message =
+  noIncludeConditions
+    || matchesName (filterIncludeNames options) message
+    || any (`messageMatchesType` message) (filterIncludeTypes options)
+    || matchesId (filterIncludeIds options) message
+  where
+    noIncludeConditions =
+      null (filterIncludeNames options)
+        && null (filterIncludeTypes options)
+        && null (filterIncludeIds options)
+
+-- | Whether a message carries one of the given names.
+matchesName :: [Text] -> Message -> Bool
+matchesName names message =
+  case Types.messageName message of
+    Just name -> name `elem` names
+    Nothing -> False
+
+-- | Whether a message carries one of the given identifiers.
+matchesId :: [Text] -> Message -> Bool
+matchesId identifiers message =
+  case Types.messageId message of
+    Just identifier -> identifier `elem` identifiers
+    Nothing -> False
+
+-- | Whether a message belongs to a filter message type.
+messageMatchesType :: MessageType -> Message -> Bool
+messageMatchesType messageType message =
+  case filterMessageTypeName messageType of
+    Just typeName -> Types.messageType message == typeName
+    Nothing -> False
+
+-- | The Python type name a filter condition names.
+filterMessageTypeName :: MessageType -> Maybe Text
+filterMessageTypeName HumanMessageType = Just "human"
+filterMessageTypeName SystemMessageType = Just "system"
+filterMessageTypeName AIMessageType = Just "ai"
+filterMessageTypeName ToolMessageType = Just "tool"
+filterMessageTypeName ChatMessageType = Just "chat"
+filterMessageTypeName FunctionMessageType = Just "function"
+filterMessageTypeName RemoveMessageType = Just "remove"
+filterMessageTypeName (NamedMessageType typeName) = Just typeName
+
+-- | Apply the tool-call filter to one message.
+applyToolCallFilter :: ToolCallFilter -> Message -> Maybe Message
+applyToolCallFilter KeepToolCalls message = Just message
+applyToolCallFilter DropAllToolCalls message =
+  case message of
+    MessageAI message'
+      | not (null (AI.aiToolCalls message')) -> Nothing
+    MessageTool _ -> Nothing
+    _ -> Just message
+applyToolCallFilter (DropToolCalls excluded) message =
+  case message of
+    MessageAI message'
+      | not (null (AI.aiToolCalls message')) ->
+          let keptCalls = filter (keepToolCall excluded) (AI.aiToolCalls message')
+           in if null keptCalls
+                then Nothing
+                else
+                  let base = AI.aiMessageBase message'
+                      keptContent =
+                        dropToolUseBlocks excluded (messageContent base)
+                   in Just
+                        ( MessageAI
+                            message'
+                              { AI.aiToolCalls = keptCalls
+                              , AI.aiMessageBase =
+                                  base {messageContent = keptContent}
+                              }
+                        )
+    MessageTool message'
+      | Tool.toolMessageCallId message' `elem` excluded -> Nothing
+    _ -> Just message
+
+-- | Whether a tool call is kept by a list filter.
+--
+-- A call without an identifier cannot match the excluded identifiers, so it
+-- stays, following the Python @tool_call["id"] not in exclude_tool_calls@
+-- test.
+keepToolCall :: [Text] -> Tool.ToolCall -> Bool
+keepToolCall excluded call =
+  case Tool.toolCallId call of
+    Nothing -> True
+    Just callId -> callId `notElem` excluded
+
+-- | Remove the provider @tool_use@ blocks that answer an excluded call.
+dropToolUseBlocks :: [Text] -> Content -> Content
+dropToolUseBlocks excluded (BlockContent blocks) =
+  BlockContent (filter (keepContentBlock excluded) blocks)
+dropToolUseBlocks _ content = content
+
+-- | Whether a content block survives a tool-call filter.
+keepContentBlock :: [Text] -> ContentBlock -> Bool
+keepContentBlock excluded (NonStandardBlock block) =
+  not (isExcludedToolUseBlock excluded block)
+keepContentBlock _ (TextBlock _) = True
+
+-- | Whether a non-standard block is an excluded provider @tool_use@ block.
+isExcludedToolUseBlock :: [Text] -> NonStandardContentBlock -> Bool
+isExcludedToolUseBlock excluded block =
+  blockTypeName == Just "tool_use"
+    && maybe False (`elem` excluded) blockId
+  where
+    objectValue =
+      case nonStandardBlockValue block of
+        Object fields -> Just fields
+        _ -> Nothing
+
+    blockTypeName = do
+      fields <- objectValue
+      case KeyMap.lookup "type" fields of
+        Just (String text) -> Just text
+        _ -> Nothing
+
+    blockId =
+      case objectValue >>= KeyMap.lookup "id" of
+        Just (String text) -> Just text
+        _ -> nonStandardBlockId block
