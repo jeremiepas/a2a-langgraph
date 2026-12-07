@@ -130,6 +130,7 @@ test-suite spec
                   , LangChain.Core.Messages.HumanSpec
                   , LangChain.Core.Messages.ModifierSpec
                   , LangChain.Core.Messages.SystemSpec
+                  , LangChain.Core.Messages.ToolSpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
                   , LangGraph.Checkpoint.BaseSpec
