@@ -87,6 +87,18 @@ spec = do
             `shouldBe` Just (VectorEntry "1" expectedVector "hello" Map.empty)
         [] -> expectationFailure "the model returned no vector for hello"
 
+    it "replaces the entry at identifier 1 with baz and its metadata on a second add" $ do
+      let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
+          metadata = Map.fromList [("metadata", Aeson.String "value")]
+      store <- newInMemoryVectorStore model
+      _ <- addDocuments store [Document (Just "1") "bar" Map.empty] Nothing
+      identifiers <- addDocuments store [Document (Just "1") "baz" metadata] Nothing
+      identifiers `shouldBe` ["1"]
+      entries <- readIORef (storeEntries store)
+      Map.size entries `shouldBe` 1
+      fmap entryText (Map.lookup "1" entries) `shouldBe` Just "baz"
+      fmap entryMetadata (Map.lookup "1" entries) `shouldBe` Just metadata
+
     it "exposes the embedding model the store was created with" $ do
       let model = deterministicEmbeddingModel (DeterministicFakeEmbedding 3)
       store <- newInMemoryVectorStore model
