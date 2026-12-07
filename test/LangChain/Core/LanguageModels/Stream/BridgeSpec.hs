@@ -3,11 +3,14 @@ module LangChain.Core.LanguageModels.Stream.BridgeSpec (spec) where
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as Text
 import LangChain.Core.LanguageModels.Stream.Bridge
-  ( MessageChunk (..)
+  ( BridgedEvents (..)
+  , MessageChunk (..)
+  , chunksToEventList
   , chunksToEvents
   , chunksToMessage
   , finalizeBlock
@@ -19,6 +22,7 @@ import LangChain.Core.LanguageModels.Stream.Model
   ( InvalidToolCall (..)
   , Message (..)
   , MessageContent (..)
+  , Stream (..)
   , ToolCall (..)
   )
 import LangChain.Core.LanguageModels.Stream.Types
@@ -223,8 +227,8 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
           , chunkOf [toolCallChunkAt (Just 0) Nothing Nothing "{\"path\": "]
           , chunkOf [toolCallChunkAt (Just 0) Nothing Nothing "\"a.py\"}"]
           ]
-        events = chunksToEvents (Just "msg-1") chunks
-        deltas =
+    (events, _) <- chunksToEventList (Just "msg-1") chunks
+    let deltas =
           [ arguments
           | ContentBlockDelta _ (ToolCallArgsDelta arguments) <- events
           ]
@@ -256,8 +260,8 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
           [ chunkOf [toolCallChunkAt (Just 0) Nothing Nothing "{\"q\": "]
           , chunkOf [toolCallChunkAt (Just 0) (Just "c1") (Just "search") "\"x\"}"]
           ]
-        events = chunksToEvents (Just "msg-1") chunks
-        starts = [block | ContentBlockStart _ block <- events]
+    (events, _) <- chunksToEventList (Just "msg-1") chunks
+    let starts = [block | ContentBlockStart _ block <- events]
         finishes = [block | ContentBlockFinish _ block <- events]
         deltas =
           [ arguments
@@ -295,11 +299,11 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
               , nonStandardBlockId = Nothing
               , nonStandardBlockIndex = Just (BlockIndexInt 0)
               }
-        events =
-          chunksToEvents
-            (Just "msg-1")
-            [chunkOf [first], chunkOf [later]]
-        finishes = [block | ContentBlockFinish _ block <- events]
+    (events, _) <-
+      chunksToEventList
+        (Just "msg-1")
+        [chunkOf [first], chunkOf [later]]
+    let finishes = [block | ContentBlockFinish _ block <- events]
     case finishes of
       [block] -> do
         blockJsonText "id" block `shouldBe` Just "c1"
@@ -325,8 +329,8 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
               , nonStandardBlockId = Just "c1"
               , nonStandardBlockIndex = Just (BlockIndexInt 0)
               }
-        events = chunksToEvents (Just "msg-1") [chunkOf [block]]
-        starts = [started | ContentBlockStart _ started <- events]
+    (events, _) <- chunksToEventList (Just "msg-1") [chunkOf [block]]
+    let starts = [started | ContentBlockStart _ started <- events]
         finishes = [finished | ContentBlockFinish _ finished <- events]
         deltas =
           [ arguments
@@ -353,8 +357,8 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
           , chunkOf [toolCallChunkAt (Just 0) Nothing Nothing "{\"path\": "]
           , chunkOf [toolCallChunkAt (Just 0) Nothing Nothing "\"a.py\"}"]
           ]
-        events = chunksToEvents (Just "msg-1") chunks
-        rewritten = map blankToolCallDelta events
+    (events, _) <- chunksToEventList (Just "msg-1") chunks
+    let rewritten = map blankToolCallDelta events
         finishes = [block | ContentBlockFinish _ block <- rewritten]
     case finishes of
       [block] ->
@@ -393,8 +397,8 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
                   ", \"description\": \"Write a limerick\"}"
               ]
           ]
-        events = chunksToEvents (Just "msg-1") chunks
-        starts =
+    (events, _) <- chunksToEventList (Just "msg-1") chunks
+    let starts =
           [ (index, blockJsonText "id" block, blockJsonText "name" block)
           | ContentBlockStart index block <- events
           ]
@@ -457,7 +461,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
           [ chunkOf [textBlockAt Nothing "Hello"]
           , chunkOf [textBlockAt Nothing " world"]
           ]
-        events = chunksToEvents (Just "msg-1") chunks
+    (events, _) <- chunksToEventList (Just "msg-1") chunks
     map eventName events
       `shouldBe` [ "message-start"
                  , "content-block-start"
@@ -496,8 +500,8 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
           , chunkOf [textBlockAt (Just (BlockIndexText "txt_1")) "answer: "]
           , chunkOf [textBlockAt (Just (BlockIndexText "txt_1")) "42"]
           ]
-        events = chunksToEvents (Just "msg-1") chunks
-        starts =
+    (events, _) <- chunksToEventList (Just "msg-1") chunks
+    let starts =
           [ (index, blockTypeName block)
           | ContentBlockStart index block <- events
           ]
@@ -537,7 +541,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
             { messageChunkId = Just "msg-4"
             , messageChunkResponseMetadata = responseMetadata
             }
-        events = chunksToEvents Nothing [chunk]
+    (events, _) <- chunksToEventList Nothing [chunk]
     case events of
       (MessageStart identifier _ metadata : _) -> do
         identifier `shouldBe` Just "msg-4"
@@ -617,8 +621,8 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
                   , ("finish_reason", String "stop")
                   ]
             }
-        events = chunksToEvents (Just "msg-1") [chunk]
-        eventMetadata =
+    (events, _) <- chunksToEventList (Just "msg-1") [chunk]
+    let eventMetadata =
           [metadata | MessageStart _ _ metadata <- events]
             <> [metadata | MessageFinish metadata _ _ _ <- events]
     any (Map.member "lc_gateway_metadata") eventMetadata `shouldBe` False
@@ -630,6 +634,56 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
       `shouldBe` Just (String "stop")
     Map.lookup "output_version" (messageResponseMetadata message)
       `shouldBe` Just (String "v1")
+
+  it "gives the list form and the stream form the same events for the same chunks" $ do
+    let gatewayValue =
+          object
+            [ "provider" .= ("openai" :: Text)
+            , "model" .= ("resolved" :: Text)
+            ]
+        chunks =
+          [ (chunkOf [textBlockAt Nothing "Hello"])
+              { messageChunkId = Just "msg-1"
+              , messageChunkResponseMetadata =
+                  Map.fromList
+                    [ ("model_name", String "test-model")
+                    , ("lc_gateway_metadata", gatewayValue)
+                    ]
+              }
+          , chunkOf [reasoningBlock Nothing "hmm"]
+          ]
+    (listEvents, listGateway) <- chunksToEventList (Just "msg-1") chunks
+    chunkSource <- chunkStream chunks
+    bridged <- chunksToEvents (Just "msg-1") chunkSource
+    streamEvents <- drainEventStream (bridgedStream bridged)
+    streamGateway <- bridgedGatewayMetadata bridged
+    streamEvents `shouldBe` listEvents
+    streamGateway `shouldBe` listGateway
+    streamGateway `shouldBe` Just gatewayValue
+
+  it "reads the gateway metadata after a list run" $ do
+    let gatewayValue =
+          object
+            [ "provider" .= ("openai" :: Text)
+            , "model" .= ("resolved" :: Text)
+            ]
+        chunk =
+          (chunkOf [textBlockAt Nothing "OK"])
+            { messageChunkResponseMetadata =
+                Map.fromList
+                  [ ("lc_gateway_metadata", gatewayValue)
+                  , ("finish_reason", String "stop")
+                  ]
+            }
+    (events, gateway) <- chunksToEventList (Just "msg-1") [chunk]
+    map eventName events
+      `shouldBe` [ "message-start"
+                 , "content-block-start"
+                 , "content-block-delta"
+                 , "content-block-finish"
+                 , "message-finish"
+                 ]
+    gateway `shouldBe` Just gatewayValue
 
   it "merges additional keyword arguments across the chunks onto the assembled message" $ do
     let first =
@@ -652,8 +706,10 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
         "signature"
         (object ["tc-1" .= ("sig" :: Text), "tc-2" .= ("sig2" :: Text)])
 
-  it "produces zero events for an empty chunk stream" $
-    chunksToEvents Nothing [] `shouldBe` []
+  it "gives no event and no metadata for an empty list" $ do
+    (events, gateway) <- chunksToEventList Nothing []
+    events `shouldBe` []
+    gateway `shouldBe` Nothing
 
   it "reuses the wire index of an explicit integer index and assigns fresh indices in first-seen order" $ do
     let chunks =
@@ -661,8 +717,8 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
           , chunkOf [textBlockAt (Just (BlockIndexInt 5)) "cd"]
           , chunkOf [textBlockAt (Just (BlockIndexInt 7)) "ef"]
           ]
-        events = chunksToEvents Nothing chunks
-        starts = [index | ContentBlockStart index _ <- events]
+    (events, _) <- chunksToEventList Nothing chunks
+    let starts = [index | ContentBlockStart index _ <- events]
         finishes =
           [ (index, blockTextValue block)
           | ContentBlockFinish index block <- events
@@ -678,8 +734,8 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
           [ chunkOf [textBlockAt Nothing "a"]
           , chunkOf [reasoningBlock Nothing "b"]
           ]
-        events = chunksToEvents Nothing chunks
-        starts =
+    (events, _) <- chunksToEventList Nothing chunks
+    let starts =
           [ (index, blockTypeName block)
           | ContentBlockStart index block <- events
           ]
@@ -913,6 +969,31 @@ chunkOf content =
     , messageChunkUsageMetadata = Nothing
     , messageChunkAdditionalKwargs = Map.empty
     }
+
+-- | A pull stream over a fixed list of chunks.
+chunkStream :: [MessageChunk] -> IO (Stream MessageChunk)
+chunkStream chunks = do
+  remaining <- newIORef chunks
+  pure
+    Stream
+      { streamNext = do
+          current <- readIORef remaining
+          case current of
+            [] -> pure Nothing
+            (chunk : rest) -> do
+              writeIORef remaining rest
+              pure (Just chunk)
+      }
+
+-- | Drain a fixed event stream into its list.
+drainEventStream :: Stream StreamEvent -> IO [StreamEvent]
+drainEventStream stream = go []
+  where
+    go completed = do
+      next <- streamNext stream
+      case next of
+        Nothing -> pure (reverse completed)
+        Just event -> go (event : completed)
 
 -- | A text block at an optional source index.
 textBlockAt :: Maybe BlockIndex -> Text -> ContentBlock

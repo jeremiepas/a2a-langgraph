@@ -18,11 +18,15 @@
 -- wire index from @0@ in first-seen order. It emits the message start, a block
 -- start and its deltas as the block is first seen, the finish of every open
 -- block in first-seen order at the end of the chunks, and the message finish.
+-- The stream form returns the events with the gateway side channel of the
+-- call, and 'chunksToEventList' is the same bridge over a list of chunks.
 module LangChain.Core.LanguageModels.Stream.Bridge
   ( MessageChunk (..)
+  , BridgedEvents (..)
   , startSkeleton
   , finalizeBlock
   , chunksToEvents
+  , chunksToEventList
   , chunksToMessage
   , messageToEvents
   ) where
@@ -43,6 +47,7 @@ import LangChain.Core.LanguageModels.Stream.Model
   , InvalidToolCall (..)
   , Message (..)
   , MessageContent (..)
+  , Stream (..)
   , modelStreamOutput
   , newChatModelStream
   )
@@ -126,7 +131,19 @@ data BridgeState = BridgeState
 emptyBridgeState :: BridgeState
 emptyBridgeState = BridgeState [] emptyLedger Map.empty Nothing Map.empty
 
--- | Turn a list of chunks into the ordered events of a call.
+-- | The events of a chunk stream and the gateway metadata kept out of band.
+--
+-- The stream yields the ordered events a consumer projects, and the gateway
+-- metadata action returns the provider's @lc_gateway_metadata@ once the input
+-- has been consumed. The metadata never enters the events.
+data BridgedEvents = BridgedEvents
+  { bridgedStream :: !(Stream StreamEvent)
+  -- ^ The ordered events of the call.
+  , bridgedGatewayMetadata :: IO (Maybe Value)
+  -- ^ The gateway metadata the bridge kept out of the events.
+  }
+
+-- | Turn a chunk stream into the ordered events of a call.
 --
 -- An empty stream produces no event. Otherwise the first chunk supplies the
 -- message start: the producer identifier when it set one, the given identifier
@@ -138,9 +155,35 @@ emptyBridgeState = BridgeState [] emptyLedger Map.empty Nothing Map.empty
 -- with 'finalizeBlock', and the message finishes with the merged response
 -- metadata, the accumulated usage, the finish fields and the additional keyword
 -- arguments. The gateway's @lc_gateway_metadata@ never enters the events;
--- 'chunksToMessage' returns it out of band.
-chunksToEvents :: Maybe Text -> [MessageChunk] -> [StreamEvent]
-chunksToEvents messageId chunks = case chunks of
+-- 'bridgedGatewayMetadata' returns it out of band. The chunks are drained when
+-- this action runs, so the returned stream replays the same events a list of
+-- the same chunks yields with 'chunksToEventList'.
+chunksToEvents :: Maybe Text -> Stream MessageChunk -> IO BridgedEvents
+chunksToEvents messageId chunkStream = do
+  chunks <- drainStream chunkStream
+  events <- streamOfList (chunkEvents messageId chunks)
+  pure
+    BridgedEvents
+      { bridgedStream = events
+      , bridgedGatewayMetadata = pure (gatewayMetadataOf chunks)
+      }
+
+-- | Turn a list of chunks into the ordered events of a call.
+--
+-- This is the list form of 'chunksToEvents': the same chunks give the same
+-- events and the same out-of-band gateway metadata. An empty list gives no
+-- event and no metadata.
+chunksToEventList :: Maybe Text -> [MessageChunk] -> IO ([StreamEvent], Maybe Value)
+chunksToEventList messageId chunks = do
+  stream <- streamOfList chunks
+  bridged <- chunksToEvents messageId stream
+  events <- drainStream (bridgedStream bridged)
+  gateway <- bridgedGatewayMetadata bridged
+  pure (events, gateway)
+
+-- | The event list of a chunk list.
+chunkEvents :: Maybe Text -> [MessageChunk] -> [StreamEvent]
+chunkEvents messageId chunks = case chunks of
   [] -> []
   (firstChunk : _) ->
     let finalState = foldl' stepChunk emptyBridgeState chunks
@@ -152,9 +195,34 @@ chunksToEvents messageId chunks = case chunks of
                <> [messageFinishFor finalState accumulatedBlocks]
            )
 
+-- | Drain a pull stream into a list.
+drainStream :: Stream a -> IO [a]
+drainStream stream = go []
+  where
+    go completed = do
+      next <- streamNext stream
+      case next of
+        Nothing -> pure (reverse completed)
+        Just value -> go (value : completed)
+
+-- | Build a pull stream that yields a fixed list.
+streamOfList :: [a] -> IO (Stream a)
+streamOfList values = do
+  remaining <- newIORef values
+  pure
+    Stream
+      { streamNext = do
+          current <- readIORef remaining
+          case current of
+            [] -> pure Nothing
+            (value : rest) -> do
+              writeIORef remaining rest
+              pure (Just value)
+      }
+
 -- | Assemble the message of a chunk stream and return its gateway metadata.
 --
--- The message is the one the events of 'chunksToEvents' assemble, so its
+-- The message is the one the events of 'chunksToEventList' assemble, so its
 -- content, usage, identifier, tool calls and response metadata follow the
 -- same rules as a native call. In particular the response metadata is the
 -- start hints, then the finish metadata, then the finish fields, then the
@@ -169,10 +237,11 @@ chunksToEvents messageId chunks = case chunks of
 -- chat-model adapter.
 chunksToMessage :: Maybe Text -> [MessageChunk] -> IO (Message, Maybe Value)
 chunksToMessage messageId chunks = do
-  source <- eventSourceOf (chunksToEvents messageId chunks)
+  (events, gateway) <- chunksToEventList messageId chunks
+  source <- eventSourceOf events
   stream <- newChatModelStream messageId source
   message <- modelStreamOutput stream
-  pure (message, gatewayMetadataOf chunks)
+  pure (message, gateway)
 
 -- | Replay an existing message as the event stream of a call.
 --
