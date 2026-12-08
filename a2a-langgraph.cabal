@@ -42,6 +42,7 @@ library
                   , LangChain.Core.Tools.Render
                   , LangChain.Core.Tools.Simple
                   , LangChain.Core.Tools.Structured
+                  , LangChain.Core.Utils.JsonSchema
                   , LangGraph
                   , LangGraph.Cache.Base
                   , LangGraph.Cache.Memory
@@ -120,6 +121,7 @@ test-suite spec
                   , LangChain.Core.Tools.SimpleSpec
                   , LangChain.Core.Tools.StructuredSpec
                   , LangChain.Core.ToolsSpec
+                  , LangChain.Core.Utils.JsonSchemaSpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
                   , LangGraph.Checkpoint.BaseSpec
