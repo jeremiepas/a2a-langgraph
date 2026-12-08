@@ -19,7 +19,16 @@ import LangChain.Core.Load.Dump
   , dumpd
   , dumps
   )
-import LangChain.Core.Load.Load (loadData)
+import LangChain.Core.Load.Load
+  ( RegistryEntry (..)
+  , coreRegistry
+  , emptyRegistry
+  , loadData
+  , messagesRegistry
+  , registryFromTypes
+  , registryLookup
+  , withType
+  )
 import LangChain.Core.Load.Serializable
   ( LCField (..)
   , LCFields (..)
@@ -118,6 +127,38 @@ instance LCSerializable ConstructorFoo where
           , lcFieldValue = LCPlain (String (constructorFooBaz value))
           }
       ]
+
+-- | The caller type of the registry scenarios: namespace @["my", "app"]@, the
+-- name @Point@, an integer @x@ and an integer @y@, with a decoder from the
+-- constructor arguments.
+data Point = Point
+  { pointX :: !Int
+  , pointY :: !Int
+  }
+  deriving stock (Eq, Show)
+
+instance LCSerializable Point where
+  lcId _ = ["my", "app", "Point"]
+  lcIsSerializable _ = True
+  lcToKwargs value =
+    objectFields
+      [ LCField
+          { lcFieldName = "x"
+          , lcFieldRequired = True
+          , lcFieldDefault = Nothing
+          , lcFieldValue = LCPlain (toJSON (pointX value))
+          }
+      , LCField
+          { lcFieldName = "y"
+          , lcFieldRequired = True
+          , lcFieldDefault = Nothing
+          , lcFieldValue = LCPlain (toJSON (pointY value))
+          }
+      ]
+  lcFromKwargs kwargs = do
+    x <- expectInt "x" kwargs
+    y <- expectInt "y" kwargs
+    Right (Point x y)
 
 -- | A type with a required text and an optional text whose declared default is
 -- the empty text.
@@ -323,6 +364,12 @@ loadedToValue = \case
 expectText :: Text -> Map.Map Text Loaded -> Either LoadError Text
 expectText name kwargs = case Map.lookup name kwargs of
   Just (LoadedString value) -> Right value
+  _ -> Left (LCInvalidShape name)
+
+-- | Read a required integer constructor argument.
+expectInt :: Text -> Map.Map Text Loaded -> Either LoadError Int
+expectInt name kwargs = case Map.lookup name kwargs of
+  Just (LoadedNumber value) -> Right (truncate value)
   _ -> Left (LCInvalidShape name)
 
 -- | Read a required object constructor argument as plain JSON data.
@@ -664,7 +711,48 @@ spec = describe "LangChain.Core.Load" $ do
                 _ -> expectationFailure "expected the additional_kwargs object"
             _ -> expectationFailure "expected the constructor arguments"
         _ -> expectationFailure "expected a constructor object"
-  describe "Only declared identifiers are built" $ pure ()
+  describe "Only declared identifiers are built" $ do
+    it "builds a type present in a registry from its declared decoder" $ do
+      let registry = registryFromTypes [RegistryEntry (Proxy :: Proxy Point)]
+      case registryLookup registry ["my", "app", "Point"] of
+        Left err -> expectationFailure ("unexpected registry error: " <> show err)
+        Right decoder ->
+          case decoder (Map.fromList [("x", LoadedNumber 1), ("y", LoadedNumber 2)]) of
+            Right loaded ->
+              (fromLoaded loaded :: Either LoadError Point) `shouldBe` Right (Point 1 2)
+            Left err -> expectationFailure ("unexpected decode error: " <> show err)
+    it "adds a type with withType so a registry that started empty builds it" $ do
+      let registry = withType (Proxy :: Proxy Point) emptyRegistry
+      case registryLookup registry ["my", "app", "Point"] of
+        Left err -> expectationFailure ("unexpected registry error: " <> show err)
+        Right decoder ->
+          case decoder (Map.fromList [("x", LoadedNumber 1), ("y", LoadedNumber 2)]) of
+            Right loaded ->
+              (fromLoaded loaded :: Either LoadError Point) `shouldBe` Right (Point 1 2)
+            Left err -> expectationFailure ("unexpected decode error: " <> show err)
+    it "refuses Foo with LCIdentifierNotAllowed naming tests.load.Foo when the registry is empty" $
+      case registryLookup emptyRegistry ["tests", "load", "Foo"] of
+        Left (LCIdentifierNotAllowed ident) ->
+          ident `shouldBe` ["tests", "load", "Foo"]
+        Left err -> expectationFailure ("unexpected error: " <> show err)
+        Right _ -> expectationFailure "expected the empty registry to refuse the identifier"
+    it "refuses Point with LCIdentifierNotAllowed when the registry omits Point" $ do
+      let registry = registryFromTypes [RegistryEntry (Proxy :: Proxy ConstructorFoo)]
+      case registryLookup registry ["my", "app", "Point"] of
+        Left (LCIdentifierNotAllowed ident) ->
+          ident `shouldBe` ["my", "app", "Point"]
+        Left err -> expectationFailure ("unexpected error: " <> show err)
+        Right _ -> expectationFailure "expected the registry to refuse the unlisted identifier"
+    it "keeps the named message and core registries as allowlists that refuse a caller type" $ do
+      let identifier = ["tests", "load", "Point"]
+      case registryLookup messagesRegistry identifier of
+        Left (LCIdentifierNotAllowed ident) -> ident `shouldBe` identifier
+        Left err -> expectationFailure ("unexpected error: " <> show err)
+        Right _ -> expectationFailure "expected the messages registry to refuse the caller type"
+      case registryLookup coreRegistry identifier of
+        Left (LCIdentifierNotAllowed ident) -> ident `shouldBe` identifier
+        Left err -> expectationFailure ("unexpected error: " <> show err)
+        Right _ -> expectationFailure "expected the core registry to refuse the caller type"
   describe "Old identifiers are translated to current ones" $ pure ()
   describe "Secrets on read come only from the caller" $ do
     it "never reads the environment and leaves a forged secret marker in user data escaped" $ do
