@@ -34,6 +34,7 @@ import LangChain.Core.Messages.Utils
   , BufferOptions (..)
   , FilterOptions (..)
   , MessageLike (..)
+  , MessageRunnable (..)
   , MessageType (..)
   , OpenAIOptions (..)
   , TextFormat (..)
@@ -52,13 +53,16 @@ import LangChain.Core.Messages.Utils
   , defaultTextSplitter
   , defaultTokenCountOptions
   , filterMessages
+  , filterMessagesRunnable
   , getBufferString
   , mergeMessageRuns
+  , mergeMessageRunsRunnable
   , messagesFromJson
   , textFormatFromText
   , toMessages
   , tokenCounterFromText
   , trimMessages
+  , trimMessagesRunnable
   )
 import Test.Hspec
   ( Spec
@@ -534,6 +538,34 @@ spec = describe "LangChain.Core.Messages.Utils" $ do
             `shouldSatisfy` Text.isInfixOf "include_system"
         Right _ ->
           expectationFailure "expected include_system with first to fail"
+
+  describe "runnable wrappers" $ do
+    it "invokes filterMessagesRunnable on the same input as filterMessages" $ do
+      let system =
+            systemMessageNamed (Base.TextContent "foo") (Just "blah") (Just "1")
+          human =
+            humanMessageNamed (Base.TextContent "bar") (Just "blur") (Just "2")
+          messages = [system, human]
+          options = defaultFilterOptions {filterIncludeNames = ["blur"]}
+      invokeMessageRunnable (filterMessagesRunnable options) messages
+        `shouldBe` Right (filterMessages options messages)
+
+    it "invokes mergeMessageRunsRunnable on the same input as mergeMessageRuns" $ do
+      let messages =
+            [ humanMessageWith (Base.TextContent "foo")
+            , humanMessageWith (Base.TextContent "bar")
+            , humanMessageWith (Base.TextContent "baz")
+            ]
+      invokeMessageRunnable (mergeMessageRunsRunnable "<sep>") messages
+        `shouldBe` mergeMessageRuns "<sep>" messages
+
+    it "invokes trimMessagesRunnable on the same input as trimMessages" $ do
+      let options =
+            (trimOptions TrimLast 30 dummyTrimCounter)
+              { trimIncludeSystem = True
+              }
+      invokeMessageRunnable (trimMessagesRunnable options) trimConversation
+        `shouldBe` trimMessages options trimConversation
 
   describe "convertToOpenAIMessages" $ do
     it "converts Hello to role user content Hello" $ do

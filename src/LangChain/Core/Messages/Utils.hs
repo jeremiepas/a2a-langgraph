@@ -7,8 +7,9 @@
 --
 -- This module currently ports the accepted message-like input forms, their
 -- conversion to messages, the buffer string, message filtering, the merge of
--- consecutive message runs, message trimming, the OpenAI format and the
--- approximate token counter. The remaining utilities are added by later tasks.
+-- consecutive message runs, message trimming, the OpenAI format, the
+-- approximate token counter and the runnable wrappers over the filter, run
+-- merge and trim utilities. The remaining utilities are added by later tasks.
 module LangChain.Core.Messages.Utils
   ( MessageLike (..)
   , convertToMessage
@@ -26,7 +27,9 @@ module LangChain.Core.Messages.Utils
   , FilterOptions (..)
   , defaultFilterOptions
   , filterMessages
+  , filterMessagesRunnable
   , mergeMessageRuns
+  , mergeMessageRunsRunnable
   , TrimStrategy (..)
   , trimStrategyFromText
   , TokenCounter (..)
@@ -35,6 +38,8 @@ module LangChain.Core.Messages.Utils
   , defaultTrimOptions
   , defaultTextSplitter
   , trimMessages
+  , trimMessagesRunnable
+  , MessageRunnable (..)
   , TextFormat (..)
   , textFormatFromText
   , OpenAIOptions (..)
@@ -1630,6 +1635,48 @@ trimMessages options messages
             TrimFirst -> firstMaxTokens options messages
             TrimLast -> lastMaxTokens options messages
         )
+
+-- | A message transformation built with 'runnableLambda'.
+--
+-- This is the local form of the @Runnable@ that the Python no-argument
+-- utilities return. The pure utilities stay independent of the runnable layer;
+-- a caller builds one of the wrappers below and runs it with
+-- 'invokeMessageRunnable'.
+newtype MessageRunnable input output = MessageRunnable
+  { invokeMessageRunnable :: input -> Either MessageError output
+  -- ^ Run the transformation on one input.
+  }
+
+-- | Build a 'MessageRunnable' from one function.
+--
+-- This is the local form of the runnable layer's @runnableLambda@: the wrapper
+-- stores the function and 'invokeMessageRunnable' applies it.
+runnableLambda :: (input -> Either MessageError output) -> MessageRunnable input output
+runnableLambda = MessageRunnable
+
+-- | The runnable form of 'filterMessages'.
+--
+-- The wrapper is built with 'runnableLambda' and applies 'filterMessages' to
+-- the same list, so invoking it returns the pure result.
+filterMessagesRunnable :: FilterOptions -> MessageRunnable [Message] [Message]
+filterMessagesRunnable options =
+  runnableLambda (Right . filterMessages options)
+
+-- | The runnable form of 'mergeMessageRuns'.
+--
+-- The wrapper is built with 'runnableLambda' and applies 'mergeMessageRuns'
+-- with the same separator, so invoking it returns the pure result.
+mergeMessageRunsRunnable :: Text -> MessageRunnable [Message] [Message]
+mergeMessageRunsRunnable separator =
+  runnableLambda (mergeMessageRuns separator)
+
+-- | The runnable form of 'trimMessages'.
+--
+-- The wrapper is built with 'runnableLambda' and applies 'trimMessages' with
+-- the same options, so invoking it returns the pure result.
+trimMessagesRunnable :: TrimOptions -> MessageRunnable [Message] [Message]
+trimMessagesRunnable options =
+  runnableLambda (trimMessages options)
 
 -- | Count a message list with a token counter.
 trimTokenCounter :: TrimOptions -> [Message] -> Int
