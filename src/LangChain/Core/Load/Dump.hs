@@ -31,6 +31,7 @@ import LangChain.Core.Load.Serializable
   , serializedToValue
   , toSerialized
   )
+import LangChain.Core.Load.Validation (escapeValue)
 
 -- | A value the writer can turn into JSON.
 --
@@ -45,10 +46,10 @@ class Dumpable a where
 instance {-# OVERLAPPABLE #-} LCSerializable a => Dumpable a where
   dumpValue = serializedToValue . toSerialized
 
--- | A JSON value is already JSON. The escape rule is applied when the writer is
--- connected to the shared validation helpers.
+-- | A JSON value is already JSON. Its plain dictionaries are escaped so that
+-- user data which looks like a LangChain object is never confused with one.
 instance Dumpable Value where
-  dumpValue = id
+  dumpValue = escapeValue
 
 -- | A list writes a JSON array of its elements.
 instance Dumpable a => Dumpable [a] where

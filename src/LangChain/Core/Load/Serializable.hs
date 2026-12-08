@@ -30,6 +30,7 @@ import Data.Scientific (Scientific)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Typeable (Typeable)
+import LangChain.Core.Load.Validation (escapeValue)
 
 -- | The identifier of a serialized object: the namespace segments followed by
 -- the type name, as the Python @lc_id@ returns it.
@@ -320,9 +321,13 @@ lcValueObject (LCFields values) =
     )
 
 -- | Write one constructor-argument value as JSON.
+--
+-- A plain value has its user dictionaries escaped; a nested serializable value
+-- is written as its own constructor; a list and a map recurse into their
+-- elements.
 lcValueToValue :: LCValue -> Value
 lcValueToValue = \case
-  LCPlain value -> value
+  LCPlain value -> escapeValue value
   LCNested (SomeSerializable nested) -> serializedToValue (toSerialized nested)
   LCList values -> toJSON (map lcValueToValue values)
   LCMap values -> lcValueObject (LCFields values)

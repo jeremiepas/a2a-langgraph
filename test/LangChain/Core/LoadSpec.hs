@@ -19,12 +19,16 @@ import LangChain.Core.Load.Dump
   , dumpd
   , dumps
   )
+import LangChain.Core.Load.Load (loadData)
 import LangChain.Core.Load.Serializable
   ( LCField (..)
   , LCFields (..)
   , LCSerializable (..)
   , LCValue (..)
+  , Loaded (..)
+  , LoadError (..)
   , Serialized (..)
+  , SomeSerializable (..)
   , lcNamespace
   , objectFields
   , serializedToValue
@@ -225,6 +229,111 @@ instance LCSerializable Secrets where
           }
       ]
 
+-- | A message-like serializable type whose additional arguments hold
+-- caller-provided dictionaries. It proves that user data in a constructor
+-- argument is escaped when written and comes back as data when read.
+data EscapingMessage = EscapingMessage
+  { escapingMessageContent :: !Text
+  , escapingMessageAdditional :: !(Map.Map Text Value)
+  }
+
+instance LCSerializable EscapingMessage where
+  lcId _ = ["tests", "load", "EscapingMessage"]
+  lcIsSerializable _ = True
+  lcToKwargs value =
+    objectFields
+      [ LCField
+          { lcFieldName = "content"
+          , lcFieldRequired = True
+          , lcFieldDefault = Nothing
+          , lcFieldValue = LCPlain (String (escapingMessageContent value))
+          }
+      , LCField
+          { lcFieldName = "additional_kwargs"
+          , lcFieldRequired = True
+          , lcFieldDefault = Nothing
+          , lcFieldValue = LCPlain (toJSON (escapingMessageAdditional value))
+          }
+      ]
+  lcFromKwargs kwargs = do
+    content <- expectText "content" kwargs
+    additional <- expectObject "additional_kwargs" kwargs
+    Right (EscapingMessage content additional)
+
+-- | A serializable value holding a nested serializable object, a plain list and
+-- a primitive, used to prove that the writer keeps each in its constructor or
+-- JSON form.
+data MixedStructure = MixedStructure
+
+instance LCSerializable MixedStructure where
+  lcId _ = ["tests", "load", "MixedStructure"]
+  lcIsSerializable _ = True
+  lcToKwargs _ =
+    LCFields
+      ( Map.fromList
+          [ ("serializable", LCNested (SomeSerializable Explicit))
+          , ( "list"
+            , LCList
+                [ LCPlain (toJSON (1 :: Int))
+                , LCPlain (toJSON (2 :: Int))
+                , LCPlain (object ["nested" .= ("value" :: Text)])
+                ]
+            )
+          , ("primitive", LCPlain (String "string"))
+          ]
+      )
+
+-- | A serializable value whose constructor argument is a list holding a value
+-- that does not opt in beside one that does.
+data MixedList = MixedList
+
+instance LCSerializable MixedList where
+  lcId _ = ["tests", "load", "MixedList"]
+  lcIsSerializable _ = True
+  lcToKwargs _ =
+    LCFields
+      ( Map.fromList
+          [ ( "values"
+            , LCList
+                [ LCNested (SomeSerializable (Opaque 42))
+                , LCNested (SomeSerializable Explicit)
+                ]
+            )
+          ]
+      )
+
+-- | The JSON value of a loaded value, when it holds no serializable object.
+loadedToValue :: Loaded -> Maybe Value
+loadedToValue = \case
+  LoadedNull -> Just Null
+  LoadedBool value -> Just (Bool value)
+  LoadedNumber value -> Just (Number value)
+  LoadedString value -> Just (String value)
+  LoadedArray values -> toJSON <$> traverse loadedToValue (toList values)
+  LoadedObject fields ->
+    Object . KeyMap.fromList
+      <$> traverse
+        (\(key, value) -> (,) (Key.fromText key) <$> loadedToValue value)
+        (Map.toList fields)
+  LoadedSerializable _ -> Nothing
+
+-- | Read a required text constructor argument.
+expectText :: Text -> Map.Map Text Loaded -> Either LoadError Text
+expectText name kwargs = case Map.lookup name kwargs of
+  Just (LoadedString value) -> Right value
+  _ -> Left (LCInvalidShape name)
+
+-- | Read a required object constructor argument as plain JSON data.
+expectObject :: Text -> Map.Map Text Loaded -> Either LoadError (Map.Map Text Value)
+expectObject name kwargs = case Map.lookup name kwargs of
+  Just (LoadedObject fields) ->
+    Map.fromList <$> traverse expectField (Map.toList fields)
+  _ -> Left (LCInvalidShape name)
+  where
+    expectField (field, loaded) = case loadedToValue loaded of
+      Just value -> Right (field, value)
+      Nothing -> Left (LCNotSerializable ["tests", "load", "EscapingMessage"])
+
 -- | The plain JSON value of a constructor argument, when it is not a nested
 -- serializable value.
 plainOf :: Maybe LCValue -> Maybe Value
@@ -303,45 +412,46 @@ spec = describe "LangChain.Core.Load" $ do
       let listValue =
             [toJSON (1 :: Int), toJSON (2 :: Int), object ["nested" .= ("value" :: Text)]]
               :: [Value]
-          mixed :: Map.Map Text Value
-          mixed =
-            Map.fromList
-              [ ("serializable", dumpd Explicit)
-              , ("list", toJSON listValue)
-              , ("primitive", String "string")
-              ]
-      case dumps defaultDumpsOptions mixed of
+      case dumps defaultDumpsOptions MixedStructure of
         Left err -> expectationFailure ("unexpected dump error: " <> show err)
         Right text ->
           case decodeText text of
-            Right (Object parsed) -> do
-              case KeyMap.lookup "serializable" parsed of
-                Just (Object serialized) ->
-                  KeyMap.lookup "type" serialized `shouldBe` Just (String "constructor")
-                _ -> expectationFailure "expected the serializable object"
-              KeyMap.lookup "list" parsed `shouldBe` Just (toJSON listValue)
-              KeyMap.lookup "primitive" parsed `shouldBe` Just (String "string")
+            Right (Object parsed) ->
+              case KeyMap.lookup "kwargs" parsed of
+                Just (Object kwargs) -> do
+                  case KeyMap.lookup "serializable" kwargs of
+                    Just (Object serialized) ->
+                      KeyMap.lookup "type" serialized `shouldBe` Just (String "constructor")
+                    _ -> expectationFailure "expected the serializable object"
+                  KeyMap.lookup "list" kwargs `shouldBe` Just (toJSON listValue)
+                  KeyMap.lookup "primitive" kwargs `shouldBe` Just (String "string")
+                _ -> expectationFailure "expected the constructor arguments"
             Right _ -> expectationFailure "expected a JSON object"
             Left err -> expectationFailure err
     it "writes an opaque value in a list as not_implemented beside the constructor and offers no default encoder" $ do
-      let written = [dumpd (Opaque 42), dumpd Explicit]
-      case dumps defaultDumpsOptions written of
+      case dumps defaultDumpsOptions MixedList of
         Left err -> expectationFailure ("unexpected dump error: " <> show err)
         Right text ->
           case decodeText text of
-            Right (Array elements) ->
-              case toList elements of
-                [opaque, constructor] -> do
-                  case opaque of
-                    Object fields ->
-                      KeyMap.lookup "type" fields `shouldBe` Just (String "not_implemented")
-                    _ -> expectationFailure "expected the not_implemented object"
-                  case constructor of
-                    Object fields ->
-                      KeyMap.lookup "type" fields `shouldBe` Just (String "constructor")
-                    _ -> expectationFailure "expected the constructor object"
-                _ -> expectationFailure "expected two elements"
-            Right _ -> expectationFailure "expected a JSON array"
+            Right (Object parsed) ->
+              case KeyMap.lookup "kwargs" parsed of
+                Just (Object kwargs) ->
+                  case KeyMap.lookup "values" kwargs of
+                    Just (Array elements) ->
+                      case toList elements of
+                        [opaque, constructor] -> do
+                          case opaque of
+                            Object fields ->
+                              KeyMap.lookup "type" fields `shouldBe` Just (String "not_implemented")
+                            _ -> expectationFailure "expected the not_implemented object"
+                          case constructor of
+                            Object fields ->
+                              KeyMap.lookup "type" fields `shouldBe` Just (String "constructor")
+                            _ -> expectationFailure "expected the constructor object"
+                        _ -> expectationFailure "expected two elements"
+                    _ -> expectationFailure "expected a JSON array"
+                _ -> expectationFailure "expected the constructor arguments"
+            Right _ -> expectationFailure "expected a JSON object"
             Left err -> expectationFailure err
   describe "Which fields are written" $ do
     it "writes a required field even when it is falsy and omits an optional field equal to its declared default" $
@@ -441,6 +551,67 @@ spec = describe "LangChain.Core.Load" $ do
         _ -> expectationFailure "expected a JSON object"
       escapeValue original `shouldBe` escaped
       unescapeValue escaped `shouldBe` original
+    it "escapes additional_kwargs.data as __lc_escaped__ and reads it back as the original dictionary with the message type allowed" $ do
+      let original =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id" .= (["x", "y"] :: [Text])
+              ]
+          escaped = object [Key.fromText lcEscapedKey .= original]
+          message = EscapingMessage "Hello" (Map.fromList [("data", original)])
+      case dumpd message of
+        Object envelope ->
+          case KeyMap.lookup "kwargs" envelope of
+            Just (Object kwargs) -> do
+              case KeyMap.lookup "additional_kwargs" kwargs of
+                Just (Object additional) -> do
+                  KeyMap.lookup "data" additional `shouldBe` Just escaped
+                  case KeyMap.lookup "data" additional of
+                    Just field -> loadedToValue (loadData field) `shouldBe` Just original
+                    Nothing -> expectationFailure "expected the data argument"
+                _ -> expectationFailure "expected the additional_kwargs object"
+              case loadData (Object kwargs) of
+                LoadedObject loadedKwargs ->
+                  case lcFromKwargs loadedKwargs of
+                    Right decoded ->
+                      escapingMessageAdditional decoded
+                        `shouldBe` Map.fromList [("data", original)]
+                    Left err -> expectationFailure ("unexpected load error: " <> show err)
+                _ -> expectationFailure "expected the loaded constructor arguments"
+            _ -> expectationFailure "expected the constructor arguments"
+        _ -> expectationFailure "expected a constructor object"
+    it "escapes a nested dictionary and a list element and does not re-escape the contents of a wrapped dictionary" $ do
+      let wrappedLc number =
+            object
+              [ Key.fromText lcEscapedKey
+                  .= object ["lc" .= (number :: Int)]
+              ]
+          original =
+            object
+              [ "nested" .= object ["lc" .= (1 :: Int)]
+              , "items"
+                  .= [ object ["lc" .= (2 :: Int)]
+                     , object ["plain" .= ("value" :: Text)]
+                     ]
+              ]
+          expected =
+            object
+              [ "nested" .= wrappedLc 1
+              , "items"
+                  .= [ wrappedLc 2
+                     , object ["plain" .= ("value" :: Text)]
+                     ]
+              ]
+      dumpd original `shouldBe` expected
+      unescapeValue (dumpd original) `shouldBe` original
+      loadedToValue (loadData (dumpd original)) `shouldBe` Just original
+      case dumpd (object ["lc" .= (1 :: Int)]) of
+        Object wrapper ->
+          case KeyMap.lookup (Key.fromText lcEscapedKey) wrapper of
+            Just (Object contents) -> KeyMap.member "lc" contents `shouldBe` True
+            _ -> expectationFailure "expected the wrapped dictionary"
+        _ -> expectationFailure "expected a JSON object"
   describe "Only declared identifiers are built" $ pure ()
   describe "Old identifiers are translated to current ones" $ pure ()
   describe "Secrets on read come only from the caller" $ pure ()
