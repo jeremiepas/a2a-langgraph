@@ -461,14 +461,81 @@ matchesJsonType expected value =
 -- call also supplies its identifier to the 'ToolRun' context and produces a
 -- 'ToolMessage' carrying the call identifier, the tool name, the result and a
 -- success status.
+--
+-- A tool that declares the injected tool-call identifier takes its value from
+-- the full tool call: the identifier is written into the arguments under the
+-- declared argument's name, overwriting any value the model supplied. A run
+-- that is not a full tool call, or a call without an identifier, fails with a
+-- value error naming the missing full tool call.
 invokeTool :: BaseTool -> ToolInput -> ToolRun -> IO ToolResult
 invokeTool tool input run =
   case input of
-    ToolInputText text ->
+    ToolInputText text -> do
+      requireFullToolCall tool
       runToolText tool (String text) run
-    ToolInputArgs arguments -> runTool tool arguments run
+    ToolInputArgs arguments -> do
+      requireFullToolCall tool
+      runTool tool arguments run
     ToolInputCall call ->
-      runTool tool (toolCallArgs call) run {toolRunCallId = toolCallId call}
+      case toolCallId call of
+        Nothing -> do
+          requireFullToolCall tool
+          runTool tool (toolCallArgs call) run
+        Just callId ->
+          runTool
+            tool
+            (injectToolCallId tool callId (toolCallArgs call))
+            run {toolRunCallId = Just callId}
+
+-- | Fail when a tool needs a full tool call but was not given one.
+--
+-- A tool without an injected tool-call identifier runs from any input. A tool
+-- that declares one takes the identifier from the call and cannot run from a
+-- plain argument object or a text, so those inputs raise a value error.
+requireFullToolCall :: BaseTool -> IO ()
+requireFullToolCall tool =
+  case injectedToolCallIdArgs tool of
+    [] -> pure ()
+    _ ->
+      throwIO
+        ( ToolFailureValue
+            ( "A full tool call is required to supply the injected "
+                <> "tool_call_id argument of tool "
+                <> baseToolName tool
+                <> "."
+            )
+        )
+
+-- | Write the call's identifier into the injected argument of the arguments.
+--
+-- Only a tool that declares the injected tool-call identifier is changed; the
+-- identifier replaces any value the model supplied for the argument under the
+-- declared name.
+injectToolCallId :: BaseTool -> Text -> Value -> Value
+injectToolCallId tool callId arguments =
+  case injectedToolCallIdArgs tool of
+    [] -> arguments
+    names ->
+      case arguments of
+        Object fields ->
+          Object
+            ( foldl
+                (\current name -> KeyMap.insert (fromText name) (String callId) current)
+                fields
+                (map argSpecName names)
+            )
+        _ -> arguments
+
+-- | The declared arguments that carry the injected tool-call identifier.
+injectedToolCallIdArgs :: BaseTool -> [ArgSpec]
+injectedToolCallIdArgs tool =
+  case baseToolArgsSchema tool of
+    ArgsDeclared _ _ args ->
+      [ arg
+      | arg <- args
+      , argSpecInjected arg == Just InjectedToolCallId
+      ]
+    ArgsJson _ -> []
 
 -- | Run a tool over a text input without argument validation.
 --

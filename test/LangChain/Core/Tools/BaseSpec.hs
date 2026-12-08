@@ -8,6 +8,7 @@ import Data.Aeson
   , toJSON
   , (.=)
   )
+import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (encodeUtf8)
@@ -101,6 +102,39 @@ structuredTool format =
     , baseToolRun = \_ arguments -> pure arguments
     }
 
+-- | The @foo@ tool of the injected tool-call identifier scenarios.
+--
+-- The tool declares @x@ and the injected @tool_call_id@ and runs the given
+-- call, so each scenario can observe what the call received.
+injectedTool :: (ToolRun -> Value -> IO Value) -> BaseTool
+injectedTool run =
+  (structuredTool Content)
+    { baseToolName = "foo"
+    , baseToolArgsSchema =
+        ArgsDeclared
+          { argsDeclaredTitle = Nothing
+          , argsDeclaredDescription = Nothing
+          , argsDeclaredArgs =
+              [ arg "x" "integer" True
+              , injectedArg "tool_call_id" "string" InjectedToolCallId
+              ]
+          }
+    , baseToolRun = run
+    }
+
+-- | The @x@ argument of the arguments a run received.
+runValueX :: Value -> Maybe Value
+runValueX (Object fields) = KeyMap.lookup "x" fields
+runValueX _ = Nothing
+
+-- | The injected @tool_call_id@ of the arguments a run received.
+runInjectedCallId :: Value -> Maybe Text
+runInjectedCallId (Object fields) =
+  case KeyMap.lookup "tool_call_id" fields of
+    Just (String callId) -> Just callId
+    _ -> Nothing
+runInjectedCallId _ = Nothing
+
 -- | The content-and-artifact tool of the split scenario.
 --
 -- Its call returns the fixed content @1 True@ paired with the arguments it
@@ -149,6 +183,14 @@ isPairFailure = \case
   ToolFailureValue message ->
     "two-tuple" `Text.isInfixOf` message
       && "string" `Text.isInfixOf` message
+  _ -> False
+
+-- | Whether a failure is the value error of a run that needed a full tool call.
+isFullToolCallFailure :: ToolFailure -> Bool
+isFullToolCallFailure = \case
+  ToolFailureValue message ->
+    "full tool call" `Text.isInfixOf` message
+      && "tool_call_id" `Text.isInfixOf` message
   _ -> False
 
 -- | The tests of the tool contract.
@@ -237,6 +279,77 @@ spec = describe "LangChain.Core.Tools.Base" $ do
     it "runs a text input as the tool argument" $ do
       result <- invokeTool (structuredTool Content) (ToolInputText "hello") run
       result `shouldBe` ToolResultValue (String "hello")
+
+  describe "injected tool-call identifier" $ do
+    let run =
+          ToolRun
+            { toolRunCallId = Nothing
+            , toolRunInjectedArgs = mempty
+            }
+        arguments = object ["x" .= (0 :: Int)]
+        call =
+          ToolCall
+            { toolCallId = Just "bar"
+            , toolCallName = "foo"
+            , toolCallArgs = arguments
+            }
+
+    it "passes bar as tool_call_id and returns content 0 in a ToolMessage of id bar" $ do
+      let foo =
+            injectedTool $ \context received ->
+              case (runInjectedCallId received, runValueX received) of
+                (Just callId, Just value)
+                  | callId == "bar"
+                  , toolRunCallId context == Just "bar" ->
+                      pure value
+                _ ->
+                  throwIO
+                    ( ToolException
+                        (Just "the injected tool_call_id was not bar")
+                    )
+      result <- invokeTool foo (ToolInputCall call) run
+      result
+        `shouldBe` ToolResultMessage
+          ToolMessage
+            { toolMessageCallId = "bar"
+            , toolMessageName = "foo"
+            , toolMessageContent = String "0"
+            , toolMessageArtifact = Nothing
+            , toolMessageStatus = MessageSuccess
+            }
+
+    it "raises a value error saying a full tool call is required for {\"x\": 0}" $ do
+      let foo = injectedTool (\_ _ -> pure Null)
+      invokeTool foo (ToolInputArgs arguments) run
+        `shouldThrow` isFullToolCallFailure
+
+    it "passes real_tool_call_id instead of the fake_llm_id in the arguments" $ do
+      let foo =
+            injectedTool $ \_ received ->
+              case runInjectedCallId received of
+                Just callId -> pure (String callId)
+                Nothing ->
+                  throwIO
+                    (ToolException (Just "missing injected tool_call_id"))
+          overriding =
+            call
+              { toolCallId = Just "real_tool_call_id"
+              , toolCallArgs =
+                  object
+                    [ "x" .= (0 :: Int)
+                    , "tool_call_id" .= ("fake_llm_id" :: Text)
+                    ]
+              }
+      result <- invokeTool foo (ToolInputCall overriding) run
+      result
+        `shouldBe` ToolResultMessage
+          ToolMessage
+            { toolMessageCallId = "real_tool_call_id"
+            , toolMessageName = "foo"
+            , toolMessageContent = String "real_tool_call_id"
+            , toolMessageArtifact = Nothing
+            , toolMessageStatus = MessageSuccess
+            }
 
   describe "response formats" $ do
     let run =
