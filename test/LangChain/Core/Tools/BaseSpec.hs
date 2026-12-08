@@ -1,8 +1,15 @@
 module LangChain.Core.Tools.BaseSpec (spec) where
 
-import Data.Aeson (Value (..), object, toJSON, (.=))
+import Data.Aeson
+  ( Value (..)
+  , eitherDecodeStrict'
+  , object
+  , toJSON
+  , (.=)
+  )
 import Data.Text (Text)
 import qualified Data.Text as Text
+import Data.Text.Encoding (encodeUtf8)
 import LangChain.Core.Tools.Base
   ( ArgSpec (..)
   , ArgsSchema (..)
@@ -21,10 +28,18 @@ import LangChain.Core.Tools.Base
   , ValidationErrorHandler (..)
   , argsSchema
   , invokeTool
+  , normalizeContent
   , toolArgs
   , toolCallSchema
   )
-import Test.Hspec (Spec, describe, it, shouldBe, shouldThrow)
+import Test.Hspec
+  ( Spec
+  , describe
+  , expectationFailure
+  , it
+  , shouldBe
+  , shouldThrow
+  )
 
 -- | An argument declaration without a description.
 arg :: Text -> Text -> Bool -> ArgSpec
@@ -187,7 +202,7 @@ spec = describe "LangChain.Core.Tools.Base" $ do
           ToolMessage
             { toolMessageCallId = "123"
             , toolMessageName = "foo"
-            , toolMessageContent = arguments
+            , toolMessageContent = normalizeContent arguments
             , toolMessageArtifact = Nothing
             , toolMessageStatus = MessageSuccess
             }
@@ -235,6 +250,62 @@ spec = describe "LangChain.Core.Tools.Base" $ do
         (ToolInputCall call)
         run
         `shouldThrow` isPairFailure
+
+  describe "content normalization" $ do
+    let run =
+          ToolRun
+            { toolRunCallId = Nothing
+            , toolRunInjectedArgs = mempty
+            }
+        call =
+          ToolCall
+            { toolCallId = Just "call_abc123"
+            , toolCallName = "foo"
+            , toolCallArgs =
+                object
+                  [ "bar" .= (1 :: Int)
+                  , "baz" .= ("value" :: Text)
+                  ]
+            }
+        toolReturning value =
+          (structuredTool Content) {baseToolRun = \_ _ -> pure value}
+
+    it "keeps the text block of call_abc123 unchanged" $ do
+      let blocks =
+            toJSON
+              [ object
+                  [ "type" .= ("text" :: Text)
+                  , "foo" .= ("bar" :: Text)
+                  ]
+              ]
+      result <- invokeTool (toolReturning blocks) (ToolInputCall call) run
+      result
+        `shouldBe` ToolResultMessage
+          ToolMessage
+            { toolMessageCallId = "call_abc123"
+            , toolMessageName = "foo"
+            , toolMessageContent = blocks
+            , toolMessageArtifact = Nothing
+            , toolMessageStatus = MessageSuccess
+            }
+
+    it "turns the bad block into the text [{\"type\": \"bad\", \"foo\": \"bar\"}]" $ do
+      let block =
+            object
+              [ "type" .= ("bad" :: Text)
+              , "foo" .= ("bar" :: Text)
+              ]
+      result <- invokeTool (toolReturning (toJSON [block])) (ToolInputCall call) run
+      case result of
+        ToolResultMessage message ->
+          case toolMessageContent message of
+            String text ->
+              eitherDecodeStrict' (encodeUtf8 text)
+                `shouldBe` Right (toJSON [block])
+            content ->
+              expectationFailure ("expected JSON text content, got " <> show content)
+        ToolResultValue content ->
+          expectationFailure ("expected a tool message, got " <> show content)
 
   describe "declared schema" $ do
     it "renders the titles, descriptions and required names" $ do

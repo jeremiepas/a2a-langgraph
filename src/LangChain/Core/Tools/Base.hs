@@ -35,6 +35,7 @@ module LangChain.Core.Tools.Base
   , validateArgs
   , invokeTool
   , runTool
+  , normalizeContent
   ) where
 
 import Control.Exception (Exception, displayException, throwIO)
@@ -489,7 +490,7 @@ runTool tool arguments run = do
                   ToolMessage
                     { toolMessageCallId = callId
                     , toolMessageName = baseToolName tool
-                    , toolMessageContent = content
+                    , toolMessageContent = normalizeContent content
                     , toolMessageArtifact = artifact
                     , toolMessageStatus = MessageSuccess
                     }
@@ -535,6 +536,69 @@ valueTypeName value =
     Number _ -> "number"
     Bool _ -> "boolean"
     Null -> "null"
+
+-- | Turn a tool result into message content.
+--
+-- A text passes through unchanged. A list or tuple whose every element is text
+-- or a structured block of a known type passes through as it is, with a tuple
+-- already materialized as a list. Any other value becomes its JSON text.
+normalizeContent :: Value -> Value
+normalizeContent value =
+  case value of
+    String _ -> value
+    Array elements
+      | all isMessageContentBlock (toList elements) -> value
+    _ -> String (jsonText value)
+
+-- | Whether a value is a message content block a tool message accepts.
+--
+-- Text is always a content block. A structured block is an object whose @type@
+-- names one of the known tool-message block types; any other value is not a
+-- content block.
+isMessageContentBlock :: Value -> Bool
+isMessageContentBlock = \case
+  String _ -> True
+  Object object ->
+    case KeyMap.lookup "type" object of
+      Just (String typeName) -> typeName `elem` toolMessageBlockTypes
+      _ -> False
+  _ -> False
+
+-- | The block types a tool message accepts, following the Python port.
+toolMessageBlockTypes :: [Text]
+toolMessageBlockTypes =
+  [ "text"
+  , "image_url"
+  , "image"
+  , "json"
+  , "search_result"
+  , "custom_tool_call_output"
+  , "document"
+  , "file"
+  ]
+
+-- | The JSON text of a value, one line with a space after each separator.
+--
+-- This matches the formatting of Python's @json.dumps@, which the Python
+-- fallback uses: the members of an object and the elements of an array are
+-- separated by @\", \"@ and a key is followed by @\": \"@.
+jsonText :: Value -> Text
+jsonText = \case
+  Object object ->
+    "{"
+      <> Text.intercalate
+        ", "
+        [ jsonString (Key.toText key) <> ": " <> jsonText value
+        | (key, value) <- KeyMap.toList object
+        ]
+      <> "}"
+  Array values ->
+    "[" <> Text.intercalate ", " (map jsonText (toList values)) <> "]"
+  value -> decodeUtf8 (LazyBytes.toStrict (encode value))
+
+-- | A JSON string literal for the given text.
+jsonString :: Text -> Text
+jsonString text = decodeUtf8 (LazyBytes.toStrict (encode text))
 
 -- | Enforce the single-argument rule of a simple tool.
 --
