@@ -29,6 +29,7 @@ import LangChain.Core.Load.Load
   , emptyRegistry
   , load
   , loadData
+  , loads
   , messagesPolicy
   , messagesRegistry
   , registryFromTypes
@@ -944,6 +945,20 @@ spec = describe "LangChain.Core.Load" $ do
       loadIgnoreUnserializableFields corePolicy `shouldBe` False
       loadSecrets messagesPolicy `shouldBe` Map.empty
       loadSecrets corePolicy `shouldBe` Map.empty
+  describe "JSON text is parsed before it is read" $ do
+    it "reads valid text through the same reader as the value form" $ do
+      let text =
+            "{\"lc\":1,\"type\":\"constructor\",\"id\":[\"langchain\",\"schema\",\"messages\",\"AIMessage\"],\"kwargs\":{\"content\":\"hello\"}}"
+      case loads testMessagesPolicy text of
+        Right loaded ->
+          (fromLoaded loaded :: Either LoadError AIMessage)
+            `shouldBe` Right (AIMessage "hello" Nothing)
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+    it "reports malformed text as LCJsonError" $ do
+      case loads testMessagesPolicy "{\"lc\": 1," of
+        Left (LCJsonError message) -> Text.null message `shouldBe` False
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+        Right _ -> expectationFailure "expected malformed text to be refused"
   describe "Old identifiers are translated to current ones" $ pure ()
   describe "Secrets on read come only from the caller" $ do
     it "never reads the environment and leaves a forged secret marker in user data escaped" $ do

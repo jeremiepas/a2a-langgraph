@@ -24,18 +24,22 @@ module LangChain.Core.Load.Load
   , withIgnoreUnserializableFields
   , withValidator
   , load
+  , loads
   , loadData
   ) where
 
-import Data.Aeson (Value (..))
+import Data.Aeson (Value (..), eitherDecode)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
+import qualified Data.ByteString.Lazy as ByteStringLazy
 import Data.Foldable (toList)
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
+import qualified Data.Text as Text
+import qualified Data.Text.Encoding as TextEncoding
 import LangChain.Core.Load.Serializable
   ( LCId
   , LCSerializable (..)
@@ -244,6 +248,18 @@ load policy = go
                 (\(key, nested) -> (Key.toText key,) <$> go nested)
                 (KeyMap.toList object)
             reviveObject policy (Map.fromList pairs)
+
+-- | Read JSON text into a 'Loaded' tree, building only the serializable objects
+-- the policy's registry declares.
+--
+-- The text is parsed with the @aeson@ parser and the parsed value is read by
+-- 'load'. A parse error is refused as 'LCJsonError' carrying the parser's
+-- message; it is never mistaken for a value the reader could build.
+loads :: LoadPolicy -> Text -> Either LoadError Loaded
+loads policy text =
+  case eitherDecode (ByteStringLazy.fromStrict (TextEncoding.encodeUtf8 text)) of
+    Left parseError -> Left (LCJsonError (Text.pack parseError))
+    Right value -> load policy value
 
 -- | Revive a dictionary whose children have already been loaded, applying the
 -- three @lc=1@ kinds and otherwise returning plain data.
