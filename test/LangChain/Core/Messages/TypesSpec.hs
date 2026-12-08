@@ -3,6 +3,7 @@ module LangChain.Core.Messages.TypesSpec (spec) where
 import Data.Aeson (object, (.=))
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
+import qualified LangChain.Core.Messages as Messages
 import qualified LangChain.Core.Messages.AI as AI
 import qualified LangChain.Core.Messages.Base as Base
 import qualified LangChain.Core.Messages.Chat as Chat
@@ -10,12 +11,14 @@ import qualified LangChain.Core.Messages.Function as Function
 import qualified LangChain.Core.Messages.Human as HumanModule
 import qualified LangChain.Core.Messages.Modifier as Modifier
 import qualified LangChain.Core.Messages.System as SystemModule
-import LangChain.Core.Messages.Tool (MessageStatus (..), ToolCall, toolCall)
+import LangChain.Core.Messages.Tool (toolCall)
 import qualified LangChain.Core.Messages.Tool as ToolModule
 import LangChain.Core.Messages.Types
   ( Message (..)
   , MessageChunk (..)
+  , MessageStatus (..)
   , Role (..)
+  , ToolCall (..)
   , messageAdditionalKwargs
   , messageContent
   , messageId
@@ -121,6 +124,46 @@ spec = describe "LangChain.Core.Messages.Types" $ do
     it "holds one chunk of every constructor" $ do
       map chunkTag allChunks
         `shouldBe` ["human", "system", "ai", "tool", "chat", "function"]
+
+  describe "state-graph names" $ do
+    it "exports the same message, role, tool call and status types through the umbrella" $ do
+      sameTypeSets (humanMsg, Human, aiCall, MessageError)
+        `shouldBe` (humanMsg, Human, aiCall, MessageError)
+
+    it "reads the same message through the union and the umbrella" $ do
+      let throughUnion =
+            ( messageId humanMsg
+            , messageName humanMsg
+            , messageContent humanMsg
+            , messageRole humanMsg
+            , messageToolCalls aiMsg
+            , messageToolCallId toolMsg
+            , messageStatus toolMsg
+            )
+          throughUmbrella =
+            ( Messages.messageId humanMsg
+            , Messages.messageName humanMsg
+            , Messages.messageContent humanMsg
+            , Messages.messageRole humanMsg
+            , Messages.messageToolCalls aiMsg
+            , Messages.messageToolCallId toolMsg
+            , Messages.messageStatus toolMsg
+            )
+      throughUmbrella `shouldBe` throughUnion
+
+    it "reads a tool call through the re-exported state-graph field names" $ do
+      toolCallId aiCall `shouldBe` Just "call_1"
+      toolCallName aiCall `shouldBe` "search"
+      toolCallArgs aiCall `shouldBe` object ["q" .= ("haskell" :: Text)]
+      toolCallType aiCall `shouldBe` Just "tool_call"
+
+-- | Compile-only proof that the umbrella and the union module export the same
+-- message, role, tool call and status types. A state-graph module can move
+-- from one name set to the other by changing only its import.
+sameTypeSets ::
+  (Messages.Message, Messages.Role, Messages.ToolCall, Messages.MessageStatus) ->
+  (Message, Role, ToolCall, MessageStatus)
+sameTypeSets = id
 
 -- | Every message constructor, with the fields the accessor tests read.
 allMessages :: [Message]

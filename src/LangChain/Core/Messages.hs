@@ -30,7 +30,9 @@ import LangChain.Core.Messages.AI
 -- base error type from the umbrella to avoid two exports of the same name.
 -- The common-record field selectors below are hidden for the same reason: the
 -- 'Types' accessors read the same fields from the union and carry the names the
--- graph layer uses.
+-- graph layer uses. The tool call and the tool status are likewise taken from
+-- 'Types', which re-exports them, so an importer of this umbrella sees one set
+-- of names that the state-graph layer can adopt by changing only its import.
 import LangChain.Core.Messages.Base
   hiding
     ( MessageError
@@ -50,6 +52,10 @@ import LangChain.Core.Messages.Modifier
 import LangChain.Core.Messages.Notification
 import LangChain.Core.Messages.System
 import LangChain.Core.Messages.Tool
+  hiding
+    ( MessageStatus
+    , ToolCall
+    )
 import LangChain.Core.Messages.Types
 import LangChain.Core.Messages.Usage
 import LangChain.Core.Messages.Utils

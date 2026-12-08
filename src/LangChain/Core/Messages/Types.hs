@@ -9,10 +9,17 @@
 -- the hierarchy in the same way: 'Message' is the sum of the seven message
 -- types, 'MessageChunk' the sum of the six chunk types, 'Role' names the
 -- speaker and the generic accessors read a field from any constructor.
+--
+-- The exported names are also the names the state-graph layer uses: 'Message',
+-- 'Role', 'ToolCall', 'MessageStatus' and the @messageId@, @messageRole@,
+-- @messageContent@, @messageToolCalls@, @messageToolCallId@, @messageName@ and
+-- @messageStatus@ accessors. A module that re-exports them, such as
+-- @LangGraph.Graph.Message@, therefore needs only an import change.
 module LangChain.Core.Messages.Types
   ( Message (..)
   , MessageChunk (..)
   , Role (..)
+  , ToolCall (..)
   , MessageStatus (..)
   , messageType
   , messageId
@@ -45,7 +52,7 @@ import LangChain.Core.Messages.Merge
   )
 import qualified LangChain.Core.Messages.Modifier as Modifier
 import qualified LangChain.Core.Messages.System as SystemModule
-import LangChain.Core.Messages.Tool (InvalidToolCall, MessageStatus (..), ToolCall)
+import LangChain.Core.Messages.Tool (InvalidToolCall, MessageStatus (..), ToolCall (..))
 import qualified LangChain.Core.Messages.Tool as ToolModule
 
 -- | A message of any concrete type.
