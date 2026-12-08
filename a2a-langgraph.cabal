@@ -36,7 +36,8 @@ common shared
 library
   import:           shared
   hs-source-dirs:   src
-  exposed-modules:  LangChain.Core.Load
+  exposed-modules:  LangChain.Core.Agents
+                  , LangChain.Core.Load
                   , LangChain.Core.Load.Dump
                   , LangChain.Core.Load.Load
                   , LangChain.Core.Load.Mapping
@@ -57,6 +58,8 @@ library
                   , LangChain.Core.Messages.Types
                   , LangChain.Core.Messages.Usage
                   , LangChain.Core.Messages.Utils
+                  , LangChain.Core.Outputs.ChatGeneration
+                  , LangChain.Core.Outputs.Generation
                   , LangGraph
                   , LangGraph.Cache.Base
                   , LangGraph.Cache.Memory

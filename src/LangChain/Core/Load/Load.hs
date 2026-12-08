@@ -44,6 +44,11 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
+import LangChain.Core.Agents
+  ( AgentAction
+  , AgentActionMessageLog
+  , AgentFinish
+  )
 import LangChain.Core.Load.Mapping (IdMap, allMappings, resolveId)
 import LangChain.Core.Load.Serializable
   ( LCId
@@ -66,6 +71,11 @@ import LangChain.Core.Messages.Human (HumanMessage, HumanMessageChunk)
 import LangChain.Core.Messages.Modifier (RemoveMessage)
 import LangChain.Core.Messages.System (SystemMessage, SystemMessageChunk)
 import LangChain.Core.Messages.Tool (ToolMessage, ToolMessageChunk)
+import LangChain.Core.Outputs.ChatGeneration
+  ( ChatGeneration
+  , ChatGenerationChunk
+  )
+import LangChain.Core.Outputs.Generation (Generation, GenerationChunk)
 
 -- | The allowed list the reader builds from: the identifiers a caller permits
 -- and, for each, the decoder that constructs its value.
@@ -158,8 +168,11 @@ messagesRegistry =
 -- | The named set of the ported core types.
 --
 -- It holds every ported message type, including the base, chat and function
--- types the @messages@ mode excludes. The generations, agent actions and
--- runnables of the Python @core@ mode are added by the changes that port them.
+-- types the @messages@ mode excludes, and the ported generation and agent
+-- action types: 'Generation', 'GenerationChunk', 'ChatGeneration',
+-- 'ChatGenerationChunk', 'AgentAction', 'AgentActionMessageLog' and
+-- 'AgentFinish'. The runnables of the Python @core@ mode are added by the
+-- change that ports them.
 coreRegistry :: Registry
 coreRegistry =
   registryFromTypes
@@ -177,6 +190,13 @@ coreRegistry =
     , RegistryEntry (Proxy @ToolMessage)
     , RegistryEntry (Proxy @ToolMessageChunk)
     , RegistryEntry (Proxy @RemoveMessage)
+    , RegistryEntry (Proxy @Generation)
+    , RegistryEntry (Proxy @GenerationChunk)
+    , RegistryEntry (Proxy @ChatGeneration)
+    , RegistryEntry (Proxy @ChatGenerationChunk)
+    , RegistryEntry (Proxy @AgentAction)
+    , RegistryEntry (Proxy @AgentActionMessageLog)
+    , RegistryEntry (Proxy @AgentFinish)
     ]
 
 -- | The options that govern one read: the allowed registry, the accepted root

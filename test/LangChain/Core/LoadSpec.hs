@@ -77,6 +77,7 @@ import LangChain.Core.Load.Validation
   , needsEscaping
   , unescapeValue
   )
+import LangChain.Core.Agents (agentAction)
 import LangChain.Core.Messages
   ( AIMessage
   , Content (..)
@@ -84,6 +85,7 @@ import LangChain.Core.Messages
   , aiMessage
   , newRemoveMessage
   )
+import LangChain.Core.Outputs.Generation (Generation (..))
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
 
 -- | A type that leaves the default serialization opt-out in place.
@@ -937,6 +939,13 @@ spec = describe "LangChain.Core.Load" $ do
           , ["langchain_core", "messages", "chat", "ChatMessageChunk"]
           , ["langchain_core", "messages", "function", "FunctionMessage"]
           , ["langchain_core", "messages", "function", "FunctionMessageChunk"]
+          , ["langchain_core", "outputs", "generation", "Generation"]
+          , ["langchain_core", "outputs", "generation", "GenerationChunk"]
+          , ["langchain_core", "outputs", "chat_generation", "ChatGeneration"]
+          , ["langchain_core", "outputs", "chat_generation", "ChatGenerationChunk"]
+          , ["langchain_core", "agents", "AgentAction"]
+          , ["langchain_core", "agents", "AgentActionMessageLog"]
+          , ["langchain_core", "agents", "AgentFinish"]
           ] :: [LCId]
         admits registry identifier =
           case registryLookup registry identifier of
@@ -945,7 +954,7 @@ spec = describe "LangChain.Core.Load" $ do
     it "admits the nine modern message identifiers in the messages registry" $ do
       registryIds messagesRegistry `shouldBe` Set.fromList modernIdentifiers
       mapM_ (admits messagesRegistry) modernIdentifiers
-    it "admits every ported message type in the core registry" $ do
+    it "admits every ported message, generation and agent type in the core registry" $ do
       registryIds coreRegistry
         `shouldBe` Set.fromList (modernIdentifiers <> nonMessageIdentifiers)
       mapM_ (admits coreRegistry) (modernIdentifiers <> nonMessageIdentifiers)
@@ -973,6 +982,43 @@ spec = describe "LangChain.Core.Load" $ do
               ]
       loadAs messagesPolicy (dumpd message) `shouldBe` Right message
       loadAs messagesPolicy payload `shouldBe` Right message
+  describe "The core registry holds the generation and agent types" $ do
+    it "round-trips Generation text hello-world with the arguments text and type" $ do
+      let generation = Generation "hello-world" Nothing
+          expected =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id"
+                  .= (["langchain_core", "outputs", "generation", "Generation"] :: [Text])
+              , "kwargs"
+                  .= object
+                    [ "text" .= ("hello-world" :: Text)
+                    , "type" .= ("Generation" :: Text)
+                    ]
+              ]
+      dumpd generation `shouldBe` expected
+      loadAs corePolicy (dumpd generation) `shouldBe` Right generation
+    it "round-trips one agent action through the core registry" $ do
+      let action =
+            agentAction
+              "search"
+              (object ["query" .= ("haskell" :: Text)])
+              "I should search"
+      loadAs corePolicy (dumpd action) `shouldBe` Right action
+      case dumpd action of
+        Object envelope -> do
+          KeyMap.lookup "id" envelope
+            `shouldBe` Just (toJSON (["langchain_core", "agents", "AgentAction"] :: [Text]))
+          case KeyMap.lookup "kwargs" envelope of
+            Just (Object kwargs) -> do
+              KeyMap.lookup "tool" kwargs `shouldBe` Just (String "search")
+              KeyMap.lookup "tool_input" kwargs
+                `shouldBe` Just (object ["query" .= ("haskell" :: Text)])
+              KeyMap.lookup "log" kwargs `shouldBe` Just (String "I should search")
+              KeyMap.lookup "type" kwargs `shouldBe` Just (String "AgentAction")
+            _ -> expectationFailure "expected the constructor arguments"
+        _ -> expectationFailure "expected a constructor object"
   describe "Load policy" $ do
     it "changes only the targeted field for each with function" $ do
       let registry = registryFromTypes [RegistryEntry (Proxy :: Proxy Point)]
