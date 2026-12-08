@@ -111,6 +111,7 @@ library
                   , http-types >=0.12 && <0.13
                   , memory >=0.18 && <0.19
                   , random >=1.2 && <1.4
+                  , scientific >=0.3 && <0.4
                   , sqlite-simple >=0.4 && <0.5
                   , stm >=2.5 && <2.6
                   , text >=2.0 && <2.2
@@ -129,6 +130,7 @@ test-suite spec
                   , LangChain.Core.Messages.ChatSpec
                   , LangChain.Core.Messages.FunctionSpec
                   , LangChain.Core.Messages.HumanSpec
+                  , LangChain.Core.Messages.MergeSpec
                   , LangChain.Core.Messages.ModifierSpec
                   , LangChain.Core.Messages.NotificationSpec
                   , LangChain.Core.Messages.SystemSpec
