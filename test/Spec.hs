@@ -6,6 +6,7 @@ import LangChain.Core.Callbacks.FileSpec qualified as CallbacksFileSpec
 import LangChain.Core.Callbacks.InputSpec qualified as CallbacksInputSpec
 import LangChain.Core.Callbacks.LicenseSpec qualified as CallbacksLicenseSpec
 import LangChain.Core.Callbacks.ManagerSpec qualified as CallbacksManagerSpec
+import LangChain.Core.Callbacks.ReExportSpec qualified as CallbacksReExportSpec
 import LangChain.Core.Callbacks.RetrySpec qualified as CallbacksRetrySpec
 import LangChain.Core.Callbacks.RootListenersSpec qualified as CallbacksRootListenersSpec
 import LangChain.Core.Callbacks.StdOutSpec qualified as CallbacksStdOutSpec
@@ -81,6 +82,7 @@ main = hspec $ do
   CallbacksInputSpec.spec
   CallbacksLicenseSpec.spec
   CallbacksManagerSpec.spec
+  CallbacksReExportSpec.spec
   CallbacksRetrySpec.spec
   CallbacksRootListenersSpec.spec
   CallbacksStdOutSpec.spec
