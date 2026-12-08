@@ -1,6 +1,7 @@
 module LangChain.Core.Callbacks.ManagerSpec (spec) where
 
-import Data.Aeson (Value (String), object, (.=))
+import Control.Exception (SomeException, toException)
+import Data.Aeson (Value (Null, String), object, (.=))
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map
 import LangChain.Core.Callbacks.Base
@@ -10,6 +11,9 @@ import LangChain.Core.Callbacks.Base
   , CallbackManager (..)
   , CallbackSpec (..)
   , EventMeta (..)
+  , HandlerIgnore (..)
+  , LlmResponse (..)
+  , RetryState (..)
   , RunId (..)
   , addHandler
   , defaultHandlerIgnore
@@ -20,11 +24,24 @@ import LangChain.Core.Callbacks.Manager
   ( ConfigureOptions (..)
   , RunManager (..)
   , StartOptions (..)
+  , agentAction
+  , agentFinish
+  , chainEnd
+  , chainError
   , childManager
   , configureManager
   , defaultStartOptions
+  , llmEnd
+  , llmError
+  , llmNewToken
   , onChatModelStart
   , onCustomEvent
+  , retrieverEnd
+  , retrieverError
+  , retryEvent
+  , sendText
+  , toolEnd
+  , toolError
   )
 import LangChain.Core.Messages
   ( Content (..)
@@ -34,6 +51,7 @@ import LangChain.Core.Messages
 import Test.Hspec
   ( Spec
   , describe
+  , expectationFailure
   , it
   , shouldBe
   , shouldNotBe
@@ -233,6 +251,119 @@ spec = describe "LangChain.Core.Callbacks.Manager" $ do
         `shouldThrow` (== NoParentRun)
       recorded <- readIORef eventsRef
       length recorded `shouldBe` 0
+
+  describe "run events" $ do
+    it "does not deliver a chat model start to a handler that ignores chat models" $ do
+      ignoredRef <- newIORef []
+      receivedRef <- newIORef []
+      let ignoring =
+            (recordingHandler ignoredRef)
+              { handlerName = "ignoring"
+              , handlerIgnore = defaultHandlerIgnore {ignoreChatModel = True}
+              }
+          receiving = (recordingHandler receivedRef) {handlerName = "receiving"}
+          manager =
+            addHandler False ignoring (addHandler False receiving emptyManager)
+          batches = [[Human (humanMessage (TextContent "hello"))]]
+      _ <-
+        onChatModelStart
+          manager
+          defaultStartOptions
+          (object ["id" .= (["chat_model"] :: [String])])
+          batches
+          [["Human: hello"]]
+      ignored <- readIORef ignoredRef
+      received <- reverse <$> readIORef receivedRef
+      length ignored `shouldBe` 0
+      map eventTag received `shouldBe` ["chatModelStart"]
+      case received of
+        [EvChatModelStart _ _ receivedBatches _ _ _ _] ->
+          receivedBatches `shouldBe` batches
+        _ -> expectationFailure "expected one chat model start"
+
+    it "does not deliver a chain end to a handler that ignores chains" $ do
+      eventsRef <- newIORef []
+      let run =
+            sampleRun
+              [ (recordingHandler eventsRef)
+                  { handlerIgnore = defaultHandlerIgnore {ignoreChain = True}
+                  }
+              ]
+      chainEnd run (object ["result" .= (1 :: Int)])
+      recorded <- readIORef eventsRef
+      length recorded `shouldBe` 0
+
+    it "dispatches every run event to the handlers of the run" $ do
+      eventsRef <- newIORef []
+      let failure = toException (userError "boom") :: SomeException
+          run = sampleRun [recordingHandler eventsRef]
+      llmNewToken run "tok" Nothing
+      llmEnd run (LlmResponse [] Nothing Null)
+      llmError run failure Nothing
+      chainEnd run (object ["result" .= (1 :: Int)])
+      chainError run failure
+      agentAction run (object ["tool" .= ("search" :: String)])
+      agentFinish run (object ["output" .= ("done" :: String)])
+      toolEnd run (object ["result" .= (2 :: Int)])
+      toolError run failure
+      retrieverEnd run []
+      retrieverError run failure
+      sendText run "text"
+      retryEvent run (RetryState 2 (Just failure) 1.5)
+      recorded <- reverse <$> readIORef eventsRef
+      map eventTag recorded
+        `shouldBe` [ "llmNewToken"
+                   , "llmEnd"
+                   , "llmError"
+                   , "chainEnd"
+                   , "chainError"
+                   , "agentAction"
+                   , "agentFinish"
+                   , "toolEnd"
+                   , "toolError"
+                   , "retrieverEnd"
+                   , "retrieverError"
+                   , "sendText"
+                   , "retry"
+                   ]
+
+-- | A run manager of one sample run with the given handlers.
+sampleRun :: [CallbackHandler] -> RunManager
+sampleRun handlers =
+  RunManager
+    { runManagerId = RunId "00000000-0000-0000-0000-000000000007"
+    , runManagerParentId = Nothing
+    , runManagerHandlers = handlers
+    , runManagerInheritableHandlers = []
+    , runManagerTags = []
+    , runManagerInheritableTags = []
+    , runManagerMetadata = Map.empty
+    , runManagerInheritableMetadata = Map.empty
+    , runManagerLog = \_ -> pure ()
+    }
+
+-- | A short name for the constructor of a callback event.
+eventTag :: CallbackEvent -> String
+eventTag = \case
+  EvLlmStart {} -> "llmStart"
+  EvChatModelStart {} -> "chatModelStart"
+  EvLlmNewToken {} -> "llmNewToken"
+  EvLlmEnd {} -> "llmEnd"
+  EvLlmError {} -> "llmError"
+  EvChainStart {} -> "chainStart"
+  EvChainEnd {} -> "chainEnd"
+  EvChainError {} -> "chainError"
+  EvToolStart {} -> "toolStart"
+  EvToolEnd {} -> "toolEnd"
+  EvToolError {} -> "toolError"
+  EvRetrieverStart {} -> "retrieverStart"
+  EvRetrieverEnd {} -> "retrieverEnd"
+  EvRetrieverError {} -> "retrieverError"
+  EvRetry {} -> "retry"
+  EvText {} -> "sendText"
+  EvAgentAction {} -> "agentAction"
+  EvAgentFinish {} -> "agentFinish"
+  EvCustom {} -> "custom"
 
 -- | A handler that appends every event it receives to a reference.
 recordingHandler :: IORef [CallbackEvent] -> CallbackHandler

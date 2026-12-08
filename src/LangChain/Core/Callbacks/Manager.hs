@@ -37,6 +37,16 @@ module LangChain.Core.Callbacks.Manager
   , llmNewToken
   , llmEnd
   , llmError
+  , chainEnd
+  , chainError
+  , agentAction
+  , agentFinish
+  , toolEnd
+  , toolError
+  , retrieverEnd
+  , retrieverError
+  , sendText
+  , retryEvent
   ) where
 
 import Control.Exception (SomeException, catch, fromException, throwIO)
@@ -55,6 +65,7 @@ import LangChain.Core.Callbacks.Base
   , EventMeta (..)
   , HandlerIgnore (..)
   , LlmResponse
+  , RetryState
   , RunId (..)
   , addHandler
   , addMetadata
@@ -393,6 +404,56 @@ llmEnd manager response =
 llmError :: RunManager -> SomeException -> Maybe LlmResponse -> IO ()
 llmError manager failure partial =
   dispatchRunEvent manager (EvLlmError (runMeta manager) failure partial)
+
+-- | Report the end of a chain run with its outputs.
+chainEnd :: RunManager -> Value -> IO ()
+chainEnd manager outputs =
+  dispatchRunEvent manager (EvChainEnd (runMeta manager) outputs)
+
+-- | Report the failure of a chain run.
+chainError :: RunManager -> SomeException -> IO ()
+chainError manager failure =
+  dispatchRunEvent manager (EvChainError (runMeta manager) failure)
+
+-- | Report an agent action.
+agentAction :: RunManager -> Value -> IO ()
+agentAction manager action =
+  dispatchRunEvent manager (EvAgentAction (runMeta manager) action)
+
+-- | Report an agent finish.
+agentFinish :: RunManager -> Value -> IO ()
+agentFinish manager finish =
+  dispatchRunEvent manager (EvAgentFinish (runMeta manager) finish)
+
+-- | Report the end of a tool run with its output.
+toolEnd :: RunManager -> Value -> IO ()
+toolEnd manager output =
+  dispatchRunEvent manager (EvToolEnd (runMeta manager) output)
+
+-- | Report the failure of a tool run.
+toolError :: RunManager -> SomeException -> IO ()
+toolError manager failure =
+  dispatchRunEvent manager (EvToolError (runMeta manager) failure)
+
+-- | Report the end of a retriever run with its documents.
+retrieverEnd :: RunManager -> [Value] -> IO ()
+retrieverEnd manager documents =
+  dispatchRunEvent manager (EvRetrieverEnd (runMeta manager) documents)
+
+-- | Report the failure of a retriever run.
+retrieverError :: RunManager -> SomeException -> IO ()
+retrieverError manager failure =
+  dispatchRunEvent manager (EvRetrieverError (runMeta manager) failure)
+
+-- | Emit arbitrary text from a run.
+sendText :: RunManager -> Text -> IO ()
+sendText manager text =
+  dispatchRunEvent manager (EvText (runMeta manager) text)
+
+-- | Report a retry with its attempt number, last failure and delay.
+retryEvent :: RunManager -> RetryState -> IO ()
+retryEvent manager state =
+  dispatchRunEvent manager (EvRetry (runMeta manager) state)
 
 -- | The event metadata of a run manager.
 runMeta :: RunManager -> EventMeta
