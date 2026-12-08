@@ -1,6 +1,7 @@
 module Main (main) where
 
 import LangChain.Core.Tools.BaseSpec qualified as ToolsBaseSpec
+import LangChain.Core.ToolsSpec qualified as ToolsSpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
 import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
@@ -52,6 +53,7 @@ import Test.Hspec (hspec)
 main :: IO ()
 main = hspec $ do
   ToolsBaseSpec.spec
+  ToolsSpec.spec
   MemoryCacheSpec.spec
   SqliteCacheSpec.spec
   BaseSpec.spec
