@@ -36,7 +36,13 @@ common shared
 library
   import:           shared
   hs-source-dirs:   src
-  exposed-modules:  LangGraph
+  exposed-modules:  LangChain.Core.Load
+                  , LangChain.Core.Load.Dump
+                  , LangChain.Core.Load.Load
+                  , LangChain.Core.Load.Mapping
+                  , LangChain.Core.Load.Serializable
+                  , LangChain.Core.Load.Validation
+                  , LangGraph
                   , LangGraph.Cache.Base
                   , LangGraph.Cache.Memory
                   , LangGraph.Cache.Sqlite
