@@ -1,10 +1,11 @@
 module LangChain.Core.Callbacks.BaseSpec (spec) where
 
-import Control.Exception (SomeException, toException)
+import Control.Exception (SomeException, displayException, toException)
 import Data.Aeson (Value (Null, String), object, (.=))
 import qualified Data.Map.Strict as Map
 import LangChain.Core.Callbacks.Base
-  ( CallbackEvent (..)
+  ( CallbackError (..)
+  , CallbackEvent (..)
   , EventMeta (..)
   , HandlerIgnore (..)
   , LlmResponse (..)
@@ -58,6 +59,24 @@ spec = describe "LangChain.Core.Callbacks.Base" $ do
       retryAttempt state `shouldBe` 2
       maybe False (const True) (retryLastFailure state) `shouldBe` True
       retryDelaySeconds state `shouldBe` 1.5
+
+  describe "LlmResponse" $ do
+    it "keeps the message of its one generation with its provider output and raw JSON" $ do
+      let message = Human (humanMessage (TextContent "hello"))
+          response =
+            LlmResponse
+              { llmResponseGenerations = [[message]]
+              , llmResponseLlmOutput = Just (object ["token" .= ("hello" :: String)])
+              , llmResponseRaw = object ["generations" .= ([] :: [Int])]
+              }
+      llmResponseGenerations response `shouldBe` [[message]]
+      llmResponseLlmOutput response
+        `shouldBe` Just (object ["token" .= ("hello" :: String)])
+      llmResponseRaw response `shouldBe` object ["generations" .= ([] :: [Int])]
+
+  describe "CallbackError" $ do
+    it "shows a non-empty message for FileNotOpen" $ do
+      displayException FileNotOpen `shouldSatisfy` (not . null)
 
   describe "CallbackEvent" $ do
     it "builds one event of every constructor and keeps the run and parent identifiers" $ do
