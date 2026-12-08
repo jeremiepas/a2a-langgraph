@@ -62,6 +62,7 @@ import LangChain.Core.Load.Serializable
 import LangChain.Core.Messages.Base
   ( BaseMessage (..)
   , Content (..)
+  , ContentNormalizable (..)
   , MessageError (messageErrorText)
   , messageFromJson
   , messageToObject
@@ -135,6 +136,24 @@ newtype ToolMessageChunk = ToolMessageChunk
   -- ^ The tool message the chunk continues.
   }
   deriving stock (Eq, Show)
+
+-- | The content normalisation view of the tool message.
+instance ContentNormalizable ToolMessage where
+  normalizableContent = normalizableContent . toolMessageBase
+  withNormalizableContent value message =
+    message {toolMessageBase = withNormalizableContent value (toolMessageBase message)}
+  normalizableResponseMetadata = normalizableResponseMetadata . toolMessageBase
+  withNormalizableResponseMetadata metadata message =
+    message {toolMessageBase = withNormalizableResponseMetadata metadata (toolMessageBase message)}
+
+-- | The content normalisation view of the tool message chunk.
+instance ContentNormalizable ToolMessageChunk where
+  normalizableContent = normalizableContent . toolChunkMessage
+  withNormalizableContent value (ToolMessageChunk message) =
+    ToolMessageChunk (withNormalizableContent value message)
+  normalizableResponseMetadata = normalizableResponseMetadata . toolChunkMessage
+  withNormalizableResponseMetadata metadata (ToolMessageChunk message) =
+    ToolMessageChunk (withNormalizableResponseMetadata metadata message)
 
 -- | The serializable declaration of the tool message.
 instance LCSerializable ToolMessage where

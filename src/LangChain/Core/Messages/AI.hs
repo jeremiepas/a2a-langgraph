@@ -55,6 +55,7 @@ import LangChain.Core.Load.Serializable
 import LangChain.Core.Messages.Base
   ( BaseMessage (..)
   , Content (..)
+  , ContentNormalizable (..)
   , MessageError (..)
   , lcAutoPrefix
   , lcIdPrefix
@@ -149,6 +150,24 @@ data ChunkPosition
   = ChunkLast
   -- ^ The chunk ends the stream.
   deriving stock (Eq, Ord, Show)
+
+-- | The content normalisation view of the AI message.
+instance ContentNormalizable AIMessage where
+  normalizableContent = normalizableContent . aiMessageBase
+  withNormalizableContent value message =
+    message {aiMessageBase = withNormalizableContent value (aiMessageBase message)}
+  normalizableResponseMetadata = normalizableResponseMetadata . aiMessageBase
+  withNormalizableResponseMetadata metadata message =
+    message {aiMessageBase = withNormalizableResponseMetadata metadata (aiMessageBase message)}
+
+-- | The content normalisation view of the AI message chunk.
+instance ContentNormalizable AIMessageChunk where
+  normalizableContent = normalizableContent . aiChunkMessage
+  withNormalizableContent value message =
+    message {aiChunkMessage = withNormalizableContent value (aiChunkMessage message)}
+  normalizableResponseMetadata = normalizableResponseMetadata . aiChunkMessage
+  withNormalizableResponseMetadata metadata message =
+    message {aiChunkMessage = withNormalizableResponseMetadata metadata (aiChunkMessage message)}
 
 -- | The serializable declaration of the AI message.
 instance LCSerializable AIMessage where

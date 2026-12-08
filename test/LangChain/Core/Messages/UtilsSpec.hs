@@ -36,6 +36,7 @@ import LangChain.Core.Messages.Utils
   , MessageLike (..)
   , MessageRunnable (..)
   , MessageType (..)
+  , MessageView (..)
   , OpenAIOptions (..)
   , TextFormat (..)
   , TokenCountOptions (..)
@@ -44,6 +45,7 @@ import LangChain.Core.Messages.Utils
   , TrimOptions (..)
   , TrimStrategy (..)
   , bufferFormatFromText
+  , contentBlocks
   , convertToOpenAIMessages
   , convertToOpenAIMessagesList
   , countTokensApproximately
@@ -57,8 +59,11 @@ import LangChain.Core.Messages.Utils
   , getBufferString
   , mergeMessageRuns
   , mergeMessageRunsRunnable
+  , messageWithContentBlocks
   , messagesFromJson
+  , normalizeMessages
   , textFormatFromText
+  , toMessageView
   , toMessages
   , tokenCounterFromText
   , trimMessages
@@ -210,6 +215,81 @@ spec = describe "LangChain.Core.Messages.Utils" $ do
         Right messages ->
           expectationFailure
             ("expected the unknown type to fail, got " <> show (map messageType messages))
+
+  describe "toMessageView" $ do
+    it "renders the content, tool calls and metadata of an AI message" $ do
+      let call = toolCall (Just "1") "foo" (object ["a" .= (1 :: Int)])
+          message =
+            MessageAI
+              ( AI.newAIMessage
+                  ( (baseMessage (Base.TextContent "hi"))
+                      { Base.messageAdditionalKwargs =
+                          Map.fromList [("reasoning_content", String "thinking")]
+                      , Base.messageResponseMetadata =
+                          Map.fromList [("model_provider", String "openai")]
+                      }
+                  )
+                  [call]
+                  []
+                  Nothing
+              )
+          view = toMessageView message
+          expectedCall =
+            object
+              [ "name" .= ("foo" :: Text)
+              , "args" .= object ["a" .= (1 :: Int)]
+              , "id" .= ("1" :: Text)
+              , "type" .= ("tool_call" :: Text)
+              ]
+      viewContent view `shouldBe` String "hi"
+      viewToolCalls view `shouldBe` [expectedCall]
+      viewToolCallChunks view `shouldBe` []
+      viewInvalidToolCalls view `shouldBe` []
+      viewAdditionalKwargs view
+        `shouldBe` Map.fromList [("reasoning_content", String "thinking")]
+      viewResponseMetadata view
+        `shouldBe` Map.fromList [("model_provider", String "openai")]
+      viewChunkPosition view `shouldBe` Nothing
+      viewIsChunk view `shouldBe` False
+
+  describe "contentBlocks" $ do
+    it "turns a non-empty text into one text block" $ do
+      contentBlocks (humanMessageWith (Base.TextContent "hello"))
+        `shouldBe` [plainTextBlock "hello"]
+
+    it "drops an empty text" $ do
+      contentBlocks (humanMessageWith (Base.TextContent "")) `shouldBe` []
+
+    it "keeps an existing block list" $ do
+      let blocks = [plainTextBlock "a", plainTextBlock "b"]
+      contentBlocks (humanMessageWithBlocks blocks) `shouldBe` blocks
+
+  describe "normalizeMessages" $ do
+    it "leaves the messages unchanged" $ do
+      let message = Human.HumanMessage (baseMessage (Base.TextContent "x"))
+      normalizeMessages [message] `shouldBe` [message]
+
+  describe "messageWithContentBlocks" $ do
+    it "replaces the content, records the output version and keeps the metadata" $ do
+      let blocks = [plainTextBlock "block"]
+          message =
+            Human.HumanMessage
+              ( (baseMessage (Base.TextContent "x"))
+                  { Base.messageResponseMetadata =
+                      Map.fromList [("keep", String "y")]
+                  }
+              )
+          expected =
+            Human.HumanMessage
+              ( (baseMessage (Base.BlockContent blocks))
+                  { Base.messageResponseMetadata =
+                      Map.fromList
+                        [ ("output_version", String "v1")
+                        , ("keep", String "y")
+                        ]
+                  }
+              )
+      messageWithContentBlocks "v1" blocks message `shouldBe` expected
 
   describe "getBufferString" $ do
     it "renders Human: Hi, how are you? then AI: Good, how are you?" $ do

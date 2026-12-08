@@ -31,6 +31,7 @@ import LangChain.Core.Load.Serializable
   )
 import LangChain.Core.Messages.Base
   ( BaseMessage
+  , ContentNormalizable (..)
   , MessageError (..)
   , messageFromJson
   , messageToObject
@@ -59,6 +60,24 @@ newtype ChatMessageChunk = ChatMessageChunk
   -- ^ The chat message the chunk continues.
   }
   deriving stock (Eq, Show)
+
+-- | The content normalisation view of the chat message.
+instance ContentNormalizable ChatMessage where
+  normalizableContent = normalizableContent . chatMessageBase
+  withNormalizableContent value (ChatMessage base role) =
+    ChatMessage (withNormalizableContent value base) role
+  normalizableResponseMetadata = normalizableResponseMetadata . chatMessageBase
+  withNormalizableResponseMetadata metadata (ChatMessage base role) =
+    ChatMessage (withNormalizableResponseMetadata metadata base) role
+
+-- | The content normalisation view of the chat message chunk.
+instance ContentNormalizable ChatMessageChunk where
+  normalizableContent = normalizableContent . chatChunkMessage
+  withNormalizableContent value (ChatMessageChunk message) =
+    ChatMessageChunk (withNormalizableContent value message)
+  normalizableResponseMetadata = normalizableResponseMetadata . chatChunkMessage
+  withNormalizableResponseMetadata metadata (ChatMessageChunk message) =
+    ChatMessageChunk (withNormalizableResponseMetadata metadata message)
 
 -- | The serializable declaration of the chat message.
 instance LCSerializable ChatMessage where

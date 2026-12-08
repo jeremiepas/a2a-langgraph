@@ -30,6 +30,7 @@ import LangChain.Core.Load.Serializable
   )
 import LangChain.Core.Messages.Base
   ( BaseMessage (..)
+  , ContentNormalizable (..)
   , MessageError (..)
   , messageFromJson
   , messageToJson
@@ -58,6 +59,24 @@ newtype FunctionMessageChunk = FunctionMessageChunk
   -- ^ The function message the chunk continues.
   }
   deriving stock (Eq, Show)
+
+-- | The content normalisation view of the function message.
+instance ContentNormalizable FunctionMessage where
+  normalizableContent = normalizableContent . functionMessageBase
+  withNormalizableContent value (FunctionMessage base name) =
+    FunctionMessage (withNormalizableContent value base) name
+  normalizableResponseMetadata = normalizableResponseMetadata . functionMessageBase
+  withNormalizableResponseMetadata metadata (FunctionMessage base name) =
+    FunctionMessage (withNormalizableResponseMetadata metadata base) name
+
+-- | The content normalisation view of the function message chunk.
+instance ContentNormalizable FunctionMessageChunk where
+  normalizableContent = normalizableContent . functionChunkMessage
+  withNormalizableContent value (FunctionMessageChunk message) =
+    FunctionMessageChunk (withNormalizableContent value message)
+  normalizableResponseMetadata = normalizableResponseMetadata . functionChunkMessage
+  withNormalizableResponseMetadata metadata (FunctionMessageChunk message) =
+    FunctionMessageChunk (withNormalizableResponseMetadata metadata message)
 
 -- | The serializable declaration of the function message.
 instance LCSerializable FunctionMessage where

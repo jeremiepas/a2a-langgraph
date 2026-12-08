@@ -14,6 +14,18 @@ module LangChain.Core.Messages.Utils
   ( MessageLike (..)
   , convertToMessage
   , toMessages
+  , MessageView (..)
+  , toMessageView
+  , contentBlocks
+  , Translator (..)
+  , TranslatorRegistry (..)
+  , defaultRegistry
+  , lookupTranslator
+  , extractReasoningFromAdditionalKwargs
+  , ContentNormalizable (..)
+  , normalizeMessage
+  , normalizeMessages
+  , messageWithContentBlocks
   , messageFromJson
   , messagesFromJson
   , messageChunkToMessage
@@ -68,10 +80,15 @@ import qualified LangChain.Core.Messages.AI as AI
 import LangChain.Core.Messages.Base
   ( BaseMessage (..)
   , Content (..)
+  , ContentNormalizable (..)
   , MessageError (..)
   , contentFromValue
+  , contentToValue
   , mergeContent
   , messageText
+  , messageWithContentBlocks
+  , normalizeMessage
+  , normalizeMessages
   )
 import qualified LangChain.Core.Messages.Chat as Chat
 import LangChain.Core.Messages.Content
@@ -118,6 +135,229 @@ data MessageLike
 -- the conversion, following the Python @convert_to_messages@.
 toMessages :: [MessageLike] -> Either MessageError [Message]
 toMessages = traverse convertToMessage
+
+-- | The view of a message that a provider content-block translator reads.
+--
+-- The view carries the content and the keyword maps as their Python JSON
+-- forms, the tool calls as their Python dictionaries, and the chunk flag and
+-- position. It is the boundary the content-blocks change's translators read,
+-- so a translator never has to import the message records.
+data MessageView = MessageView
+  { viewContent :: !Value
+  -- ^ The content as a JSON string or array.
+  , viewToolCalls :: ![Value]
+  -- ^ The valid tool calls as Python dictionaries.
+  , viewToolCallChunks :: ![Value]
+  -- ^ The tool-call fragments as Python dictionaries.
+  , viewInvalidToolCalls :: ![Value]
+  -- ^ The invalid tool calls as Python dictionaries.
+  , viewAdditionalKwargs :: !(Map Text Value)
+  -- ^ The provider-specific additional data.
+  , viewResponseMetadata :: !(Map Text Value)
+  -- ^ The response metadata.
+  , viewChunkPosition :: !(Maybe AI.ChunkPosition)
+  -- ^ The position of the chunk in the stream, when it is a chunk.
+  , viewIsChunk :: !Bool
+  -- ^ Whether the view came from a chunk.
+  }
+  deriving stock (Eq, Show)
+
+-- | Build the translator view of a message.
+--
+-- The content is encoded as its Python JSON value, the tool calls and invalid
+-- calls are written as their Python dictionaries, the keyword maps are copied
+-- and a whole message has no chunk position, following the view the content
+-- translators expect.
+toMessageView :: Message -> MessageView
+toMessageView message =
+  MessageView
+    { viewContent = contentToValue (Types.messageContent message)
+    , viewToolCalls = map Tool.toolCallToJson (Types.messageToolCalls message)
+    , viewToolCallChunks = []
+    , viewInvalidToolCalls =
+        map Tool.invalidToolCallToJson (Types.messageInvalidToolCalls message)
+    , viewAdditionalKwargs = Types.messageAdditionalKwargs message
+    , viewResponseMetadata = Types.messageResponseMetadata message
+    , viewChunkPosition = Nothing
+    , viewIsChunk = False
+    }
+
+-- | A provider content-block translator.
+--
+-- The function returns 'Nothing' when the translator declines the message, so
+-- the caller falls back to its own best-effort parse.
+newtype Translator = Translator
+  { translateMessage :: MessageView -> Maybe [ContentBlock]
+  -- ^ Translate a whole message.
+  }
+
+-- | The registered provider translators, keyed by model provider name.
+newtype TranslatorRegistry = TranslatorRegistry (Map Text Translator)
+
+-- | The registry of provider translators.
+--
+-- The content-blocks change supplies the provider translators; until then the
+-- registry is empty, and every provider lookup falls back to the best-effort
+-- parse of 'contentBlocks'.
+defaultRegistry :: TranslatorRegistry
+defaultRegistry = TranslatorRegistry Map.empty
+
+-- | Look up the translator named by a model provider.
+lookupTranslator :: Text -> TranslatorRegistry -> Maybe Translator
+lookupTranslator provider (TranslatorRegistry registry) = Map.lookup provider registry
+
+-- | Return the typed content blocks of a message.
+--
+-- An AI message uses the provider translator when its response metadata names
+-- one, and otherwise falls back to the best-effort parse: the text blocks of
+-- the content, the tool calls that are missing from the content and the
+-- reasoning text kept in the additional data. When the response metadata marks
+-- @output_version = v1@ and the content is already a block list, that list is
+-- returned unchanged, following the Python @content_blocks@ property.
+contentBlocks :: Message -> [ContentBlock]
+contentBlocks message =
+  case message of
+    MessageAI ai -> aiContentBlocks ai
+    _ -> baseContentBlocks (Types.messageContent message)
+
+-- | Best-effort content blocks of a common content.
+--
+-- A non-empty text becomes one text block, an empty text and every empty list
+-- become no blocks, and a block list is kept as the message store it.
+baseContentBlocks :: Content -> [ContentBlock]
+baseContentBlocks (TextContent text)
+  | Text.null text = []
+  | otherwise = [plainTextBlock text]
+baseContentBlocks (BlockContent blocks) = blocks
+
+-- | The typed content blocks of an AI message.
+aiContentBlocks :: AI.AIMessage -> [ContentBlock]
+aiContentBlocks message
+  | isOutputVersionV1 metadata && isBlockContent content =
+      baseContentBlocks content
+  | Just provider <- modelProvider metadata
+  , Just translator <- lookupTranslator provider defaultRegistry
+  , Just blocks <- translateMessage translator (toMessageView (MessageAI message)) =
+      blocks
+  | otherwise =
+      addReasoningBlock additional (addToolCallBlocks message (baseContentBlocks content))
+  where
+    base = AI.aiMessageBase message
+    content = messageContent base
+    metadata = messageResponseMetadata base
+    additional = messageAdditionalKwargs base
+
+-- | Whether response metadata marks an @output_version@ of @v1@.
+isOutputVersionV1 :: Map Text Value -> Bool
+isOutputVersionV1 metadata =
+  Map.lookup "output_version" metadata == Just (String "v1")
+
+-- | Read the model provider named by response metadata.
+modelProvider :: Map Text Value -> Maybe Text
+modelProvider metadata =
+  case Map.lookup "model_provider" metadata of
+    Just (String provider)
+      | not (Text.null provider) -> Just provider
+    _ -> Nothing
+
+-- | Whether a content is already a block list.
+isBlockContent :: Content -> Bool
+isBlockContent (BlockContent _) = True
+isBlockContent (TextContent _) = False
+
+-- | Append the AI tool calls that the content does not already carry.
+--
+-- Every valid call that has an identifier and whose identifier is not already
+-- present in a @tool_call@ content block becomes one more non-standard block,
+-- following the Python fallback parser.
+addToolCallBlocks :: AI.AIMessage -> [ContentBlock] -> [ContentBlock]
+addToolCallBlocks message blocks = blocks <> map toolCallBlock newCalls
+  where
+    contentIds = mapMaybe toolCallBlockId blocks
+    newCalls =
+      [ call
+      | call <- AI.aiToolCalls message
+      , Just callId <- [Tool.toolCallId call]
+      , callId `notElem` contentIds
+      ]
+    toolCallBlock call =
+      NonStandardBlock
+        NonStandardContentBlock
+          { nonStandardBlockValue = Tool.toolCallToJson call
+          , nonStandardBlockId = Tool.toolCallId call
+          , nonStandardBlockIndex = Nothing
+          }
+
+-- | Read the identifier of a @tool_call@ content block.
+toolCallBlockId :: ContentBlock -> Maybe Text
+toolCallBlockId (NonStandardBlock block) =
+  case nonStandardBlockValue block of
+    Object fields
+      | blockType fields == "tool_call" ->
+          case KeyMap.lookup "id" fields of
+            Just (String callId) -> Just callId
+            _ -> Nothing
+    _ -> Nothing
+toolCallBlockId (TextBlock _) = Nothing
+
+-- | Insert the reasoning text of the additional data at the front.
+--
+-- The reasoning block is only added when the content does not already carry a
+-- reasoning block, following the Python fallback parser.
+addReasoningBlock :: Map Text Value -> [ContentBlock] -> [ContentBlock]
+addReasoningBlock additional blocks
+  | any isReasoningBlock blocks = blocks
+  | Just reasoning <- extractReasoningFromAdditionalKwargs additional =
+      reasoningContentBlock reasoning : blocks
+  | otherwise = blocks
+
+-- | Whether a content block is a reasoning block.
+isReasoningBlock :: ContentBlock -> Bool
+isReasoningBlock (NonStandardBlock block) =
+  blockValueType (nonStandardBlockValue block) == Just "reasoning"
+isReasoningBlock (TextBlock _) = False
+
+-- | Read the type of a non-standard block value.
+blockValueType :: Value -> Maybe Text
+blockValueType (Object fields) = Just (blockType fields)
+blockValueType _ = Nothing
+
+-- | Build a reasoning block from its text.
+reasoningContentBlock :: Text -> ContentBlock
+reasoningContentBlock reasoning =
+  NonStandardBlock
+    NonStandardContentBlock
+      { nonStandardBlockValue =
+          object
+            [ "type" .= ("reasoning" :: Text)
+            , "reasoning" .= reasoning
+            ]
+      , nonStandardBlockId = Nothing
+      , nonStandardBlockIndex = Nothing
+      }
+
+-- | Extract the reasoning text kept in the additional data.
+--
+-- The Python message layer reads @additional_kwargs["reasoning_content"]@, a
+-- string that providers such as Ollama, DeepSeek, XAI and Groq set. A missing
+-- key or a value that is not text gives 'Nothing'.
+extractReasoningFromAdditionalKwargs :: Map Text Value -> Maybe Text
+extractReasoningFromAdditionalKwargs additional =
+  case Map.lookup "reasoning_content" additional of
+    Just (String reasoning) -> Just reasoning
+    _ -> Nothing
+
+-- | Build a plain text block.
+plainTextBlock :: Text -> ContentBlock
+plainTextBlock text =
+  TextBlock
+    TextContentBlock
+      { textBlockText = text
+      , textBlockAnnotations = []
+      , textBlockId = Nothing
+      , textBlockIndex = Nothing
+      , textBlockExtras = Map.empty
+      }
 
 -- | Read a message from its Python @{type, data}@ envelope.
 --

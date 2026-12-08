@@ -30,6 +30,7 @@ import LangChain.Core.Load.Serializable
   )
 import LangChain.Core.Messages.Base
   ( BaseMessage
+  , ContentNormalizable (..)
   , MessageError (..)
   , messageFromJson
   , messageToJson
@@ -56,6 +57,24 @@ newtype SystemMessageChunk = SystemMessageChunk
   -- ^ The system message the chunk continues.
   }
   deriving stock (Eq, Show)
+
+-- | The content normalisation view of the system message.
+instance ContentNormalizable SystemMessage where
+  normalizableContent = normalizableContent . systemMessageBase
+  withNormalizableContent value (SystemMessage message) =
+    SystemMessage (withNormalizableContent value message)
+  normalizableResponseMetadata = normalizableResponseMetadata . systemMessageBase
+  withNormalizableResponseMetadata metadata (SystemMessage message) =
+    SystemMessage (withNormalizableResponseMetadata metadata message)
+
+-- | The content normalisation view of the system message chunk.
+instance ContentNormalizable SystemMessageChunk where
+  normalizableContent = normalizableContent . systemChunkMessage
+  withNormalizableContent value (SystemMessageChunk message) =
+    SystemMessageChunk (withNormalizableContent value message)
+  normalizableResponseMetadata = normalizableResponseMetadata . systemChunkMessage
+  withNormalizableResponseMetadata metadata (SystemMessageChunk message) =
+    SystemMessageChunk (withNormalizableResponseMetadata metadata message)
 
 -- | The serializable declaration of the system message.
 instance LCSerializable SystemMessage where

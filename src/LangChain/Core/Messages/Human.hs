@@ -30,6 +30,7 @@ import LangChain.Core.Load.Serializable
   )
 import LangChain.Core.Messages.Base
   ( BaseMessage
+  , ContentNormalizable (..)
   , MessageError (..)
   , messageFromJson
   , messageToJson
@@ -56,6 +57,24 @@ newtype HumanMessageChunk = HumanMessageChunk
   -- ^ The human message the chunk continues.
   }
   deriving stock (Eq, Show)
+
+-- | The content normalisation view of the human message.
+instance ContentNormalizable HumanMessage where
+  normalizableContent = normalizableContent . humanMessageBase
+  withNormalizableContent value (HumanMessage message) =
+    HumanMessage (withNormalizableContent value message)
+  normalizableResponseMetadata = normalizableResponseMetadata . humanMessageBase
+  withNormalizableResponseMetadata metadata (HumanMessage message) =
+    HumanMessage (withNormalizableResponseMetadata metadata message)
+
+-- | The content normalisation view of the human message chunk.
+instance ContentNormalizable HumanMessageChunk where
+  normalizableContent = normalizableContent . humanChunkMessage
+  withNormalizableContent value (HumanMessageChunk message) =
+    HumanMessageChunk (withNormalizableContent value message)
+  normalizableResponseMetadata = normalizableResponseMetadata . humanChunkMessage
+  withNormalizableResponseMetadata metadata (HumanMessageChunk message) =
+    HumanMessageChunk (withNormalizableResponseMetadata metadata message)
 
 -- | The serializable declaration of the human message.
 instance LCSerializable HumanMessage where

@@ -18,7 +18,8 @@ module LangChain.Core.Messages.Modifier
   , removeMessageFromJson
   ) where
 
-import Data.Aeson (Value)
+import Data.Aeson (Value (..))
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
 import LangChain.Core.Load.Serializable
@@ -30,6 +31,7 @@ import LangChain.Core.Load.Serializable
 import LangChain.Core.Messages.Base
   ( BaseMessage (..)
   , Content (..)
+  , ContentNormalizable (..)
   , MessageError (..)
   , messageFromJson
   , messageToJson
@@ -45,6 +47,16 @@ data RemoveMessage = RemoveMessage
   -- ^ The identifier of the message to remove.
   }
   deriving stock (Eq, Show)
+
+-- | The content normalisation view of the remove message.
+--
+-- A remove message always has an empty content and no response metadata, so
+-- the content and metadata writers leave it unchanged.
+instance ContentNormalizable RemoveMessage where
+  normalizableContent _ = String ""
+  withNormalizableContent _ message = message
+  normalizableResponseMetadata _ = Map.empty
+  withNormalizableResponseMetadata _ message = message
 
 -- | The serializable declaration of the remove message.
 instance LCSerializable RemoveMessage where

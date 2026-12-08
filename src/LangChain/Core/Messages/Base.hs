@@ -14,6 +14,10 @@ module LangChain.Core.Messages.Base
   , contentFromValue
   , messageText
   , mergeContent
+  , ContentNormalizable (..)
+  , normalizeMessage
+  , normalizeMessages
+  , messageWithContentBlocks
   , BaseMessage (..)
   , MessageError (..)
   , messageToObject
@@ -167,6 +171,54 @@ mergeContentError :: MergeError -> MessageError
 mergeContentError (MergeTypeError text) = MessageError text
 mergeContentError (MergeValueError text) = MessageError text
 
+-- | A message whose content and response metadata can be read and replaced.
+--
+-- The content-block normalisation of the Python message layer works over any
+-- message type: it reads the content as JSON, rewrites the legacy data blocks
+-- and writes the result back. The four accessors let 'normalizeMessages' and
+-- 'messageWithContentBlocks' stay polymorphic over the message constructors.
+class ContentNormalizable m where
+  -- | Read the content of a message as its Python JSON value.
+  normalizableContent :: m -> Value
+
+  -- | Replace the content of a message from its Python JSON value.
+  withNormalizableContent :: Value -> m -> m
+
+  -- | Read the response metadata of a message.
+  normalizableResponseMetadata :: m -> Map Text Value
+
+  -- | Replace the response metadata of a message.
+  withNormalizableResponseMetadata :: Map Text Value -> m -> m
+
+-- | Normalise one message's content blocks.
+--
+-- The full legacy conversion belongs to the content-blocks change; this
+-- wiring reads the content as its Python JSON value and writes it back
+-- unchanged, so a caller can already compose the normalisation with
+-- 'normalizeMessages' and later providers add their conversion through the
+-- same class.
+normalizeMessage :: ContentNormalizable m => m -> m
+normalizeMessage message =
+  withNormalizableContent (normalizableContent message) message
+
+-- | Normalise the content blocks of a list of messages.
+--
+-- Every message is normalised with 'normalizeMessage', following the Python
+-- @normalize_messages@ entry point.
+normalizeMessages :: ContentNormalizable m => [m] -> [m]
+normalizeMessages = map normalizeMessage
+
+-- | Replace a message's content with typed blocks and record the output version.
+--
+-- The blocks are written as the Python content array and @output_version@ is
+-- inserted into the response metadata while the other entries are kept,
+-- following the Python @_update_message_content_to_blocks@ helper.
+messageWithContentBlocks :: ContentNormalizable m => Text -> [ContentBlock] -> m -> m
+messageWithContentBlocks version blocks message =
+  withNormalizableResponseMetadata
+    (Map.insert "output_version" (String version) (normalizableResponseMetadata message))
+    (withNormalizableContent (blocksToValue blocks) message)
+
 -- | The fields every message carries.
 --
 -- The content, the additional data and the response metadata are the common
@@ -189,6 +241,15 @@ data BaseMessage = BaseMessage
   -- ^ The optional identifier of the message, stored as text.
   }
   deriving stock (Eq, Show)
+
+-- | The content normalisation view of the common message record.
+instance ContentNormalizable BaseMessage where
+  normalizableContent = contentToValue . messageContent
+  withNormalizableContent value message =
+    message {messageContent = contentFromValue value}
+  normalizableResponseMetadata = messageResponseMetadata
+  withNormalizableResponseMetadata metadata message =
+    message {messageResponseMetadata = metadata}
 
 -- | The serializable declaration of the common message record.
 --

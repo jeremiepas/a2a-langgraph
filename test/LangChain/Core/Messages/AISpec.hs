@@ -1,6 +1,6 @@
 module LangChain.Core.Messages.AISpec (spec) where
 
-import Data.Aeson (Value, object, toJSON, (.=))
+import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
@@ -31,6 +31,7 @@ import LangChain.Core.Messages.Base
 import LangChain.Core.Messages.Content
   ( ContentBlock (..)
   , NonStandardContentBlock (..)
+  , TextContentBlock (..)
   )
 import LangChain.Core.Messages.Tool
   ( ToolCall (..)
@@ -41,7 +42,10 @@ import LangChain.Core.Messages.Tool
   , toolCallTypeName
   )
 import LangChain.Core.Messages.Types (Message (..), MessageChunk (..))
-import LangChain.Core.Messages.Utils (messageChunkToMessage)
+import LangChain.Core.Messages.Utils
+  ( contentBlocks
+  , messageChunkToMessage
+  )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 spec :: Spec
@@ -278,6 +282,70 @@ spec = describe "LangChain.Core.Messages.AI" $ do
       fmap aiChunkPosition (addAIMessageChunks first [first])
         `shouldBe` Right Nothing
 
+  describe "content-block view" $ do
+    it "short-circuits a v1 block content" $ do
+      let block = plainTextBlock "pre"
+          message =
+            newAIMessage
+              ( (baseMessage (BlockContent [block]))
+                  { messageResponseMetadata =
+                      Map.fromList [("output_version", String "v1")]
+                  }
+              )
+              []
+              []
+              Nothing
+      contentBlocks (MessageAI message) `shouldBe` [block]
+
+    it "adds a tool call from tool_calls to the content" $ do
+      let call = toolCall (Just "1") "foo" (object ["a" .= (1 :: Int)])
+          message =
+            newAIMessage
+              (baseMessage (TextContent "calling"))
+              [call]
+              []
+              Nothing
+          expectedCallBlock =
+            NonStandardBlock
+              NonStandardContentBlock
+                { nonStandardBlockValue =
+                    object
+                      [ "name" .= ("foo" :: Text)
+                      , "args" .= object ["a" .= (1 :: Int)]
+                      , "id" .= ("1" :: Text)
+                      , "type" .= ("tool_call" :: Text)
+                      ]
+                , nonStandardBlockId = Just "1"
+                , nonStandardBlockIndex = Nothing
+                }
+      contentBlocks (MessageAI message)
+        `shouldBe` [plainTextBlock "calling", expectedCallBlock]
+
+    it "inserts the reasoning text at the front" $ do
+      let message =
+            newAIMessage
+              ( (baseMessage (TextContent "answer"))
+                  { messageAdditionalKwargs =
+                      Map.fromList [("reasoning_content", String "thinking")]
+                  }
+              )
+              []
+              []
+              Nothing
+          expectedReasoning =
+            NonStandardBlock
+              NonStandardContentBlock
+                { nonStandardBlockValue =
+                    object
+                      [ "type" .= ("reasoning" :: Text)
+                      , "reasoning" .= ("thinking" :: Text)
+                      ]
+                , nonStandardBlockId = Nothing
+                , nonStandardBlockIndex = Nothing
+                }
+      contentBlocks (MessageAI message)
+        `shouldBe` [expectedReasoning, plainTextBlock "answer"]
+
   describe "JSON" $ do
     it "writes and reads back an AI message with a tool call and usage" $ do
       let usage =
@@ -427,6 +495,18 @@ spec = describe "LangChain.Core.Messages.AI" $ do
 
     it "subtracts two absent usages to zero" $ do
       subtractUsage Nothing Nothing `shouldBe` zeroUsage
+
+-- | Build a plain text content block.
+plainTextBlock :: Text -> ContentBlock
+plainTextBlock text =
+  TextBlock
+    TextContentBlock
+      { textBlockText = text
+      , textBlockAnnotations = []
+      , textBlockId = Nothing
+      , textBlockIndex = Nothing
+      , textBlockExtras = Map.empty
+      }
 
 -- | Build an AI message's common fields with no additional data.
 baseMessage :: Content -> BaseMessage
