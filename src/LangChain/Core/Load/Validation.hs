@@ -3,13 +3,15 @@
 -- Licensed under the MIT License; see LICENSE.
 --
 -- | The shared validation rules: escaping and unescaping of user dictionaries
--- that look like the object format, and the default constructor-argument
--- validator.
+-- that look like the object format, and the Jinja2 template refusal used by the
+-- default constructor-argument validator.
 module LangChain.Core.Load.Validation
   ( lcEscapedKey
   , needsEscaping
   , escapeValue
   , unescapeValue
+  , jinja2ErrorMessage
+  , isBlockedTemplateFormat
   ) where
 
 import Data.Aeson (Object, Value (..), object, (.=))
@@ -73,3 +75,22 @@ unescapeValue = \case
 isEscaped :: Object -> Bool
 isEscaped value =
   KeyMap.size value == 1 && KeyMap.member (Key.fromText lcEscapedKey) value
+
+-- | The message the default validator returns when it refuses a Jinja2
+-- template, mirroring @_block_jinja2_templates@.
+jinja2ErrorMessage :: Text
+jinja2ErrorMessage =
+  "Jinja2 templates are not allowed during deserialization for security \
+  \reasons. Use 'f-string' template format instead, or explicitly allow \
+  \jinja2 by providing a custom init_validator."
+
+-- | Whether a @template_format@ value must be refused by the default
+-- validator.
+--
+-- Only @jinja2@ is refused: the Python @_block_jinja2_templates@ blocks that
+-- one format and leaves @f-string@ and every other format to the caller's
+-- type, so a caller-defined type that carries the same constructor argument is
+-- protected as well.
+isBlockedTemplateFormat :: Maybe Text -> Bool
+isBlockedTemplateFormat (Just "jinja2") = True
+isBlockedTemplateFormat _ = False

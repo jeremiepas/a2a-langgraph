@@ -23,6 +23,7 @@ module LangChain.Core.Load.Load
   , withMaxDepth
   , withIgnoreUnserializableFields
   , withValidator
+  , defaultInitValidator
   , load
   , loads
   , loadData
@@ -46,7 +47,12 @@ import LangChain.Core.Load.Serializable
   , LoadError (..)
   , Loaded (..)
   )
-import LangChain.Core.Load.Validation (lcEscapedKey, unescapeValue)
+import LangChain.Core.Load.Validation
+  ( isBlockedTemplateFormat
+  , jinja2ErrorMessage
+  , lcEscapedKey
+  , unescapeValue
+  )
 
 -- | The allowed list the reader builds from: the identifiers a caller permits
 -- and, for each, the decoder that constructs its value.
@@ -154,7 +160,8 @@ data LoadPolicy = LoadPolicy
 --
 -- It accepts the @langchain@ and @langchain_core@ root namespaces, supplies no
 -- secrets, limits nesting to 200 levels, refuses @not_implemented@ values and
--- accepts every constructor argument.
+-- validates constructor arguments with 'defaultInitValidator', which refuses
+-- Jinja2 templates.
 defaultPolicy :: Registry -> LoadPolicy
 defaultPolicy registry =
   LoadPolicy
@@ -163,7 +170,7 @@ defaultPolicy registry =
     , loadSecrets = Map.empty
     , loadMaxDepth = 200
     , loadIgnoreUnserializableFields = False
-    , loadInitValidator = \_ _ -> Right ()
+    , loadInitValidator = defaultInitValidator
     }
 
 -- | The policy of the @messages@ named set: the modern message types.
@@ -205,6 +212,23 @@ withValidator
   -> LoadPolicy
   -> LoadPolicy
 withValidator validator policy = policy {loadInitValidator = validator}
+
+-- | The default constructor-argument validator: refuse Jinja2 templates.
+--
+-- The validator ignores the identifier, as the Python
+-- @_block_jinja2_templates@ does, and reads only @template_format@ from the
+-- constructor arguments. A @jinja2@ format is refused with
+-- 'LCValidationFailed' carrying the exact Python message; @f-string@ and every
+-- other format are allowed.
+defaultInitValidator :: LCId -> Map.Map Text Loaded -> Either LoadError ()
+defaultInitValidator identifier kwargs
+  | isBlockedTemplateFormat (templateFormat kwargs) =
+      Left (LCValidationFailed identifier jinja2ErrorMessage)
+  | otherwise = Right ()
+  where
+    templateFormat fields = case Map.lookup "template_format" fields of
+      Just (LoadedString format) -> Just format
+      _ -> Nothing
 
 -- | The identifier of a registry entry, read from its declaration.
 registryEntryId :: RegistryEntry -> LCId
@@ -302,8 +326,10 @@ reviveObject policy fields
 -- The identifier must be in the registry before anything else; an identifier
 -- that is not declared is refused with 'LCIdentifierNotAllowed' and is never
 -- built. The first identifier segment must then be an allowed namespace, and
--- the bare root @["langchain"]@ is refused. The registry's decoder receives the
--- already-loaded constructor arguments.
+-- the bare root @["langchain"]@ is refused. The validator receives the
+-- identifier exactly as it appears in the payload and the already-loaded
+-- constructor arguments, and runs before the registry's decoder; a validator
+-- that returns an error prevents construction.
 loadConstructor
   :: LoadPolicy
   -> LCId
@@ -316,6 +342,7 @@ loadConstructor policy identifier fields = do
     Nothing -> Right Map.empty
     Just (LoadedObject values) -> Right values
     Just _ -> Left (LCInvalidShape "kwargs")
+  loadInitValidator policy identifier kwargs
   decoder kwargs
 
 -- | Refuse an identifier whose first segment is not an allowed namespace, and

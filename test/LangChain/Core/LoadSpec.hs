@@ -25,6 +25,7 @@ import LangChain.Core.Load.Load
   , RegistryEntry (..)
   , corePolicy
   , coreRegistry
+  , defaultInitValidator
   , defaultPolicy
   , emptyRegistry
   , load
@@ -1075,7 +1076,87 @@ spec = describe "LangChain.Core.Load" $ do
       expectTooDeep 3 (load lowered (nestedDictionary 4))
       expectTooDeep 3 (load lowered (nestedList 4))
 
-  describe "Constructor arguments are validated before construction" $ pure ()
+  describe "Constructor arguments are validated before construction" $ do
+    let messagePayload format =
+          object
+            [ "lc" .= (1 :: Int)
+            , "type" .= ("constructor" :: Text)
+            , "id"
+                .= (["langchain", "schema", "messages", "AIMessage"] :: [Text])
+            , "kwargs"
+                .= object
+                  [ "content" .= ("Hello" :: Text)
+                  , "template_format" .= (format :: Text)
+                  ]
+            ]
+        expectedId = ["langchain", "schema", "messages", "AIMessage"] :: [Text]
+    it "calls the validator once with langchain.schema.messages.AIMessage and content Hello" $ do
+      let checking identifier kwargs
+            | identifier /= expectedId =
+                Left (LCValidationFailed identifier "unexpected identifier")
+            | otherwise = case Map.lookup "content" kwargs of
+                Just (LoadedString "Hello") -> Right ()
+                _ -> Left (LCValidationFailed identifier "unexpected arguments")
+          policy = withValidator checking testMessagesPolicy
+      case load policy (messagePayload "f-string") of
+        Right loaded ->
+          (fromLoaded loaded :: Either LoadError AIMessage)
+            `shouldBe` Right (AIMessage "Hello" Nothing)
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+    it "refuses template_format jinja2 with the Jinja2 error while building f-string" $ do
+      case load testMessagesPolicy (messagePayload "jinja2") of
+        Left (LCValidationFailed identifier message) -> do
+          identifier `shouldBe` expectedId
+          ("Jinja2 templates are not allowed" `Text.isInfixOf` message)
+            `shouldBe` True
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+        Right _ -> expectationFailure "expected the default validator to refuse jinja2"
+      case load testMessagesPolicy (messagePayload "f-string") of
+        Right loaded ->
+          (fromLoaded loaded :: Either LoadError AIMessage)
+            `shouldBe` Right (AIMessage "Hello" Nothing)
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+    it "prevents construction when the validator returns an error" $ do
+      let deny identifier _ = Left (LCValidationFailed identifier "blocked")
+          policy = withValidator deny testMessagesPolicy
+          payload = messagePayload "f-string"
+      case load policy payload of
+        Left (LCValidationFailed identifier message) -> do
+          identifier `shouldBe` expectedId
+          message `shouldBe` "blocked"
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+        Right _ -> expectationFailure "expected the validator to prevent construction"
+      case load testMessagesPolicy payload of
+        Right loaded ->
+          (fromLoaded loaded :: Either LoadError AIMessage)
+            `shouldBe` Right (AIMessage "Hello" Nothing)
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+    it "passes the mapping key, not the resolved identifier, to the validator" $ do
+      let checking identifier _ =
+            if identifier == expectedId
+              then Right ()
+              else Left (LCValidationFailed identifier "unexpected identifier")
+          policy = withValidator checking testMessagesPolicy
+      case load policy (messagePayload "f-string") of
+        Right loaded ->
+          (fromLoaded loaded :: Either LoadError AIMessage)
+            `shouldBe` Right (AIMessage "Hello" Nothing)
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+    it "exposes the default validator and refuses only jinja2 directly" $ do
+      defaultInitValidator expectedId Map.empty `shouldBe` Right ()
+      defaultInitValidator
+        expectedId
+        (Map.fromList [("template_format", LoadedString "f-string")])
+        `shouldBe` Right ()
+      let jinja2 =
+            Map.fromList [("template_format", LoadedString "jinja2")]
+      case defaultInitValidator expectedId jinja2 of
+        Left (LCValidationFailed identifier message) -> do
+          identifier `shouldBe` expectedId
+          ("Jinja2 templates are not allowed" `Text.isInfixOf` message)
+            `shouldBe` True
+        Left err -> expectationFailure ("unexpected validation error: " <> show err)
+        Right _ -> expectationFailure "expected the default validator to refuse jinja2"
   describe "A Haskell type declares how it is written and read" $ do
     it "reports the wrong typed downcast as LCNotSerializable and recovers the right LoadedSerializable" $ do
       let loaded = LoadedSerializable (ConstructorFoo 1 "hello")
