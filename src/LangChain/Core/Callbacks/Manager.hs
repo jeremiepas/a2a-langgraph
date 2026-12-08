@@ -34,6 +34,7 @@ module LangChain.Core.Callbacks.Manager
   , onToolStart
   , onRetrieverStart
   , onCustomEvent
+  , onCustomEventWith
   , GroupOptions (..)
   , ChainGroup (..)
   , withChainGroup
@@ -57,6 +58,7 @@ import Control.Monad (forM, forM_, replicateM, unless)
 import Data.Aeson (Value, object, (.=))
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
 import LangChain.Core.Callbacks.Base
@@ -376,6 +378,23 @@ onCustomEvent manager name value =
             name
             value
         )
+
+-- | Dispatch a custom event from inside a run, refusing extra keyword
+-- arguments.
+--
+-- A keyword argument besides the name, the data and the configuration is
+-- refused with 'ExtraDispatchArgument', which tells the caller to put the value
+-- in the data. A dispatch without a parent run fails with 'NoParentRun' and
+-- dispatches nothing, exactly as 'onCustomEvent' does.
+onCustomEventWith ::
+  CallbackManager ->
+  Text ->
+  Value ->
+  Map Text Value ->
+  IO ()
+onCustomEventWith manager name value extra
+  | Map.null extra = onCustomEvent manager name value
+  | otherwise = throwIO ExtraDispatchArgument
 
 -- | The inputs, tags, metadata and optional identifier of a chain group.
 --

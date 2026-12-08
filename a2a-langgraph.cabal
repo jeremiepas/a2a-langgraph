@@ -151,6 +151,7 @@ test-suite spec
   hs-source-dirs:   test
   main-is:          Spec.hs
   other-modules:    LangChain.Core.Callbacks.BaseSpec
+                   , LangChain.Core.Callbacks.ConfigSpec
                    , LangChain.Core.Callbacks.LicenseSpec
                    , LangChain.Core.Callbacks.ManagerSpec
                    , LangChain.Core.CachesSpec

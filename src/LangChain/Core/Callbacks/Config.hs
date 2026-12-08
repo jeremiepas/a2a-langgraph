@@ -23,7 +23,9 @@
 -- The configuration is passed explicitly. A function that asks for it receives
 -- the configuration of its call, a nested call receives its parent's
 -- configuration as a value, and no global, thread-local or ambient current
--- configuration exists.
+-- configuration exists. 'dispatchCustomEvent' sends a custom event from the
+-- active run of a configuration and refuses a keyword argument besides the
+-- name, the data and the configuration.
 module LangChain.Core.Callbacks.Config
   ( RunnableConfig (..)
   , defaultRunnableConfig
@@ -33,6 +35,8 @@ module LangChain.Core.Callbacks.Config
   , configRunId
   , configurableValue
   , configRecursionLimit
+  , dispatchCustomEvent
+  , dispatchCustomEventWith
   , configsForBatch
   ) where
 
@@ -48,7 +52,7 @@ import LangChain.Core.Callbacks.Base
   , RunId (..)
   , emptyManager
   )
-import LangChain.Core.Callbacks.Manager (freshRunId)
+import LangChain.Core.Callbacks.Manager (freshRunId, onCustomEventWith)
 import System.IO.Unsafe (unsafePerformIO)
 
 -- | The configuration of one run.
@@ -225,6 +229,32 @@ configurableValue key config = Map.lookup key (rcConfigurable config)
 -- | The recursion limit of a configuration, twenty-five when unset.
 configRecursionLimit :: RunnableConfig -> Int
 configRecursionLimit config = fromMaybe 25 (rcRecursionLimit config)
+
+-- | Dispatch a custom event from inside the run of a configuration.
+--
+-- The callback manager of the configuration supplies the active run: its
+-- parent run identifier becomes the run identifier of the event, and its tags
+-- and metadata, which include the inherited ones, travel with the event. A
+-- configuration without an active run fails with 'NoParentRun' and dispatches
+-- nothing.
+dispatchCustomEvent :: RunnableConfig -> Text -> Value -> IO ()
+dispatchCustomEvent config name value =
+  dispatchCustomEventWith config name value Map.empty
+
+-- | Dispatch a custom event from inside the run of a configuration, refusing
+-- extra keyword arguments.
+--
+-- A keyword argument besides the name, the data and the configuration is
+-- refused with 'ExtraDispatchArgument', which tells the caller to put the value
+-- in the data. The event is otherwise the one 'dispatchCustomEvent' sends.
+dispatchCustomEventWith ::
+  RunnableConfig ->
+  Text ->
+  Value ->
+  Map Text Value ->
+  IO ()
+dispatchCustomEventWith config name value extra =
+  onCustomEventWith (configCallbackManager config) name value extra
 
 -- | The configurations of a batch.
 --

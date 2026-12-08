@@ -41,6 +41,7 @@ import LangChain.Core.Callbacks.Manager
   , onChatModelStart
   , onChainStart
   , onCustomEvent
+  , onCustomEventWith
   , retrieverEnd
   , retrieverError
   , retryEvent
@@ -289,7 +290,7 @@ spec = describe "LangChain.Core.Callbacks.Manager" $ do
       managerInheritableTags grandchild `shouldBe` ["alpha"]
 
   describe "onCustomEvent" $ do
-    it "dispatches event1 and event2 with the active run, no tags and no metadata" $ do
+    it "dispatches event1 and event2 with run identifier 00000000-0000-0000-0000-000000000007, no tags and no metadata" $ do
       eventsRef <- newIORef []
       let runId = RunId "00000000-0000-0000-0000-000000000007"
           manager =
@@ -316,6 +317,22 @@ spec = describe "LangChain.Core.Callbacks.Manager" $ do
             addHandler False (recordingHandler eventsRef) emptyManager
       onCustomEvent manager "event1" (object ["x" .= (1 :: Int)])
         `shouldThrow` (== NoParentRun)
+      recorded <- readIORef eventsRef
+      length recorded `shouldBe` 0
+
+    it "refuses an extra dispatch argument with ExtraDispatchArgument" $ do
+      eventsRef <- newIORef []
+      let runId = RunId "00000000-0000-0000-0000-000000000007"
+          manager =
+            (addHandler False (recordingHandler eventsRef) emptyManager)
+              { managerParentRunId = Just runId
+              }
+      onCustomEventWith
+        manager
+        "event1"
+        (object ["x" .= (1 :: Int)])
+        (Map.fromList [("extra", String "value")])
+        `shouldThrow` (== ExtraDispatchArgument)
       recorded <- readIORef eventsRef
       length recorded `shouldBe` 0
 
