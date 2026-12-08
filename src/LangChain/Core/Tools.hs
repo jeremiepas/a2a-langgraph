@@ -30,6 +30,11 @@ module LangChain.Core.Tools
   , ValidationErrorHandler (..)
     -- * Run context
   , ToolRun (..)
+    -- * Rendering
+  , ToolsRenderer
+  , renderTextDescription
+  , renderTextDescriptionAndArgs
   ) where
 
 import LangChain.Core.Tools.Base
+import LangChain.Core.Tools.Render
