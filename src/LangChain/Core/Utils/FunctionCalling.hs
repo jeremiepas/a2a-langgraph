@@ -4,12 +4,12 @@
 --
 -- | Conversion to the OpenAI function form.
 --
--- This module follows the schema side of
--- @libs/core/langchain_core/utils/function_calling.py@. A tool, a JSON schema
--- or a declared function is turned into a 'FunctionDescription' whose
--- parameters are the dereferenced schema without its definitions and without
--- its schema titles. The caller may ask for the strict form, which also sets
--- @additionalProperties = false@ on every object of the parameters.
+-- This module ports @libs/core/langchain_core/utils/function_calling.py@. A
+-- tool, a JSON schema or a declared function is turned into a
+-- 'FunctionDescription' whose parameters are the dereferenced schema without
+-- its definitions and without its schema titles. The caller may ask for the
+-- strict form, which also sets @additionalProperties = false@ on every object
+-- of the parameters.
 --
 -- A tool without a schema, such as a simple single-input tool, is converted to
 -- the single required string parameter @__arg1@, as the Python conversion does.

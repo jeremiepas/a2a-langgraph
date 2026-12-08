@@ -4,12 +4,12 @@
 --
 -- | The simple single-input tool.
 --
--- A simple tool follows the Python @Tool@ of @tools/simple.py@. It carries no
--- caller-supplied argument schema, exposes one string argument named
--- @tool_input@ and wraps a callable of that single text. The 'BaseTool' it
--- wraps runs the callable and keeps the rest of the tool contract: the run
--- still validates the argument against the default schema, enforces the
--- single-input rule and applies the error policies of
+-- This module ports @libs/core/langchain_core/tools/simple.py@. A simple tool
+-- follows the Python @Tool@. It carries no caller-supplied argument schema,
+-- exposes one string argument named @tool_input@ and wraps a callable of that
+-- single text. The 'BaseTool' it wraps runs the callable and keeps the rest of
+-- the tool contract: the run still validates the argument against the default
+-- schema, enforces the single-input rule and applies the error policies of
 -- "LangChain.Core.Tools.Base".
 module LangChain.Core.Tools.Simple
   ( SimpleTool (..)

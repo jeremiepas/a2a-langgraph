@@ -4,10 +4,11 @@
 --
 -- | The tool contract: a name, a description, an argument schema and a call.
 --
--- A tool follows the Python @BaseTool@. It carries the model-visible
--- description, an argument schema that is either a ready-made JSON object or a
--- declaration, a return-direct flag, one of the two response formats, optional
--- provider extras and the call that runs it.
+-- This module ports @libs/core/langchain_core/tools/base.py@. A tool follows
+-- the Python @BaseTool@. It carries the model-visible description, an argument
+-- schema that is either a ready-made JSON object or a declaration, a
+-- return-direct flag, one of the two response formats, optional provider extras
+-- and the call that runs it.
 --
 -- The full argument schema and the tool-call schema differ: the model sees the
 -- tool-call schema, which leaves out every injected argument, while the tool

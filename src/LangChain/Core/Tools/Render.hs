@@ -4,10 +4,10 @@
 --
 -- | Render tools as text for a prompt.
 --
--- A caller shows a model what tools it may use by listing them in the prompt.
--- The simple form is one @\<name\> - \<description\>@ line per tool; the form
--- with arguments appends the tool's @properties@ object as an inline JSON
--- value. This follows @tools/render.py@ of the Python source.
+-- This module ports @libs/core/langchain_core/tools/render.py@. A caller shows
+-- a model what tools it may use by listing them in the prompt. The simple form
+-- is one @\<name\> - \<description\>@ line per tool; the form with arguments
+-- appends the tool's @properties@ object as an inline JSON value.
 module LangChain.Core.Tools.Render
   ( ToolsRenderer
   , renderTextDescription

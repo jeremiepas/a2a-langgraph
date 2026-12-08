@@ -4,13 +4,13 @@
 --
 -- | The structured tool.
 --
--- A structured tool follows the Python @StructuredTool@ of
--- @tools/structured.py@. It carries an explicit list of argument declarations
--- rather than the single argument of a simple tool, so its call accepts any
--- number of named arguments. The 'BaseTool' it wraps keeps the rest of the tool
--- contract: the run validates the arguments against the declared schema and
--- applies the response formats and the error policies of
--- "LangChain.Core.Tools.Base".
+-- This module ports @libs/core/langchain_core/tools/structured.py@. A
+-- structured tool follows the Python @StructuredTool@. It carries an explicit
+-- list of argument declarations rather than the single argument of a simple
+-- tool, so its call accepts any number of named arguments. The 'BaseTool' it
+-- wraps keeps the rest of the tool contract: the run validates the arguments
+-- against the declared schema and applies the response formats and the error
+-- policies of "LangChain.Core.Tools.Base".
 module LangChain.Core.Tools.Structured
   ( StructuredTool (..)
   , structuredTool

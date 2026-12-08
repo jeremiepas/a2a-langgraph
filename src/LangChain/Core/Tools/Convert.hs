@@ -4,12 +4,14 @@
 --
 -- | Build a tool from a callable, a name and a description.
 --
--- This module follows the Python @tool@ decorator of @tools/convert.py@ and
--- the @from_function@ constructors of @tools/simple.py@ and
--- @tools/structured.py@. A Haskell callable carries neither a name nor a
--- docstring, so the caller gives both explicitly. The description precedence is
--- the explicit description, then the description carried by the argument
--- schema; a build with neither fails with a 'ToolBuildError'.
+-- This module ports @libs/core/langchain_core/tools/convert.py@, the Python
+-- @tool@ decorator, and the @from_function@ constructors of
+-- @libs/core/langchain_core/tools/simple.py@ and
+-- @libs/core/langchain_core/tools/structured.py@. A Haskell callable carries
+-- neither a name nor a docstring, so the caller gives both explicitly. The
+-- description precedence is the explicit description, then the description
+-- carried by the argument schema; a build with neither fails with a
+-- 'ToolBuildError'.
 --
 -- The builder produces a declared structured tool when the caller gives
 -- declared arguments or an explicit schema, a simple single-input tool when

@@ -4,9 +4,10 @@
 --
 -- | JSON schema reference resolution.
 --
--- A schema sent to a provider may carry @$ref@ values that point into its own
--- definitions. This module inlines those references before the schema leaves
--- the library, following @libs/core/langchain_core/utils/json_schema.py@.
+-- This module ports @libs/core/langchain_core/utils/json_schema.py@. A schema
+-- sent to a provider may carry @$ref@ values that point into its own
+-- definitions. The module inlines those references before the schema leaves
+-- the library.
 --
 -- The default mode leaves the @$defs@ section in place and resolves the
 -- references outside it. An explicit skip list walks every key instead, so the
