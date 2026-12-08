@@ -4,6 +4,7 @@ import Data.Aeson (object, (.=))
 import Data.Either (isLeft)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
+import LangChain.Core.Load (corePolicy, dumpd, loadAs)
 import LangChain.Core.Messages.Base (BaseMessage (..), Content (..))
 import LangChain.Core.Messages.Base (MessageError (..))
 import LangChain.Core.Messages.Chat
@@ -95,6 +96,13 @@ spec = describe "LangChain.Core.Messages.Chat" $ do
               ]
       chatMessageChunkToJson message `shouldBe` expected
       chatMessageChunkFromJson expected `shouldBe` Right message
+
+  describe "serialization" $ do
+    it "writes and reads back a chat message and chunk with dumpd and load" $ do
+      let message = ChatMessage (baseMessage "Verdict" (Just "alice") (Just "c1")) "judge"
+          chunk = ChatMessageChunk message
+      loadAs corePolicy (dumpd message) `shouldBe` Right message
+      loadAs corePolicy (dumpd chunk) `shouldBe` Right chunk
 
   describe "chunk addition" $ do
     it "refuses judge plus user with ChatRoleMismatch" $ do

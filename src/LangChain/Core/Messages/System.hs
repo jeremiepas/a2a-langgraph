@@ -22,9 +22,15 @@ module LangChain.Core.Messages.System
 
 import Data.Aeson (Value)
 import Data.Text (Text)
+import LangChain.Core.Load.Serializable
+  ( LCSerializable (..)
+  , LoadError (..)
+  , lcFieldsFromEnvelope
+  , loadedObjectValue
+  )
 import LangChain.Core.Messages.Base
   ( BaseMessage
-  , MessageError
+  , MessageError (..)
   , messageFromJson
   , messageToJson
   )
@@ -50,6 +56,26 @@ newtype SystemMessageChunk = SystemMessageChunk
   -- ^ The system message the chunk continues.
   }
   deriving stock (Eq, Show)
+
+-- | The serializable declaration of the system message.
+instance LCSerializable SystemMessage where
+  lcId _ = ["langchain_core", "messages", "system", "SystemMessage"]
+  lcIsSerializable _ = True
+  lcToKwargs message = lcFieldsFromEnvelope (systemMessageToJson message)
+  lcFromKwargs kwargs =
+    case systemMessageFromJson (loadedObjectValue kwargs) of
+      Right message -> Right message
+      Left err -> Left (LCInvalidShape (messageErrorText err))
+
+-- | The serializable declaration of the system message chunk.
+instance LCSerializable SystemMessageChunk where
+  lcId _ = ["langchain_core", "messages", "system", "SystemMessageChunk"]
+  lcIsSerializable _ = True
+  lcToKwargs message = lcFieldsFromEnvelope (systemMessageChunkToJson message)
+  lcFromKwargs kwargs =
+    case systemMessageChunkFromJson (loadedObjectValue kwargs) of
+      Right message -> Right message
+      Left err -> Left (LCInvalidShape (messageErrorText err))
 
 -- | Write a system message as the Python @{type, data}@ envelope.
 systemMessageToJson :: SystemMessage -> Value

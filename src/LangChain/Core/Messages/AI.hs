@@ -46,6 +46,12 @@ import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
+import LangChain.Core.Load.Serializable
+  ( LCSerializable (..)
+  , LoadError (..)
+  , lcFieldsFromEnvelope
+  , loadedObjectValue
+  )
 import LangChain.Core.Messages.Base
   ( BaseMessage (..)
   , Content (..)
@@ -143,6 +149,26 @@ data ChunkPosition
   = ChunkLast
   -- ^ The chunk ends the stream.
   deriving stock (Eq, Ord, Show)
+
+-- | The serializable declaration of the AI message.
+instance LCSerializable AIMessage where
+  lcId _ = ["langchain_core", "messages", "ai", "AIMessage"]
+  lcIsSerializable _ = True
+  lcToKwargs message = lcFieldsFromEnvelope (aiMessageToJson message)
+  lcFromKwargs kwargs =
+    case aiMessageFromJson (loadedObjectValue kwargs) of
+      Right message -> Right message
+      Left err -> Left (LCInvalidShape (messageErrorText err))
+
+-- | The serializable declaration of the AI message chunk.
+instance LCSerializable AIMessageChunk where
+  lcId _ = ["langchain_core", "messages", "ai", "AIMessageChunk"]
+  lcIsSerializable _ = True
+  lcToKwargs message = lcFieldsFromEnvelope (aiMessageChunkToJson message)
+  lcFromKwargs kwargs =
+    case aiMessageChunkFromJson (loadedObjectValue kwargs) of
+      Right message -> Right message
+      Left err -> Left (LCInvalidShape (messageErrorText err))
 
 -- | The Python type name of an AI message.
 aiMessageType :: Text

@@ -3,6 +3,7 @@ module LangChain.Core.Messages.ToolSpec (spec) where
 import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Text (Text)
+import LangChain.Core.Load (corePolicy, dumpd, loadAs)
 import LangChain.Core.Messages.Base
   ( BaseMessage (..)
   , Content (..)
@@ -331,6 +332,20 @@ spec = describe "LangChain.Core.Messages.Tool" $ do
               ]
       toolMessageChunkToJson message `shouldBe` expected
       toolMessageChunkFromJson expected `shouldBe` Right message
+
+  describe "serialization" $ do
+    it "writes and reads back a tool message and chunk with dumpd and load" $ do
+      let artifact = object ["stdout" .= ("ok" :: Text)]
+          message =
+            ToolMessage
+              { toolMessageBase = baseMessage (TextContent "foo") Nothing (Just "1")
+              , toolMessageCallId = "call_1"
+              , toolMessageArtifact = Just artifact
+              , toolMessageStatus = MessageError
+              }
+          chunk = ToolMessageChunk message
+      loadAs corePolicy (dumpd message) `shouldBe` Right message
+      loadAs corePolicy (dumpd chunk) `shouldBe` Right chunk
 
   describe "chunk addition" $ do
     it "wins error over success on the same call identifier" $ do

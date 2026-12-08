@@ -53,10 +53,16 @@ import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (encodeUtf8)
+import LangChain.Core.Load.Serializable
+  ( LCSerializable (..)
+  , LoadError (..)
+  , lcFieldsFromEnvelope
+  , loadedObjectValue
+  )
 import LangChain.Core.Messages.Base
   ( BaseMessage (..)
   , Content (..)
-  , MessageError
+  , MessageError (messageErrorText)
   , messageFromJson
   , messageToObject
   )
@@ -129,6 +135,26 @@ newtype ToolMessageChunk = ToolMessageChunk
   -- ^ The tool message the chunk continues.
   }
   deriving stock (Eq, Show)
+
+-- | The serializable declaration of the tool message.
+instance LCSerializable ToolMessage where
+  lcId _ = ["langchain_core", "messages", "tool", "ToolMessage"]
+  lcIsSerializable _ = True
+  lcToKwargs message = lcFieldsFromEnvelope (toolMessageToJson message)
+  lcFromKwargs kwargs =
+    case toolMessageFromJson (loadedObjectValue kwargs) of
+      Right message -> Right message
+      Left err -> Left (LCInvalidShape (messageErrorText err))
+
+-- | The serializable declaration of the tool message chunk.
+instance LCSerializable ToolMessageChunk where
+  lcId _ = ["langchain_core", "messages", "tool", "ToolMessageChunk"]
+  lcIsSerializable _ = True
+  lcToKwargs message = lcFieldsFromEnvelope (toolMessageChunkToJson message)
+  lcFromKwargs kwargs =
+    case toolMessageChunkFromJson (loadedObjectValue kwargs) of
+      Right message -> Right message
+      Left err -> Left (LCInvalidShape (messageErrorText err))
 
 -- | A request from an AI message to call a tool.
 --

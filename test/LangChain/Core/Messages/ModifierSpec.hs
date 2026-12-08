@@ -3,6 +3,7 @@ module LangChain.Core.Messages.ModifierSpec (spec) where
 import Data.Aeson (object, (.=))
 import Data.Either (isLeft)
 import Data.Text (Text)
+import LangChain.Core.Load (corePolicy, dumpd, loadAs)
 import LangChain.Core.Messages.Base (Content (..), MessageError (..))
 import LangChain.Core.Messages.Modifier
   ( RemoveMessage (..)
@@ -56,6 +57,11 @@ spec = describe "LangChain.Core.Messages.Modifier" $ do
     it "accepts an empty block content" $ do
       removeMessage "m2" (BlockContent [])
         `shouldBe` Right (newRemoveMessage "m2")
+
+  describe "serialization" $ do
+    it "writes and reads back a remove message with dumpd and load" $ do
+      let message = newRemoveMessage "m2"
+      loadAs corePolicy (dumpd message) `shouldBe` Right message
 
   describe "JSON" $ do
     it "writes an empty content and the identifier" $ do

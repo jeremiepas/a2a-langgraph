@@ -2,7 +2,9 @@ module LangChain.Core.Messages.AISpec (spec) where
 
 import Data.Aeson (Value, object, toJSON, (.=))
 import qualified Data.Map.Strict as Map
+import Data.Proxy (Proxy (..))
 import Data.Text (Text)
+import LangChain.Core.Load (corePolicy, dumpd, lcId, loadAs)
 import LangChain.Core.Messages.AI
   ( AIMessage (..)
   , AIMessageChunk (..)
@@ -307,6 +309,32 @@ spec = describe "LangChain.Core.Messages.AI" $ do
               (Just ChunkLast)
       aiMessageChunkFromJson (aiMessageChunkToJson chunkMessage)
         `shouldBe` Right chunkMessage
+
+  describe "serialization" $ do
+    it "writes and reads back an AI message and chunk with dumpd and load" $ do
+      let usage = usageMetadata 1 2 3 Map.empty Map.empty
+          message =
+            newAIMessage
+              ((baseMessage (TextContent "x")) {messageId = Just "1"})
+              [toolCall (Just "abc") "foo" (object ["a" .= ("b" :: String)])]
+              []
+              (Just usage)
+          chunk =
+            newAIMessageChunk
+              (newAIMessage (baseMessage (TextContent "x")) [] [] Nothing)
+              [ toolCallChunk
+                  (Just "1")
+                  (Just "foo")
+                  (Just "{\"a\":1}")
+                  (Just 0)
+              ]
+              (Just ChunkLast)
+      loadAs corePolicy (dumpd message) `shouldBe` Right message
+      loadAs corePolicy (dumpd chunk) `shouldBe` Right chunk
+
+    it "identifies the AI message as langchain_core/messages/ai/AIMessage" $ do
+      lcId (Proxy @AIMessage)
+        `shouldBe` ["langchain_core", "messages", "ai", "AIMessage"]
 
   describe "UsageMetadata JSON" $ do
     it "reads 350/240/590 with cache read 100 and reasoning 200" $ do

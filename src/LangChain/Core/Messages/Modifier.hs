@@ -21,6 +21,12 @@ module LangChain.Core.Messages.Modifier
 import Data.Aeson (Value)
 import Data.Text (Text)
 import qualified Data.Text as Text
+import LangChain.Core.Load.Serializable
+  ( LCSerializable (..)
+  , LoadError (..)
+  , lcFieldsFromEnvelope
+  , loadedObjectValue
+  )
 import LangChain.Core.Messages.Base
   ( BaseMessage (..)
   , Content (..)
@@ -39,6 +45,16 @@ data RemoveMessage = RemoveMessage
   -- ^ The identifier of the message to remove.
   }
   deriving stock (Eq, Show)
+
+-- | The serializable declaration of the remove message.
+instance LCSerializable RemoveMessage where
+  lcId _ = ["langchain_core", "messages", "modifier", "RemoveMessage"]
+  lcIsSerializable _ = True
+  lcToKwargs message = lcFieldsFromEnvelope (removeMessageToJson message)
+  lcFromKwargs kwargs =
+    case removeMessageFromJson (loadedObjectValue kwargs) of
+      Right message -> Right message
+      Left err -> Left (LCInvalidShape (messageErrorText err))
 
 -- | Build a remove message for a required identifier.
 --

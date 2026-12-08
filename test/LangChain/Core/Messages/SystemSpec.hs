@@ -3,6 +3,7 @@ module LangChain.Core.Messages.SystemSpec (spec) where
 import Data.Aeson (object, (.=))
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
+import LangChain.Core.Load (corePolicy, dumpd, loadAs)
 import LangChain.Core.Messages.Base (BaseMessage (..), Content (..))
 import LangChain.Core.Messages.System
   ( SystemMessage (..)
@@ -64,6 +65,13 @@ spec = describe "LangChain.Core.Messages.System" $ do
               ]
       systemMessageChunkToJson message `shouldBe` expected
       systemMessageChunkFromJson expected `shouldBe` Right message
+
+  describe "serialization" $ do
+    it "writes and reads back a system message and chunk with dumpd and load" $ do
+      let message = SystemMessage (baseMessage "Rules" (Just "setup") (Just "s1"))
+          chunk = SystemMessageChunk message
+      loadAs corePolicy (dumpd message) `shouldBe` Right message
+      loadAs corePolicy (dumpd chunk) `shouldBe` Right chunk
 
   describe "chunk addition" $ do
     it "adds a list of system chunks into one" $ do

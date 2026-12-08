@@ -36,7 +36,12 @@ common shared
 library
   import:           shared
   hs-source-dirs:   src
-  exposed-modules:  LangChain.Core.Messages
+  exposed-modules:  LangChain.Core.Load
+                  , LangChain.Core.Load.Dump
+                  , LangChain.Core.Load.Load
+                  , LangChain.Core.Load.Serializable
+                  , LangChain.Core.Load.Validation
+                  , LangChain.Core.Messages
                   , LangChain.Core.Messages.AI
                   , LangChain.Core.Messages.Base
                   , LangChain.Core.Messages.Chat

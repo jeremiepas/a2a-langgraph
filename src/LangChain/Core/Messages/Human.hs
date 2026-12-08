@@ -22,9 +22,15 @@ module LangChain.Core.Messages.Human
 
 import Data.Aeson (Value)
 import Data.Text (Text)
+import LangChain.Core.Load.Serializable
+  ( LCSerializable (..)
+  , LoadError (..)
+  , lcFieldsFromEnvelope
+  , loadedObjectValue
+  )
 import LangChain.Core.Messages.Base
   ( BaseMessage
-  , MessageError
+  , MessageError (..)
   , messageFromJson
   , messageToJson
   )
@@ -50,6 +56,26 @@ newtype HumanMessageChunk = HumanMessageChunk
   -- ^ The human message the chunk continues.
   }
   deriving stock (Eq, Show)
+
+-- | The serializable declaration of the human message.
+instance LCSerializable HumanMessage where
+  lcId _ = ["langchain_core", "messages", "human", "HumanMessage"]
+  lcIsSerializable _ = True
+  lcToKwargs message = lcFieldsFromEnvelope (humanMessageToJson message)
+  lcFromKwargs kwargs =
+    case humanMessageFromJson (loadedObjectValue kwargs) of
+      Right message -> Right message
+      Left err -> Left (LCInvalidShape (messageErrorText err))
+
+-- | The serializable declaration of the human message chunk.
+instance LCSerializable HumanMessageChunk where
+  lcId _ = ["langchain_core", "messages", "human", "HumanMessageChunk"]
+  lcIsSerializable _ = True
+  lcToKwargs message = lcFieldsFromEnvelope (humanMessageChunkToJson message)
+  lcFromKwargs kwargs =
+    case humanMessageChunkFromJson (loadedObjectValue kwargs) of
+      Right message -> Right message
+      Left err -> Left (LCInvalidShape (messageErrorText err))
 
 -- | Write a human message as the Python @{type, data}@ envelope.
 humanMessageToJson :: HumanMessage -> Value

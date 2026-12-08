@@ -4,6 +4,7 @@ import Data.Aeson (Value (..), object, toJSON, (.=))
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as Text
+import LangChain.Core.Load (corePolicy, dumpd, loadAs)
 import LangChain.Core.Messages.Base
   ( BaseMessage (..)
   , Content (..)
@@ -131,6 +132,18 @@ spec = describe "LangChain.Core.Messages.Base" $ do
               , messageId = Just "1"
               }
       messageFromJson value `shouldBe` Right message
+
+  describe "serialization" $ do
+    it "writes and reads back a base message with dumpd and load" $ do
+      let message =
+            BaseMessage
+              { messageContent = TextContent "Hi"
+              , messageAdditionalKwargs = Map.empty
+              , messageResponseMetadata = Map.empty
+              , messageName = Just "bob"
+              , messageId = Just "m1"
+              }
+      loadAs corePolicy (dumpd message) `shouldBe` Right message
 
   describe "identifiers" $ do
     it "exposes the Python auto and run prefixes" $ do

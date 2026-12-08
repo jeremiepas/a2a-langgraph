@@ -38,6 +38,12 @@ import qualified Data.Text as Text
 import qualified Data.UUID as UUID
 import qualified Data.UUID.V4 as UUID
 import qualified Data.Vector as Vector
+import LangChain.Core.Load.Serializable
+  ( LCSerializable (..)
+  , LoadError (..)
+  , lcFieldsFromEnvelope
+  , loadedObjectValue
+  )
 import LangChain.Core.Messages.Content
   ( ContentBlock (..)
   , TextContentBlock (..)
@@ -183,6 +189,20 @@ data BaseMessage = BaseMessage
   -- ^ The optional identifier of the message, stored as text.
   }
   deriving stock (Eq, Show)
+
+-- | The serializable declaration of the common message record.
+--
+-- The common record has no Python type of its own, so its written arguments
+-- carry the @base@ type name; a concrete message overrides its instance with
+-- the type name and fields of its Python class.
+instance LCSerializable BaseMessage where
+  lcId _ = ["langchain_core", "messages", "base", "BaseMessage"]
+  lcIsSerializable _ = True
+  lcToKwargs message = lcFieldsFromEnvelope (messageToJson message "base")
+  lcFromKwargs kwargs =
+    case messageFromJson (loadedObjectValue kwargs) of
+      Right message -> Right message
+      Left err -> Left (LCInvalidShape (messageErrorText err))
 
 -- | An error raised while reading a message or merging messages.
 --

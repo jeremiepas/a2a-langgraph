@@ -23,6 +23,12 @@ import Data.Aeson (Value (..), object, (.=))
 import Data.Aeson.Key (Key)
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Text (Text)
+import LangChain.Core.Load.Serializable
+  ( LCSerializable (..)
+  , LoadError (..)
+  , lcFieldsFromEnvelope
+  , loadedObjectValue
+  )
 import LangChain.Core.Messages.Base
   ( BaseMessage
   , MessageError (..)
@@ -53,6 +59,26 @@ newtype ChatMessageChunk = ChatMessageChunk
   -- ^ The chat message the chunk continues.
   }
   deriving stock (Eq, Show)
+
+-- | The serializable declaration of the chat message.
+instance LCSerializable ChatMessage where
+  lcId _ = ["langchain_core", "messages", "chat", "ChatMessage"]
+  lcIsSerializable _ = True
+  lcToKwargs message = lcFieldsFromEnvelope (chatMessageToJson message)
+  lcFromKwargs kwargs =
+    case chatMessageFromJson (loadedObjectValue kwargs) of
+      Right message -> Right message
+      Left err -> Left (LCInvalidShape (messageErrorText err))
+
+-- | The serializable declaration of the chat message chunk.
+instance LCSerializable ChatMessageChunk where
+  lcId _ = ["langchain_core", "messages", "chat", "ChatMessageChunk"]
+  lcIsSerializable _ = True
+  lcToKwargs message = lcFieldsFromEnvelope (chatMessageChunkToJson message)
+  lcFromKwargs kwargs =
+    case chatMessageChunkFromJson (loadedObjectValue kwargs) of
+      Right message -> Right message
+      Left err -> Left (LCInvalidShape (messageErrorText err))
 
 -- | Write a chat message as the Python @{type, data}@ envelope.
 chatMessageToJson :: ChatMessage -> Value
