@@ -3,6 +3,7 @@
 module LangChain.Core.LoadSpec (spec) where
 
 import Data.Aeson (Value (..), eitherDecode, encode, object, toJSON, (.=))
+import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.ByteString.Lazy.Char8 as LBS
 import Data.Foldable (toList)
@@ -28,6 +29,12 @@ import LangChain.Core.Load.Serializable
   , objectFields
   , serializedToValue
   , toSerialized
+  )
+import LangChain.Core.Load.Validation
+  ( escapeValue
+  , lcEscapedKey
+  , needsEscaping
+  , unescapeValue
   )
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
 
@@ -412,7 +419,28 @@ spec = describe "LangChain.Core.Load" $ do
           , "id" .= (["tests", "load", "OptOut"] :: [Text])
           , "repr" .= (Nothing :: Maybe Text)
           ]
-  describe "User dictionaries that look like the object format are escaped" $ pure ()
+  describe "User dictionaries that look like the object format are escaped" $ do
+    it "escapes a plain dictionary with an lc key as __lc_escaped__ and unwraps it back as data" $ do
+      let original =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id" .= (["x", "y"] :: [Text])
+              ]
+          escaped = object [Key.fromText lcEscapedKey .= original]
+      case original of
+        Object fields -> needsEscaping fields `shouldBe` True
+        _ -> expectationFailure "expected a JSON object"
+      escapeValue original `shouldBe` escaped
+      unescapeValue escaped `shouldBe` original
+    it "escapes a plain dictionary whose only key is __lc_escaped__ and returns its contents as plain data" $ do
+      let original = object [Key.fromText lcEscapedKey .= ("some_value" :: Text)]
+          escaped = object [Key.fromText lcEscapedKey .= original]
+      case original of
+        Object fields -> needsEscaping fields `shouldBe` True
+        _ -> expectationFailure "expected a JSON object"
+      escapeValue original `shouldBe` escaped
+      unescapeValue escaped `shouldBe` original
   describe "Only declared identifiers are built" $ pure ()
   describe "Old identifiers are translated to current ones" $ pure ()
   describe "Secrets on read come only from the caller" $ pure ()
