@@ -285,12 +285,16 @@ data ToolInput
 -- | The result of a run.
 --
 -- A run invoked without a tool call returns the value its call produced; a run
--- invoked with a tool call returns a 'ToolMessage'.
+-- invoked with a tool call returns a 'ToolMessage'. A call may also produce a
+-- tool-output value itself: a 'ToolResultMessage', or a non-empty list of them,
+-- is a result that is already a message and passes through unchanged.
 data ToolResult
   = -- | The value the tool produced.
     ToolResultValue !Value
-  | -- | The tool message built from a tool call.
+  | -- | The tool message the call produced or the run built.
     ToolResultMessage !ToolMessage
+  | -- | The non-empty list of tool messages the call produced.
+    ToolResultMessages ![ToolMessage]
   deriving stock (Eq, Show)
 
 -- | A tool: a name, a description, an argument schema and a call.
@@ -316,8 +320,12 @@ data BaseTool = BaseTool
   -- ^ The policy for a tool-exception failure.
   , baseToolHandleValidationError :: !ValidationErrorHandler
   -- ^ The policy for an argument-validation error.
-  , baseToolRun :: !(ToolRun -> Value -> IO Value)
+  , baseToolRun :: !(ToolRun -> Value -> IO ToolResult)
   -- ^ Run the tool over its arguments.
+  --
+  -- A plain 'ToolResultValue' is formatted into content by the run. A
+  -- 'ToolResultMessage', or a non-empty 'ToolResultMessages' list, is a
+  -- tool-output value: the run returns it unchanged and builds no message.
   }
 
 -- | The argument properties of a tool.
@@ -478,7 +486,8 @@ matchesJsonType expected value =
 -- validates them and applies the simple-tool single-argument rule. A full tool
 -- call also supplies its identifier to the 'ToolRun' context and produces a
 -- 'ToolMessage' carrying the call identifier, the tool name, the result and a
--- success status.
+-- success status. A call that already produced a 'ToolMessage', or a non-empty
+-- list of them, is a tool-output value and is returned unchanged instead.
 --
 -- A tool that declares the injected tool-call identifier takes its value from
 -- the full tool call: the identifier is written into the arguments under the
@@ -608,9 +617,10 @@ injectToolArgs tool run arguments =
 --
 -- A text is the single input of a simple tool, so it is passed to the call as
 -- it is. A tool exception the call raises is still subject to the tool error
--- policy of 'runTool'; the value of a successful call is returned unchanged.
--- The callback manager of the run receives a start event before the call and a
--- success or error event after it.
+-- policy of 'runTool'; the result of a successful call is returned unchanged,
+-- including a tool-output value the call produced. The callback manager of the
+-- run receives a start event before the call and a success or error event
+-- after it.
 runToolText :: BaseTool -> Value -> ToolRun -> IO ToolResult
 runToolText tool value run = do
   started <- startToolRun tool run value
@@ -629,7 +639,7 @@ runToolTextCore tool value run = do
   outcome <- try (baseToolRun tool run value)
   case outcome of
     Left exception -> applyToolError tool run exception
-    Right result -> pure (ToolResultValue result)
+    Right result -> pure result
 
 -- | Run a tool over its arguments as a JSON object.
 --
@@ -680,7 +690,7 @@ runToolCore tool resolved run = do
       outcome <- try (baseToolRun tool run resolved)
       case outcome of
         Left exception -> applyToolError tool run exception
-        Right value -> finalizeValue tool run value
+        Right result -> finalizeResult tool run result
 
 -- | Report the start of a run to its callback manager.
 --
@@ -729,6 +739,7 @@ toolResultContent :: ToolResult -> Value
 toolResultContent = \case
   ToolResultValue value -> value
   ToolResultMessage message -> toolMessageContent message
+  ToolResultMessages messages -> toJSON (map toolMessageContent messages)
 
 -- | The input text of a start event.
 --
@@ -751,6 +762,21 @@ parseArguments tool arguments = do
   case validateArgs (baseToolArgsSchema tool) arguments of
     Left message -> throwIO (ToolFailureValidation message)
     Right () -> pure ()
+
+-- | Finalize the result of a successful call.
+--
+-- A tool-output value the call produced -- a 'ToolResultMessage', or a
+-- non-empty 'ToolResultMessages' list -- is returned unchanged, with no new
+-- message built. Every other result is a plain 'ToolResultValue' and is
+-- finalized by 'finalizeValue'; an empty message list is content, as the
+-- Python empty list is.
+finalizeResult :: BaseTool -> ToolRun -> ToolResult -> IO ToolResult
+finalizeResult _ _ result@(ToolResultMessage _) = pure result
+finalizeResult _ _ result@(ToolResultMessages messages)
+  | not (null messages) = pure result
+finalizeResult tool run (ToolResultMessages _) =
+  finalizeValue tool run (toJSON ([] :: [Value]))
+finalizeResult tool run (ToolResultValue value) = finalizeValue tool run value
 
 -- | Turn the value of a successful call into a run result.
 --
@@ -975,6 +1001,11 @@ valueTypeName value =
 -- A text passes through unchanged. A list or tuple whose every element is text
 -- or a structured block of a known type passes through as it is, with a tuple
 -- already materialized as a list. Any other value becomes its JSON text.
+--
+-- This function receives the content of a plain result only: a tool-output
+-- value the call produced -- a 'ToolResultMessage' or a non-empty
+-- 'ToolResultMessages' list -- is returned unchanged by 'finalizeResult'
+-- before any content is normalized.
 normalizeContent :: Value -> Value
 normalizeContent value =
   case value of

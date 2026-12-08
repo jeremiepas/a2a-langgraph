@@ -28,6 +28,7 @@ import LangChain.Core.Tools.Base
   , BaseTool (..)
   , ResponseFormat (..)
   , ToolErrorHandler (..)
+  , ToolResult (..)
   , ValidationErrorHandler (..)
   )
 
@@ -63,7 +64,8 @@ simpleTool name description func =
           , baseToolExtras = Nothing
           , baseToolHandleToolError = ToolErrorRaise
           , baseToolHandleValidationError = ValidationErrorRaise
-          , baseToolRun = \_ arguments -> func (singleInputText arguments)
+          , baseToolRun = \_ arguments ->
+              ToolResultValue <$> func (singleInputText arguments)
           }
     , simpleFunc = func
     }

@@ -26,6 +26,7 @@ import LangChain.Core.Tools.Base
   , BaseTool (..)
   , ResponseFormat (..)
   , ToolErrorHandler (..)
+  , ToolResult (..)
   , ValidationErrorHandler (..)
   )
 
@@ -74,7 +75,7 @@ structuredTool name description args func =
           , baseToolExtras = Nothing
           , baseToolHandleToolError = ToolErrorRaise
           , baseToolHandleValidationError = ValidationErrorRaise
-          , baseToolRun = \_ arguments -> func arguments
+          , baseToolRun = \_ arguments -> ToolResultValue <$> func arguments
           }
     , structuredFunc = func
     }

@@ -7,6 +7,7 @@ import LangChain.Core.Tools.Base
   , BaseTool (..)
   , ResponseFormat (..)
   , ToolErrorHandler (..)
+  , ToolResult (..)
   , ValidationErrorHandler (..)
   )
 import LangChain.Core.Tools.Render
@@ -28,7 +29,7 @@ tool name description schema =
     , baseToolExtras = Nothing
     , baseToolHandleToolError = ToolErrorRaise
     , baseToolHandleValidationError = ValidationErrorRaise
-    , baseToolRun = \_ arguments -> pure arguments
+    , baseToolRun = \_ arguments -> pure (ToolResultValue arguments)
     }
 
 -- | The @search@ tool of the rendering scenarios.

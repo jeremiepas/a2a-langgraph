@@ -23,6 +23,7 @@ import LangChain.Core.Tools
   , toolArgs
   , toolCallSchema
   )
+import LangChain.Core.Tools.Base (ToolResult (..))
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
 
 -- | An argument declaration that exercises every 'ArgSpec' field.
@@ -53,7 +54,7 @@ tool =
     , baseToolExtras = Just (object ["provider" .= ("test" :: String)])
     , baseToolHandleToolError = ToolErrorText "handled"
     , baseToolHandleValidationError = ValidationErrorText "invalid"
-    , baseToolRun = \_ arguments -> pure arguments
+    , baseToolRun = \_ arguments -> pure (ToolResultValue arguments)
     }
 
 -- | A label for each tool-error policy, so that every constructor is used.
@@ -185,4 +186,4 @@ spec = describe "LangChain.Core.Tools" $ do
       toolErrorLabel (baseToolHandleToolError tool) `shouldBe` "handled"
       validationErrorLabel (baseToolHandleValidationError tool) `shouldBe` "invalid"
       result <- baseToolRun tool context (object ["x" .= (1 :: Int)])
-      result `shouldBe` object ["x" .= (1 :: Int)]
+      result `shouldBe` ToolResultValue (object ["x" .= (1 :: Int)])

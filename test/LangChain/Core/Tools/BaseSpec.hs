@@ -115,7 +115,7 @@ structuredTool format =
     , baseToolExtras = Nothing
     , baseToolHandleToolError = ToolErrorRaise
     , baseToolHandleValidationError = ValidationErrorRaise
-    , baseToolRun = \_ arguments -> pure arguments
+    , baseToolRun = \_ arguments -> pure (ToolResultValue arguments)
     }
 
 -- | The @foo@ tool of the injected tool-call identifier scenarios.
@@ -135,7 +135,8 @@ injectedTool run =
               , injectedArg "tool_call_id" "string" InjectedToolCallId
               ]
           }
-    , baseToolRun = run
+    , baseToolRun = \context received ->
+        ToolResultValue <$> run context received
     }
 
 -- | The @foo@ tool of the generic injected-argument scenario.
@@ -162,7 +163,7 @@ callerArgTool record =
                 Object fields -> KeyMap.lookup "state" fields
                 _ -> Nothing
         writeIORef record state
-        pure (fromMaybe Null state)
+        pure (ToolResultValue (fromMaybe Null state))
     }
 
 -- | The @x@ argument of the arguments a run received.
@@ -196,7 +197,8 @@ artifactTool =
               , arg "arg3" "object" True
               ]
           }
-    , baseToolRun = \_ arguments -> pure (toJSON (String "1 True", arguments))
+    , baseToolRun = \_ arguments ->
+        pure (ToolResultValue (toJSON (String "1 True", arguments)))
     }
 
 -- | The @structured_api@ tool of the Python tool-message test.
@@ -219,7 +221,8 @@ structuredApiTool =
               , arg "arg3" "object" True
               ]
           }
-    , baseToolRun = \_ _ -> pure (String "1 True {'img': 'base64string...'}")
+    , baseToolRun = \_ _ ->
+        pure (ToolResultValue (String "1 True {'img': 'base64string...'}"))
     }
 
 -- | A tool whose call raises the given exception.
@@ -238,7 +241,7 @@ exceptionTool handler action =
     , baseToolExtras = Nothing
     , baseToolHandleToolError = handler
     , baseToolHandleValidationError = ValidationErrorRaise
-    , baseToolRun = \_ _ -> action
+    , baseToolRun = \_ _ -> ToolResultValue <$> action
     }
 
 -- | Whether a failure is the non-pair value failure of the response format.
@@ -527,7 +530,7 @@ spec = describe "LangChain.Core.Tools.Base" $ do
     it "raises a value error naming the two-tuple and the returned type for the text 1 True" $ do
       invokeTool
         artifactTool
-          { baseToolRun = \_ _ -> pure (String "1 True")
+          { baseToolRun = \_ _ -> pure (ToolResultValue (String "1 True"))
           }
         (ToolInputCall call)
         run
@@ -552,7 +555,9 @@ spec = describe "LangChain.Core.Tools.Base" $ do
                   ]
             }
         toolReturning value =
-          (structuredTool Content) {baseToolRun = \_ _ -> pure value}
+          (structuredTool Content)
+            { baseToolRun = \_ _ -> pure (ToolResultValue value)
+            }
 
     it "keeps the text block of call_abc123 unchanged" $ do
       let blocks =
@@ -590,6 +595,78 @@ spec = describe "LangChain.Core.Tools.Base" $ do
               expectationFailure ("expected JSON text content, got " <> show content)
         ToolResultValue content ->
           expectationFailure ("expected a tool message, got " <> show content)
+        ToolResultMessages _ ->
+          expectationFailure "expected a single tool message, got a message list"
+
+  describe "tool-output results" $ do
+    let run =
+          ToolRun
+            { toolRunCallId = Nothing
+            , toolRunInjectedArgs = mempty
+            , toolRunManager = Nothing
+            , toolRunStart = defaultStartOptions
+            }
+        call =
+          ToolCall
+            { toolCallId = Just "call_abc123"
+            , toolCallName = "foo"
+            , toolCallArgs =
+                object
+                  [ "bar" .= (1 :: Int)
+                  , "baz" .= ("value" :: Text)
+                  ]
+            }
+        outputMessage callId content =
+          ToolMessage
+            { toolMessageCallId = callId
+            , toolMessageName = "foo"
+            , toolMessageContent = content
+            , toolMessageArtifact = Nothing
+            , toolMessageStatus = MessageSuccess
+            }
+        toolReturning result =
+          (structuredTool Content) {baseToolRun = \_ _ -> pure result}
+
+    it "returns the text of a tool as content" $ do
+      result <-
+        invokeTool
+          (toolReturning (ToolResultValue (String "plain text")))
+          (ToolInputCall call)
+          run
+      result
+        `shouldBe` ToolResultMessage
+          (outputMessage "call_abc123" (String "plain text"))
+
+    it "returns a ToolMessage result unchanged without building another message" $ do
+      let message = outputMessage "inner_call" (String "already a message")
+      result <-
+        invokeTool
+          (toolReturning (ToolResultMessage message))
+          (ToolInputCall call)
+          run
+      result `shouldBe` ToolResultMessage message
+
+    it "returns a non-empty list of ToolMessage values unchanged" $ do
+      let messages =
+            [ outputMessage "sub-1" (String "a")
+            , outputMessage "sub-2" (String "b")
+            ]
+      result <-
+        invokeTool
+          (toolReturning (ToolResultMessages messages))
+          (ToolInputCall call)
+          run
+      result `shouldBe` ToolResultMessages messages
+
+    it "turns an empty list of tool messages into content" $ do
+      result <-
+        invokeTool
+          (toolReturning (ToolResultMessages []))
+          (ToolInputCall call)
+          run
+      result
+        `shouldBe` ToolResultMessage
+          (outputMessage "call_abc123" (toJSON ([] :: [Value])))
 
   describe "callbacks" $ do
     let arguments =

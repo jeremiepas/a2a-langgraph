@@ -8,6 +8,7 @@ import LangChain.Core.Tools.Base
   , BaseTool (..)
   , ResponseFormat (..)
   , ToolErrorHandler (..)
+  , ToolResult (..)
   , ValidationErrorHandler (..)
   )
 import LangChain.Core.Tools.Simple (SimpleTool (..), simpleTool)
@@ -40,7 +41,7 @@ toolWithSchema name description schema =
     , baseToolExtras = Nothing
     , baseToolHandleToolError = ToolErrorRaise
     , baseToolHandleValidationError = ValidationErrorRaise
-    , baseToolRun = \_ arguments -> unusedRun arguments
+    , baseToolRun = \_ arguments -> ToolResultValue <$> unusedRun arguments
     }
 
 -- | The argument schema of Python's @dummy_structured_tool_args_schema_dict@.
@@ -165,7 +166,8 @@ spec = describe "LangChain.Core.Utils.FunctionCalling" $ do
               , baseToolExtras = Nothing
               , baseToolHandleToolError = ToolErrorRaise
               , baseToolHandleValidationError = ValidationErrorRaise
-              , baseToolRun = \_ arguments -> unusedRun arguments
+              , baseToolRun = \_ arguments ->
+                  ToolResultValue <$> unusedRun arguments
               }
           expected =
             FunctionDescription

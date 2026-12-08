@@ -34,6 +34,7 @@ import LangChain.Core.Tools.Base
   , BaseTool (..)
   , ResponseFormat (..)
   , ToolErrorHandler (..)
+  , ToolResult (..)
   , ValidationErrorHandler (..)
   )
 import LangChain.Core.Tools.Simple (simpleBase, simpleTool)
@@ -204,7 +205,7 @@ structuredToolWithSchema name description argsSchema run =
     , baseToolExtras = Nothing
     , baseToolHandleToolError = ToolErrorRaise
     , baseToolHandleValidationError = ValidationErrorRaise
-    , baseToolRun = \_ arguments -> run arguments
+    , baseToolRun = \_ arguments -> ToolResultValue <$> run arguments
     }
 
 -- | Apply the options that are independent of the tool kind.
