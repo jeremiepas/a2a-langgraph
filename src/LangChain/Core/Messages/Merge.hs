@@ -8,12 +8,14 @@
 -- langchain-core at commit @b76f7c3@. 'mergeDicts' walks the keys of the right
 -- objects and, for a key present on both sides, either takes the right value,
 -- keeps the left value or merges the two values by their type; 'mergeLists'
--- merges list elements that carry a compatible @index@. A merge that the
+-- merges list elements that carry a compatible @index@; 'mergeObj' is the
+-- two-value case of these rules for a text, an object or a list. A merge that the
 -- Python source could not perform is a 'MergeError'.
 module LangChain.Core.Messages.Merge
   ( MergeError (..)
   , mergeDicts
   , mergeLists
+  , mergeObj
   ) where
 
 import Data.Aeson (Object, Value (..))
@@ -267,6 +269,66 @@ mergeLists initial others = foldlM addRight initial others
             (_target : after) -> before ++ (value : after)
             [] -> before
             -- Unreachable: the position comes from findEarlier.
+
+-- | Merge two single JSON values, the two-value case of the object and list
+-- rules.
+--
+-- The value that is present is returned when the other is null, so
+-- @mergeObj left Nothing@ is @left@ and @mergeObj Nothing right@ is @right@.
+-- Two values of a different type are a 'MergeValueError'. Two texts are
+-- concatenated, two objects are merged by 'mergeDicts', and two lists by
+-- 'mergeLists'. Any other pair that shares a type, such as two integers or two
+-- booleans, is a 'MergeValueError' because only strings, objects, lists and
+-- nulls can take part in the merge.
+mergeObj :: Value -> Value -> Either MergeError Value
+mergeObj left right
+  | isNull right = Right left
+  | isNull left = Right right
+  | not (samePythonType left right) =
+      Left (MergeValueError (incompatibleText left right))
+  | otherwise = case (left, right) of
+      (String leftText, String rightText) ->
+        Right (String (leftText <> rightText))
+      (Object leftObject, Object rightObject) ->
+        mapToValue <$> mergeDicts (objectToMap leftObject) [objectToMap rightObject]
+      (Array leftArray, Array rightArray) ->
+        do
+          listMerged <-
+            mergeLists
+              (Just (Vector.toList leftArray))
+              [Just (Vector.toList rightArray)]
+          case listMerged of
+            Just mergedList -> Right (Array (Vector.fromList mergedList))
+            Nothing ->
+              Left (MergeValueError onlyMergeableText)
+              -- Unreachable: both arrays are present, so the merge keeps its
+              -- elements.
+      _ -> Left (MergeValueError onlyMergeableText)
+
+-- | The @not compatible!@ text of the Python @merge_obj@ when two values have a
+-- different type: @<class 'left'> and <class 'right'> are not compatible!@.
+incompatibleText :: Value -> Value -> Text
+incompatibleText left right =
+  "<class '" <> pythonTypeName left <> "'>"
+    <> " and "
+    <> "<class '" <> pythonTypeName right <> "'>"
+    <> " are not compatible!"
+
+-- | The Python name of the type a JSON value represents.
+pythonTypeName :: Value -> Text
+pythonTypeName Null = "NoneType"
+pythonTypeName (Bool _) = "bool"
+pythonTypeName (Number number)
+  | isInteger number = "int"
+  | otherwise = "float"
+pythonTypeName (String _) = "str"
+pythonTypeName (Array _) = "list"
+pythonTypeName (Object _) = "dict"
+
+-- | The @Only str, dict, list, and None can be merged!@ text of the Python
+-- @merge_obj@ when two values share a type but none of the mergeable ones.
+onlyMergeableText :: Text
+onlyMergeableText = "Only str, dict, list, and None can be merged!"
 
 -- | Whether a JSON value is null.
 isNull :: Value -> Bool
