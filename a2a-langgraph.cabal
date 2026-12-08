@@ -158,6 +158,7 @@ test-suite spec
                    , LangChain.Core.Callbacks.RetrySpec
                    , LangChain.Core.Callbacks.RootListenersSpec
                    , LangChain.Core.Callbacks.StdOutSpec
+                   , LangChain.Core.Callbacks.StreamingStdOutSpec
                    , LangChain.Core.CachesSpec
                   , LangChain.Core.Embeddings.FakeSpec
                   , LangChain.Core.Embeddings.LicenseSpec

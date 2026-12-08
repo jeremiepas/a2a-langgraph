@@ -8,6 +8,7 @@ import LangChain.Core.Callbacks.ManagerSpec qualified as CallbacksManagerSpec
 import LangChain.Core.Callbacks.RetrySpec qualified as CallbacksRetrySpec
 import LangChain.Core.Callbacks.RootListenersSpec qualified as CallbacksRootListenersSpec
 import LangChain.Core.Callbacks.StdOutSpec qualified as CallbacksStdOutSpec
+import LangChain.Core.Callbacks.StreamingStdOutSpec qualified as CallbacksStreamingStdOutSpec
 import LangChain.Core.CachesSpec qualified as CachesSpec
 import LangChain.Core.Embeddings.FakeSpec qualified as EmbeddingsFakeSpec
 import LangChain.Core.Embeddings.LicenseSpec qualified as EmbeddingsLicenseSpec
@@ -81,6 +82,7 @@ main = hspec $ do
   CallbacksRetrySpec.spec
   CallbacksRootListenersSpec.spec
   CallbacksStdOutSpec.spec
+  CallbacksStreamingStdOutSpec.spec
   CachesSpec.spec
   EmbeddingsLicenseSpec.spec
   EmbeddingsSpec.spec
