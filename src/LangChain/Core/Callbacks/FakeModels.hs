@@ -2,13 +2,19 @@
 -- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
 --
-
--- | The fake chat models for tests.
+-- | The fake chat models for tests, exposed as public test support.
 --
 -- This module ports @libs/core/langchain_core/language_models/fake_chat_models.py@
 -- of @langchain-core@ 1.8.6. Every fake model is a 'ChatModel' value whose
 -- responses are a list consumed in order and wrapping back to the first after
--- the last. The models need no network, provider client or tokenizer.
+-- the last. A message-list model cycles through its messages; a string-list
+-- model cycles through its texts, streams their characters and can fail at a
+-- configured chunk number; the simple model answers @fake response@; the
+-- generic model consumes an IO message producer and splits a streamed AI
+-- message on whitespace while keeping the whitespace, reporting every piece
+-- through the run manager's new-token event and marking the last piece; and the
+-- parrot model returns the last input message and refuses an empty message
+-- list. The models need no network, provider client or tokenizer.
 module LangChain.Core.Callbacks.FakeModels
   ( FakeListChatModelError
     -- ^ The failure raised by a fake list model at a chosen streamed piece.
@@ -18,8 +24,14 @@ module LangChain.Core.Callbacks.FakeModels
     -- ^ The stream options with no delay and no failure.
   , FakeMessagesListModel
     -- ^ A fake model holding a list of messages.
+  , FakeMessagesListModelOptions (..)
+    -- ^ The delay of a fake messages list model call.
+  , defaultFakeMessagesListModelOptions
+    -- ^ The message-list options with no delay.
   , newFakeMessagesListModel
     -- ^ Build a fake model that cycles through a message list.
+  , newFakeMessagesListModelWith
+    -- ^ Build a fake model that cycles through a message list with options.
   , FakeListModel
     -- ^ A fake model holding a list of texts.
   , newFakeListModel
@@ -101,15 +113,43 @@ defaultFakeListModelOptions = FakeListModelOptions Nothing Nothing
 -- | A fake model holding a list of messages.
 type FakeMessagesListModel = ChatModel
 
+-- | The options of a fake messages list model call.
+--
+-- A delay runs before each call, following the Python @sleep@ field.
+data FakeMessagesListModelOptions = FakeMessagesListModelOptions
+  { fakeMessagesListSleep :: !(Maybe Double)
+  -- ^ The delay before every call, in seconds.
+  }
+  deriving stock (Eq, Show)
+
+-- | The message-list options with no delay.
+defaultFakeMessagesListModelOptions :: FakeMessagesListModelOptions
+defaultFakeMessagesListModelOptions = FakeMessagesListModelOptions Nothing
+
 -- | Build a fake model that cycles through a message list.
 --
 -- Every call returns the current response and advances the cursor, wrapping
--- back to the first response after the last.
+-- back to the first response after the last. It uses
+-- 'defaultFakeMessagesListModelOptions': no delay.
 newFakeMessagesListModel :: [Message] -> IO FakeMessagesListModel
-newFakeMessagesListModel responses = do
+newFakeMessagesListModel = newFakeMessagesListModelWith defaultFakeMessagesListModelOptions
+
+-- | Build a fake model that cycles through a message list with options.
+--
+-- Every call waits for the delay of 'fakeMessagesListSleep' when one is set,
+-- returns the current response and advances the cursor, wrapping back to the
+-- first response after the last.
+newFakeMessagesListModelWith ::
+  FakeMessagesListModelOptions ->
+  [Message] ->
+  IO FakeMessagesListModel
+newFakeMessagesListModelWith options responses = do
   position <- newIORef 0
   pure $
-    simpleChatModel "fake-messages-list-chat-model" $ \_ ->
+    simpleChatModel "fake-messages-list-chat-model" $ \_ -> do
+      case fakeMessagesListSleep options of
+        Nothing -> pure ()
+        Just seconds -> threadDelay (max 0 (round (seconds * 1.0e6)))
       nextResponse position responses
 
 -- | A fake model holding a list of texts.
@@ -161,9 +201,11 @@ type GenericFakeChatModel = ChatModel
 
 -- | Build a fake model from an IO message producer.
 --
--- Every generation consumes one message from the producer. Streaming consumes
--- one message and splits its text on whitespace, keeping the whitespace pieces,
--- and marks the last piece as 'ChunkLast'.
+-- Every generation consumes the next message from the producer. Streaming
+-- consumes one message and splits its text on whitespace, keeping the
+-- whitespace pieces, marks the last piece as 'ChunkLast' and reports each
+-- piece through the run manager's new-token event when the stream runs
+-- through 'LangChain.Core.LanguageModels.ChatModels.streamChatModel'.
 genericFakeChatModel :: IO Message -> GenericFakeChatModel
 genericFakeChatModel nextMessage =
   (simpleChatModel "generic-fake-chat-model" (\_ -> nextMessage))

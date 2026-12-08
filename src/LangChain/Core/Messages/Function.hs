@@ -12,6 +12,7 @@
 module LangChain.Core.Messages.Function
   ( FunctionMessage (..)
   , FunctionMessageChunk (..)
+  , functionMessage
   , functionMessageType
   , functionMessageChunkType
   , functionMessageToJson
@@ -30,8 +31,10 @@ import LangChain.Core.Load.Serializable
   )
 import LangChain.Core.Messages.Base
   ( BaseMessage (..)
+  , Content (..)
   , ContentNormalizable (..)
   , MessageError (..)
+  , emptyBaseMessage
   , messageFromJson
   , messageToJson
   )
@@ -52,6 +55,14 @@ data FunctionMessage = FunctionMessage
   -- ^ The name of the function that was executed.
   }
   deriving stock (Eq, Show)
+
+-- | Build a function message from its function name and its content.
+functionMessage :: Text -> Content -> FunctionMessage
+functionMessage name content =
+  FunctionMessage
+    { functionMessageBase = emptyBaseMessage content
+    , functionMessageName = name
+    }
 
 -- | A streamed fragment of a function message.
 newtype FunctionMessageChunk = FunctionMessageChunk

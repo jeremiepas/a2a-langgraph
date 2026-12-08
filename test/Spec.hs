@@ -1,5 +1,18 @@
 module Main (main) where
 
+import LangChain.Core.Callbacks.AgentsSpec qualified as CallbacksAgentsSpec
+import LangChain.Core.Callbacks.BaseSpec qualified as CallbacksBaseSpec
+import LangChain.Core.Callbacks.ConfigSpec qualified as CallbacksConfigSpec
+import LangChain.Core.Callbacks.FakeModelsSpec qualified as CallbacksFakeModelsSpec
+import LangChain.Core.Callbacks.FileSpec qualified as CallbacksFileSpec
+import LangChain.Core.Callbacks.InputSpec qualified as CallbacksInputSpec
+import LangChain.Core.Callbacks.LicenseSpec qualified as CallbacksLicenseSpec
+import LangChain.Core.Callbacks.ManagerSpec qualified as CallbacksManagerSpec
+import LangChain.Core.Callbacks.ReExportSpec qualified as CallbacksReExportSpec
+import LangChain.Core.Callbacks.RetrySpec qualified as CallbacksRetrySpec
+import LangChain.Core.Callbacks.RootListenersSpec qualified as CallbacksRootListenersSpec
+import LangChain.Core.Callbacks.StdOutSpec qualified as CallbacksStdOutSpec
+import LangChain.Core.Callbacks.StreamingStdOutSpec qualified as CallbacksStreamingStdOutSpec
 import LangChain.Core.CachesSpec qualified as CachesSpec
 import LangChain.Core.Embeddings.FakeSpec qualified as EmbeddingsFakeSpec
 import LangChain.Core.Embeddings.LicenseSpec qualified as EmbeddingsLicenseSpec
@@ -84,6 +97,19 @@ import Test.Hspec (hspec)
 
 main :: IO ()
 main = hspec $ do
+  CallbacksAgentsSpec.spec
+  CallbacksBaseSpec.spec
+  CallbacksConfigSpec.spec
+  CallbacksFakeModelsSpec.spec
+  CallbacksFileSpec.spec
+  CallbacksInputSpec.spec
+  CallbacksLicenseSpec.spec
+  CallbacksManagerSpec.spec
+  CallbacksReExportSpec.spec
+  CallbacksRetrySpec.spec
+  CallbacksRootListenersSpec.spec
+  CallbacksStdOutSpec.spec
+  CallbacksStreamingStdOutSpec.spec
   CachesSpec.spec
   EmbeddingsLicenseSpec.spec
   EmbeddingsSpec.spec

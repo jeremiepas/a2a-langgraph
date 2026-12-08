@@ -3,40 +3,71 @@
 -- Licensed under the MIT License; see LICENSE.
 --
 
--- | The run configuration a model call reads.
+-- | The run configuration and the explicit configuration chain.
 --
--- This is the part of @LangChain.Core.Callbacks.Config@ that
--- @LangChain.Core.LanguageModels.ChatModels@ reads: the tags, metadata,
--- callbacks and run identifier of a call, and the helpers that turn them into
--- a callback manager. The callbacks layer is ported by
--- @a2a-langgraph-core-callbacks-config@; this module keeps the chat model
--- compilable until that change is merged and matches the names that change
--- exposes.
+-- A 'RunnableConfig' carries the tags, metadata, callbacks, run name, maximum
+-- concurrency, recursion limit, configurable values and run identifier of a
+-- call, plus the extra keys that 'ensureConfig' folds into the configurable
+-- map. The defaults are no tags, metadata, callbacks, run name, run identifier
+-- or maximum concurrency, the recursion limit @25@ and an empty configurable
+-- map.
+--
+-- 'ensureConfig' copies the mutable values and leaves its input unchanged.
+-- 'mergeConfigs' merges from left to right: tags are sorted and deduplicated,
+-- metadata merges per key with the nested @lc_versions@ map one level deeper,
+-- configurable values merge with the later value winning, and the default
+-- recursion limit does not replace a limit already present. Patching keeps an
+-- absent field, drops the run name and run identifier when the callbacks are
+-- replaced, and merges configurable values with the patch winning.
+--
+-- The configuration is passed explicitly and there is no context variable and
+-- no ambient configuration. A function that asks for it receives the
+-- configuration of its call through 'callWithConfig', which gives it the
+-- callback manager of the call's own run as its callbacks so a custom event or
+-- a nested call belongs to that run and not to its parent. 'callWithConfig'
+-- also clears the run name and the run identifier, so the callee starts its
+-- own run. A nested call receives its parent's configuration as a value, and
+-- no function reads a configuration from the environment. A function that
+-- takes only its input is called directly and is not watched.
+--
+-- 'dispatchCustomEvent' sends a custom event from the active run of a
+-- configuration and refuses a keyword argument besides the name, the data and
+-- the configuration.
 module LangChain.Core.Callbacks.Config
   ( RunnableConfig (..)
   , defaultRunnableConfig
   , ensureConfig
   , mergeConfigs
+  , ConfigPatch (..)
+  , patchConfig
   , configCallbackManager
   , configRunId
   , configurableValue
   , configRecursionLimit
+  , dispatchCustomEvent
+  , dispatchCustomEventWith
   , configsForBatch
+  , callWithConfig
   ) where
 
-import Data.Aeson (Value)
-import Data.List (nub)
+import Data.Aeson (Value (..))
+import Data.List (nub, sort)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import LangChain.Core.Callbacks.Base
-  ( CallbackManager (..)
+  ( CallbackHandler
+  , CallbackManager (..)
   , CallbackSpec (..)
   , RunId (..)
+  , addHandler
+  , copyManager
   , emptyManager
+  , mergeManagers
+  , mergeMetadata
   )
-import LangChain.Core.Callbacks.Manager (freshRunId)
+import LangChain.Core.Callbacks.Manager (freshRunId, onCustomEventWith)
 import System.IO.Unsafe (unsafePerformIO)
 
 -- | The configuration of one run.
@@ -114,34 +145,59 @@ defaultRunnableConfig =
     , rcExtra = Map.empty
     }
 
--- | Fill a missing configuration with the configuration of the parent call.
+-- | Ensure that a configuration carries all its keys and its copied values.
 --
--- The parent tags are prepended and the parent metadata fills the keys the
--- child does not set; the child wins on a shared key.
+-- The configuration of this call is ensured when there is one, otherwise the
+-- configuration of the parent call is. Every key outside the eight declared
+-- ones is folded into 'rcConfigurable' and cleared from 'rcExtra'. A text
+-- @model@ or @checkpoint_ns@ configurable value is also copied into the
+-- metadata under the same name when the metadata does not already hold that
+-- key. The input is left unchanged.
 ensureConfig :: RunnableConfig -> Maybe RunnableConfig -> RunnableConfig
-ensureConfig parent Nothing = parent
-ensureConfig parent (Just config) =
+ensureConfig parent Nothing = ensureConfigValues parent
+ensureConfig _ (Just config) = ensureConfigValues config
+
+-- | The shared body of 'ensureConfig': fold the extra keys into the
+-- configurable map and copy the two configurable metadata keys.
+ensureConfigValues :: RunnableConfig -> RunnableConfig
+ensureConfigValues config =
   config
-    { rcTags = rcTags parent <> rcTags config
-    , rcMetadata = Map.union (rcMetadata config) (rcMetadata parent)
+    { rcConfigurable = configurable
+    , rcExtra = Map.empty
+    , rcMetadata = foldl copyToMetadata (rcMetadata config) copyableKeys
     }
+  where
+    configurable = Map.union (rcExtra config) (rcConfigurable config)
+    copyableKeys = ["model", "checkpoint_ns"]
+    copyToMetadata metadata key =
+      case Map.lookup key configurable of
+        Just (String value)
+          | Map.notMember key metadata -> Map.insert key (String value) metadata
+        _ -> metadata
 
 -- | Merge several configurations from left to right.
 --
--- Later values win on a shared key, tags are deduplicated and a callbacks list
--- is combined with the later list.
+-- Tags are combined into a sorted list without duplicates. Metadata merges
+-- per key with the later value winning, except the nested @lc_versions@ map,
+-- which merges one level deeper so the versions of several packages coexist.
+-- Configurable values merge per key with the later value winning, and a later
+-- recursion limit replaces the earlier one unless it is the default of
+-- twenty-five. A later run name, maximum concurrency or run identifier
+-- replaces the earlier one when it is set, and the key outside the eight
+-- declared ones keeps the later value per key. Neither input is changed.
 mergeConfigs :: [RunnableConfig] -> RunnableConfig
 mergeConfigs [] = defaultRunnableConfig
 mergeConfigs (first : rest) = foldl mergeOne first rest
   where
     mergeOne left right =
       left
-        { rcTags = nub (rcTags left <> rcTags right)
-        , rcMetadata = Map.union (rcMetadata right) (rcMetadata left)
+        { rcTags = sort (nub (rcTags left <> rcTags right))
+        , rcMetadata = mergeMetadata (rcMetadata left) (rcMetadata right)
         , rcCallbacks = mergeCallbacks (rcCallbacks left) (rcCallbacks right)
         , rcRunName = later (rcRunName left) (rcRunName right)
         , rcMaxConcurrency = later (rcMaxConcurrency left) (rcMaxConcurrency right)
-        , rcRecursionLimit = later (rcRecursionLimit left) (rcRecursionLimit right)
+        , rcRecursionLimit =
+            mergeRecursionLimit (rcRecursionLimit left) (rcRecursionLimit right)
         , rcConfigurable = Map.union (rcConfigurable right) (rcConfigurable left)
         , rcRunId = later (rcRunId left) (rcRunId right)
         , rcExtra = Map.union (rcExtra right) (rcExtra left)
@@ -149,28 +205,95 @@ mergeConfigs (first : rest) = foldl mergeOne first rest
     later _ (Just value) = Just value
     later value Nothing = value
 
+-- | Merge two recursion limits.
+--
+-- A later limit equal to the default of twenty-five does not replace the
+-- earlier limit, so merging a limited configuration with one that carries the
+-- default keeps the limited one. Any other later limit replaces the earlier
+-- one.
+mergeRecursionLimit :: Maybe Int -> Maybe Int -> Maybe Int
+mergeRecursionLimit left Nothing = left
+mergeRecursionLimit left (Just 25) = left
+mergeRecursionLimit _ (Just value) = Just value
+
 -- | Merge two callback specifications.
 --
--- A plain handler list is added to the later manager, and two lists
--- concatenate. An empty specification leaves the other side unchanged.
+-- The six cases follow @merge_configs@: two plain lists concatenate, a plain
+-- list next to a manager is added to a copy of the manager as inheritable
+-- handlers, two managers merge, and an absent callbacks value leaves the other
+-- side unchanged.
 mergeCallbacks :: CallbackSpec -> CallbackSpec -> CallbackSpec
 mergeCallbacks NoCallbacks right = right
 mergeCallbacks left NoCallbacks = left
 mergeCallbacks (HandlerList left) (HandlerList right) =
   HandlerList (left <> right)
 mergeCallbacks (HandlerList left) (ManagerCallbacks manager) =
-  ManagerCallbacks
-    manager {managerHandlers = left <> managerHandlers manager}
+  ManagerCallbacks (addInheritableHandlers left (copyManager manager))
 mergeCallbacks (ManagerCallbacks manager) (HandlerList right) =
-  ManagerCallbacks
-    manager {managerHandlers = managerHandlers manager <> right}
+  ManagerCallbacks (addInheritableHandlers right (copyManager manager))
 mergeCallbacks (ManagerCallbacks left) (ManagerCallbacks right) =
-  ManagerCallbacks
-    left
-      { managerHandlers = managerHandlers left <> managerHandlers right
-      , managerMetadata = Map.union (managerMetadata right) (managerMetadata left)
-      , managerTags = nub (managerTags left <> managerTags right)
-      }
+  ManagerCallbacks (mergeManagers left right)
+
+-- | Add handlers to a manager as inheritable handlers, keeping their order.
+addInheritableHandlers :: [CallbackHandler] -> CallbackManager -> CallbackManager
+addInheritableHandlers handlers manager =
+  foldl (\acc handler -> addHandler True handler acc) manager handlers
+
+-- | The values a 'patchConfig' replaces in an existing configuration.
+--
+-- A field left as 'Nothing' keeps the value of the configuration, and an empty
+-- 'patchConfigurable' adds no configurable value. Replacing the callbacks also
+-- removes the run name and the run identifier, because they belong to the run
+-- the old callbacks observed.
+data ConfigPatch = ConfigPatch
+  { patchCallbacks :: !(Maybe CallbackManager)
+  -- ^ The new callback manager, when the callbacks are replaced.
+  , patchRecursionLimit :: !(Maybe Int)
+  -- ^ The new recursion limit, when it is set.
+  , patchMaxConcurrency :: !(Maybe Int)
+  -- ^ The new maximum concurrency, when it is set.
+  , patchRunName :: !(Maybe Text)
+  -- ^ The new run name, when it is set.
+  , patchConfigurable :: !(Map Text Value)
+  -- ^ The configurable values to merge into the configuration.
+  }
+
+-- | Patch an existing configuration.
+--
+-- A field left absent from the patch keeps its value. Replacing the callbacks
+-- drops the run name and the run identifier, because they belong to the run
+-- the old callbacks observed. Configurable values merge per key with the patch
+-- winning. The configuration is ensured first, so extra keys are folded into
+-- its configurable map, and the input is left unchanged.
+patchConfig :: ConfigPatch -> RunnableConfig -> RunnableConfig
+patchConfig patch config = withConfigurable
+  where
+    ensured = ensureConfig defaultRunnableConfig (Just config)
+    withCallbacks = case patchCallbacks patch of
+      Nothing -> ensured
+      Just manager ->
+        ensured
+          { rcCallbacks = ManagerCallbacks manager
+          , rcRunName = Nothing
+          , rcRunId = Nothing
+          }
+    withRecursion = case patchRecursionLimit patch of
+      Nothing -> withCallbacks
+      Just limit -> withCallbacks {rcRecursionLimit = Just limit}
+    withConcurrency = case patchMaxConcurrency patch of
+      Nothing -> withRecursion
+      Just concurrency ->
+        withRecursion {rcMaxConcurrency = Just concurrency}
+    withName = case patchRunName patch of
+      Nothing -> withConcurrency
+      Just name -> withConcurrency {rcRunName = Just name}
+    withConfigurable =
+      withName
+        { rcConfigurable =
+            Map.union
+              (patchConfigurable patch)
+              (rcConfigurable withName)
+        }
 
 -- | The callback manager of a configuration.
 --
@@ -214,6 +337,32 @@ configurableValue key config = Map.lookup key (rcConfigurable config)
 configRecursionLimit :: RunnableConfig -> Int
 configRecursionLimit config = fromMaybe 25 (rcRecursionLimit config)
 
+-- | Dispatch a custom event from inside the run of a configuration.
+--
+-- The callback manager of the configuration supplies the active run: its
+-- parent run identifier becomes the run identifier of the event, and its tags
+-- and metadata, which include the inherited ones, travel with the event. A
+-- configuration without an active run fails with 'NoParentRun' and dispatches
+-- nothing.
+dispatchCustomEvent :: RunnableConfig -> Text -> Value -> IO ()
+dispatchCustomEvent config name value =
+  dispatchCustomEventWith config name value Map.empty
+
+-- | Dispatch a custom event from inside the run of a configuration, refusing
+-- extra keyword arguments.
+--
+-- A keyword argument besides the name, the data and the configuration is
+-- refused with 'ExtraDispatchArgument', which tells the caller to put the value
+-- in the data. The event is otherwise the one 'dispatchCustomEvent' sends.
+dispatchCustomEventWith ::
+  RunnableConfig ->
+  Text ->
+  Value ->
+  Map Text Value ->
+  IO ()
+dispatchCustomEventWith config name value extra =
+  onCustomEventWith (configCallbackManager config) name value extra
+
 -- | The configurations of a batch.
 --
 -- The first input keeps the run identifier of the given configuration and the
@@ -225,3 +374,22 @@ configsForBatch config count
   | otherwise = case rcRunId config of
       Nothing -> replicate count config
       Just _ -> config : replicate (count - 1) (config {rcRunId = Nothing})
+
+-- | Give a function the configuration of its call.
+--
+-- The function receives the ensured configuration of the call with the
+-- callback manager of its run as its callbacks, so a custom event or a nested
+-- call it makes belongs to that run and not to its parent. Replacing the
+-- callbacks clears the run name and the run identifier, so the callee starts
+-- its own run. The configuration is passed as a value: there is no context
+-- variable and no ambient configuration to read.
+callWithConfig :: RunnableConfig -> (RunnableConfig -> IO a) -> IO a
+callWithConfig config body = body callee
+  where
+    ensured = ensureConfig defaultRunnableConfig (Just config)
+    callee =
+      ensured
+        { rcCallbacks = ManagerCallbacks (configCallbackManager ensured)
+        , rcRunName = Nothing
+        , rcRunId = Nothing
+        }
