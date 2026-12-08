@@ -112,7 +112,7 @@ spec =
             right = object ["a" .= (1 :: Int)]
             expected =
               Left
-                (MergeValueError
+                (MergeTypeError
                   ("<class 'str'> and <class 'dict'> are not compatible!")
                 )
         mergeObj left right `shouldBe` expected

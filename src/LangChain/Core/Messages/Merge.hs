@@ -275,7 +275,7 @@ mergeLists initial others = foldlM addRight initial others
 --
 -- The value that is present is returned when the other is null, so
 -- @mergeObj left Nothing@ is @left@ and @mergeObj Nothing right@ is @right@.
--- Two values of a different type are a 'MergeValueError'. Two texts are
+-- Two values of a different type are a 'MergeTypeError'. Two texts are
 -- concatenated, two objects are merged by 'mergeDicts', and two lists by
 -- 'mergeLists'. Any other pair that shares a type is a 'MergeValueError',
 -- except that two equal values, such as two integers or two booleans, are
@@ -286,7 +286,7 @@ mergeObj left right
   | isNull right = Right left
   | isNull left = Right right
   | not (samePythonType left right) =
-      Left (MergeValueError (incompatibleText left right))
+      Left (MergeTypeError (incompatibleText left right))
   | otherwise = case (left, right) of
       (String leftText, String rightText) ->
         Right (String (leftText <> rightText))

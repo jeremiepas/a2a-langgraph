@@ -209,6 +209,52 @@ spec = describe "LangChain.Core.Messages.Utils" $ do
         `shouldBe` Right [Base.TextContent "envelope"]
       fmap (map messageId) result `shouldBe` Right [Just "e1"]
 
+    it "reads a chunk constructor envelope and converts it to its parent message" $ do
+      let envelope =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id"
+                  .= ( ["langchain_core", "messages", "ai", "AIMessageChunk"]
+                         :: [Text]
+                     )
+              , "kwargs"
+                  .= object
+                    [ "type" .= ("AIMessageChunk" :: Text)
+                    , "content" .= ("chunk" :: Text)
+                    , "id" .= ("c1" :: Text)
+                    , "tool_call_chunks" .= ([] :: [Value])
+                    ]
+              ]
+          result = toMessages [LikeEnvelope envelope]
+      fmap (map messageType) result `shouldBe` Right ["ai"]
+      fmap (map messageContent) result
+        `shouldBe` Right [Base.TextContent "chunk"]
+      fmap (map messageId) result `shouldBe` Right [Just "c1"]
+
+    it "reads a chat constructor envelope" $ do
+      let envelope =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id"
+                  .= ( ["langchain_core", "messages", "chat", "ChatMessage"]
+                         :: [Text]
+                     )
+              , "kwargs"
+                  .= object
+                    [ "type" .= ("chat" :: Text)
+                    , "role" .= ("custom" :: Text)
+                    , "content" .= ("hello" :: Text)
+                    , "id" .= ("chat1" :: Text)
+                    ]
+              ]
+          result = toMessages [LikeEnvelope envelope]
+      fmap (map messageType) result `shouldBe` Right ["chat"]
+      fmap (map messageContent) result
+        `shouldBe` Right [Base.TextContent "hello"]
+      fmap (map messageId) result `shouldBe` Right [Just "chat1"]
+
   describe "messagesFromJson" $ do
     it "round-trips Hi with identifier 1 through messageToObject and messagesFromJson" $ do
       let base =
@@ -916,6 +962,22 @@ spec = describe "LangChain.Core.Messages.Utils" $ do
               messages
       unscaled `shouldBe` 24
       scaled `shouldBe` 30
+
+    it "scales only the prefix up to the usage-bearing AI message" $ do
+      let messages =
+            [ LikeMessage (humanMessageWith (Base.TextContent "text"))
+            , LikeMessage
+                (aiMessageWithUsage
+                  (Base.TextContent "text")
+                  "openai"
+                  100)
+            , LikeMessage (humanMessageWith (Base.TextContent "text"))
+            ]
+          scaled =
+            countTokensApproximately
+              (defaultTokenCountOptions {tokenUseUsageScaling = True})
+              messages
+      scaled `shouldBe` 20
 
     it "does not scale a single message" $ do
       let messages =

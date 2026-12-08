@@ -1034,8 +1034,10 @@ objectToMessage _ =
 -- The envelope has the Python shape
 -- @{"lc": 1, "type": "constructor", "id": [..., ClassName], "kwargs": {...}}@.
 -- The last identifier is looked up in a hardcoded allowlist of the message and
--- chunk class names, and the call is routed through the object branch with the
--- mapped message type. A value that is not an envelope is read as an object.
+-- chunk class names, and the keyword arguments are handed to the concrete
+-- reader for that class. A chunk is converted to its parent message with
+-- 'messageChunkToMessage', so the result is always a 'Message'. A value that
+-- is not an envelope is read as an object.
 convertEnvelope :: Value -> Either MessageError Message
 convertEnvelope value@(Object envelope) =
   case
@@ -1047,15 +1049,8 @@ convertEnvelope value@(Object envelope) =
     of
       (Just (Number 1), Just (String "constructor"), Just (Array identifiers), Just (Object fields))
         | not (null identifiers) ->
-            case constructorType (lastText (toList identifiers)) of
-              Just messageType ->
-                objectToMessage
-                  ( Object
-                      ( if KeyMap.member "type" fields
-                          then fields
-                          else KeyMap.insert "type" (String messageType) fields
-                      )
-                  )
+            case constructorMessage (lastText (toList identifiers)) of
+              Just reader -> reader (Object fields)
               Nothing -> objectToMessage value
       _ -> objectToMessage value
 convertEnvelope value = objectToMessage value
@@ -1336,20 +1331,47 @@ bareBaseMessage content =
     , messageId = Nothing
     }
 
--- | Map an envelope class name to a message type, rejecting every other name.
-constructorType :: Maybe Text -> Maybe Text
-constructorType (Just "HumanMessage") = Just "human"
-constructorType (Just "HumanMessageChunk") = Just "human"
-constructorType (Just "AIMessage") = Just "ai"
-constructorType (Just "AIMessageChunk") = Just "ai"
-constructorType (Just "SystemMessage") = Just "system"
-constructorType (Just "SystemMessageChunk") = Just "system"
-constructorType (Just "FunctionMessage") = Just "function"
-constructorType (Just "FunctionMessageChunk") = Just "function"
-constructorType (Just "ToolMessage") = Just "tool"
-constructorType (Just "ToolMessageChunk") = Just "tool"
-constructorType (Just "RemoveMessage") = Just "remove"
-constructorType _ = Nothing
+-- | Map an envelope class name to the reader for its keyword arguments.
+--
+-- The allowlist covers the base message classes, the chat message class and the
+-- six chunk classes. A chunk is read by 'messageChunkFromJson' and converted to
+-- its parent message; the class name is forced into the data object so the
+-- chunk dispatch does not depend on the keyword object's own type field.
+constructorMessage :: Maybe Text -> Maybe (Value -> Either MessageError Message)
+constructorMessage (Just "HumanMessage") =
+  Just (fmap MessageHuman . Human.humanMessageFromJson)
+constructorMessage (Just "AIMessage") =
+  Just (fmap MessageAI . AI.aiMessageFromJson)
+constructorMessage (Just "SystemMessage") =
+  Just (fmap MessageSystem . System.systemMessageFromJson)
+constructorMessage (Just "FunctionMessage") =
+  Just (fmap MessageFunction . Function.functionMessageFromJson)
+constructorMessage (Just "ToolMessage") =
+  Just (fmap MessageTool . Tool.toolMessageFromJson)
+constructorMessage (Just "ChatMessage") =
+  Just (fmap MessageChat . Chat.chatMessageFromJson)
+constructorMessage (Just "RemoveMessage") =
+  Just (fmap MessageRemove . Modifier.removeMessageFromJson)
+constructorMessage (Just "HumanMessageChunk") = Just (chunkMessage "HumanMessageChunk")
+constructorMessage (Just "AIMessageChunk") = Just (chunkMessage "AIMessageChunk")
+constructorMessage (Just "SystemMessageChunk") = Just (chunkMessage "SystemMessageChunk")
+constructorMessage (Just "FunctionMessageChunk") = Just (chunkMessage "FunctionMessageChunk")
+constructorMessage (Just "ToolMessageChunk") = Just (chunkMessage "ToolMessageChunk")
+constructorMessage (Just "ChatMessageChunk") = Just (chunkMessage "ChatMessageChunk")
+constructorMessage Nothing = Nothing
+constructorMessage _ = Nothing
+
+-- | Read a chunk class and convert it to its parent message.
+chunkMessage :: Text -> Value -> Either MessageError Message
+chunkMessage typeName value =
+  messageChunkToMessage
+    <$> messageChunkFromJson (withMessageType typeName value)
+
+-- | Force the Python message type name on a data object.
+withMessageType :: Text -> Value -> Value
+withMessageType typeName (Object fields) =
+  Object (KeyMap.insert "type" (String typeName) fields)
+withMessageType _ value = value
 
 -- | Detect the structural constructor-envelope wire shape.
 isEnvelope :: Value -> Bool
@@ -2489,8 +2511,9 @@ countTokensApproximately options messages =
       , Just total <- lastTotal
       , Just approx <- approxAtLast
       , approx > 0 =
-          count
+          approx
             * min 1.25 (max 1.0 (fromIntegral total / approx))
+            + (count - approx)
       | otherwise = count
 
 -- | The token count contributed by the tool schemas.
