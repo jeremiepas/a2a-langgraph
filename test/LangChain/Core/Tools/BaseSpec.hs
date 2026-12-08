@@ -422,11 +422,21 @@ spec = describe "LangChain.Core.Tools.Base" $ do
 
     it "propagates the ValueError some error even when handling is on" $ do
       let failure = ToolFailureValue "some error"
-      runTool
-        (exceptionTool ToolErrorMessage (throwIO failure))
-        arguments
-        run
-        `shouldThrow` (== failure)
+          settings =
+            [ ToolErrorRaise
+            , ToolErrorMessage
+            , ToolErrorText "foo bar"
+            , ToolErrorHandler (\_ -> pure (String "handled"))
+            ]
+      mapM_
+        ( \setting ->
+            runTool
+              (exceptionTool setting (throwIO failure))
+              arguments
+              run
+              `shouldThrow` (== failure)
+        )
+        settings
 
   describe "declared schema" $ do
     it "renders the titles, descriptions and required names" $ do

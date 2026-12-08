@@ -556,25 +556,32 @@ callToolMessage tool callId content artifact status =
 -- fixed execution-error text, 'ToolErrorText' uses the given text and
 -- 'ToolErrorHandler' uses the handler's result. The handled content becomes a
 -- value, or an error 'ToolMessage' when the run carries a tool-call
--- identifier. Every other exception propagates unchanged.
+-- identifier.
+--
+-- Every exception that is not a tool exception is re-raised exactly as it was
+-- caught, whatever 'baseToolHandleToolError' says: a value error does not
+-- become content and a handler is never consulted for it.
 applyToolError :: BaseTool -> ToolRun -> SomeException -> IO ToolResult
 applyToolError tool run exception =
-  case fromException exception of
-    Just failure -> handleFailure failure
-    Nothing ->
-      case fromException exception of
-        Just toolException -> handleToolException (toolException :: ToolException)
-        Nothing -> throwIO exception
-  where
-    handleFailure failure =
-      case failure of
-        ToolFailureException toolException -> handleToolException toolException
-        _ -> throwIO exception
-
-    handleToolException :: ToolException -> IO ToolResult
-    handleToolException toolException = do
+  case asToolException exception of
+    Just toolException -> do
       content <- toolErrorContent (baseToolHandleToolError tool) toolException
       pure (handledErrorResult tool run content)
+    Nothing -> throwIO exception
+
+-- | The tool exception an exception carries, when it carries one.
+--
+-- A bare 'ToolException' is a tool exception, and so is the
+-- 'ToolFailureException' wrapper. The other 'ToolFailure' constructors, and
+-- every exception outside that type, are not.
+asToolException :: SomeException -> Maybe ToolException
+asToolException exception =
+  case fromException exception of
+    Just failure ->
+      case failure of
+        ToolFailureException toolException -> Just toolException
+        _ -> Nothing
+    Nothing -> fromException exception
 
 -- | The content of a handled tool exception.
 --
