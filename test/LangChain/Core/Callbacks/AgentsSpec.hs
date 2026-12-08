@@ -2,6 +2,8 @@ module LangChain.Core.Callbacks.AgentsSpec (spec) where
 
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Map.Strict as Map
+import Data.Proxy (Proxy (..))
+import Data.Text (Text)
 import LangChain.Core.Callbacks.Agents
   ( AgentAction (..)
   , AgentActionMessageLog (..)
@@ -12,6 +14,7 @@ import LangChain.Core.Callbacks.Agents
   , agentFinish
   , agentStep
   )
+import LangChain.Core.Load.Serializable (LCSerializable (..), lcNamespace)
 import LangChain.Core.Messages
   ( Content (..)
   , Message (..)
@@ -54,3 +57,30 @@ spec = describe "LangChain.Core.Callbacks.Agents" $ do
           finish = agentFinish values "finished"
       finishReturnValues finish `shouldBe` values
       finishLog finish `shouldBe` "finished"
+
+  describe "LCSerializable" $ do
+    it "declares LC serializable, type AgentAction and namespace langchain/schema/agent" $ do
+      lcIsSerializable (Proxy :: Proxy AgentAction) `shouldBe` True
+      lcNamespace (Proxy :: Proxy AgentAction) `shouldBe` agentNamespace
+      lcId (Proxy :: Proxy AgentAction)
+        `shouldBe` agentNamespace <> ["AgentAction"]
+
+    it "declares LC serializable, type AgentFinish and namespace langchain/schema/agent" $ do
+      lcIsSerializable (Proxy :: Proxy AgentFinish) `shouldBe` True
+      lcNamespace (Proxy :: Proxy AgentFinish) `shouldBe` agentNamespace
+      lcId (Proxy :: Proxy AgentFinish)
+        `shouldBe` agentNamespace <> ["AgentFinish"]
+
+    it "round-trips each identifier through its namespace and type" $ do
+      let actionId = lcId (Proxy :: Proxy AgentAction)
+          finishId = lcId (Proxy :: Proxy AgentFinish)
+      init actionId <> [last actionId] `shouldBe` actionId
+      init finishId <> [last finishId] `shouldBe` finishId
+      (init actionId, last actionId)
+        `shouldBe` (lcNamespace (Proxy :: Proxy AgentAction), "AgentAction")
+      (init finishId, last finishId)
+        `shouldBe` (lcNamespace (Proxy :: Proxy AgentFinish), "AgentFinish")
+
+-- | The namespace shared by the agent records.
+agentNamespace :: [Text]
+agentNamespace = ["langchain", "schema", "agent"]

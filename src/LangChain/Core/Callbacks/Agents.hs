@@ -10,8 +10,8 @@
 -- to make, an 'AgentActionMessageLog' keeps the chat messages that produced
 -- one, an 'AgentStep' pairs an action with the observation it returned, and
 -- an 'AgentFinish' carries the values an agent returns. The message
--- conversions and the serialization identity are added by the message and
--- serialization changes.
+-- conversions are added by the message change; the serializable identity is
+-- declared here for the serialization change.
 module LangChain.Core.Callbacks.Agents
   ( AgentAction (..)
   -- ^ A tool call decided by an agent, with its tool, input and log.
@@ -34,6 +34,7 @@ module LangChain.Core.Callbacks.Agents
 import Data.Aeson (Value)
 import Data.Map.Strict (Map)
 import Data.Text (Text)
+import LangChain.Core.Load.Serializable (LCSerializable (..))
 import LangChain.Core.Messages (Message)
 
 -- | A request from an agent to execute a tool.
@@ -106,3 +107,13 @@ agentFinish values logText =
     { finishReturnValues = values
     , finishLog = logText
     }
+
+-- | The LangChain identifier of an agent action.
+instance LCSerializable AgentAction where
+  lcId _ = ["langchain", "schema", "agent", "AgentAction"]
+  lcIsSerializable _ = True
+
+-- | The LangChain identifier of an agent finish.
+instance LCSerializable AgentFinish where
+  lcId _ = ["langchain", "schema", "agent", "AgentFinish"]
+  lcIsSerializable _ = True
