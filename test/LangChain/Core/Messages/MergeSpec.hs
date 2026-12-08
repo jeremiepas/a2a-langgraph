@@ -1,5 +1,11 @@
 module LangChain.Core.Messages.MergeSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * A null argument is replaced
+-- * List elements merge only at the same index
+-- * List elements with inconsistent identifiers stay apart
+
+
 import Data.Aeson (Value (..), object, toJSON, (.=))
 import Data.Map.Strict qualified as Map
 import LangChain.Core.Messages.Merge

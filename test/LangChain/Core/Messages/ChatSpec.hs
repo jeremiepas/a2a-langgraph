@@ -1,5 +1,9 @@
 module LangChain.Core.Messages.ChatSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * Chat chunks with different roles cannot be added
+
+
 import Data.Aeson (object, (.=))
 import Data.Either (isLeft)
 import Data.Map.Strict qualified as Map

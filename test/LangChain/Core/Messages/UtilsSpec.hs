@@ -1,5 +1,30 @@
 module LangChain.Core.Messages.UtilsSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * A bare text becomes a human message
+-- * A role and a content become a message
+-- * The developer role marks the system message
+-- * An OpenAI tool call is parsed
+-- * A message survives the dictionary round trip
+-- * Two messages render with their prefixes
+-- * The XML form escapes the content
+-- * An include name selects one message
+-- * Excluding one tool call keeps the other
+-- * Three human messages become one
+-- * The separator is configurable
+-- * Tool messages are never merged
+-- * The first strategy keeps the first messages
+-- * The last strategy keeps the system message
+-- * A partial message is split at the budget
+-- * A bare text becomes a user object
+-- * Text blocks join under the string format
+-- * An AI tool call becomes an OpenAI function
+-- * An empty conversation is free
+-- * A message with empty content costs its role and extras
+-- * Names are counted unless turned off
+-- * Three short messages
+
+
 import Data.Aeson (Value (..), object, (.=))
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)

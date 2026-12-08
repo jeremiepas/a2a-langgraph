@@ -1,5 +1,9 @@
 module LangChain.Core.Messages.HumanSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * Every message type reports its name
+
+
 import Data.Aeson (object, (.=))
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)

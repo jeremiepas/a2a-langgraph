@@ -1,5 +1,9 @@
 module LangChain.Core.Messages.ModifierSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * A remove message refuses content
+
+
 import Data.Aeson (object, (.=))
 import Data.Either (isLeft)
 import Data.Text (Text)

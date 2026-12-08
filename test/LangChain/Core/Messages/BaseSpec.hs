@@ -1,5 +1,11 @@
 module LangChain.Core.Messages.BaseSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * A human message is written and read back
+-- * The text of a block content joins the text blocks
+-- * Two text chunks concatenate
+
+
 import Data.Aeson (Value (..), object, toJSON, (.=))
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)

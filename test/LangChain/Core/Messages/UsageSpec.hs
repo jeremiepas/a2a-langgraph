@@ -1,5 +1,10 @@
 module LangChain.Core.Messages.UsageSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * The recursive operation adds nested objects
+-- * A value that is not an integer or an object is refused
+
+
 import Data.Aeson (Value, object, (.=))
 import LangChain.Core.Messages.Usage
   ( UsageError (..)

@@ -1,5 +1,10 @@
 module LangChain.Core.Messages.NotificationSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * Marking a message copies it
+-- * Marking again replaces the source and the data
+
+
 import Data.Aeson (Value (..), object, (.=))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map

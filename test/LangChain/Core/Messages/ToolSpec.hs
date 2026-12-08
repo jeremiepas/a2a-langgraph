@@ -1,5 +1,12 @@
 module LangChain.Core.Messages.ToolSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * A plain tool call gains its type marker
+-- * A tool message keeps its answer
+-- * A list element that is not text or an object becomes text
+-- * A tool error wins the merge
+
+
 import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Text (Text)

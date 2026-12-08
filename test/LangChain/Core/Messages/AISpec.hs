@@ -1,5 +1,19 @@
 module LangChain.Core.Messages.AISpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * Raw provider calls split into valid and invalid calls
+-- * Usage with details
+-- * Usage without details
+-- * Two usages add
+-- * Details add key by key
+-- * Subtraction floors at zero
+-- * Two argument fragments join at the same index
+-- * A complete chunk becomes a tool call
+-- * Usage adds across AI chunks
+-- * A provider identifier wins
+-- * An AI chunk becomes an AI message
+
+
 import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
