@@ -485,6 +485,25 @@ secretMarker secretId =
 decodeText :: Text -> Either String Value
 decodeText = eitherDecode . LBS.fromStrict . TextEncoding.encodeUtf8
 
+-- | A JSON value nested exactly the given number of dictionaries deep, with the
+-- text @leaf@ at the centre. Each level is the dictionary @{"a": <inner>}@.
+nestedDictionary :: Int -> Value
+nestedDictionary depth =
+  foldr (\_ inner -> object ["a" .= inner]) (String "leaf") [1 .. depth]
+
+-- | A JSON value nested exactly the given number of lists deep, with the text
+-- @leaf@ at the centre. Each level is the single-element list @[<inner>]@.
+nestedList :: Int -> Value
+nestedList depth =
+  foldr (\_ inner -> toJSON [inner]) (String "leaf") [1 .. depth]
+
+-- | Assert that a read is refused as nested too deep with the expected limit.
+expectTooDeep :: Int -> Either LoadError Loaded -> IO ()
+expectTooDeep limit result = case result of
+  Left (LCTooDeep actual) -> actual `shouldBe` limit
+  Left err -> expectationFailure ("unexpected load error: " <> show err)
+  Right _ -> expectationFailure "expected the value to be refused as nested too deep"
+
 -- | The tests of the serializable declaration, the writer, the escaping rules,
 -- the allowlisted reader, the mapping tables and the validation rules.
 spec :: Spec
@@ -1036,7 +1055,26 @@ spec = describe "LangChain.Core.Load" $ do
         Right LoadedNull -> pure ()
         Right _ -> expectationFailure "expected the ignored object to load as null"
         Left err -> expectationFailure ("unexpected load error: " <> show err)
-  describe "Nesting is limited to 200 levels" $ pure ()
+  describe "Nesting is limited to 200 levels" $ do
+    it "refuses a dictionary and a list nested 500 levels with LCTooDeep 200" $ do
+      expectTooDeep 200 (load (defaultPolicy emptyRegistry) (nestedDictionary 500))
+      expectTooDeep 200 (load (defaultPolicy emptyRegistry) (nestedList 500))
+    it "returns a dictionary and a list nested exactly 200 levels unchanged" $ do
+      let policy = defaultPolicy emptyRegistry
+          dictionary = nestedDictionary 200
+          list = nestedList 200
+      fmap loadedToValue (load policy dictionary) `shouldBe` Right (Just dictionary)
+      fmap loadedToValue (load policy list) `shouldBe` Right (Just list)
+    it "uses a caller-lowered max depth and leaves the default at 200" $ do
+      let lowered = withMaxDepth 3 (defaultPolicy emptyRegistry)
+      loadMaxDepth (defaultPolicy emptyRegistry) `shouldBe` 200
+      fmap loadedToValue (load lowered (nestedDictionary 3))
+        `shouldBe` Right (Just (nestedDictionary 3))
+      fmap loadedToValue (load lowered (nestedList 3))
+        `shouldBe` Right (Just (nestedList 3))
+      expectTooDeep 3 (load lowered (nestedDictionary 4))
+      expectTooDeep 3 (load lowered (nestedList 4))
+
   describe "Constructor arguments are validated before construction" $ pure ()
   describe "A Haskell type declares how it is written and read" $ do
     it "reports the wrong typed downcast as LCNotSerializable and recovers the right LoadedSerializable" $ do

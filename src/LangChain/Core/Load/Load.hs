@@ -224,6 +224,11 @@ registryEntryDecoder (RegistryEntry (_ :: Proxy a)) kwargs =
 -- unwrapped first and its contents are returned as plain data, never as an
 -- object, even when its identifier is allowed.
 --
+-- The walk counts the depth of dictionaries and lists, incrementing the counter
+-- on every child, and refuses a value nested more than the policy's
+-- 'loadMaxDepth' levels (200 by default) with 'LCTooDeep' before descending into
+-- it. A value nested exactly at the limit is read normally.
+--
 -- At a dictionary the three @lc=1@ kinds are handled in turn: a @secret@ marker
 -- resolves its id from the policy's secret map (a miss is @null@), a
 -- @not_implemented@ object is refused unless the policy ignores unserializable
@@ -231,23 +236,26 @@ registryEntryDecoder (RegistryEntry (_ :: Proxy a)) kwargs =
 -- identifier is in the registry and its first segment is an allowed namespace.
 -- Any other dictionary is returned as a 'LoadedObject'.
 load :: LoadPolicy -> Value -> Either LoadError Loaded
-load policy = go
+load policy = go 0
   where
-    go = \case
-      Null -> Right LoadedNull
-      Bool value -> Right (LoadedBool value)
-      Number value -> Right (LoadedNumber value)
-      String value -> Right (LoadedString value)
-      Array values -> LoadedArray <$> traverse go (toList values)
-      Object object
-        | isEscapedObject object ->
-            Right (plainToLoaded (unescapeValue (Object object)))
-        | otherwise -> do
-            pairs <-
-              traverse
-                (\(key, nested) -> (Key.toText key,) <$> go nested)
-                (KeyMap.toList object)
-            reviveObject policy (Map.fromList pairs)
+    maxDepth = loadMaxDepth policy
+    go depth value
+      | depth > maxDepth = Left (LCTooDeep maxDepth)
+      | otherwise = case value of
+          Null -> Right LoadedNull
+          Bool boolean -> Right (LoadedBool boolean)
+          Number number -> Right (LoadedNumber number)
+          String text -> Right (LoadedString text)
+          Array values -> LoadedArray <$> traverse (go (depth + 1)) (toList values)
+          Object object
+            | isEscapedObject object ->
+                Right (plainToLoaded (unescapeValue (Object object)))
+            | otherwise -> do
+                pairs <-
+                  traverse
+                    (\(key, nested) -> (Key.toText key,) <$> go (depth + 1) nested)
+                    (KeyMap.toList object)
+                reviveObject policy (Map.fromList pairs)
 
 -- | Read JSON text into a 'Loaded' tree, building only the serializable objects
 -- the policy's registry declares.
