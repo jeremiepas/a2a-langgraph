@@ -44,9 +44,18 @@ import LangChain.Core.Load.Load
   , withType
   , withValidator
   )
+import LangChain.Core.Load.Mapping
+  ( IdMap (..)
+  , allMappings
+  , jsSerializableMapping
+  , ogSerializableMapping
+  , oldCoreNamespacesMapping
+  , serializableMapping
+  )
 import LangChain.Core.Load.Serializable
   ( LCField (..)
   , LCFields (..)
+  , LCId
   , LCSerializable (..)
   , LCValue (..)
   , Loaded (..)
@@ -484,6 +493,10 @@ secretMarker secretId =
     , "type" .= ("secret" :: Text)
     , "id" .= [secretId]
     ]
+
+-- | The old-to-current rows of a mapping table.
+idMapRows :: IdMap -> [(LCId, LCId)]
+idMapRows (IdMap mapping) = Map.toList mapping
 
 -- | Parse JSON text into a value, for the text-writer tests.
 decodeText :: Text -> Either String Value
@@ -982,7 +995,40 @@ spec = describe "LangChain.Core.Load" $ do
         Left (LCJsonError message) -> Text.null message `shouldBe` False
         Left err -> expectationFailure ("unexpected load error: " <> show err)
         Right _ -> expectationFailure "expected malformed text to be refused"
-  describe "Old identifiers are translated to current ones" $ pure ()
+  describe "Old identifiers are translated to current ones" $ do
+    it "contains 39, 5, 38 and 15 rows in the four tables and no prompt, document or output-parser row" $ do
+      map
+        length
+        [ idMapRows serializableMapping
+        , idMapRows ogSerializableMapping
+        , idMapRows oldCoreNamespacesMapping
+        , idMapRows jsSerializableMapping
+        ]
+        `shouldBe` [39, 5, 38, 15]
+      let allRows =
+            concatMap
+              idMapRows
+              [ serializableMapping
+              , ogSerializableMapping
+              , oldCoreNamespacesMapping
+              , jsSerializableMapping
+              , allMappings
+              ]
+          segments =
+            concatMap
+              (\(identifier, current) -> identifier <> current)
+              allRows
+          forbidden =
+            [ "prompt"
+            , "prompts"
+            , "prompt_template"
+            , "prompt_values"
+            , "document"
+            , "documents"
+            , "output_parser"
+            , "output_parsers"
+            ]
+      filter (`elem` segments) forbidden `shouldBe` []
   describe "Secrets on read come only from the caller" $ do
     it "never reads the environment and leaves a forged secret marker in user data escaped" $ do
       let forged =
