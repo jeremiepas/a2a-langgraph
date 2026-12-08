@@ -54,6 +54,7 @@ import qualified Data.ByteString.Lazy as LazyBytes
 import Data.Char (toUpper)
 import Data.Foldable (toList)
 import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -537,6 +538,55 @@ injectedToolCallIdArgs tool =
       ]
     ArgsJson _ -> []
 
+-- | The declared arguments the caller supplies through the run context.
+--
+-- This is the generic 'InjectedToolArg' marker. The tool-call identifier has
+-- its own marker and is supplied by 'invokeTool' from the full tool call.
+injectedToolArgs :: BaseTool -> [ArgSpec]
+injectedToolArgs tool =
+  case baseToolArgsSchema tool of
+    ArgsDeclared _ _ args ->
+      [ arg
+      | arg <- args
+      , argSpecInjected arg == Just InjectedToolArg
+      ]
+    ArgsJson _ -> []
+
+-- | Write the caller-supplied injected arguments into the arguments.
+--
+-- Only arguments declared with 'InjectedToolArg' are changed. Their value is
+-- read from 'toolRunInjectedArgs' under the declared name and never from the
+-- model arguments: any value the model supplied is removed first and replaced
+-- only when the caller supplied one.
+injectToolArgs :: BaseTool -> ToolRun -> Value -> Value
+injectToolArgs tool run arguments =
+  case injectedToolArgs tool of
+    [] -> arguments
+    args ->
+      case arguments of
+        Object fields ->
+          let names = map argSpecName args
+              supplied =
+                [ (name, value)
+                | name <- names
+                , Just value <-
+                    [Map.lookup name (toolRunInjectedArgs run)]
+                ]
+              stripped =
+                foldl
+                  (\current name -> KeyMap.delete (fromText name) current)
+                  fields
+                  names
+           in Object
+                ( foldl
+                    ( \current (name, value) ->
+                        KeyMap.insert (fromText name) value current
+                    )
+                    stripped
+                    supplied
+                )
+        _ -> arguments
+
 -- | Run a tool over a text input without argument validation.
 --
 -- A text is the single input of a simple tool, so it is passed to the call as
@@ -554,10 +604,13 @@ runToolText tool value run = do
 -- A simple tool, which carries the single default argument @tool_input@,
 -- accepts exactly one argument and raises a 'ToolException' naming the tool and
 -- its arguments when it is given more or fewer. Every other tool validates its
--- arguments against the schema before the call. The value the call produced is
--- split according to the response format by 'formatOutput'. When the 'ToolRun'
--- context carries a tool-call identifier, the content and artifact become a
--- 'ToolMessage' of success status; otherwise the content is the result.
+-- arguments against the schema before the call. The injected arguments the
+-- caller supplies in 'toolRunInjectedArgs' are written into the argument object
+-- first, replacing any value the model supplied for them. The value the call
+-- produced is split according to the response format by 'formatOutput'. When
+-- the 'ToolRun' context carries a tool-call identifier, the content and artifact
+-- become a 'ToolMessage' of success status; otherwise the content is the
+-- result.
 --
 -- A 'ToolException' raised by the call is subject to the tool error policy
 -- 'baseToolHandleToolError': an unhandled exception is re-raised, a handled one
@@ -569,11 +622,12 @@ runToolText tool value run = do
 -- policy says.
 runTool :: BaseTool -> Value -> ToolRun -> IO ToolResult
 runTool tool arguments run = do
-  parsed <- try (parseArguments tool arguments)
+  let resolved = injectToolArgs tool run arguments
+  parsed <- try (parseArguments tool resolved)
   case parsed of
     Left exception -> applyRunError tool run exception
     Right () -> do
-      outcome <- try (baseToolRun tool run arguments)
+      outcome <- try (baseToolRun tool run resolved)
       case outcome of
         Left exception -> applyToolError tool run exception
         Right value -> finalizeValue tool run value

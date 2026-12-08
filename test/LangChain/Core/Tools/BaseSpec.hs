@@ -9,6 +9,9 @@ import Data.Aeson
   , (.=)
   )
 import qualified Data.Aeson.KeyMap as KeyMap
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (encodeUtf8)
@@ -120,6 +123,33 @@ injectedTool run =
               ]
           }
     , baseToolRun = run
+    }
+
+-- | The @foo@ tool of the generic injected-argument scenario.
+--
+-- The tool declares @x@ and the injected @state@ argument the caller supplies
+-- through 'ToolRun'. Its call records the @state@ value it received, so a test
+-- can observe that a model-supplied value never wins.
+callerArgTool :: IORef (Maybe Value) -> BaseTool
+callerArgTool record =
+  (structuredTool Content)
+    { baseToolName = "foo"
+    , baseToolArgsSchema =
+        ArgsDeclared
+          { argsDeclaredTitle = Nothing
+          , argsDeclaredDescription = Nothing
+          , argsDeclaredArgs =
+              [ arg "x" "integer" True
+              , injectedArg "state" "object" InjectedToolArg
+              ]
+          }
+    , baseToolRun = \_ received -> do
+        let state =
+              case received of
+                Object fields -> KeyMap.lookup "state" fields
+                _ -> Nothing
+        writeIORef record state
+        pure (fromMaybe Null state)
     }
 
 -- | The @x@ argument of the arguments a run received.
@@ -350,6 +380,51 @@ spec = describe "LangChain.Core.Tools.Base" $ do
             , toolMessageArtifact = Nothing
             , toolMessageStatus = MessageSuccess
             }
+
+  describe "injected caller argument" $ do
+    let context injected =
+          ToolRun
+            { toolRunCallId = Nothing
+            , toolRunInjectedArgs = injected
+            }
+        modelArguments =
+          object
+            [ "x" .= (0 :: Int)
+            , "state" .= object ["from" .= ("model" :: Text)]
+            ]
+
+    it "takes the other injected argument from ToolRun and never from the model arguments" $ do
+      record <- newIORef Nothing
+      let supplied = object ["from" .= ("caller" :: Text)]
+          run = context (Map.fromList [("state", supplied)])
+      result <-
+        invokeTool
+          (callerArgTool record)
+          (ToolInputArgs modelArguments)
+          run
+      recorded <- readIORef record
+      recorded `shouldBe` Just supplied
+      result `shouldBe` ToolResultValue supplied
+
+    it "drops a model-supplied value when the caller supplies no injected argument" $ do
+      record <- newIORef Nothing
+      result <-
+        invokeTool
+          (callerArgTool record)
+          (ToolInputArgs modelArguments)
+          (context mempty)
+      recorded <- readIORef record
+      recorded `shouldBe` Nothing
+      result `shouldBe` ToolResultValue Null
+
+    it "fails with a value error when an InjectedToolCallId tool is invoked without a full call" $ do
+      let foo = injectedTool (\_ _ -> pure Null)
+          run = context mempty
+          arguments = object ["x" .= (0 :: Int)]
+      invokeTool foo (ToolInputArgs arguments) run
+        `shouldThrow` isFullToolCallFailure
+      invokeTool foo (ToolInputText "0") run
+        `shouldThrow` isFullToolCallFailure
 
   describe "response formats" $ do
     let run =
