@@ -96,6 +96,145 @@ mixedReferenceExpected =
           ]
     ]
 
+-- | The schema of the circular-reference scenario.
+--
+-- The @User@ definition has a @friend@ property that refers back to @User@.
+userCycleSchema :: Value
+userCycleSchema =
+  object
+    [ "type" .= ("object" :: Text)
+    , "properties"
+        .= object
+          [ "user"
+              .= object
+                [ "$ref" .= ("#/$defs/User" :: Text)
+                ]
+          ]
+    , "$defs"
+        .= object
+          [ "User"
+              .= object
+                [ "type" .= ("object" :: Text)
+                , "properties"
+                    .= object
+                      [ "friend"
+                          .= object
+                            [ "$ref" .= ("#/$defs/User" :: Text)
+                            ]
+                      ]
+                ]
+          ]
+    ]
+
+-- | The cycle is broken at the repeated reference, which keeps only its
+-- non-reference keys, while the @$defs@ section is left in place.
+userCycleExpected :: Value
+userCycleExpected =
+  object
+    [ "type" .= ("object" :: Text)
+    , "properties"
+        .= object
+          [ "user"
+              .= object
+                [ "type" .= ("object" :: Text)
+                , "properties"
+                    .= object
+                      [ "friend" .= object []
+                      ]
+                ]
+          ]
+    , "$defs"
+        .= object
+          [ "User"
+              .= object
+                [ "type" .= ("object" :: Text)
+                , "properties"
+                    .= object
+                      [ "friend"
+                          .= object
+                            [ "$ref" .= ("#/$defs/User" :: Text)
+                            ]
+                      ]
+                ]
+          ]
+    ]
+
+-- | The schema of the deep-mode scenario, whose @$defs@ section names another
+-- definition.
+nestedReferenceSchema :: Value
+nestedReferenceSchema =
+  object
+    [ "type" .= ("object" :: Text)
+    , "properties"
+        .= object
+          [ "info"
+              .= object
+                [ "$ref" .= ("#/$defs/info" :: Text)
+                ]
+          ]
+    , "$defs"
+        .= object
+          [ "name"
+              .= object
+                [ "type" .= ("string" :: Text)
+                ]
+          , "info"
+              .= object
+                [ "type" .= ("object" :: Text)
+                , "properties"
+                    .= object
+                      [ "age" .= ("int" :: Text)
+                      , "name"
+                          .= object
+                            [ "$ref" .= ("#/$defs/name" :: Text)
+                            ]
+                      ]
+                ]
+          ]
+    ]
+
+-- | With an explicit empty skip list every key is walked, so the reference
+-- inside the @$defs@ section is inlined as well.
+nestedReferenceExpectedDeep :: Value
+nestedReferenceExpectedDeep =
+  object
+    [ "type" .= ("object" :: Text)
+    , "properties"
+        .= object
+          [ "info"
+              .= object
+                [ "type" .= ("object" :: Text)
+                , "properties"
+                    .= object
+                      [ "age" .= ("int" :: Text)
+                      , "name"
+                          .= object
+                            [ "type" .= ("string" :: Text)
+                            ]
+                      ]
+                ]
+          ]
+    , "$defs"
+        .= object
+          [ "name"
+              .= object
+                [ "type" .= ("string" :: Text)
+                ]
+          , "info"
+              .= object
+                [ "type" .= ("object" :: Text)
+                , "properties"
+                    .= object
+                      [ "age" .= ("int" :: Text)
+                      , "name"
+                          .= object
+                            [ "type" .= ("string" :: Text)
+                            ]
+                      ]
+                ]
+          ]
+    ]
+
 -- | The tests of JSON schema reference resolution.
 spec :: Spec
 spec = describe "LangChain.Core.Utils.JsonSchema" $ do
@@ -106,3 +245,9 @@ spec = describe "LangChain.Core.Utils.JsonSchema" $ do
     it "merges BaseType with description and example, the extra keys winning" $ do
       dereferenceRefs mixedReferenceSchema Nothing
         `shouldBe` Right mixedReferenceExpected
+    it "terminates the User/friend cycle and keeps the non-reference keys" $ do
+      dereferenceRefs userCycleSchema Nothing
+        `shouldBe` Right userCycleExpected
+    it "walks every key and fully inlines the schema when the skip list is Just []" $ do
+      dereferenceRefs nestedReferenceSchema (Just [])
+        `shouldBe` Right nestedReferenceExpectedDeep

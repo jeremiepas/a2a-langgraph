@@ -24,6 +24,8 @@ import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Foldable (toList)
 import Data.Maybe (fromMaybe)
+import Data.Set (Set)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Text.Read (readMaybe)
@@ -54,11 +56,15 @@ data JsonSchemaError
 --
 -- A reference that does not start with @#@ fails with 'ReferenceNotFragment'
 -- and a reference whose target is absent fails with 'ReferenceMissing'.
+--
+-- A cycle, such as a @User@ definition whose @friend@ property refers back to
+-- @User@, terminates because the references currently being resolved are
+-- tracked. When a reference is met again, only its non-reference keys are kept.
 dereferenceRefs :: Value -> Maybe [Text] -> Either JsonSchemaError Value
 dereferenceRefs schema skipKeys =
-  resolveValue fullSchema (fromMaybe ["$defs"] skipKeys) schema
+  resolveValue schema keysToSkip Set.empty schema
   where
-    fullSchema = schema
+    keysToSkip = fromMaybe ["$defs"] skipKeys
 
 -- | Resolve the references of a value recursively.
 --
@@ -66,16 +72,23 @@ dereferenceRefs schema skipKeys =
 -- that reference, merged with any other keys the object carries. Any other
 -- object is walked key by key, except for the keys of the skip list, whose
 -- value is kept as it is. An array is walked element by element and a primitive
--- value is returned unchanged.
-resolveValue :: Value -> [Text] -> Value -> Either JsonSchemaError Value
-resolveValue fullSchema skipKeys value =
+-- value is returned unchanged. The set holds the references currently being
+-- resolved, so a repeated reference breaks its cycle.
+resolveValue
+  :: Value
+  -> [Text]
+  -> Set Text
+  -> Value
+  -> Either JsonSchemaError Value
+resolveValue fullSchema skipKeys processed value =
   case value of
     Object object ->
       case KeyMap.lookup "$ref" object of
         Just (String refPath) ->
-          resolveMixedReference fullSchema skipKeys object refPath
-        _ -> Object <$> traverseObject fullSchema skipKeys object
-    Array values -> Array <$> traverse (resolveValue fullSchema skipKeys) values
+          resolveMixedReference fullSchema skipKeys processed object refPath
+        _ -> Object <$> traverseObject fullSchema skipKeys processed object
+    Array values ->
+      Array <$> traverse (resolveValue fullSchema skipKeys processed) values
     _ -> Right value
 
 -- | Resolve a reference that may be accompanied by extra keys.
@@ -84,19 +97,33 @@ resolveValue fullSchema skipKeys value =
 -- target. A mixed reference carries extra keys: its resolved target provides
 -- the base keys and the resolved extra keys are merged over them, so the extra
 -- keys win. When the target is not an object, only the extra keys remain.
+--
+-- When the reference is already being resolved, it is part of a cycle: its
+-- target is not followed again and only its non-reference keys are kept,
+-- resolved in their turn.
 resolveMixedReference
   :: Value
   -> [Text]
+  -> Set Text
   -> KeyMap.KeyMap Value
   -> Text
   -> Either JsonSchemaError Value
-resolveMixedReference fullSchema skipKeys object refPath = do
-  target <- resolveReference fullSchema skipKeys refPath
-  if KeyMap.null extraProperties
-    then Right target
-    else do
-      processed <- traverseObject fullSchema skipKeys extraProperties
-      Right (mergeReference target processed)
+resolveMixedReference fullSchema skipKeys processed object refPath
+  | refPath `Set.member` processed =
+      Object <$> traverseObject fullSchema skipKeys processed extraProperties
+  | otherwise = do
+      target <-
+        resolveReference
+          fullSchema
+          skipKeys
+          (Set.insert refPath processed)
+          refPath
+      if KeyMap.null extraProperties
+        then Right target
+        else do
+          processedExtra <-
+            traverseObject fullSchema skipKeys processed extraProperties
+          Right (mergeReference target processedExtra)
   where
     extraProperties = KeyMap.delete "$ref" object
 
@@ -109,26 +136,35 @@ mergeReference target extraProperties =
     _ -> extraProperties
 
 -- | Resolve a reference by inlining the target it names.
-resolveReference :: Value -> [Text] -> Text -> Either JsonSchemaError Value
-resolveReference fullSchema skipKeys refPath = do
+--
+-- The reference is added to the processed set before its target is walked, so
+-- a reference that occurs inside its own target is detected as a cycle.
+resolveReference
+  :: Value
+  -> [Text]
+  -> Set Text
+  -> Text
+  -> Either JsonSchemaError Value
+resolveReference fullSchema skipKeys processed refPath = do
   target <- retrieveRef refPath fullSchema
-  resolveValue fullSchema skipKeys target
+  resolveValue fullSchema skipKeys processed target
 
 -- | Walk an object, resolving the references of every key outside the skip
 -- list.
 traverseObject
   :: Value
   -> [Text]
+  -> Set Text
   -> KeyMap.KeyMap Value
   -> Either JsonSchemaError (KeyMap.KeyMap Value)
-traverseObject fullSchema skipKeys object =
+traverseObject fullSchema skipKeys processed object =
   KeyMap.fromList
     <$> traverse resolveEntry (KeyMap.toList object)
   where
     resolveEntry (key, value)
       | shouldSkip (Key.toText key) = Right (key, value)
       | otherwise =
-          (key,) <$> resolveValue fullSchema skipKeys value
+          (key,) <$> resolveValue fullSchema skipKeys processed value
 
     shouldSkip name = name `elem` skipKeys
 
