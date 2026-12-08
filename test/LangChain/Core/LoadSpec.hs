@@ -20,14 +20,23 @@ import LangChain.Core.Load.Dump
   , dumps
   )
 import LangChain.Core.Load.Load
-  ( RegistryEntry (..)
+  ( LoadPolicy (..)
+  , Registry (..)
+  , RegistryEntry (..)
+  , corePolicy
   , coreRegistry
+  , defaultPolicy
   , emptyRegistry
   , loadData
+  , messagesPolicy
   , messagesRegistry
   , registryFromTypes
   , registryLookup
+  , withIgnoreUnserializableFields
+  , withMaxDepth
+  , withSecrets
   , withType
+  , withValidator
   )
 import LangChain.Core.Load.Serializable
   ( LCField (..)
@@ -753,6 +762,62 @@ spec = describe "LangChain.Core.Load" $ do
         Left (LCIdentifierNotAllowed ident) -> ident `shouldBe` identifier
         Left err -> expectationFailure ("unexpected error: " <> show err)
         Right _ -> expectationFailure "expected the core registry to refuse the caller type"
+  describe "Load policy" $ do
+    it "changes only the targeted field for each with function" $ do
+      let registry = registryFromTypes [RegistryEntry (Proxy :: Proxy Point)]
+          base = defaultPolicy registry
+          secrets = Map.fromList [("OPENAI_API_KEY", "sk-test")]
+          deny ident _ = Left (LCValidationFailed ident "denied")
+      loadSecrets base `shouldBe` Map.empty
+      loadMaxDepth base `shouldBe` 200
+      loadIgnoreUnserializableFields base `shouldBe` False
+      registryIds (loadRegistry base) `shouldBe` registryIds registry
+
+      let secretPolicy = withSecrets secrets base
+      loadSecrets secretPolicy `shouldBe` secrets
+      registryIds (loadRegistry secretPolicy) `shouldBe` registryIds (loadRegistry base)
+      loadNamespaces secretPolicy `shouldBe` loadNamespaces base
+      loadMaxDepth secretPolicy `shouldBe` loadMaxDepth base
+      loadIgnoreUnserializableFields secretPolicy
+        `shouldBe` loadIgnoreUnserializableFields base
+
+      let depthPolicy = withMaxDepth 7 base
+      loadMaxDepth depthPolicy `shouldBe` 7
+      registryIds (loadRegistry depthPolicy) `shouldBe` registryIds (loadRegistry base)
+      loadNamespaces depthPolicy `shouldBe` loadNamespaces base
+      loadSecrets depthPolicy `shouldBe` loadSecrets base
+      loadIgnoreUnserializableFields depthPolicy
+        `shouldBe` loadIgnoreUnserializableFields base
+
+      let ignorePolicy = withIgnoreUnserializableFields True base
+      loadIgnoreUnserializableFields ignorePolicy `shouldBe` True
+      registryIds (loadRegistry ignorePolicy) `shouldBe` registryIds (loadRegistry base)
+      loadNamespaces ignorePolicy `shouldBe` loadNamespaces base
+      loadSecrets ignorePolicy `shouldBe` loadSecrets base
+      loadMaxDepth ignorePolicy `shouldBe` loadMaxDepth base
+
+      let validatorPolicy = withValidator deny base
+      loadInitValidator base ["tests", "load", "Point"] Map.empty
+        `shouldBe` Right ()
+      loadInitValidator validatorPolicy ["tests", "load", "Point"] Map.empty
+        `shouldBe` Left (LCValidationFailed ["tests", "load", "Point"] "denied")
+      registryIds (loadRegistry validatorPolicy) `shouldBe` registryIds (loadRegistry base)
+      loadNamespaces validatorPolicy `shouldBe` loadNamespaces base
+      loadSecrets validatorPolicy `shouldBe` loadSecrets base
+      loadMaxDepth validatorPolicy `shouldBe` loadMaxDepth base
+      loadIgnoreUnserializableFields validatorPolicy
+        `shouldBe` loadIgnoreUnserializableFields base
+    it "builds the named policies from their registries with the default options" $ do
+      registryIds (loadRegistry messagesPolicy)
+        `shouldBe` registryIds messagesRegistry
+      registryIds (loadRegistry corePolicy)
+        `shouldBe` registryIds coreRegistry
+      loadMaxDepth messagesPolicy `shouldBe` 200
+      loadMaxDepth corePolicy `shouldBe` 200
+      loadIgnoreUnserializableFields messagesPolicy `shouldBe` False
+      loadIgnoreUnserializableFields corePolicy `shouldBe` False
+      loadSecrets messagesPolicy `shouldBe` Map.empty
+      loadSecrets corePolicy `shouldBe` Map.empty
   describe "Old identifiers are translated to current ones" $ pure ()
   describe "Secrets on read come only from the caller" $ do
     it "never reads the environment and leaves a forged secret marker in user data escaped" $ do

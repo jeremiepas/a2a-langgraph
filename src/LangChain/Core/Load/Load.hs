@@ -15,6 +15,14 @@ module LangChain.Core.Load.Load
   , registryLookup
   , messagesRegistry
   , coreRegistry
+  , LoadPolicy (..)
+  , defaultPolicy
+  , messagesPolicy
+  , corePolicy
+  , withSecrets
+  , withMaxDepth
+  , withIgnoreUnserializableFields
+  , withValidator
   , loadData
   ) where
 
@@ -117,6 +125,81 @@ messagesRegistry = emptyRegistry
 -- @core@ mode as the Python reader.
 coreRegistry :: Registry
 coreRegistry = emptyRegistry
+
+-- | The options that govern one read: the allowed registry, the accepted root
+-- namespaces, the caller's secret map, the nesting limit, the
+-- @not_implemented@ flag and the constructor-argument validator.
+data LoadPolicy = LoadPolicy
+  { -- | The identifiers the caller permits and their decoders.
+    loadRegistry :: !Registry
+  , -- | The first identifier segments the reader accepts as a namespace.
+    loadNamespaces :: !(Set Text)
+  , -- | The secret values the caller supplies, keyed by secret id.
+    loadSecrets :: !(Map.Map Text Text)
+  , -- | The maximum nesting depth of dictionaries and lists.
+    loadMaxDepth :: !Int
+  , -- | Whether a @not_implemented@ value becomes @null@ instead of an error.
+    loadIgnoreUnserializableFields :: !Bool
+  , -- | The validator called with the identifier and constructor arguments
+    -- before an object is built.
+    loadInitValidator :: LCId -> Map.Map Text Loaded -> Either LoadError ()
+  }
+
+-- | The default policy for a caller-supplied registry.
+--
+-- It accepts the @langchain@ and @langchain_core@ root namespaces, supplies no
+-- secrets, limits nesting to 200 levels, refuses @not_implemented@ values and
+-- accepts every constructor argument.
+defaultPolicy :: Registry -> LoadPolicy
+defaultPolicy registry =
+  LoadPolicy
+    { loadRegistry = registry
+    , loadNamespaces = defaultNamespaces
+    , loadSecrets = Map.empty
+    , loadMaxDepth = 200
+    , loadIgnoreUnserializableFields = False
+    , loadInitValidator = \_ _ -> Right ()
+    }
+
+-- | The policy of the @messages@ named set: the modern message types.
+messagesPolicy :: LoadPolicy
+messagesPolicy = defaultPolicy messagesRegistry
+
+-- | The policy of the @core@ named set: the ported core types.
+corePolicy :: LoadPolicy
+corePolicy = defaultPolicy coreRegistry
+
+-- | The root namespaces the reader accepts by default.
+--
+-- Only the two namespaces this library can build from are kept; the partner
+-- package namespaces of the Python @DEFAULT_NAMESPACES@ are not ported, because
+-- the reader cannot import a name by path.
+defaultNamespaces :: Set Text
+defaultNamespaces = Set.fromList ["langchain", "langchain_core"]
+
+-- | Supply the caller's secret map, replacing any secret map already set.
+--
+-- This is the reader's only source of secret values; it never reads the
+-- environment or the payload.
+withSecrets :: Map.Map Text Text -> LoadPolicy -> LoadPolicy
+withSecrets secrets policy = policy {loadSecrets = secrets}
+
+-- | Set the maximum nesting depth of dictionaries and lists.
+withMaxDepth :: Int -> LoadPolicy -> LoadPolicy
+withMaxDepth depth policy = policy {loadMaxDepth = depth}
+
+-- | Set whether a @not_implemented@ value becomes @null@ instead of an error.
+withIgnoreUnserializableFields :: Bool -> LoadPolicy -> LoadPolicy
+withIgnoreUnserializableFields ignore policy =
+  policy {loadIgnoreUnserializableFields = ignore}
+
+-- | Set the validator called with the identifier and constructor arguments
+-- before an object is built.
+withValidator
+  :: (LCId -> Map.Map Text Loaded -> Either LoadError ())
+  -> LoadPolicy
+  -> LoadPolicy
+withValidator validator policy = policy {loadInitValidator = validator}
 
 -- | The identifier of a registry entry, read from its declaration.
 registryEntryId :: RegistryEntry -> LCId
