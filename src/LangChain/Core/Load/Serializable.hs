@@ -18,6 +18,7 @@ module LangChain.Core.Load.Serializable
   , objectFields
   , toSerialized
   , serializedToValue
+  , fromLoaded
   ) where
 
 import Data.Aeson (Value (..), object, toJSON, (.=))
@@ -29,7 +30,7 @@ import Data.Proxy (Proxy (..))
 import Data.Scientific (Scientific)
 import Data.Text (Text)
 import qualified Data.Text as Text
-import Data.Typeable (Typeable)
+import Data.Typeable (Typeable, cast)
 import LangChain.Core.Load.Validation (escapeValue)
 
 -- | The identifier of a serialized object: the namespace segments followed by
@@ -171,6 +172,21 @@ class Typeable a => LCSerializable a where
 -- | The namespace of a type: its identifier without the final type name.
 lcNamespace :: LCSerializable a => Proxy a -> [Text]
 lcNamespace = init . lcId
+
+-- | Recover a value of the requested type from a loaded value.
+--
+-- A 'LoadedSerializable' that holds the requested type is returned unchanged.
+-- Any other value, whether a serializable object of a different type or plain
+-- data, is refused with 'LCNotSerializable' naming the requested type. A
+-- target type that does not implement 'LCSerializable' is a type error at
+-- compile time.
+fromLoaded :: forall a. LCSerializable a => Loaded -> Either LoadError a
+fromLoaded = \case
+  LoadedSerializable value ->
+    maybe (Left notSerializable) Right (cast value)
+  _ -> Left notSerializable
+  where
+    notSerializable = LCNotSerializable (lcId (Proxy @a))
 
 -- | The constructor arguments of an object from its declared fields.
 --

@@ -29,6 +29,7 @@ import LangChain.Core.Load.Serializable
   , LoadError (..)
   , Serialized (..)
   , SomeSerializable (..)
+  , fromLoaded
   , lcNamespace
   , objectFields
   , serializedToValue
@@ -97,6 +98,7 @@ data ConstructorFoo = ConstructorFoo
   { constructorFooBar :: !Int
   , constructorFooBaz :: !Text
   }
+  deriving stock (Eq, Show)
 
 instance LCSerializable ConstructorFoo where
   lcId _ = ["tests", "load", "Foo"]
@@ -691,4 +693,18 @@ spec = describe "LangChain.Core.Load" $ do
   describe "A not implemented object fails unless ignored" $ pure ()
   describe "Nesting is limited to 200 levels" $ pure ()
   describe "Constructor arguments are validated before construction" $ pure ()
-  describe "A Haskell type declares how it is written and read" $ pure ()
+  describe "A Haskell type declares how it is written and read" $ do
+    it "reports the wrong typed downcast as LCNotSerializable and recovers the right LoadedSerializable" $ do
+      let loaded = LoadedSerializable (ConstructorFoo 1 "hello")
+      (fromLoaded loaded :: Either LoadError ConstructorFoo)
+        `shouldBe` Right (ConstructorFoo 1 "hello")
+      case (fromLoaded loaded :: Either LoadError Fields) of
+        Left (LCNotSerializable ident) ->
+          ident `shouldBe` ["tests", "load", "Fields"]
+        Left err -> expectationFailure ("unexpected error: " <> show err)
+        Right _ -> expectationFailure "expected the downcast of another type to fail"
+      case (fromLoaded (LoadedString "plain") :: Either LoadError ConstructorFoo) of
+        Left (LCNotSerializable ident) ->
+          ident `shouldBe` ["tests", "load", "Foo"]
+        Left err -> expectationFailure ("unexpected error: " <> show err)
+        Right _ -> expectationFailure "expected the downcast of plain data to fail"
