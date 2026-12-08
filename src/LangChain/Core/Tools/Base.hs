@@ -467,9 +467,10 @@ invokeTool tool input run =
 -- A simple tool, which carries the single default argument @tool_input@,
 -- accepts exactly one argument and raises a 'ToolException' naming the tool and
 -- its arguments when it is given more or fewer. Every other tool validates its
--- arguments against the schema before the call. When the 'ToolRun' context
--- carries a tool-call identifier, the value the call produced becomes a
--- 'ToolMessage' of success status.
+-- arguments against the schema before the call. The value the call produced is
+-- split according to the response format by 'formatOutput'. When the 'ToolRun'
+-- context carries a tool-call identifier, the content and artifact become a
+-- 'ToolMessage' of success status; otherwise the content is the result.
 runTool :: BaseTool -> Value -> ToolRun -> IO ToolResult
 runTool tool arguments run = do
   enforceSingleInput tool arguments
@@ -477,18 +478,63 @@ runTool tool arguments run = do
     Left message -> throwIO (ToolFailureValidation message)
     Right () -> do
       value <- baseToolRun tool run arguments
-      pure $
-        case toolRunCallId run of
-          Nothing -> ToolResultValue value
-          Just callId ->
-            ToolResultMessage
-              ToolMessage
-                { toolMessageCallId = callId
-                , toolMessageName = baseToolName tool
-                , toolMessageContent = value
-                , toolMessageArtifact = Nothing
-                , toolMessageStatus = MessageSuccess
-                }
+      case formatOutput (baseToolResponseFormat tool) value of
+        Left message -> throwIO (ToolFailureValue message)
+        Right (content, artifact) ->
+          pure $
+            case toolRunCallId run of
+              Nothing -> ToolResultValue content
+              Just callId ->
+                ToolResultMessage
+                  ToolMessage
+                    { toolMessageCallId = callId
+                    , toolMessageName = baseToolName tool
+                    , toolMessageContent = content
+                    , toolMessageArtifact = artifact
+                    , toolMessageStatus = MessageSuccess
+                    }
+
+-- | Split the value a call produced according to the response format.
+--
+-- In the 'Content' format the value is the message content and there is no
+-- artifact. In the 'ContentAndArtifact' format the value must be a two-element
+-- JSON array, the pair of the content and the artifact. Any other value is a
+-- value failure naming the expected two-tuple and the type that was returned.
+formatOutput :: ResponseFormat -> Value -> Either Text (Value, Maybe Value)
+formatOutput format value =
+  case format of
+    Content -> Right (value, Nothing)
+    ContentAndArtifact ->
+      case value of
+        Array elements ->
+          case toList elements of
+            [content, artifact] -> Right (content, Just artifact)
+            _ -> Left (pairFailure value)
+        _ -> Left (pairFailure value)
+
+-- | The value error of a result that is not a content-and-artifact pair.
+--
+-- The message names the expected two-tuple and the JSON type that was
+-- returned, so a caller knows both what the tool should have produced and what
+-- it produced instead.
+pairFailure :: Value -> Text
+pairFailure value =
+  "Since response_format='content_and_artifact' a two-tuple of the message "
+    <> "content and raw tool output is expected. Instead, generated response "
+    <> "is of type: "
+    <> valueTypeName value
+    <> "."
+
+-- | The JSON type name of a value, used in the pair failure.
+valueTypeName :: Value -> Text
+valueTypeName value =
+  case value of
+    Object _ -> "object"
+    Array _ -> "array"
+    String _ -> "string"
+    Number _ -> "number"
+    Bool _ -> "boolean"
+    Null -> "null"
 
 -- | Enforce the single-argument rule of a simple tool.
 --

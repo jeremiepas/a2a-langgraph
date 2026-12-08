@@ -1,7 +1,8 @@
 module LangChain.Core.Tools.BaseSpec (spec) where
 
-import Data.Aeson (Value (..), object, (.=))
+import Data.Aeson (Value (..), object, toJSON, (.=))
 import Data.Text (Text)
+import qualified Data.Text as Text
 import LangChain.Core.Tools.Base
   ( ArgSpec (..)
   , ArgsSchema (..)
@@ -23,7 +24,7 @@ import LangChain.Core.Tools.Base
   , toolArgs
   , toolCallSchema
   )
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldThrow)
 
 -- | An argument declaration without a description.
 arg :: Text -> Text -> Bool -> ArgSpec
@@ -76,6 +77,37 @@ structuredTool format =
     , baseToolHandleValidationError = ValidationErrorRaise
     , baseToolRun = \_ arguments -> pure arguments
     }
+
+-- | The content-and-artifact tool of the split scenario.
+--
+-- Its call returns the fixed content @1 True@ paired with the arguments it
+-- received, so the artifact of the resulting message is the argument object.
+artifactTool :: BaseTool
+artifactTool =
+  (structuredTool ContentAndArtifact)
+    { baseToolName = "structured_api"
+    , baseToolArgsSchema =
+        ArgsDeclared
+          { argsDeclaredTitle = Nothing
+          , argsDeclaredDescription = Nothing
+          , argsDeclaredArgs =
+              [ arg "arg1" "integer" True
+              , arg "arg2" "boolean" True
+              , arg "arg3" "object" True
+              ]
+          }
+    , baseToolRun = \_ arguments -> pure (toJSON (String "1 True", arguments))
+    }
+
+-- | Whether a failure is the non-pair value failure of the response format.
+--
+-- The message must name the expected two-tuple and the type that was returned.
+isPairFailure :: ToolFailure -> Bool
+isPairFailure = \case
+  ToolFailureValue message ->
+    "two-tuple" `Text.isInfixOf` message
+      && "string" `Text.isInfixOf` message
+  _ -> False
 
 -- | The tests of the tool contract.
 spec :: Spec
@@ -163,6 +195,46 @@ spec = describe "LangChain.Core.Tools.Base" $ do
     it "runs a text input as the tool argument" $ do
       result <- invokeTool (structuredTool Content) (ToolInputText "hello") run
       result `shouldBe` ToolResultValue (String "hello")
+
+  describe "response formats" $ do
+    let run =
+          ToolRun
+            { toolRunCallId = Nothing
+            , toolRunInjectedArgs = mempty
+            }
+        arguments =
+          object
+            [ "arg1" .= (1 :: Int)
+            , "arg2" .= True
+            , "arg3" .= object ["img" .= ("base64string..." :: Text)]
+            ]
+        call =
+          ToolCall
+            { toolCallId = Just "123"
+            , toolCallName = "structured_api"
+            , toolCallArgs = arguments
+            }
+
+    it "splits the pair into content 1 True and the argument artifact for call 123" $ do
+      result <- invokeTool artifactTool (ToolInputCall call) run
+      result
+        `shouldBe` ToolResultMessage
+          ToolMessage
+            { toolMessageCallId = "123"
+            , toolMessageName = "structured_api"
+            , toolMessageContent = String "1 True"
+            , toolMessageArtifact = Just arguments
+            , toolMessageStatus = MessageSuccess
+            }
+
+    it "raises a value error naming the two-tuple and the returned type for the text 1 True" $ do
+      invokeTool
+        artifactTool
+          { baseToolRun = \_ _ -> pure (String "1 True")
+          }
+        (ToolInputCall call)
+        run
+        `shouldThrow` isPairFailure
 
   describe "declared schema" $ do
     it "renders the titles, descriptions and required names" $ do
