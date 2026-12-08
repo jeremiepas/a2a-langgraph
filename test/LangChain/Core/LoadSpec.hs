@@ -78,6 +78,34 @@ instance LCSerializable Explicit where
           ]
       )
 
+-- | The caller type of the constructor scenario: the namespace @["tests",
+-- "load"]@, the name @Foo@, a required integer @bar@ and a required text @baz@.
+-- It shares the wire identifier of the opt-out 'Foo' but opts in, as the
+-- serializable @Foo@ of the Python test does.
+data ConstructorFoo = ConstructorFoo
+  { constructorFooBar :: !Int
+  , constructorFooBaz :: !Text
+  }
+
+instance LCSerializable ConstructorFoo where
+  lcId _ = ["tests", "load", "Foo"]
+  lcIsSerializable _ = True
+  lcToKwargs value =
+    objectFields
+      [ LCField
+          { lcFieldName = "bar"
+          , lcFieldRequired = True
+          , lcFieldDefault = Nothing
+          , lcFieldValue = LCPlain (toJSON (constructorFooBar value))
+          }
+      , LCField
+          { lcFieldName = "baz"
+          , lcFieldRequired = True
+          , lcFieldDefault = Nothing
+          , lcFieldValue = LCPlain (String (constructorFooBaz value))
+          }
+      ]
+
 -- | A type with a required text and an optional text whose declared default is
 -- the empty text.
 data Fields = Fields
@@ -228,6 +256,24 @@ spec = describe "LangChain.Core.Load" $ do
         SerializedConstructor ident _ -> do
           ident `shouldBe` ["tests", "load", "Explicit"]
           lcNamespace (Proxy :: Proxy Explicit) `shouldBe` ["tests", "load"]
+        _ -> expectationFailure "expected the constructor form"
+    it "writes Foo bar 1 baz hello as lc 1 constructor id tests.load.Foo and kwargs bar baz" $ do
+      let expected =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id" .= (["tests", "load", "Foo"] :: [Text])
+              , "kwargs"
+                  .= object
+                    [ "bar" .= (1 :: Int)
+                    , "baz" .= ("hello" :: Text)
+                    ]
+              ]
+      dumpd (ConstructorFoo 1 "hello") `shouldBe` expected
+      serializedToValue (toSerialized (ConstructorFoo 1 "hello")) `shouldBe` expected
+      case toSerialized (ConstructorFoo 1 "hello") of
+        SerializedConstructor ident _ ->
+          ident `shouldBe` ["tests", "load", "Foo"]
         _ -> expectationFailure "expected the constructor form"
     it "writes a serializable value as text that parses to the same object as the value form" $ do
       let expected = serializedToValue (toSerialized Explicit)
