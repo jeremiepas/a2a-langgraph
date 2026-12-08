@@ -18,6 +18,7 @@ module LangChain.Core.Utils.FunctionCalling
   , ToolDefinition (..)
   , ConversionError (..)
   , convertToOpenAIFunction
+  , convertToOpenAITool
   , functionToValue
   , removeTitles
   , setAdditionalPropertiesFalse
@@ -118,6 +119,35 @@ convertToOpenAIFunction definition strict =
               , functionParameters = declaredParameters name args
               , functionStrict = Nothing
               }
+        )
+
+-- | Convert a tool, schema or declared function to the OpenAI tool form.
+--
+-- A function is wrapped as @{"type": "function", "function": ...}@ around the
+-- result of 'convertToOpenAIFunction'. A schema whose @type@ is a known OpenAI
+-- built-in tool, such as @apply_patch@ or @computer@, is already a provider
+-- tool and is returned unchanged. A tool marked as a custom tool in its
+-- provider extras becomes @{"type": "custom", "name": ..., "description": ...}@
+-- and carries the optional @format@ of the marker. The strict argument is
+-- passed through to the function conversion and is ignored by the two
+-- passthrough forms.
+convertToOpenAITool
+  :: ToolDefinition
+  -> Maybe Bool
+  -> Either ConversionError Value
+convertToOpenAITool definition strict =
+  case definition of
+    DefinitionSchema schema
+      | Just tool <- builtinTool schema -> Right tool
+    DefinitionTool tool
+      | Just custom <- customTool tool -> Right custom
+    _ -> do
+      function <- convertToOpenAIFunction definition strict
+      Right
+        ( object
+            [ "type" .= ("function" :: Text)
+            , "function" .= functionToValue function
+            ]
         )
 
 -- | Render the OpenAI function form as a JSON object.
@@ -410,6 +440,68 @@ setAdditionalPropertiesFalse schema =
     recurseList = \case
       Array values -> Array (fmap setAdditionalPropertiesFalse values)
       value -> value
+
+-- | The OpenAI built-in tool types that pass through unchanged.
+--
+-- The list follows Python's @_WellKnownOpenAITools@. The @web_search_preview@
+-- family is recognised by its prefix as well, as the Python conversion does.
+builtinToolTypes :: [Text]
+builtinToolTypes =
+  [ "function"
+  , "file_search"
+  , "computer"
+  , "computer_use_preview"
+  , "code_interpreter"
+  , "mcp"
+  , "image_generation"
+  , "web_search_preview"
+  , "web_search"
+  , "tool_search"
+  , "apply_patch"
+  , "namespace"
+  ]
+
+-- | Whether a tool type is a known OpenAI built-in tool type.
+isBuiltinToolType :: Text -> Bool
+isBuiltinToolType typeName =
+  typeName `elem` builtinToolTypes
+    || "web_search_preview" `Text.isPrefixOf` typeName
+
+-- | A value that is already a built-in OpenAI tool, returned unchanged.
+builtinTool :: Value -> Maybe Value
+builtinTool schema =
+  case lookupField schema "type" of
+    Just (String typeName)
+      | isBuiltinToolType typeName -> Just schema
+    _ -> Nothing
+
+-- | The custom-tool form of a tool marked as a custom tool.
+--
+-- A tool whose provider extras carry @type = "custom_tool"@ becomes
+-- @{"type": "custom", "name": ..., "description": ...}@. The optional @format@
+-- of the extras is carried over when it is present.
+customTool :: BaseTool -> Maybe Value
+customTool tool =
+  case baseToolExtras tool of
+    Just extras ->
+      case lookupField extras "type" of
+        Just (String "custom_tool") ->
+          Just
+            ( object
+                ( [ "type" .= ("custom" :: Text)
+                  , "name" .= baseToolName tool
+                  , "description" .= baseToolDescription tool
+                  ]
+                    <> formatField extras
+                )
+            )
+        _ -> Nothing
+    Nothing -> Nothing
+  where
+    formatField extras =
+      case lookupField extras "format" of
+        Just format -> ["format" .= format]
+        Nothing -> []
 
 -- | A text description, when it is not empty.
 optionalText :: Text -> Maybe Text

@@ -15,6 +15,7 @@ import LangChain.Core.Utils.FunctionCalling
   , FunctionDescription (..)
   , ToolDefinition (..)
   , convertToOpenAIFunction
+  , convertToOpenAITool
   , functionToValue
   , removeTitles
   , setAdditionalPropertiesFalse
@@ -257,6 +258,52 @@ spec = describe "LangChain.Core.Utils.FunctionCalling" $ do
               }
       convertToOpenAIFunction (DefinitionTool noSchema) Nothing
         `shouldBe` (Right expected :: Either ConversionError FunctionDescription)
+
+  describe "convertToOpenAITool" $ do
+    it "returns {\"type\": \"apply_patch\"} unchanged and passes the computer tool through" $ do
+      let applyPatch =
+            object ["type" .= ("apply_patch" :: Text)]
+          computerTool =
+            object
+              [ "type" .= ("computer" :: Text)
+              , "display_width" .= (1024 :: Int)
+              , "display_height" .= (768 :: Int)
+              , "environment" .= ("browser" :: Text)
+              ]
+      convertToOpenAITool (DefinitionSchema applyPatch) Nothing
+        `shouldBe` (Right applyPatch :: Either ConversionError Value)
+      convertToOpenAITool (DefinitionSchema computerTool) Nothing
+        `shouldBe` (Right computerTool :: Either ConversionError Value)
+
+    it "wraps dummy_function as type function with its OpenAI function" $ do
+      let expected =
+            object
+              [ "type" .= ("function" :: Text)
+              , "function" .= functionToValue expectedDummyFunction
+              ]
+      convertToOpenAITool (DefinitionTool dummyTool) Nothing
+        `shouldBe` (Right expected :: Either ConversionError Value)
+
+    it "turns a custom tool into type custom with its name, description and optional format" $ do
+      let customBase =
+            (simpleBase (simpleTool "mycustom" "Custom tool." (\_ -> pure Null)))
+              { baseToolExtras =
+                  Just
+                    ( object
+                        [ "type" .= ("custom_tool" :: Text)
+                        , "format" .= object ["type" .= ("grammar" :: Text)]
+                        ]
+                    )
+              }
+          expected =
+            object
+              [ "type" .= ("custom" :: Text)
+              , "name" .= ("mycustom" :: Text)
+              , "description" .= ("Custom tool." :: Text)
+              , "format" .= object ["type" .= ("grammar" :: Text)]
+              ]
+      convertToOpenAITool (DefinitionTool customBase) Nothing
+        `shouldBe` (Right expected :: Either ConversionError Value)
 
   describe "removeTitles" $ do
     it "removes titles but keeps a property named title" $ do
