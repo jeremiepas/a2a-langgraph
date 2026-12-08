@@ -10,6 +10,7 @@ import Data.Foldable (toList)
 import Data.List (isInfixOf)
 import Data.Map.Strict qualified as Map
 import Data.Proxy (Proxy (..))
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
@@ -29,8 +30,10 @@ import LangChain.Core.Load.Load
   , defaultPolicy
   , emptyRegistry
   , load
+  , loadAs
   , loadData
   , loads
+  , loadsAs
   , messagesPolicy
   , messagesRegistry
   , registryFromTypes
@@ -1172,3 +1175,29 @@ spec = describe "LangChain.Core.Load" $ do
           ident `shouldBe` ["tests", "load", "Foo"]
         Left err -> expectationFailure ("unexpected error: " <> show err)
         Right _ -> expectationFailure "expected the downcast of plain data to fail"
+    it "round-trips Point x 1 y 2 through its declaration as my.app.Point" $ do
+      let registry = registryFromTypes [RegistryEntry (Proxy :: Proxy Point)]
+          policy =
+            (defaultPolicy registry)
+              {loadNamespaces = Set.fromList ["my"]}
+          expected =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id" .= (["my", "app", "Point"] :: [Text])
+              , "kwargs" .= object ["x" .= (1 :: Int), "y" .= (2 :: Int)]
+              ]
+      dumpd (Point 1 2) `shouldBe` expected
+      loadAs policy (dumpd (Point 1 2)) `shouldBe` Right (Point 1 2)
+      case dumps defaultDumpsOptions (Point 1 2) of
+        Left err -> expectationFailure ("unexpected dump error: " <> show err)
+        Right text -> loadsAs policy text `shouldBe` Right (Point 1 2)
+    it "refuses Point with LCIdentifierNotAllowed when the registry omits Point" $ do
+      let policy =
+            defaultPolicy
+              (registryFromTypes [RegistryEntry (Proxy :: Proxy ConstructorFoo)])
+          refused = Left (LCIdentifierNotAllowed ["my", "app", "Point"]) :: Either LoadError Point
+      loadAs policy (dumpd (Point 1 2)) `shouldBe` refused
+      case dumps defaultDumpsOptions (Point 1 2) of
+        Left err -> expectationFailure ("unexpected dump error: " <> show err)
+        Right text -> loadsAs policy text `shouldBe` refused

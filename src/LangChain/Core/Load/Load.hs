@@ -26,6 +26,8 @@ module LangChain.Core.Load.Load
   , defaultInitValidator
   , load
   , loads
+  , loadAs
+  , loadsAs
   , loadData
   ) where
 
@@ -46,6 +48,7 @@ import LangChain.Core.Load.Serializable
   , LCSerializable (..)
   , LoadError (..)
   , Loaded (..)
+  , fromLoaded
   )
 import LangChain.Core.Load.Validation
   ( isBlockedTemplateFormat
@@ -288,10 +291,52 @@ load policy = go 0
 -- 'load'. A parse error is refused as 'LCJsonError' carrying the parser's
 -- message; it is never mistaken for a value the reader could build.
 loads :: LoadPolicy -> Text -> Either LoadError Loaded
-loads policy text =
+loads policy text = parseJsonValue text >>= load policy
+
+-- | Read a JSON value at the type the caller names.
+--
+-- The root object's identifier must equal the identifier the requested type
+-- declares, and the policy's registry must declare it; otherwise the read is
+-- refused with 'LCIdentifierNotAllowed' naming the identifier. A matching
+-- identifier is read by 'load' and recovered at the declared type by
+-- 'fromLoaded'.
+loadAs :: forall a. LCSerializable a => LoadPolicy -> Value -> Either LoadError a
+loadAs policy value =
+  case rootIdentifier value of
+    Nothing -> Left (LCIdentifierNotAllowed [])
+    Just identifier
+      | identifier /= expected -> Left (LCIdentifierNotAllowed identifier)
+      | otherwise -> load policy value >>= fromLoaded
+  where
+    expected = lcId (Proxy @a)
+
+-- | Read JSON text at the type the caller names.
+--
+-- The text is parsed by the same parser as 'loads' and the parsed value is read
+-- by 'loadAs', so a parse error is refused as 'LCJsonError' and every other
+-- refusal is the one 'loadAs' returns.
+loadsAs :: forall a. LCSerializable a => LoadPolicy -> Text -> Either LoadError a
+loadsAs policy text = parseJsonValue text >>= loadAs policy
+
+-- | Parse JSON text, refusing malformed text as 'LCJsonError'.
+parseJsonValue :: Text -> Either LoadError Value
+parseJsonValue text =
   case eitherDecode (ByteStringLazy.fromStrict (TextEncoding.encodeUtf8 text)) of
     Left parseError -> Left (LCJsonError (Text.pack parseError))
-    Right value -> load policy value
+    Right value -> Right value
+
+-- | The identifier at the root of a JSON object, when its @id@ field is a list
+-- of text segments.
+rootIdentifier :: Value -> Maybe LCId
+rootIdentifier = \case
+  Object object -> case KeyMap.lookup "id" object of
+    Just (Array segments) -> traverse segmentText (toList segments)
+    _ -> Nothing
+  _ -> Nothing
+  where
+    segmentText = \case
+      String segment -> Just segment
+      _ -> Nothing
 
 -- | Revive a dictionary whose children have already been loaded, applying the
 -- three @lc=1@ kinds and otherwise returning plain data.
