@@ -3,6 +3,7 @@ module LangChain.Core.Callbacks.ConfigSpec (spec) where
 import Data.Aeson (Value (String), object, toJSON, (.=))
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import LangChain.Core.Callbacks.Base
   ( CallbackError (..)
@@ -19,6 +20,7 @@ import LangChain.Core.Callbacks.Base
 import LangChain.Core.Callbacks.Config
   ( ConfigPatch (..)
   , RunnableConfig (..)
+  , callWithConfig
   , configCallbackManager
   , configRecursionLimit
   , configRunId
@@ -525,6 +527,48 @@ spec = describe "LangChain.Core.Callbacks.Config" $ do
         (object ["x" .= (1 :: Int)])
         (Map.fromList [("extra", String "value")])
         `shouldThrow` (== ExtraDispatchArgument)
+      recorded <- readIORef eventsRef
+      length recorded `shouldBe` 0
+
+  describe "callWithConfig" $ do
+    it "gives the function a configuration whose callback manager has the run id as parent" $ do
+      calleeRef <- newIORef Nothing
+      eventsRef <- newIORef []
+      let runId = RunId "00000000-0000-0000-0000-000000000007"
+          config =
+            defaultRunnableConfig
+              { rcTags = ["alpha"]
+              , rcMetadata = Map.fromList [("user_id", String "U1")]
+              , rcCallbacks = HandlerList [recordingHandler eventsRef]
+              , rcRunName = Just "parent"
+              , rcConfigurable = Map.fromList [("thread_id", String "T1")]
+              , rcRunId = Just runId
+              }
+      callWithConfig config $ \callee ->
+        modifyIORef' calleeRef (const (Just callee))
+      recordedCallee <- readIORef calleeRef
+      let callee = fromMaybe (error "callWithConfig did not call the function") recordedCallee
+          manager = configCallbackManager callee
+      managerParentRunId manager `shouldBe` Just runId
+      rcTags callee `shouldBe` ["alpha"]
+      rcMetadata callee `shouldBe` Map.fromList [("user_id", String "U1")]
+      rcConfigurable callee `shouldBe` Map.fromList [("thread_id", String "T1")]
+      rcRunName callee `shouldBe` Nothing
+      rcRunId callee `shouldBe` Nothing
+      dispatchCustomEvent callee "event1" (object ["x" .= (1 :: Int)])
+      recorded <- reverse <$> readIORef eventsRef
+      [eventRunId meta | EvCustom meta _ _ <- recorded] `shouldBe` [runId]
+
+    it "calls a plain function with its input only and reads no configuration" $ do
+      eventsRef <- newIORef []
+      let config =
+            defaultRunnableConfig
+              { rcCallbacks = HandlerList [recordingHandler eventsRef]
+              , rcRunName = Just "parent"
+              , rcRunId = Just (RunId "00000000-0000-0000-0000-000000000007")
+              }
+      result <- callWithConfig config $ \_ -> pure ("only the input" :: Text)
+      result `shouldBe` "only the input"
       recorded <- readIORef eventsRef
       length recorded `shouldBe` 0
 

@@ -20,12 +20,19 @@
 -- absent field, drops the run name and run identifier when the callbacks are
 -- replaced, and merges configurable values with the patch winning.
 --
--- The configuration is passed explicitly. A function that asks for it receives
--- the configuration of its call, a nested call receives its parent's
--- configuration as a value, and no global, thread-local or ambient current
--- configuration exists. 'dispatchCustomEvent' sends a custom event from the
--- active run of a configuration and refuses a keyword argument besides the
--- name, the data and the configuration.
+-- The configuration is passed explicitly and there is no context variable and
+-- no ambient configuration. A function that asks for it receives the
+-- configuration of its call through 'callWithConfig', which gives it the
+-- callback manager of the call's own run as its callbacks so a custom event or
+-- a nested call belongs to that run and not to its parent. 'callWithConfig'
+-- also clears the run name and the run identifier, so the callee starts its
+-- own run. A nested call receives its parent's configuration as a value, and
+-- no function reads a configuration from the environment. A function that
+-- takes only its input is called directly and is not watched.
+--
+-- 'dispatchCustomEvent' sends a custom event from the active run of a
+-- configuration and refuses a keyword argument besides the name, the data and
+-- the configuration.
 module LangChain.Core.Callbacks.Config
   ( RunnableConfig (..)
   , defaultRunnableConfig
@@ -40,6 +47,7 @@ module LangChain.Core.Callbacks.Config
   , dispatchCustomEvent
   , dispatchCustomEventWith
   , configsForBatch
+  , callWithConfig
   ) where
 
 import Data.Aeson (Value (..))
@@ -389,3 +397,22 @@ configsForBatch config count
   | otherwise = case rcRunId config of
       Nothing -> replicate count config
       Just _ -> config : replicate (count - 1) (config {rcRunId = Nothing})
+
+-- | Give a function the configuration of its call.
+--
+-- The function receives the ensured configuration of the call with the
+-- callback manager of its run as its callbacks, so a custom event or a nested
+-- call it makes belongs to that run and not to its parent. Replacing the
+-- callbacks clears the run name and the run identifier, so the callee starts
+-- its own run. The configuration is passed as a value: there is no context
+-- variable and no ambient configuration to read.
+callWithConfig :: RunnableConfig -> (RunnableConfig -> IO a) -> IO a
+callWithConfig config body = body callee
+  where
+    ensured = ensureConfig defaultRunnableConfig (Just config)
+    callee =
+      ensured
+        { rcCallbacks = ManagerCallbacks (configCallbackManager ensured)
+        , rcRunName = Nothing
+        , rcRunId = Nothing
+        }
