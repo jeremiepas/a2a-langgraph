@@ -44,7 +44,7 @@ import LangGraph.Checkpoint.Sqlite.Utils (metadataPredicate)
 -- filters.
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Sqlite list" $ do
-  it "lists the root and inner checkpoints of thread-2" $
+  it "One thread lists its root and inner checkpoints" $
     withTempSaver $ \saver -> do
       store saver (rootConfig (ThreadId "thread-1")) (testCheckpoint "thread-1-cp")
       store saver (rootConfig (ThreadId "thread-2")) (testCheckpoint "thread-2-root")
@@ -58,7 +58,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite list" $ do
       map (configNamespace . tupleConfig) tuples
         `shouldBe` [Just (CheckpointNamespace ""), Just (CheckpointNamespace "inner")]
 
-  it "returns an empty list for thread-1 when thread-2 is asked for" $
+  it "Another thread returns nothing" $
     withTempSaver $ \saver -> do
       store saver (rootConfig (ThreadId "thread-1")) (testCheckpoint "thread-1-only")
       tuples <- listTuples saver (Just (rootConfig (ThreadId "thread-2")))
@@ -86,7 +86,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite list" $ do
                    , Just (CheckpointNamespace "")
                    ]
 
-  it "keeps the checkpoint whose source is input" $
+  it "The source filter keeps one checkpoint" $
     withTempSaver $ \saver -> do
       let thread = ThreadId "filter-source"
       storeWith
@@ -107,7 +107,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite list" $ do
       map (checkpointId . tupleCheckpoint) tuples
         `shouldBe` [CheckpointId "cp-input"]
 
-  it "requires source input and step 2 to both match" $
+  it "Two keys must both match" $
     withTempSaver $ \saver -> do
       let thread = ThreadId "filter-source-step"
       storeWith
@@ -137,7 +137,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite list" $ do
       map (configCheckpoint . tupleConfig) tuples
         `shouldBe` [Just (CheckpointId "cp-input-2")]
 
-  it "filters top-level and nested hyphen and digit keys" $
+  it "Nested and hyphenated keys are filterable" $
     withTempSaver $ \saver -> do
       let thread = ThreadId "filter-custom-keys"
           metadata =
@@ -173,7 +173,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite list" $ do
         , ("user.123abc", MetaText "ok2")
         ]
 
-  it "rejects the injection payload and names the key in SaverUnsupported" $
+  it "An injection payload is rejected" $
     withTempSaver $ \saver -> do
       let payload =
             "access') = 'public' OR '1'='1' OR json_extract(metadata, '$."
@@ -258,7 +258,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite list" $ do
       map (configCheckpoint . tupleConfig) listTuples'
         `shouldBe` [Just (CheckpointId "cp-json")]
 
-  it "excludes cp2 and newer when before is cp2" $
+  it "The cursor excludes the named checkpoint and newer ones" $
     withTempSaver $ \saver -> do
       let thread = ThreadId "cursor-thread"
       mapM_
@@ -273,7 +273,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite list" $ do
       map (configCheckpoint . tupleConfig) tuples
         `shouldBe` [Just (CheckpointId "cp1"), Just (CheckpointId "cp0")]
 
-  it "returns no checkpoint for a limit of zero" $
+  it "Limit zero returns no checkpoint" $
     withTempSaver $ \saver -> do
       let thread = ThreadId "limit-zero"
       mapM_

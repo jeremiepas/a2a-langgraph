@@ -63,7 +63,7 @@ import LangGraph.Checkpoint.Sqlite
 -- @FULL@ with 69 passing checks.
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Sqlite conformance" $ do
-  it "declares six capabilities, passes 69 checks and reports FULL for SqliteSaver" $ do
+  it "The six declared capabilities pass" $ do
     databases <- newIORef []
     let registration = sqliteRegistration databases
     report <- validate registration defaultValidateOptions

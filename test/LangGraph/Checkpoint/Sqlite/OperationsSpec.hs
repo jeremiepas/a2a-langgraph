@@ -57,7 +57,7 @@ import LangGraph.Checkpoint.Sqlite.Utils (loadPendingWrites)
 -- | The tests of the SQLite saver's checkpoint operations.
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Sqlite operations" $ do
-  it "stores cp1 with msg hello and reads it back through the result configuration" $
+  it "A stored checkpoint reads back with its values" $
     withTempSaver $ \saver -> do
       let checkpointSaver :: CheckpointSaver Text
           checkpointSaver = sqliteCheckpointSaver saver
@@ -78,7 +78,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite operations" $ do
       checkpointId readBack `shouldBe` CheckpointId "cp1"
       Map.lookup "msg" (checkpointValues readBack) `shouldBe` Just "hello"
 
-  it "merges run_id into metadata and drops __super_private_key" $
+  it "Configuration metadata is merged into the stored JSON" $
     withTempSaver $ \saver -> do
       let checkpointSaver :: CheckpointSaver Text
           checkpointSaver = sqliteCheckpointSaver saver
@@ -137,7 +137,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite operations" $ do
           query_ connection "SELECT COUNT(*) FROM checkpoints" :: IO [Only Int64]
       rows `shouldBe` [Only 1]
 
-  it "returns the latest checkpoint cp2 and its parent config when no identifier is given" $
+  it "The latest checkpoint is returned without an identifier" $
     withTempSaver $ \saver -> do
       let checkpointSaver :: CheckpointSaver Text
           checkpointSaver = sqliteCheckpointSaver saver
@@ -173,7 +173,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite operations" $ do
       Map.lookup "msg" (checkpointValues (tupleCheckpoint tuple)) `shouldBe` Just "exact"
       (tuplePendingWrites tuple) `shouldBe` Just []
 
-  it "returns no tuple for the missing identifier" $
+  it "A missing identifier returns no tuple" $
     withTempSaver $ \saver -> do
       let checkpointSaver :: CheckpointSaver Text
           checkpointSaver = sqliteCheckpointSaver saver
@@ -210,7 +210,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite operations" $ do
       (tupleParentConfig child >>= configCheckpoint)
         `shouldBe` Just (CheckpointId "cp0")
 
-  it "persists the task path ~__pregel_pull, node" $
+  it "A task path is persisted" $
     withTempSaver $ \saver -> do
       let checkpointSaver :: CheckpointSaver Text
           checkpointSaver = sqliteCheckpointSaver saver
@@ -296,7 +296,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite operations" $ do
                    , PendingWrite "b-task" "ch" "b0"
                    ]
 
-  it "deletes the root and child:1 checkpoints of t1 and keeps t2" $
+  it "Deleting a thread removes its two namespaces" $
     withTempSaver $ \saver -> do
       let checkpointSaver :: CheckpointSaver Text
           checkpointSaver = sqliteCheckpointSaver saver
@@ -346,7 +346,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite operations" $ do
       result <- saverDeleteThread checkpointSaver (ThreadId "unknown-thread")
       result `shouldBe` Right ()
 
-  it "returns SaverUnsupported for delete-for-runs, copy-thread and prune and leaves the rows unchanged" $
+  it "An undeclared operation reports unsupported" $
     withTempSaver $ \saver -> do
       let checkpointSaver :: CheckpointSaver Text
           checkpointSaver = sqliteCheckpointSaver saver

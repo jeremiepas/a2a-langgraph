@@ -61,7 +61,7 @@ import LangGraph.Checkpoint.Sqlite
 -- | The tests of the SQLite saver under concurrent use.
 spec :: Spec
 spec = describe "LangGraph.Checkpoint.Sqlite concurrency" $ do
-  it "accepts four concurrent puts on one saver and lists exactly four checkpoints" $
+  it "Four threads write on one saver" $
     withTempSaver $ \saver -> do
       let checkpointSaver :: CheckpointSaver Text
           checkpointSaver = sqliteCheckpointSaver saver

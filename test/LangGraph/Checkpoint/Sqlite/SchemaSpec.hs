@@ -168,7 +168,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite" $ do
     emptyAfter <- isEmptyMVar (sqliteConnection saver)
     emptyAfter `shouldSatisfy` id
 
-  it "creates the two tables with the specified columns and keys and runs set-up twice" $ do
+  it "Set-up runs twice on one file" $ do
     path <- tempDbPath
     first <- open path
     sqliteSetup first
@@ -212,7 +212,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite" $ do
     close connection
     removeDb path
 
-  it "migrates a legacy writes table twice and reads the row with an empty task path" $ do
+  it "A row before `task_path` reads with an empty path" $ do
     path <- tempDbPath
     connection <- open path
     execute_ connection legacyWritesCreateTable
@@ -233,7 +233,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite" $ do
     close connection
     removeDb path
 
-  it "reads a read-only legacy database and its delta history with an empty task path" $ do
+  it "A read-only legacy database still reads" $ do
     path <- tempDbPath
     writable <- open path
     execute_ writable checkpointsCreateTable

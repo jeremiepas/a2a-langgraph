@@ -9,3 +9,6 @@ dist-release/
 cabal.project.local
 cabal.project.local~
 .ghc.environment.*
+
+# agent session state
+.opencode/

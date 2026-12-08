@@ -89,7 +89,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite.Delta" $ do
       `shouldSatisfy` T.isInfixOf "CROSS JOIN checkpoints c ON c.checkpoint_id = a.parent_checkpoint_id"
     stage1Sql `shouldSatisfy` (not . T.isInfixOf "checkpoint_id <")
 
-  it "reaches a parent whose identifier sorts above its child and matches the generic walk" $
+  it "The parent is reached whatever the identifier order" $
     withTempSaver $ \saver ->
       assertParentChild saver "z-older" "a-newer"
 
@@ -179,7 +179,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite.Delta" $ do
       deltaHistorySeed history `shouldBe` Just "3"
       map pendingValue (deltaHistoryWrites history) `shouldBe` ["4"]
 
-  it "returns no seed and no writes at the root" $
+  it "No seed at the root" $
     withTempSaver $ \saver -> do
       let checkpointSaver = sqliteCheckpointSaver saver
       target <-
@@ -193,7 +193,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite.Delta" $ do
       deltaHistorySeed history `shouldBe` Nothing
       deltaHistoryWrites history `shouldBe` []
 
-  it "uses a plain pre-delta value [10,20,30] as the seed" $
+  it "A plain pre-delta value is a seed" $
     withTempSaver $ \saver -> do
       let checkpointSaver = sqliteCheckpointSaver saver
       root <-
@@ -241,7 +241,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite.Delta" $ do
       map pendingValue (deltaHistoryWrites history)
         `shouldBe` ["1", "first", "second", "b-task", "y-task"]
 
-  it "reaches the root of a forty-checkpoint descending chain" $
+  it "A long descending chain reaches its root" $
     withTempSaver $ \saver -> do
       let checkpointSaver = sqliteCheckpointSaver saver
       root <-
@@ -266,7 +266,7 @@ spec = describe "LangGraph.Checkpoint.Sqlite.Delta" $ do
       deltaHistorySeed history `shouldBe` Just "seed"
       map pendingValue (deltaHistoryWrites history) `shouldBe` ["write-root"]
 
-  it "terminates when a re-put makes the parent chain a loop" $
+  it "A loop terminates" $
     withTempSaver $ \saver -> do
       let checkpointSaver = sqliteCheckpointSaver saver
       firstCheckpoint <-
