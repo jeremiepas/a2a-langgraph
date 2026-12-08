@@ -38,6 +38,7 @@ library
   hs-source-dirs:   src
   exposed-modules:  LangChain.Core.Tools
                   , LangChain.Core.Tools.Base
+                  , LangChain.Core.Tools.Convert
                   , LangChain.Core.Tools.Render
                   , LangChain.Core.Tools.Simple
                   , LangChain.Core.Tools.Structured
@@ -114,6 +115,7 @@ test-suite spec
   hs-source-dirs:   test
   main-is:          Spec.hs
   other-modules:    LangChain.Core.Tools.BaseSpec
+                  , LangChain.Core.Tools.ConvertSpec
                   , LangChain.Core.Tools.RenderSpec
                   , LangChain.Core.Tools.SimpleSpec
                   , LangChain.Core.Tools.StructuredSpec

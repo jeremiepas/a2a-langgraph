@@ -1,6 +1,6 @@
 module LangChain.Core.Tools.SimpleSpec (spec) where
 
-import Control.Exception (try)
+import Control.Exception (evaluate, try)
 import Data.Aeson (Value (..), object, (.=))
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -14,6 +14,12 @@ import LangChain.Core.Tools.Base
   , invokeTool
   , runTool
   , toolArgs
+  )
+import LangChain.Core.Tools.Convert
+  ( ToolBuildError (..)
+  , ToolOptions (..)
+  , defaultToolOptions
+  , toolWith
   )
 import LangChain.Core.Tools.Simple
   ( SimpleTool (..)
@@ -70,6 +76,40 @@ spec = describe "LangChain.Core.Tools.Simple" $ do
       let tool = simpleBase (simpleToolFromFunction "echo" (Just "Echo.") echo)
       baseToolName tool `shouldBe` "echo"
       baseToolDescription tool `shouldBe` "Echo."
+
+  describe "description precedence" $ do
+    it "keeps the explicit description when built through toolWith" $ do
+      let base =
+            toolWith
+              ( (defaultToolOptions "echo")
+                  { optionDescription = Just "Echo."
+                  , optionInferSchema = False
+                  }
+              )
+              (\value -> pure value)
+      baseToolDescription base `shouldBe` "Echo."
+      toolArgs base
+        `shouldBe` object
+          [ "tool_input"
+              .= object ["type" .= ("string" :: Text)]
+          ]
+
+    it "fails with a value error when no description is given" $ do
+      let options =
+            (defaultToolOptions "echo")
+              { optionDescription = Nothing
+              , optionInferSchema = False
+              }
+      outcome <-
+        try (evaluate (toolWith options (\value -> pure value)))
+          :: IO (Either ToolBuildError BaseTool)
+      case outcome of
+        Left failure ->
+          toolBuildErrorMessage failure
+            `shouldSatisfy` Text.isInfixOf "description"
+        Right _ ->
+          expectationFailure
+            "expected a simple build without a description to fail"
 
   describe "invokeTool" $ do
     it "runs the single argument of a one-argument text call" $ do

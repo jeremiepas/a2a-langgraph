@@ -5,6 +5,7 @@ import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Text (Text)
 import LangChain.Core.Tools.Base
   ( ArgSpec (..)
+  , ArgsSchema (..)
   , BaseTool (..)
   , ToolFailure (..)
   , ToolInput (..)
@@ -14,6 +15,11 @@ import LangChain.Core.Tools.Base
   , invokeTool
   , toolArgs
   , toolCallSchema
+  )
+import LangChain.Core.Tools.Convert
+  ( ToolOptions (..)
+  , defaultToolOptions
+  , toolWith
   )
 import LangChain.Core.Tools.Structured
   ( StructuredTool (..)
@@ -203,6 +209,52 @@ spec = describe "LangChain.Core.Tools.Structured" $ do
         (ToolInputArgs (object ["a" .= ("one" :: Text), "b" .= (2 :: Int)]))
         run
         `shouldThrow` isValidationFailure
+
+  describe "description precedence" $ do
+    let describedSchema =
+          object
+            [ "type" .= ("object" :: Text)
+            , "properties" .= object []
+            , "description" .= ("schema description" :: Text)
+            ]
+
+    it "keeps the explicit description over the schema description" $ do
+      let options =
+            (defaultToolOptions "foo")
+              { optionDescription = Just "explicit description"
+              , optionSchema = Just (ArgsJson describedSchema)
+              }
+          base = toolWith options pure
+      baseToolDescription base `shouldBe` "explicit description"
+
+    it "uses the schema description when no explicit description is given" $ do
+      let options =
+            (defaultToolOptions "foo")
+              { optionDescription = Nothing
+              , optionSchema = Just (ArgsJson describedSchema)
+              }
+          base = toolWith options pure
+      baseToolDescription base `shouldBe` "schema description"
+
+    it "keeps the explicit arg1/arg2/arg3 schema and does not infer another" $ do
+      let schema =
+            object
+              [ "type" .= ("object" :: Text)
+              , "properties"
+                  .= object
+                    [ "arg1" .= object ["type" .= ("integer" :: Text)]
+                    , "arg2" .= object ["type" .= ("boolean" :: Text)]
+                    , "arg3" .= object ["type" .= ("object" :: Text)]
+                    ]
+              , "required" .= (["arg1", "arg2"] :: [Text])
+              ]
+          options =
+            (defaultToolOptions "structured_api")
+              { optionDescription = Just "Docstring thing."
+              , optionSchema = Just (ArgsJson schema)
+              }
+          base = toolWith options pure
+      baseToolArgsSchema base `shouldBe` ArgsJson schema
 
   describe "argsSchema" $ do
     it "renders bar and baz with titles, the given descriptions and the required list" $ do
