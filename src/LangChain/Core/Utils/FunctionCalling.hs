@@ -19,6 +19,7 @@ module LangChain.Core.Utils.FunctionCalling
   , ConversionError (..)
   , convertToOpenAIFunction
   , convertToOpenAITool
+  , convertToJsonSchema
   , functionToValue
   , removeTitles
   , setAdditionalPropertiesFalse
@@ -149,6 +150,59 @@ convertToOpenAITool definition strict =
             , "function" .= functionToValue function
             ]
         )
+
+-- | Convert a tool, schema or declared function to the JSON schema form.
+--
+-- The tool is first converted to the OpenAI tool form, as
+-- 'convertToOpenAITool' does. Its @function@ object is then flattened: the
+-- function's name becomes the schema's @title@, its description is carried at
+-- the top level and its parameters are merged at the top level, the parameter
+-- fields taking precedence. A definition that does not yield a function tool,
+-- such as an already-formatted provider tool, fails with
+-- 'ConversionUnsupported'.
+convertToJsonSchema
+  :: ToolDefinition
+  -> Maybe Bool
+  -> Either ConversionError Value
+convertToJsonSchema definition strict = do
+  openaiTool <- convertToOpenAITool definition strict
+  (name, function) <- toolFunctionValue openaiTool
+  let metadata =
+        object
+          ( [ "title" .= name ]
+              <> case lookupField function "description" of
+                Just (String description) -> ["description" .= description]
+                _ -> []
+          )
+      parameters =
+        case lookupField function "parameters" of
+          Just value -> value
+          Nothing -> object []
+  Right (mergeAtTopLevel metadata parameters)
+
+-- | The name and @function@ object of an OpenAI tool, when it has both.
+toolFunctionValue :: Value -> Either ConversionError (Text, Value)
+toolFunctionValue openaiTool =
+  case lookupField openaiTool "function" of
+    Just function
+      | Just (String name) <- lookupField function "name" ->
+          Right (name, function)
+    _ ->
+      Left
+        ( ConversionUnsupported
+            "Input must be a valid OpenAI-format tool."
+        )
+
+-- | Merge the fields of two JSON objects, the second object winning.
+--
+-- A non-object parameter value replaces the metadata, as the Python
+-- @dict.update@ would be given a mapping.
+mergeAtTopLevel :: Value -> Value -> Value
+mergeAtTopLevel metadata parameters =
+  case (metadata, parameters) of
+    (Object metadataFields, Object parameterFields) ->
+      Object (KeyMap.union parameterFields metadataFields)
+    (_, _) -> parameters
 
 -- | Render the OpenAI function form as a JSON object.
 --

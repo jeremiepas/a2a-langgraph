@@ -3,7 +3,8 @@ module LangChain.Core.Utils.FunctionCallingSpec (spec) where
 import Data.Aeson (Value (..), object, (.=))
 import Data.Text (Text)
 import LangChain.Core.Tools.Base
-  ( ArgsSchema (..)
+  ( ArgSpec (..)
+  , ArgsSchema (..)
   , BaseTool (..)
   , ResponseFormat (..)
   , ToolErrorHandler (..)
@@ -14,6 +15,7 @@ import LangChain.Core.Utils.FunctionCalling
   ( ConversionError
   , FunctionDescription (..)
   , ToolDefinition (..)
+  , convertToJsonSchema
   , convertToOpenAIFunction
   , convertToOpenAITool
   , functionToValue
@@ -303,6 +305,38 @@ spec = describe "LangChain.Core.Utils.FunctionCalling" $ do
               , "format" .= object ["type" .= ("grammar" :: Text)]
               ]
       convertToOpenAITool (DefinitionTool customBase) Nothing
+        `shouldBe` (Right expected :: Either ConversionError Value)
+
+  describe "convertToJsonSchema" $ do
+    it "sets title dummy_function and merges the parameters at the top level" $ do
+      let definition =
+            DefinitionFunction
+              "dummy_function"
+              (Just "Dummy function.")
+              [ ArgSpec
+                  { argSpecName = "arg1"
+                  , argSpecType = "integer"
+                  , argSpecRequired = True
+                  , argSpecDescription = Just "foo"
+                  , argSpecInjected = Nothing
+                  }
+              ]
+          expected =
+            object
+              [ "title" .= ("dummy_function" :: Text)
+              , "description" .= ("Dummy function." :: Text)
+              , "type" .= ("object" :: Text)
+              , "properties"
+                  .= object
+                    [ "arg1"
+                        .= object
+                          [ "type" .= ("integer" :: Text)
+                          , "description" .= ("foo" :: Text)
+                          ]
+                    ]
+              , "required" .= (["arg1"] :: [Text])
+              ]
+      convertToJsonSchema definition Nothing
         `shouldBe` (Right expected :: Either ConversionError Value)
 
   describe "removeTitles" $ do
