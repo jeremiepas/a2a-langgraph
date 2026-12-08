@@ -34,6 +34,7 @@ import LangChain.Core.Messages
   , MessageChunk
   , MessageError
   , addMessageChunk
+  , contentBlockToValue
   , messageContent
   , messageText
   )
@@ -76,7 +77,8 @@ chatGenerationTextFor message =
   case messageContent message of
     TextContent _ -> messageText message
     BlockContent blocks
-      | any isLegacyBlock blocks -> legacyContentText blocks
+      | any (isLegacyBlock . contentBlockToValue) blocks ->
+          legacyContentText (map contentBlockToValue blocks)
       | otherwise -> messageText message
 
 -- | Whether a block is a legacy text block.

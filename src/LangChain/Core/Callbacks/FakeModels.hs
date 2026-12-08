@@ -119,7 +119,7 @@ type FakeListModel = ChatModel
 --
 -- The generation operation returns the current response as one assistant
 -- message. The stream operation splits the response into its characters and
--- marks the last character as 'ChunkPositionLast'. It uses
+-- marks the last character as 'ChunkLast'. It uses
 -- 'defaultFakeListModelOptions': no delay and no failure.
 newFakeListModel :: [Text] -> IO FakeListModel
 newFakeListModel = newFakeListModelWith defaultFakeListModelOptions
@@ -129,7 +129,7 @@ newFakeListModel = newFakeListModelWith defaultFakeListModelOptions
 -- The model cycles through its responses in order and wraps back to the first.
 -- The stream operation splits the current response into its characters, runs
 -- the delay of 'fakeListSleep' before every piece, marks the last piece as
--- 'ChunkPositionLast' and raises 'FakeListChatModelError' at the piece named by
+-- 'ChunkLast' and raises 'FakeListChatModelError' at the piece named by
 -- 'fakeListErrorOnChunkNumber', after the pieces before it were delivered.
 newFakeListModelWith :: FakeListModelOptions -> [Text] -> IO FakeListModel
 newFakeListModelWith options responses = do
@@ -138,7 +138,7 @@ newFakeListModelWith options responses = do
       model =
         ( simpleChatModel "fake-list-chat-model" $ \_ -> do
             text <- nextText
-            pure (AI (aiMessage (TextContent text)))
+            pure (MessageAI (aiMessage (TextContent text)))
         )
           { chatModelStream =
               Just $ \_ -> do
@@ -154,7 +154,7 @@ type FakeChatModel = ChatModel
 fakeChatModel :: FakeChatModel
 fakeChatModel =
   simpleChatModel "fake-chat-model" $ \_ ->
-    pure (AI (aiMessage (TextContent "fake response")))
+    pure (MessageAI (aiMessage (TextContent "fake response")))
 
 -- | A fake model that consumes an IO message producer.
 type GenericFakeChatModel = ChatModel
@@ -163,7 +163,7 @@ type GenericFakeChatModel = ChatModel
 --
 -- Every generation consumes one message from the producer. Streaming consumes
 -- one message and splits its text on whitespace, keeping the whitespace pieces,
--- and marks the last piece as 'ChunkPositionLast'.
+-- and marks the last piece as 'ChunkLast'.
 genericFakeChatModel :: IO Message -> GenericFakeChatModel
 genericFakeChatModel nextMessage =
   (simpleChatModel "generic-fake-chat-model" (\_ -> nextMessage))
@@ -171,7 +171,7 @@ genericFakeChatModel nextMessage =
         Just $ \_ -> do
           message <- nextMessage
           case message of
-            AI assistant -> streamMessage assistant
+            MessageAI assistant -> streamMessage assistant
             _ -> throwIO (userError "Expected invoke to return an AIMessage")
     }
 
@@ -237,7 +237,7 @@ streamTextWithOptions options text = go 0 (streamText text)
 -- | Split one assistant message on whitespace and keep the separators.
 streamMessage :: AIMessage -> IO [ChatGenerationChunk]
 streamMessage assistant =
-  case messageContent (AI assistant) of
+  case messageContent (MessageAI assistant) of
     TextContent text ->
       let pieces = splitKeepingWhitespace text
           total = length pieces
@@ -254,7 +254,7 @@ chunkAt index total piece =
         (aiMessageChunk (TextContent piece))
           { aiChunkPosition =
               if index == total - 1
-                then Just ChunkPositionLast
+                then Just ChunkLast
                 else Nothing
           }
    in ChatGenerationChunk

@@ -66,7 +66,7 @@ spec = describe "LangChain.Core.LanguageModels.Fake" $ do
     length chunks `shouldBe` 3
     map chunkText chunks `shouldBe` ["a", "b", "c"]
     map chunkPosition chunks
-      `shouldBe` [Nothing, Nothing, Just ChunkPositionLast]
+      `shouldBe` [Nothing, Nothing, Just ChunkLast]
     finished <- getMonotonicTime
     finished - started `shouldSatisfy` (>= 0.10)
 
@@ -102,7 +102,7 @@ spec = describe "LangChain.Core.LanguageModels.Fake" $ do
     witnesses `shouldSatisfy` const True
 
     messagesModel <-
-      newFakeMessagesListModel [AI (aiMessage (TextContent "message"))]
+      newFakeMessagesListModel [MessageAI (aiMessage (TextContent "message"))]
     messagesMessage <-
       invokeChatModel messagesModel (ModelText "hello") defaultCallOptions
     messageText messagesMessage `shouldBe` "message"
@@ -116,7 +116,7 @@ spec = describe "LangChain.Core.LanguageModels.Fake" $ do
       invokeChatModel fakeChatModel (ModelText "hello") defaultCallOptions
     messageText chatMessage `shouldBe` "fake response"
 
-    let producer = pure (AI (aiMessage (TextContent "generic")))
+    let producer = pure (MessageAI (aiMessage (TextContent "generic")))
     genericMessage <-
       invokeChatModel
         (genericFakeChatModel producer)
@@ -142,10 +142,11 @@ chunkText :: ChatGenerationChunk -> Text
 chunkText chunk =
   case chatGenerationChunkMessage chunk of
     AIChunk assistant ->
-      case messageContent (AI (aiChunkMessage assistant)) of
+      case messageContent (MessageAI (aiChunkMessage assistant)) of
         TextContent text -> text
         BlockContent _ -> ""
     HumanChunk _ -> ""
+    _ -> ""
 
 -- | The chunk position of one streamed chat generation chunk.
 chunkPosition :: ChatGenerationChunk -> Maybe ChunkPosition
@@ -153,3 +154,4 @@ chunkPosition chunk =
   case chatGenerationChunkMessage chunk of
     AIChunk assistant -> aiChunkPosition assistant
     HumanChunk _ -> Nothing
+    _ -> Nothing

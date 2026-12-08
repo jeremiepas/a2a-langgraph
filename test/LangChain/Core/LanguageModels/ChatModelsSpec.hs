@@ -64,7 +64,6 @@ import LangChain.Core.LanguageModels.ChatModels
   , defaultRunnableConfig
   , AIMessage (..)
   , AIMessageChunk (..)
-  , BaseMessage (..)
   , ChunkPosition (..)
   , Content (..)
   , HumanMessage (..)
@@ -81,6 +80,8 @@ import LangChain.Core.LanguageModels.ChatModels
   , messageUsageMetadata
   , systemMessage
   )
+import LangChain.Core.Messages.Base (BaseMessage (messageId, messageResponseMetadata))
+import LangChain.Core.Messages.Content (contentBlockFromValue)
 import LangChain.Core.LanguageModels.ModelProfile
   ( ModelProfile (..)
   , modelProfileWarning
@@ -113,26 +114,26 @@ spec :: Spec
 spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
   it "converts a ModelText into one human message and keeps ModelMessages unchanged" $ do
     modelInputMessages (ModelText "hello")
-      `shouldBe` [Human (humanMessage (TextContent "hello"))]
+      `shouldBe` [MessageHuman (humanMessage (TextContent "hello"))]
     modelInputMessages (ModelMessages testMessages)
       `shouldBe` testMessages
 
   it "converts a ModelMessageLikes with messages, texts and role pairs" $ do
-    let assistant = AI (aiMessage (TextContent "answer"))
+    let assistant = MessageAI (aiMessage (TextContent "answer"))
     modelInputMessages
       ( ModelMessageLikes
-          [ MessageLikeText "hello"
-          , MessageLikeMessage assistant
-          , MessageLikeTuple "system" "rules"
+          [ LikeText "hello"
+          , LikeMessage assistant
+          , LikePair "system" (TextContent "rules")
           ]
       )
-      `shouldBe` [ Human (humanMessage (TextContent "hello"))
+      `shouldBe` [ MessageHuman (humanMessage (TextContent "hello"))
                  , assistant
-                 , System (systemMessage (TextContent "rules"))
+                 , MessageSystem (systemMessage (TextContent "rules"))
                  ]
 
   it "builds a record with simpleChatModel and generates the expected ChatResult" $ do
-    let message = AI (aiMessage (TextContent "hello"))
+    let message = MessageAI (aiMessage (TextContent "hello"))
         model = simpleChatModel "simple" (\_ -> pure message)
     chatModelType model `shouldBe` "simple"
     isNothing (chatModelStream model) `shouldBe` True
@@ -163,7 +164,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
           ( simpleChatModel "test" $ \request -> do
               modifyIORef' toolsRef (const (generateTools request))
               modifyIORef' choiceRef (const (generateToolChoice request))
-              pure (AI (aiMessage (TextContent "hello")))
+              pure (MessageAI (aiMessage (TextContent "hello")))
           )
             { chatModelSupportsTools = True
             }
@@ -172,7 +173,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         expectationFailure ("unexpected binding failure: " <> show failure)
       Right bound -> do
         message <- invokeChatModel bound (ModelText "hello") defaultCallOptions
-        message `shouldBe` AI (aiMessage (TextContent "hello"))
+        message `shouldBe` MessageAI (aiMessage (TextContent "hello"))
         tools <- readIORef toolsRef
         tools `shouldBe` [DefinitionSchema schema]
         case tools of
@@ -188,31 +189,31 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         model =
           simpleChatModel
             "test"
-            (\_ -> pure (AI (aiMessage (TextContent "hello"))))
+            (\_ -> pure (MessageAI (aiMessage (TextContent "hello"))))
     case bindTools model [DefinitionSchema schema] ChoiceAny of
       Left failure -> failure `shouldBe` BindToolsNotImplemented
       Right _ -> expectationFailure "expected BindToolsNotImplemented"
     message <- invokeChatModel model (ModelText "hello") defaultCallOptions
-    message `shouldBe` AI (aiMessage (TextContent "hello"))
+    message `shouldBe` MessageAI (aiMessage (TextContent "hello"))
 
   it "Invoking a text returns an assistant message: returns an assistant message hello when the text hello is invoked" $ do
     let model =
           simpleChatModel
             "test"
-            (\_ -> pure (AI (aiMessage (TextContent "hello"))))
+            (\_ -> pure (MessageAI (aiMessage (TextContent "hello"))))
     message <- invokeChatModel model (ModelText "hello") defaultCallOptions
-    message `shouldBe` AI (aiMessage (TextContent "hello"))
+    message `shouldBe` MessageAI (aiMessage (TextContent "hello"))
 
   it "passes a text input as one human message to the provider" $ do
     requestsRef <- newIORef []
     let model =
           simpleChatModel "test" $ \request -> do
             modifyIORef' requestsRef (generateMessages request :)
-            pure (AI (aiMessage (TextContent "hello")))
+            pure (MessageAI (aiMessage (TextContent "hello")))
     _ <- invokeChatModel model (ModelText "hello") defaultCallOptions
     requests <- reverse <$> readIORef requestsRef
     requests
-      `shouldBe` [[Human (humanMessage (TextContent "hello"))]]
+      `shouldBe` [[MessageHuman (humanMessage (TextContent "hello"))]]
 
   it "passes the stop words to the provider and cuts the output at the first one" $ do
     stopsRef <- newIORef []
@@ -220,7 +221,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
           simpleChatModel "test" $ \request -> do
             modifyIORef' stopsRef (generateStop request :)
             pure
-              ( AI
+              ( MessageAI
                   ( aiMessage
                       ( TextContent
                           (cutAtFirstStop (generateStop request) "hello world")
@@ -229,7 +230,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
               )
         options = defaultCallOptions {callStop = [" world", " hello"]}
     message <- invokeChatModel model (ModelText "hello world") options
-    message `shouldBe` AI (aiMessage (TextContent "hello"))
+    message `shouldBe` MessageAI (aiMessage (TextContent "hello"))
     stops <- reverse <$> readIORef stopsRef
     stops `shouldBe` [[" world", " hello"]]
 
@@ -238,7 +239,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     let model =
           simpleChatModel "test" $ \request -> do
             modifyIORef' requestsRef (generateMessages request :)
-            pure (AI (aiMessage (TextContent "reply")))
+            pure (MessageAI (aiMessage (TextContent "reply")))
     result <-
       generatePromptChatModel
         model
@@ -246,8 +247,8 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         defaultCallOptions
     requests <- reverse <$> readIORef requestsRef
     requests
-      `shouldBe` [ [Human (humanMessage (TextContent "first"))]
-                 , [Human (humanMessage (TextContent "second"))]
+      `shouldBe` [ [MessageHuman (humanMessage (TextContent "first"))]
+                 , [MessageHuman (humanMessage (TextContent "second"))]
                  ]
     map (map candidateContent) (llmResultGenerations result)
       `shouldBe` [[Just "reply"], [Just "reply"]]
@@ -261,7 +262,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
             index <-
               atomicModifyIORef' counterRef (\current -> (current + 1, current))
             pure
-              ( AI
+              ( MessageAI
                   ( aiMessage
                       (TextContent (responses !! (index `mod` length responses)))
                   )
@@ -272,12 +273,12 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
             }
         options = defaultCallOptions {callConfig = config}
         firstPrompt =
-          [ System (systemMessage (TextContent "You are a test user."))
-          , Human (humanMessage (TextContent "Hello, I am a test user."))
+          [ MessageSystem (systemMessage (TextContent "You are a test user."))
+          , MessageHuman (humanMessage (TextContent "Hello, I am a test user."))
           ]
         secondPrompt =
-          [ System (systemMessage (TextContent "You are a test user."))
-          , Human (humanMessage (TextContent "Hello, I not a test user."))
+          [ MessageSystem (systemMessage (TextContent "You are a test user."))
+          , MessageHuman (humanMessage (TextContent "Hello, I not a test user."))
           ]
     messages <-
       batchChatModel
@@ -302,13 +303,13 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     let model =
           simpleChatModel
             "test"
-            (\_ -> pure (AI (aiMessage (TextContent "reply"))))
+            (\_ -> pure (MessageAI (aiMessage (TextContent "reply"))))
         config =
           defaultRunnableConfig
             { rcCallbacks = HandlerList [recordingHandler eventsRef]
             }
         options = defaultCallOptions {callConfig = config}
-        prompt = [Human (humanMessage (TextContent "hello"))]
+        prompt = [MessageHuman (humanMessage (TextContent "hello"))]
     _ <- generateChatModel model [prompt, prompt] options
     events <- reverse <$> readIORef eventsRef
     [batchSize | EvChatModelStart _ _ _ _ _ _ batchSize <- events]
@@ -318,7 +319,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     let model =
           simpleChatModel
             "test"
-            (\_ -> pure (AI (aiMessage (TextContent "invoke"))))
+            (\_ -> pure (MessageAI (aiMessage (TextContent "invoke"))))
     chunks <- streamChatModel model (ModelText "hello") defaultCallOptions
     chunks `shouldBe` [AIChunk (aiMessageChunk (TextContent "invoke"))]
 
@@ -326,7 +327,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     let model =
           simpleChatModel
             "test"
-            (\_ -> pure (AI (aiMessage (TextContent "invoke"))))
+            (\_ -> pure (MessageAI (aiMessage (TextContent "invoke"))))
     chunks <- streamChatModel model (ModelMessages []) defaultCallOptions
     chunks `shouldBe` [AIChunk (aiMessageChunk (TextContent "invoke"))]
 
@@ -336,7 +337,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         model =
           ( simpleChatModel
               "test"
-              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+              (\_ -> pure (MessageAI (aiMessage (TextContent "fallback"))))
           )
             { chatModelStream =
                 Just
@@ -357,7 +358,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
                  ]
     case reverse chunks of
       (AIChunk finalChunk : _) ->
-        aiChunkPosition finalChunk `shouldBe` Just ChunkPositionLast
+        aiChunkPosition finalChunk `shouldBe` Just ChunkLast
       _ -> expectationFailure "expected an assistant chunk at the end"
     let identifiers = map messageChunkIdentifier chunks
     length (nub identifiers) `shouldBe` 1
@@ -374,7 +375,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         model =
           ( simpleChatModel
               "test"
-              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+              (\_ -> pure (MessageAI (aiMessage (TextContent "fallback"))))
           )
             { chatModelStream = Just (\_ -> pure [chunk])
             }
@@ -383,7 +384,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
       (AIChunk firstChunk : _) ->
         Map.lookup
           "finish_reason"
-          (baseMessageResponseMetadata (aiMessageBase (aiChunkMessage firstChunk)))
+          (messageResponseMetadata (aiMessageBase (aiChunkMessage firstChunk)))
           `shouldBe` Just (toJSON ("stop" :: Text))
       _ -> expectationFailure "expected an assistant chunk at the start"
 
@@ -402,14 +403,14 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         providerModel =
           ( simpleChatModel
               "test"
-              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+              (\_ -> pure (MessageAI (aiMessage (TextContent "fallback"))))
           )
             { chatModelStream = Just (\_ -> pure providerChunks)
             }
         runModel =
           ( simpleChatModel
               "test"
-              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+              (\_ -> pure (MessageAI (aiMessage (TextContent "fallback"))))
           )
             { chatModelStream =
                 Just
@@ -442,7 +443,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         model =
           ( simpleChatModel
               "test"
-              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+              (\_ -> pure (MessageAI (aiMessage (TextContent "fallback"))))
           )
             { chatModelStream = Just (\_ -> pure [streamed])
             }
@@ -462,7 +463,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         model =
           ( simpleChatModel
               "test"
-              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+              (\_ -> pure (MessageAI (aiMessage (TextContent "fallback"))))
           )
             { chatModelStream =
                 Just (\_ -> pure (chunk : error "provider failure"))
@@ -493,7 +494,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         model =
           ( simpleChatModel
               "test"
-              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+              (\_ -> pure (MessageAI (aiMessage (TextContent "fallback"))))
           )
             { chatModelStream =
                 Just (\_ -> pure (chunk : error "provider failure"))
@@ -519,7 +520,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     let model =
           ( simpleChatModel
               "test"
-              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+              (\_ -> pure (MessageAI (aiMessage (TextContent "fallback"))))
           )
             { chatModelStream = Just (\_ -> pure [])
             }
@@ -545,7 +546,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         model =
           ( simpleChatModel
               "test"
-              (\_ -> pure (AI (aiMessage (TextContent "invoke"))))
+              (\_ -> pure (MessageAI (aiMessage (TextContent "invoke"))))
           )
             { chatModelStream = Just (\_ -> pure [streamed])
             , chatModelDisableStreaming = StreamingDisabled
@@ -561,7 +562,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         model switch =
           ( simpleChatModel
               "test"
-              (\_ -> pure (AI (aiMessage (TextContent "invoke"))))
+              (\_ -> pure (MessageAI (aiMessage (TextContent "invoke"))))
           )
             { chatModelStream = Just (\_ -> pure [streamed])
             , chatModelDisableStreaming = switch
@@ -601,7 +602,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         model =
           ( simpleChatModel
               "test"
-              (\_ -> pure (AI (aiMessage (TextContent "invoke"))))
+              (\_ -> pure (MessageAI (aiMessage (TextContent "invoke"))))
           )
             { chatModelStream = Just (\_ -> pure [streamed])
             , chatModelDisableStreaming = StreamingDisabledWithTools
@@ -622,7 +623,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         model =
           ( simpleChatModel
               "test"
-              (\_ -> pure (AI (aiMessage (TextContent "invoke"))))
+              (\_ -> pure (MessageAI (aiMessage (TextContent "invoke"))))
           )
             { chatModelStream =
                 Just $ \request -> do
@@ -645,19 +646,19 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         model =
           ( simpleChatModel
               "test"
-              (\_ -> pure (AI (aiMessage (TextContent "invoke"))))
+              (\_ -> pure (MessageAI (aiMessage (TextContent "invoke"))))
           )
             { chatModelStream = Just (\_ -> pure [streamed])
             , chatModelDisableStreaming = StreamingAllowed
             }
     message <- invokeChatModel model (ModelText "hello") defaultCallOptions
-    message `shouldBe` AI (aiMessage (TextContent "invoke"))
+    message `shouldBe` MessageAI (aiMessage (TextContent "invoke"))
 
   it "fails with StreamChunkNotAssistant for a non-assistant generation" $ do
     let model =
           simpleChatModel
             "test"
-            (\_ -> pure (Human (humanMessage (TextContent "invoke"))))
+            (\_ -> pure (MessageHuman (humanMessage (TextContent "invoke"))))
     streamChatModel model (ModelText "hello") defaultCallOptions
       `shouldThrow` (== StreamChunkNotAssistant)
 
@@ -669,10 +670,10 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
             , rcRunId = Just (RunId "run-1")
             }
         options = defaultCallOptions {callConfig = config}
-        message = AI (aiMessage (TextContent "hello"))
+        message = MessageAI (aiMessage (TextContent "hello"))
         model = simpleChatModel "test" (\_ -> pure message)
     result <-
-      generateChatModel model [[Human (humanMessage (TextContent "hi"))]] options
+      generateChatModel model [[MessageHuman (humanMessage (TextContent "hi"))]] options
     events <- reverse <$> readIORef eventsRef
     let starts =
           [ (batchSize, invocation, optionsMap)
@@ -695,7 +696,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
   it "reports llmEnd with one candidate, the provider output and the raw result JSON" $ do
     eventsRef <- newIORef []
     let providerOutput = object ["model_name" .= ("test" :: Text)]
-        message = AI (aiMessage (TextContent "hello"))
+        message = MessageAI (aiMessage (TextContent "hello"))
         model =
           defaultChatModel "test" $ \_ ->
             pure
@@ -711,7 +712,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     _ <-
       generateChatModel
         model
-        [[Human (humanMessage (TextContent "hi"))]]
+        [[MessageHuman (humanMessage (TextContent "hi"))]]
         options
     events <- reverse <$> readIORef eventsRef
     case [response | EvLlmEnd _ response <- events] of
@@ -729,7 +730,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
             call <-
               atomicModifyIORef' callsRef (\current -> (current + 1, current))
             if call == 0
-              then pure (AI (aiMessage (TextContent "first")))
+              then pure (MessageAI (aiMessage (TextContent "first")))
               else ioError (userError "provider failure")
         config =
           defaultRunnableConfig
@@ -738,8 +739,8 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         options = defaultCallOptions {callConfig = config}
     generateChatModel
       model
-      [ [Human (humanMessage (TextContent "one"))]
-      , [Human (humanMessage (TextContent "two"))]
+      [ [MessageHuman (humanMessage (TextContent "one"))]
+      , [MessageHuman (humanMessage (TextContent "two"))]
       ]
       options
       `shouldThrow` \failure ->
@@ -772,14 +773,14 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         options = defaultCallOptions {callConfig = config}
         defaultBase = chatModelBase (defaultChatModel "test" emptyGeneration)
         base =
-          (simpleChatModel "test" (\_ -> pure (AI (aiMessage (TextContent "hello")))))
+          (simpleChatModel "test" (\_ -> pure (MessageAI (aiMessage (TextContent "hello")))))
             { chatModelBase =
                 defaultBase
                   { baseTags = ["model-tag"]
                   , baseMetadata = Map.fromList [("model-key", toJSON False)]
                   }
             }
-    _ <- generateChatModel base [[Human (humanMessage (TextContent "hi"))]] options
+    _ <- generateChatModel base [[MessageHuman (humanMessage (TextContent "hi"))]] options
     events <- reverse <$> readIORef eventsRef
     case [meta | EvChatModelStart meta _ _ _ _ _ _ <- events] of
       [meta] -> do
@@ -808,8 +809,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
             ]
         singleKeyBlock = object ["text" .= ("hello" :: Text)]
         message =
-          Human
-            (humanMessage (BlockContent [imageBlock, fileBlock, singleKeyBlock]))
+          MessageHuman            (humanMessage (blocks [imageBlock, fileBlock, singleKeyBlock]))
         expectedImage =
           object
             [ "type" .= ("image_url" :: Text)
@@ -830,9 +830,9 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
             , "text" .= ("hello" :: Text)
             ]
     case formatForTracing [message] of
-      [Human formatted] ->
-        messageContent (Human formatted)
-          `shouldBe` BlockContent
+      [MessageHuman formatted] ->
+        messageContent (MessageHuman formatted)
+          `shouldBe` blocks
             [expectedImage, expectedFile, expectedSingleKey]
       _ -> expectationFailure "expected one human message"
 
@@ -844,11 +844,11 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
             , "file_id" .= ("file-1" :: Text)
             ]
         message =
-          Human (humanMessage (BlockContent [singleKeyBlock, fileIdImage]))
+          MessageHuman (humanMessage (blocks [singleKeyBlock, fileIdImage]))
     case formatForTracing [message] of
-      [Human formatted] ->
-        messageContent (Human formatted)
-          `shouldBe` BlockContent
+      [MessageHuman formatted] ->
+        messageContent (MessageHuman formatted)
+          `shouldBe` blocks
             [ object
                 [ "type" .= ("foo" :: Text)
                 , "foo" .= ("bar" :: Text)
@@ -880,7 +880,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
       chatModelOutputVersion model `shouldBe` Just ContentProviderVersion
 
   it "The standard version rewrites the content of a message: rewrites content to one text block with output_version v1 and keeps hello by default" $ do
-    let message = AI (aiMessage (TextContent "hello"))
+    let message = MessageAI (aiMessage (TextContent "hello"))
         standardModel =
           (simpleChatModel "test" (\_ -> pure message))
             { chatModelOutputVersion = Just ContentStandardVersion
@@ -893,10 +893,10 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
           object ["type" .= ("text" :: Text), "text" .= ("hello" :: Text)]
     standardMessage <-
       invokeChatModel standardModel (ModelText "hello") defaultCallOptions
-    messageContent standardMessage `shouldBe` BlockContent [expectedBlock]
+    messageContent standardMessage `shouldBe` blocks [expectedBlock]
     Map.lookup
       "output_version"
-      (baseMessageResponseMetadata (messageBase standardMessage))
+      (messageResponseMetadata (messageBase standardMessage))
       `shouldBe` Just (toJSON ("v1" :: Text))
     providerMessage <-
       invokeChatModel providerModel (ModelText "hello") defaultCallOptions
@@ -908,21 +908,21 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         newChatModel
           ( simpleChatModel
               "test"
-              (\_ -> pure (AI (aiMessage (TextContent "hello"))))
+              (\_ -> pure (MessageAI (aiMessage (TextContent "hello"))))
           )
       message <- invokeChatModel model (ModelText "hello") defaultCallOptions
       messageContent message
-        `shouldBe` BlockContent
+        `shouldBe` blocks
           [object ["type" .= ("text" :: Text), "text" .= ("hello" :: Text)]]
       Map.lookup
         "output_version"
-        (baseMessageResponseMetadata (messageBase message))
+        (messageResponseMetadata (messageBase message))
         `shouldBe` Just (toJSON ("v1" :: Text))
 
   it "increases the block index only when the block type changes and leaves an existing index alone" $ do
-    let providerChunk blocks =
+    let providerChunk chunkBlocks =
           ChatGenerationChunk
-            (AIChunk (aiMessageChunk (BlockContent blocks)))
+            (AIChunk (aiMessageChunk (blocks chunkBlocks)))
             Nothing
         textBlockOf :: Text -> Value
         textBlockOf text =
@@ -937,7 +937,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
         model =
           ( simpleChatModel
               "test"
-              (\_ -> pure (AI (aiMessage (TextContent "fallback"))))
+              (\_ -> pure (MessageAI (aiMessage (TextContent "fallback"))))
           )
             { chatModelStream =
                 Just
@@ -956,8 +956,8 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
             }
     chunks <- streamChatModel model (ModelText "hello") defaultCallOptions
     map messageChunkContent (take 3 chunks)
-      `shouldBe` [ BlockContent [indexedText "a" 0, indexedText "b" 0]
-                 , BlockContent
+      `shouldBe` [ blocks [indexedText "a" 0, indexedText "b" 0]
+                 , blocks
                      [ object
                          [ "type" .= ("reasoning" :: Text)
                          , "reasoning" .= ("r" :: Text)
@@ -966,7 +966,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
                      , indexedText "c" 2
                      , indexedText "d" 2
                      ]
-                 , BlockContent [indexedText "e" 7]
+                 , blocks [indexedText "e" 7]
                  ]
 
   it "A local cache is used and the global cache is left empty: returns hello, hello, goodbye and leaves the global cache empty and the local cache with two entries" $ do
@@ -979,7 +979,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
                 atomicModifyIORef' responsesRef $ \case
                   (next : rest) -> (rest, next)
                   [] -> (["hello"], "hello")
-              pure (AI (aiMessage (TextContent response)))
+              pure (MessageAI (aiMessage (TextContent response)))
           )
             { chatModelBase =
                 (chatModelBase (defaultChatModel "test" emptyGeneration))
@@ -1006,12 +1006,12 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
       cacheLookup local promptKey modelKey
         `shouldReturn` Just
           [ ChatGenerationValue
-              (chatGeneration (AI (aiMessage (TextContent "hello"))) Nothing)
+              (chatGeneration (MessageAI (aiMessage (TextContent "hello"))) Nothing)
           ]
       cacheLookup local otherKey modelKey
         `shouldReturn` Just
           [ ChatGenerationValue
-              (chatGeneration (AI (aiMessage (TextContent "goodbye"))) Nothing)
+              (chatGeneration (MessageAI (aiMessage (TextContent "goodbye"))) Nothing)
           ]
       cacheLookup global promptKey modelKey `shouldReturn` Nothing
       cacheLookup global otherKey modelKey `shouldReturn` Nothing
@@ -1025,7 +1025,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
                 atomicModifyIORef' responsesRef $ \case
                   (next : rest) -> (rest, next)
                   [] -> (["hello"], "hello")
-              pure (AI (aiMessage (TextContent response)))
+              pure (MessageAI (aiMessage (TextContent response)))
           )
             { chatModelBase =
                 (chatModelBase (defaultChatModel "test" emptyGeneration))
@@ -1051,11 +1051,10 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
             , "total_tokens" .= (15 :: Int)
             ]
         message =
-          AI
-            ( (aiMessage (TextContent "hello"))
+          MessageAI            ( (aiMessage (TextContent "hello"))
                 { aiMessageBase =
                     (aiMessageBase (aiMessage (TextContent "hello")))
-                      { baseMessageResponseMetadata =
+                      { messageResponseMetadata =
                           Map.singleton "usage_metadata" usage
                       }
                 }
@@ -1082,14 +1081,11 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
 
   it "A cache hit zeroes the typed usage total cost" $ do
     local <- newInMemoryCache Nothing
-    let usage = UsageMetadata 5 10 15 Nothing Nothing (Just 0.25)
+    let usage = UsageMetadata 5 10 15 Map.empty Map.empty (Just 0.25)
         message =
-          AI
+          MessageAI
             ( (aiMessage (TextContent "hello"))
-                { aiMessageBase =
-                    (aiMessageBase (aiMessage (TextContent "hello")))
-                      { baseMessageUsageMetadata = Just usage
-                      }
+                { aiUsageMetadata = Just usage
                 }
             )
         model =
@@ -1112,7 +1108,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
           ( simpleChatModel "test" $ \_ -> do
               index <-
                 atomicModifyIORef' responsesRef (\current -> (current + 1, current))
-              pure (AI (aiMessage (TextContent (Text.pack (show index)))))
+              pure (MessageAI (aiMessage (TextContent (Text.pack (show index)))))
           )
             { chatModelBase =
                 (chatModelBase (defaultChatModel "test" emptyGeneration))
@@ -1149,7 +1145,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
                 atomicModifyIORef' responsesRef $ \case
                   (next : rest) -> (rest, next)
                   [] -> (["hello"], "hello")
-              pure (AI (aiMessage (TextContent response)))
+              pure (MessageAI (aiMessage (TextContent response)))
           )
             { chatModelBase =
                 (chatModelBase (defaultChatModel "test" emptyGeneration))
@@ -1157,20 +1153,19 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
                   }
             }
         message = humanMessage (TextContent "How are you?")
-        prompt = Human message
+        prompt = MessageHuman message
         identified identifier =
-          Human
-            ( message
+          MessageHuman            ( message
                 { humanMessageBase =
                     (humanMessageBase message)
-                      { baseMessageId = Just identifier
+                      { messageId = Just identifier
                       }
                 }
             )
         modelKey = cacheModelKey model defaultCallOptions
         expected =
           [ ChatGenerationValue
-              (chatGeneration (AI (aiMessage (TextContent "hello"))) Nothing)
+              (chatGeneration (MessageAI (aiMessage (TextContent "hello"))) Nothing)
           ]
     first <-
       invokeChatModel
@@ -1199,7 +1194,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     let model =
           ( simpleChatModel "test" $ \_ -> do
               modifyIORef' callsRef (+ 1)
-              pure (AI (aiMessage (TextContent "goodbye")))
+              pure (MessageAI (aiMessage (TextContent "goodbye")))
           )
             { chatModelBase =
                 (chatModelBase (defaultChatModel "test" emptyGeneration))
@@ -1215,7 +1210,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
       modelKey
       [PlainGeneration (Generation "hello" Nothing)]
     message <- invokeChatModel model prompt defaultCallOptions
-    message `shouldBe` AI (aiMessage (TextContent "hello"))
+    message `shouldBe` MessageAI (aiMessage (TextContent "hello"))
     readIORef callsRef `shouldReturn` 0
 
   it "fails with Asked to cache but no cache found for the global setting without a cache" $
@@ -1223,7 +1218,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
       let model =
             ( simpleChatModel
                 "test"
-                (\_ -> pure (AI (aiMessage (TextContent "hello"))))
+                (\_ -> pure (MessageAI (aiMessage (TextContent "hello"))))
             )
               { chatModelBase =
                   (chatModelBase (defaultChatModel "test" emptyGeneration))
@@ -1248,7 +1243,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     let model =
           ( simpleChatModel "test" $ \_ -> do
               modifyIORef' callsRef (+ 1)
-              pure (AI (aiMessage (TextContent "hello")))
+              pure (MessageAI (aiMessage (TextContent "hello")))
           )
             { chatModelBase =
                 (chatModelBase (defaultChatModel "test" emptyGeneration))
@@ -1262,7 +1257,7 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
     firstStart <- getMonotonicTime
     first <- invokeChatModel model prompt defaultCallOptions
     firstEnd <- getMonotonicTime
-    first `shouldBe` AI (aiMessage (TextContent "hello"))
+    first `shouldBe` MessageAI (aiMessage (TextContent "hello"))
     (firstEnd - firstStart) `shouldSatisfy` (>= 0.05)
     hitsStart <- getMonotonicTime
     second <- invokeChatModel model prompt defaultCallOptions
@@ -1333,8 +1328,8 @@ spec = describe "LangChain.Core.LanguageModels.ChatModels" $ do
 -- | The messages used by the unchanged-list example.
 testMessages :: [Message]
 testMessages =
-  [ Human (humanMessage (TextContent "hello"))
-  , AI (aiMessage (TextContent "hi"))
+  [ MessageHuman (humanMessage (TextContent "hello"))
+  , MessageAI (aiMessage (TextContent "hi"))
   ]
 
 -- | Cut a text at the first occurrence of any stop word.
@@ -1365,24 +1360,30 @@ hasRawResultKeys (Object raw) =
     && KeyMap.member "llm_output" raw
 hasRawResultKeys _ = False
 
+-- | Build a block content from raw JSON blocks.
+blocks :: [Value] -> Content
+blocks = BlockContent . map contentBlockFromValue
+
 -- | The usage metadata value carried by a message, when it has one.
 usageOf :: Message -> Maybe Value
 usageOf message =
-  Map.lookup "usage_metadata" (baseMessageResponseMetadata (messageBase message))
+  Map.lookup "usage_metadata" (messageResponseMetadata (messageBase message))
 
 -- | The content of one message chunk.
 messageChunkContent :: MessageChunk -> Content
 messageChunkContent (AIChunk chunk) =
-  messageContent (AI (aiChunkMessage chunk))
+  messageContent (MessageAI (aiChunkMessage chunk))
 messageChunkContent (HumanChunk chunk) =
-  messageContent (Human (humanChunkMessage chunk))
+  messageContent (MessageHuman (humanChunkMessage chunk))
+messageChunkContent _ = TextContent ""
 
 -- | The identifier of one message chunk.
 messageChunkIdentifier :: MessageChunk -> Maybe Text
 messageChunkIdentifier (AIChunk chunk) =
-  baseMessageId (aiMessageBase (aiChunkMessage chunk))
+  messageId (aiMessageBase (aiChunkMessage chunk))
 messageChunkIdentifier (HumanChunk chunk) =
-  baseMessageId (humanMessageBase (humanChunkMessage chunk))
+  messageId (humanMessageBase (humanChunkMessage chunk))
+messageChunkIdentifier _ = Nothing
 
 -- | Give one message chunk a provider identifier.
 withMessageIdentifier :: Text -> MessageChunk -> MessageChunk
@@ -1393,7 +1394,7 @@ withMessageIdentifier identifier (AIChunk chunk) =
           (aiChunkMessage chunk)
             { aiMessageBase =
                 (aiMessageBase (aiChunkMessage chunk))
-                  { baseMessageId = Just identifier
+                  { messageId = Just identifier
                   }
             }
       }
@@ -1404,10 +1405,11 @@ withMessageIdentifier identifier (HumanChunk chunk) =
           (humanChunkMessage chunk)
             { humanMessageBase =
                 (humanMessageBase (humanChunkMessage chunk))
-                  { baseMessageId = Just identifier
+                  { messageId = Just identifier
                   }
             }
       }
+withMessageIdentifier _ message = message
 
 -- | A generation operation that produces no candidate.
 emptyGeneration :: GenerateRequest -> IO ChatResult

@@ -77,6 +77,9 @@ module LangChain.Core.LanguageModels.ChatModels
   , BaseMessage (..)
   , ChunkPosition (..)
   , Content (..)
+  , ContentBlock
+  , contentBlockFromValue
+  , contentBlockToValue
   , HumanMessage (..)
   , HumanMessageChunk (..)
   , Message (..)
@@ -136,7 +139,6 @@ import LangChain.Core.Callbacks.Manager
   )
 import LangChain.Core.LanguageModels.Base
   ( BaseLanguageModel (..)
-  , defaultBufferOptions
   )
 import LangChain.Core.LanguageModels.ModelProfile (ModelProfile, warnModelProfile)
 import LangChain.Core.Messages
@@ -603,7 +605,7 @@ outputVersionOf model = case chatModelOutputVersion model of
 -- invalid value raises its 'MessageError'.
 modelInputMessages :: ModelInput -> [Message]
 modelInputMessages (ModelText text) =
-  [Human (humanMessage (TextContent text))]
+  [MessageHuman (humanMessage (TextContent text))]
 modelInputMessages (ModelMessages messages) = messages
 modelInputMessages (ModelMessageLikes likes) =
   either throw id (toMessages likes)
@@ -686,7 +688,7 @@ effectiveToolChoice model options =
 -- info is copied into the message response metadata, the standard output
 -- version rewrites the content, and every chunk is reported with
 -- 'llmNewToken'. When the provider did not mark a last chunk, a final empty
--- chunk marked 'ChunkPositionLast' is appended. Otherwise the call falls back
+-- chunk marked 'ChunkLast' is appended. Otherwise the call falls back
 -- to the non-streaming call: exactly one chunk holds the result of
 -- 'invokeChatModel'. A fallback result that is not an assistant message fails
 -- with 'StreamChunkNotAssistant'. An empty provider stream fails with
@@ -703,7 +705,7 @@ streamChatModel model input options =
     fallbackChunk = do
       message <- invokeChatModel model input options
       case message of
-        AI assistant -> pure [AIChunk (chunkOfMessage assistant)]
+        MessageAI assistant -> pure [AIChunk (chunkOfMessage assistant)]
         _ -> throwIO StreamChunkNotAssistant
 
 -- | Bind a list of tool definitions and a tool choice to a model.
@@ -965,10 +967,7 @@ processOneChunk runIdentifier version providerIdentifier indexState chunk =
 
 -- | The identifier of a message chunk, when it has one.
 messageChunkIdentifier :: MessageChunk -> Maybe Text
-messageChunkIdentifier (AIChunk chunk) =
-  baseMessageId (aiMessageBase (aiChunkMessage chunk))
-messageChunkIdentifier (HumanChunk chunk) =
-  baseMessageId (humanMessageBase (humanChunkMessage chunk))
+messageChunkIdentifier = baseMessageId . messageChunkBase
 
 -- | The provider identifier of a message chunk.
 --
@@ -985,28 +984,8 @@ providerIdentifierOf message =
 
 -- | Set the identifier of a message chunk.
 setMessageChunkIdentifier :: Text -> MessageChunk -> MessageChunk
-setMessageChunkIdentifier identifier (AIChunk chunk) =
-  AIChunk
-    chunk
-      { aiChunkMessage =
-          (aiChunkMessage chunk)
-            { aiMessageBase =
-                (aiMessageBase (aiChunkMessage chunk))
-                  { baseMessageId = Just identifier
-                  }
-            }
-      }
-setMessageChunkIdentifier identifier (HumanChunk chunk) =
-  HumanChunk
-    chunk
-      { humanChunkMessage =
-          (humanChunkMessage chunk)
-            { humanMessageBase =
-                (humanMessageBase (humanChunkMessage chunk))
-                  { baseMessageId = Just identifier
-                  }
-            }
-      }
+setMessageChunkIdentifier identifier =
+  mapMessageChunkBase (setMessageId (Just identifier))
 
 -- | Copy the generation info of a chunk into the response metadata.
 --
@@ -1015,31 +994,65 @@ setMessageChunkIdentifier identifier (HumanChunk chunk) =
 copyGenerationInfo :: ChatGenerationChunk -> MessageChunk -> MessageChunk
 copyGenerationInfo chunk =
   mapMessageChunkBase $ \base ->
-    base
-      { baseMessageResponseMetadata =
-          Map.union
-            (baseMessageResponseMetadata base)
-            (maybe Map.empty id (chatGenerationChunkInfo chunk))
+    setMessageResponseMetadata
+      ( Map.union
+          (baseMessageResponseMetadata base)
+          (maybe Map.empty id (chatGenerationChunkInfo chunk))
+      )
+      base
+
+-- | Read the common fields of a message chunk.
+messageChunkBase :: MessageChunk -> BaseMessage
+messageChunkBase (AIChunk chunk) = aiMessageBase (aiChunkMessage chunk)
+messageChunkBase (HumanChunk chunk) = humanMessageBase (humanChunkMessage chunk)
+messageChunkBase (SystemChunk chunk) = systemMessageBase (systemChunkMessage chunk)
+messageChunkBase (ToolChunk chunk) = toolMessageBase (toolChunkMessage chunk)
+messageChunkBase (ChatChunk chunk) = chatMessageBase (chatChunkMessage chunk)
+messageChunkBase (FunctionChunk chunk) = functionMessageBase (functionChunkMessage chunk)
+
+-- | Replace the common fields of a message chunk.
+setMessageChunkBase :: BaseMessage -> MessageChunk -> MessageChunk
+setMessageChunkBase base (AIChunk chunk) =
+  AIChunk
+    chunk
+      { aiChunkMessage =
+          (aiChunkMessage chunk) {aiMessageBase = base}
+      }
+setMessageChunkBase base (HumanChunk chunk) =
+  HumanChunk
+    chunk
+      { humanChunkMessage =
+          (humanChunkMessage chunk) {humanMessageBase = base}
+      }
+setMessageChunkBase base (SystemChunk chunk) =
+  SystemChunk
+    chunk
+      { systemChunkMessage =
+          (systemChunkMessage chunk) {systemMessageBase = base}
+      }
+setMessageChunkBase base (ToolChunk chunk) =
+  ToolChunk
+    chunk
+      { toolChunkMessage =
+          (toolChunkMessage chunk) {toolMessageBase = base}
+      }
+setMessageChunkBase base (ChatChunk chunk) =
+  ChatChunk
+    chunk
+      { chatChunkMessage =
+          (chatChunkMessage chunk) {chatMessageBase = base}
+      }
+setMessageChunkBase base (FunctionChunk chunk) =
+  FunctionChunk
+    chunk
+      { functionChunkMessage =
+          (functionChunkMessage chunk) {functionMessageBase = base}
       }
 
 -- | Apply a function to the common fields of a message chunk.
 mapMessageChunkBase :: (BaseMessage -> BaseMessage) -> MessageChunk -> MessageChunk
-mapMessageChunkBase apply (AIChunk chunk) =
-  AIChunk
-    chunk
-      { aiChunkMessage =
-          (aiChunkMessage chunk)
-            { aiMessageBase = apply (aiMessageBase (aiChunkMessage chunk))
-            }
-      }
-mapMessageChunkBase apply (HumanChunk chunk) =
-  HumanChunk
-    chunk
-      { humanChunkMessage =
-          (humanChunkMessage chunk)
-            { humanMessageBase = apply (humanMessageBase (humanChunkMessage chunk))
-            }
-      }
+mapMessageChunkBase apply message =
+  setMessageChunkBase (apply (messageChunkBase message)) message
 
 -- | Rewrite a message chunk for the output version of the model.
 --
@@ -1056,26 +1069,10 @@ applyOutputVersion ::
   MessageChunk ->
   (MessageChunk, (Int, Text))
 applyOutputVersion ContentProviderVersion state message = (message, state)
-applyOutputVersion ContentStandardVersion state (AIChunk chunk) =
+applyOutputVersion ContentStandardVersion state message =
   let (base, nextState) =
-        indexedStandardContent state (aiMessageBase (aiChunkMessage chunk))
-   in ( AIChunk
-          chunk
-            { aiChunkMessage =
-                (aiChunkMessage chunk) {aiMessageBase = base}
-            }
-      , nextState
-      )
-applyOutputVersion ContentStandardVersion state (HumanChunk chunk) =
-  let (base, nextState) =
-        indexedStandardContent state (humanMessageBase (humanChunkMessage chunk))
-   in ( HumanChunk
-          chunk
-            { humanChunkMessage =
-                (humanChunkMessage chunk) {humanMessageBase = base}
-            }
-      , nextState
-      )
+        indexedStandardContent state (messageChunkBase message)
+   in (setMessageChunkBase base message, nextState)
 
 -- | Rewrite the common fields of a message for the standard output version and
 -- index its blocks with the running state.
@@ -1088,7 +1085,7 @@ indexedStandardContent state base =
         indexContentBlocks
           state
           (contentToStandardBlocks (baseMessageContent base))
-   in ( (standardContentBase base) {baseMessageContent = BlockContent blocks}
+   in ( setMessageContent (BlockContent blocks) (standardContentBase base)
       , nextState
       )
 
@@ -1099,22 +1096,24 @@ indexedStandardContent state base =
 -- non-streaming invoke path of the Python model.
 standardContentBase :: BaseMessage -> BaseMessage
 standardContentBase base =
-  base
-    { baseMessageContent =
-        BlockContent (contentToStandardBlocks (baseMessageContent base))
-    , baseMessageResponseMetadata =
-        Map.insert
-          "output_version"
-          (String "v1")
-          (baseMessageResponseMetadata base)
-    }
+  setMessageResponseMetadata
+    ( Map.insert
+        "output_version"
+        (String "v1")
+        (baseMessageResponseMetadata base)
+    )
+    ( setMessageContent
+        (BlockContent (contentToStandardBlocks (baseMessageContent base)))
+        base
+    )
 
 -- | Convert content to the standard content blocks of the @v1@ version.
-contentToStandardBlocks :: Content -> [Value]
+contentToStandardBlocks :: Content -> [ContentBlock]
 contentToStandardBlocks (TextContent text)
   | Text.null text = []
-  | otherwise = [textBlock text]
-contentToStandardBlocks (BlockContent blocks) = map standardBlock blocks
+  | otherwise = [contentBlockFromValue (textBlock text)]
+contentToStandardBlocks (BlockContent blocks) =
+  map (contentBlockFromValue . standardBlock . contentBlockToValue) blocks
 
 -- | Build the standard text block.
 textBlock :: Text -> Value
@@ -1176,8 +1175,10 @@ knownBlockTypes =
 -- time the block type changes and is only written when the block has none,
 -- following the Python stream loop. The block type that was seen last and the
 -- current index are returned so the caller can thread them through the stream.
-indexContentBlocks :: (Int, Text) -> [Value] -> ([Value], (Int, Text))
-indexContentBlocks = go
+indexContentBlocks :: (Int, Text) -> [ContentBlock] -> ([ContentBlock], (Int, Text))
+indexContentBlocks initialState blocks =
+  let (indexed, nextState) = go initialState (map contentBlockToValue blocks)
+   in (map contentBlockFromValue indexed, nextState)
   where
     go state [] = ([], state)
     go state@(index, indexType) (block : rest) =
@@ -1231,12 +1232,10 @@ appendLastChunk providerIdentifier runIdentifier chunks =
             { aiChunkMessage =
                 emptyMessage
                   { aiMessageBase =
-                      (aiMessageBase emptyMessage)
-                        { baseMessageId = Just identifier
-                        }
+                      setMessageId (Just identifier) (aiMessageBase emptyMessage)
                   }
             , aiChunkToolCallChunks = []
-            , aiChunkPosition = Just ChunkPositionLast
+            , aiChunkPosition = Just ChunkLast
             }
 
 -- | The empty content of the final chunk, in the arm of the last chunk.
@@ -1250,8 +1249,7 @@ deriveRunMessageId runId = "lc_run-" <> unRunId runId
 
 -- | The text of one message chunk.
 messageChunkText :: MessageChunk -> Text
-messageChunkText (AIChunk chunk) = messageText (AI (aiChunkMessage chunk))
-messageChunkText (HumanChunk chunk) = messageText (Human (humanChunkMessage chunk))
+messageChunkText = messageText . messageOfChunk
 
 -- | The end response of a streamed call.
 --
@@ -1279,15 +1277,19 @@ streamLlmResponse chunks =
 
 -- | Convert one message chunk to the message of the same type.
 messageOfChunk :: MessageChunk -> Message
-messageOfChunk (AIChunk chunk) = AI (aiChunkMessage chunk)
-messageOfChunk (HumanChunk chunk) = Human (humanChunkMessage chunk)
+messageOfChunk (AIChunk chunk) = MessageAI (aiChunkMessage chunk)
+messageOfChunk (HumanChunk chunk) = MessageHuman (humanChunkMessage chunk)
+messageOfChunk (SystemChunk chunk) = MessageSystem (systemChunkMessage chunk)
+messageOfChunk (ToolChunk chunk) = MessageTool (toolChunkMessage chunk)
+messageOfChunk (ChatChunk chunk) = MessageChat (chatChunkMessage chunk)
+messageOfChunk (FunctionChunk chunk) = MessageFunction (functionChunkMessage chunk)
 
 -- | The message of one candidate generation.
 candidateMessage :: GenerationValue -> Message
 candidateMessage (ChatGenerationValue generation) =
   chatGenerationMessage generation
 candidateMessage (PlainGeneration generation) =
-  AI (aiMessage (TextContent (generationText generation)))
+  MessageAI (aiMessage (TextContent (generationText generation)))
 
 -- | Run a chat model call over one or more model inputs.
 --
@@ -1388,7 +1390,7 @@ cachedChatResult generations =
       zeroCachedGenerationCost generation
     cachedGeneration (PlainGeneration generation) =
       chatGeneration
-        (AI (aiMessage (TextContent (generationText generation))))
+        (MessageAI (aiMessage (TextContent (generationText generation))))
         (generationInfo generation)
 
 -- | Zero the total token cost of a cached chat generation.
@@ -1401,24 +1403,29 @@ cachedChatResult generations =
 zeroCachedGenerationCost :: ChatGeneration -> ChatGeneration
 zeroCachedGenerationCost generation =
   case chatGenerationMessage generation of
-    AI message ->
+    MessageAI message ->
       generation
         { chatGenerationMessage =
-            AI (message {aiMessageBase = zeroBaseCost (aiMessageBase message)})
+            MessageAI
+              message
+                { aiMessageBase = zeroBaseCost (aiMessageBase message)
+                , aiUsageMetadata =
+                    fmap
+                      (\usage -> usage {usageTotalCost = Just 0})
+                      (aiUsageMetadata message)
+                }
         }
     _ -> generation
 
 -- | Zero the total cost in the usage maps of a base message.
 zeroBaseCost :: BaseMessage -> BaseMessage
 zeroBaseCost base =
-  base
-    { baseMessageResponseMetadata =
-        zeroCostMap (baseMessageResponseMetadata base)
-    , baseMessageAdditionalKwargs =
-        zeroCostMap (baseMessageAdditionalKwargs base)
-    , baseMessageUsageMetadata =
-        fmap (\usage -> usage {usageTotalCost = Just 0}) (baseMessageUsageMetadata base)
-    }
+  setMessageAdditionalKwargs
+    (zeroCostMap (baseMessageAdditionalKwargs base))
+    ( setMessageResponseMetadata
+        (zeroCostMap (baseMessageResponseMetadata base))
+        base
+    )
 
 -- | Zero the total cost in one usage map.
 --
@@ -1487,7 +1494,7 @@ messageCacheJson message =
             <> maybe
               []
               (\usage -> [("usage_metadata", usageMetadataToValue usage)])
-              (baseMessageUsageMetadata base)
+              (messageUsageMetadata message)
         )
     )
   where
@@ -1588,12 +1595,19 @@ rewriteChatResult ContentStandardVersion result =
 
 -- | Apply a function to the common fields of a message.
 mapMessageBase :: (BaseMessage -> BaseMessage) -> Message -> Message
-mapMessageBase apply (AI message) =
-  AI (message {aiMessageBase = apply (aiMessageBase message)})
-mapMessageBase apply (Human message) =
-  Human (message {humanMessageBase = apply (humanMessageBase message)})
-mapMessageBase apply (System message) =
-  System (message {systemMessageBase = apply (systemMessageBase message)})
+mapMessageBase apply (MessageAI message) =
+  MessageAI (message {aiMessageBase = apply (aiMessageBase message)})
+mapMessageBase apply (MessageHuman message) =
+  MessageHuman (message {humanMessageBase = apply (humanMessageBase message)})
+mapMessageBase apply (MessageSystem message) =
+  MessageSystem (message {systemMessageBase = apply (systemMessageBase message)})
+mapMessageBase apply (MessageTool message) =
+  MessageTool (message {toolMessageBase = apply (toolMessageBase message)})
+mapMessageBase apply (MessageChat message) =
+  MessageChat (message {chatMessageBase = apply (chatMessageBase message)})
+mapMessageBase apply (MessageFunction message) =
+  MessageFunction (message {functionMessageBase = apply (functionMessageBase message)})
+mapMessageBase _ message@(MessageRemove _) = message
 
 -- | The invocation parameters of a call.
 --
@@ -1749,23 +1763,33 @@ formatForTracing = map formatMessage
 -- | Format one message for tracing.
 formatMessage :: Message -> Message
 formatMessage message = case message of
-  AI assistant ->
-    AI (assistant {aiMessageBase = formatBaseMessage (aiMessageBase assistant)})
-  Human human ->
-    Human (human {humanMessageBase = formatBaseMessage (humanMessageBase human)})
-  System system ->
-    System (system {systemMessageBase = formatBaseMessage (systemMessageBase system)})
+  MessageAI assistant ->
+    MessageAI (assistant {aiMessageBase = formatBaseMessage (aiMessageBase assistant)})
+  MessageHuman human ->
+    MessageHuman (human {humanMessageBase = formatBaseMessage (humanMessageBase human)})
+  MessageSystem system ->
+    MessageSystem (system {systemMessageBase = formatBaseMessage (systemMessageBase system)})
+  MessageTool tool ->
+    MessageTool (tool {toolMessageBase = formatBaseMessage (toolMessageBase tool)})
+  MessageChat chat ->
+    MessageChat (chat {chatMessageBase = formatBaseMessage (chatMessageBase chat)})
+  MessageFunction function ->
+    MessageFunction
+      (function {functionMessageBase = formatBaseMessage (functionMessageBase function)})
+  MessageRemove _ -> message
 
 -- | Format the common fields of one message for tracing.
 formatBaseMessage :: BaseMessage -> BaseMessage
 formatBaseMessage base =
-  base {baseMessageContent = formatContent (baseMessageContent base)}
+  setMessageContent (formatContent (baseMessageContent base)) base
 
 -- | Format one content for tracing.
 formatContent :: Content -> Content
 formatContent content = case content of
   TextContent _ -> content
-  BlockContent blocks -> BlockContent (map formatBlock blocks)
+  BlockContent blocks ->
+    BlockContent
+      (map (contentBlockFromValue . formatBlock . contentBlockToValue) blocks)
 
 -- | Format one content block for tracing.
 formatBlock :: Value -> Value
