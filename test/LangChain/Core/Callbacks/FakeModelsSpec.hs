@@ -2,10 +2,21 @@ module LangChain.Core.Callbacks.FakeModelsSpec (spec) where
 
 import Control.Exception (SomeException, displayException, evaluate, try)
 import Control.Monad (forM)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf)
 import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import GHC.Clock (getMonotonicTime)
+import LangChain.Core.Callbacks.Base
+  ( CallbackEvent (..)
+  , CallbackHandler (..)
+  , CallbackSpec (..)
+  , defaultHandlerIgnore
+  )
+import LangChain.Core.Callbacks.Config
+  ( RunnableConfig (..)
+  , defaultRunnableConfig
+  )
 import LangChain.Core.Callbacks.FakeModels
   ( FakeListChatModelError
   , FakeListModelOptions (..)
@@ -13,6 +24,7 @@ import LangChain.Core.Callbacks.FakeModels
   , defaultFakeListModelOptions
   , defaultFakeMessagesListModelOptions
   , fakeChatModel
+  , genericFakeChatModel
   , newFakeListModel
   , newFakeListModelWith
   , newFakeMessagesListModel
@@ -20,12 +32,14 @@ import LangChain.Core.Callbacks.FakeModels
   , parrotFakeChatModel
   )
 import LangChain.Core.LanguageModels.ChatModels
-  ( ChatModel (..)
+  ( CallOptions (..)
+  , ChatModel (..)
   , ModelInput (..)
   , batchChatModel
   , defaultCallOptions
   , defaultGenerateRequest
   , invokeChatModel
+  , streamChatModel
   )
 import LangChain.Core.Messages
   ( AIMessageChunk (..)
@@ -50,7 +64,8 @@ import Test.Hspec
 
 -- | The tests of the fake chat models: the cycling position of the
 -- message-list and string-list models, their optional sleep, the streamed
--- chunks and their configured failure, and the order of a batch.
+-- chunks and their configured failure, the generic model's producer, whitespace
+-- split, new-token dispatch and last-chunk marker, and the order of a batch.
 spec :: Spec
 spec = describe "LangChain.Core.Callbacks.FakeModels" $ do
   describe "FakeMessagesListModel" $ do
@@ -126,6 +141,43 @@ spec = describe "LangChain.Core.Callbacks.FakeModels" $ do
       messageText message `shouldBe` "fake response"
       chatModelType fakeChatModel `shouldBe` "fake-chat-model"
 
+  describe "GenericFakeChatModel" $ do
+    it "returns the next message of its producer" $ do
+      messagesRef <-
+        newIORef
+          [ AI (aiMessage (TextContent "first"))
+          , AI (aiMessage (TextContent "second"))
+          ]
+      let producer =
+            atomicModifyIORef' messagesRef $ \case
+              (next : rest) -> (rest, next)
+              [] -> ([], AI (aiMessage (TextContent "exhausted")))
+          model = genericFakeChatModel producer
+      messages <- forM [1 .. 2 :: Int] $ \_ ->
+        invokeChatModel model (ModelText "hello") defaultCallOptions
+      map messageText messages `shouldBe` ["first", "second"]
+
+    it "splits hello world into hello, space and world and marks the last chunk" $ do
+      eventsRef <- newIORef []
+      let config =
+            defaultRunnableConfig
+              { rcCallbacks = HandlerList [recordingHandler eventsRef]
+              }
+          options = defaultCallOptions {callConfig = config}
+          producer = pure (AI (aiMessage (TextContent "hello world")))
+      chunks <-
+        streamChatModel
+          (genericFakeChatModel producer)
+          (ModelText "hello")
+          options
+      map messageChunkText chunks `shouldBe` ["hello", " ", "world"]
+      map messageChunkPosition chunks
+        `shouldBe` [Nothing, Nothing, Just ChunkPositionLast]
+      events <- reverse <$> readIORef eventsRef
+      let tokens = [token | EvLlmNewToken _ token _ <- events]
+      length tokens `shouldBe` length chunks
+      tokens `shouldBe` ["hello", " ", "world"]
+
   describe "ParrotFakeChatModel" $ do
     it "returns the last message two from a parrot model" $ do
       message <-
@@ -176,3 +228,26 @@ chunkPosition chunk =
   case chatGenerationChunkMessage chunk of
     AIChunk assistant -> aiChunkPosition assistant
     HumanChunk _ -> Nothing
+
+-- | The text content of one streamed message chunk.
+messageChunkText :: MessageChunk -> Text
+messageChunkText (AIChunk assistant) =
+  case messageContent (AI (aiChunkMessage assistant)) of
+    TextContent text -> text
+    BlockContent _ -> ""
+messageChunkText (HumanChunk _) = ""
+
+-- | The chunk position of one streamed message chunk.
+messageChunkPosition :: MessageChunk -> Maybe ChunkPosition
+messageChunkPosition (AIChunk assistant) = aiChunkPosition assistant
+messageChunkPosition (HumanChunk _) = Nothing
+
+-- | A handler that records every event it receives.
+recordingHandler :: IORef [CallbackEvent] -> CallbackHandler
+recordingHandler eventsRef =
+  CallbackHandler
+    { handlerName = "recording"
+    , handlerIgnore = defaultHandlerIgnore
+    , handlerRaiseError = False
+    , handlerOn = \event -> modifyIORef' eventsRef (event :)
+    }

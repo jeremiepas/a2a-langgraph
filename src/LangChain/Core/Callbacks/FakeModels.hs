@@ -11,9 +11,10 @@
 -- model cycles through its texts, streams their characters and can fail at a
 -- configured chunk number; the simple model answers @fake response@; the
 -- generic model consumes an IO message producer and splits a streamed AI
--- message on whitespace while keeping the whitespace; and the parrot model
--- returns the last input message and refuses an empty message list. The models
--- need no network, provider client or tokenizer.
+-- message on whitespace while keeping the whitespace, reporting every piece
+-- through the run manager's new-token event and marking the last piece; and the
+-- parrot model returns the last input message and refuses an empty message
+-- list. The models need no network, provider client or tokenizer.
 module LangChain.Core.Callbacks.FakeModels
   ( FakeListChatModelError
     -- ^ The failure raised by a fake list model at a chosen streamed piece.
@@ -200,9 +201,11 @@ type GenericFakeChatModel = ChatModel
 
 -- | Build a fake model from an IO message producer.
 --
--- Every generation consumes one message from the producer. Streaming consumes
--- one message and splits its text on whitespace, keeping the whitespace pieces,
--- and marks the last piece as 'ChunkPositionLast'.
+-- Every generation consumes the next message from the producer. Streaming
+-- consumes one message and splits its text on whitespace, keeping the
+-- whitespace pieces, marks the last piece as 'ChunkPositionLast' and reports
+-- each piece through the run manager's new-token event when the stream runs
+-- through 'LangChain.Core.LanguageModels.ChatModels.streamChatModel'.
 genericFakeChatModel :: IO Message -> GenericFakeChatModel
 genericFakeChatModel nextMessage =
   (simpleChatModel "generic-fake-chat-model" (\_ -> nextMessage))
