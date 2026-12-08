@@ -624,6 +624,47 @@ spec = describe "LangChain.Core.Tools.Base" $ do
           , "description" .= ("Docstring thing." :: Text)
           ]
 
+    it "filters the generic injected argument marker too" $ do
+      let tool =
+            (structuredTool Content)
+              { baseToolArgsSchema =
+                  ArgsDeclared
+                    { argsDeclaredTitle = Nothing
+                    , argsDeclaredDescription = Nothing
+                    , argsDeclaredArgs =
+                        [ arg "x" "integer" True
+                        , injectedArg "state" "object" InjectedToolArg
+                        ]
+                    }
+              }
+      toolArgs tool
+        `shouldBe` object
+          [ "x"
+              .= object
+                [ "title" .= ("X" :: Text)
+                , "type" .= ("integer" :: Text)
+                ]
+          , "state"
+              .= object
+                [ "title" .= ("State" :: Text)
+                , "type" .= ("object" :: Text)
+                ]
+          ]
+      toolCallSchema tool
+        `shouldBe` object
+          [ "type" .= ("object" :: Text)
+          , "properties"
+              .= object
+                [ "x"
+                    .= object
+                      [ "title" .= ("X" :: Text)
+                      , "type" .= ("integer" :: Text)
+                      ]
+                ]
+          , "required" .= (["x"] :: [Text])
+          , "description" .= ("Docstring thing." :: Text)
+          ]
+
   describe "ToolRun" $ do
     it "carries the call identifier and the injected argument values" $ do
       let context =

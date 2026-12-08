@@ -329,7 +329,7 @@ toolCallSchema tool =
       argsSchema
         title
         (Just (fromMaybe (baseToolDescription tool) description))
-        (filter isModelVisible args)
+        (modelVisibleArgs args)
 
 -- | Validate an argument object against an argument schema.
 --
@@ -345,7 +345,7 @@ validateArgs schema arguments =
     ArgsJson value -> validateJsonArgs value arguments
     ArgsDeclared _ _ args ->
       validateDeclaredArgs
-        (filter isModelVisible (schemaArgs args))
+        (modelVisibleArgs (schemaArgs args))
         arguments
 
 -- | Validate an argument object against a declared argument list.
@@ -821,7 +821,7 @@ isSingleInputTool tool =
   case baseToolArgsSchema tool of
     ArgsJson value -> propertyNames value == ["tool_input"]
     ArgsDeclared _ _ args ->
-      [argSpecName arg | arg <- schemaArgs args, isModelVisible arg]
+      map argSpecName (modelVisibleArgs (schemaArgs args))
         == ["tool_input"]
 
 -- | The number of arguments in an argument object, or one for a non-object.
@@ -841,13 +841,25 @@ propertyNames (Object schema) =
     _ -> []
 propertyNames _ = []
 
+-- | The arguments that are part of the schema a model sees.
+--
+-- An injected argument is declared on the tool but supplied by the caller, so
+-- it is removed from the tool-call schema and from argument validation. The
+-- callback arguments are removed earlier by 'schemaArgs' whatever their
+-- declaration says.
+modelVisibleArgs :: [ArgSpec] -> [ArgSpec]
+modelVisibleArgs = filter isModelVisible
+
 -- | Whether an argument is part of the schema a model sees.
 --
 -- An injected argument is declared on the tool but supplied by the caller, so
 -- the model never sees it. The callback arguments are removed by 'argsSchema'
 -- whatever their declaration says.
 isModelVisible :: ArgSpec -> Bool
-isModelVisible arg = argSpecInjected arg == Nothing
+isModelVisible arg =
+  case argSpecInjected arg of
+    Nothing -> True
+    Just _ -> False
 
 -- | Whether an argument is one of the callback arguments that never reach a
 -- schema.
