@@ -42,7 +42,7 @@ import Data.Either (partitionEithers)
 import Data.Foldable (toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Scientific (toRealFloat)
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -637,20 +637,85 @@ rawToolCalls base =
     Just (Array rawCalls) -> defaultToolParser (toList rawCalls)
     _ -> ([], [])
 
+-- | Parse a JSON text that may still be missing its closing braces, following
+-- the Python @parse_partial_json@.
+--
+-- A text that reads as JSON is returned unchanged. Otherwise the text is
+-- rescanned: an unfinished string is closed, raw newlines inside a string are
+-- escaped, the missing @}@ and @]@ closers are appended in reverse open order,
+-- and the longest prefix that then reads as JSON is returned. A mismatched
+-- closing character, or a text with no JSON prefix, is 'Nothing'.
+parsePartialJson :: Text -> Maybe Value
+parsePartialJson raw =
+  case eitherDecodeStrict' (encodeUtf8 raw) of
+    Right value -> Just value
+    Left _ ->
+      case scanPartial (Text.unpack raw) of
+        Nothing -> Nothing
+        Just (elements, closers) ->
+          listToMaybe
+            ( mapMaybe
+                decodeCandidate
+                [ concat (take count elements) <> closers
+                | count <- [length elements, length elements - 1 .. 0]
+                ]
+            )
+  where
+    decodeCandidate :: String -> Maybe Value
+    decodeCandidate candidate =
+      case eitherDecodeStrict' (encodeUtf8 (Text.pack candidate)) of
+        Right value -> Just value
+        Left _ -> Nothing
+
+-- | Scan a text into its normalised characters and the missing closers.
+--
+-- The characters are split into elements so that a raw newline inside a string
+-- becomes the two-character escape @\\n@ and can be removed as one element by
+-- the prefix search. The closers are in the order they must be appended.
+scanPartial :: String -> Maybe ([String], String)
+scanPartial input = do
+  (reversed, closers) <- go False False [] [] input
+  pure (reverse reversed, closers)
+  where
+    go :: Bool -> Bool -> [String] -> String -> String -> Maybe ([String], String)
+    go inside escaped reversed closers [] =
+      let (reversed', closing)
+            | inside = (if escaped then drop 1 reversed else reversed, ["\""])
+            | otherwise = (reversed, [])
+       in Just (closing <> reversed', closers)
+    go inside escaped reversed closers (char : rest)
+      | inside =
+          case char of
+            '"'
+              | not escaped -> go False False ("\"" : reversed) closers rest
+            '\n'
+              | not escaped -> go True False ("\\n" : reversed) closers rest
+            '\\' -> go True (not escaped) ("\\" : reversed) closers rest
+            _ -> go True False ([char] : reversed) closers rest
+      | char == '"' = go True False ("\"" : reversed) closers rest
+      | char == '{' = go False False ("{" : reversed) ('}' : closers) rest
+      | char == '[' = go False False ("[" : reversed) (']' : closers) rest
+      | char == '}' || char == ']' =
+          case closers of
+            (top : remaining)
+              | top == char -> go False False ([char] : reversed) remaining rest
+            _ -> Nothing
+      | otherwise = go False False ([char] : reversed) closers rest
+
 -- | Parse one tool-call fragment into a valid or invalid call.
 --
 -- A missing or empty argument text becomes an empty object. A text that reads
--- as a JSON object becomes a valid call with the chunk's name, identifier and
--- argument object. Any other text, including text that does not parse or parses
--- to a non-object, becomes an invalid call that keeps the raw argument text and
--- has no error text.
+-- as a JSON object, or that can be completed as partial JSON into an object,
+-- becomes a valid call with the chunk's name, identifier and argument object.
+-- Any other text, including text that parses to a non-object, becomes an
+-- invalid call that keeps the raw argument text and has no error text.
 parseToolCallChunk :: ToolCallChunk -> Either InvalidToolCall ToolCall
 parseToolCallChunk chunk =
   case toolCallChunkArgs chunk of
     Just rawArguments
       | not (Text.null rawArguments) ->
-          case eitherDecodeStrict' (encodeUtf8 rawArguments) :: Either String Value of
-            Right arguments@(Object _) ->
+          case parsePartialJson rawArguments of
+            Just arguments@(Object _) ->
               Right
                 ToolCall
                   { toolCallId = toolCallChunkId chunk

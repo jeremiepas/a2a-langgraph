@@ -193,6 +193,57 @@ spec = describe "LangChain.Core.Messages.AI" $ do
       aiInvalidToolCalls (aiChunkMessage message)
         `shouldBe` [invalidToolCall Nothing (Just "foo") (Just "[1]") Nothing]
 
+    it "completes an incomplete object" $ do
+      let chunk = toolCallChunk Nothing (Just "foo") (Just "{\"a\": 1") (Just 0)
+          message =
+            newAIMessageChunk
+              (newAIMessage (baseMessage (TextContent "")) [] [] Nothing)
+              [chunk]
+              Nothing
+      aiToolCalls (aiChunkMessage message)
+        `shouldBe` [toolCall Nothing "foo" (object ["a" .= (1 :: Int)])]
+      aiInvalidToolCalls (aiChunkMessage message) `shouldBe` []
+
+    it "completes an incomplete nested object and array" $ do
+      let chunk =
+            toolCallChunk
+              (Just "1")
+              (Just "foo")
+              (Just "{\"a\": {\"b\": [1, 2")
+              (Just 0)
+          message =
+            newAIMessageChunk
+              (newAIMessage (baseMessage (TextContent "")) [] [] Nothing)
+              [chunk]
+              Nothing
+      aiToolCalls (aiChunkMessage message)
+        `shouldBe`
+          [ toolCall
+              (Just "1")
+              "foo"
+              (object ["a" .= object ["b" .= [1 :: Int, 2]]])
+          ]
+
+    it "closes an unfinished string" $ do
+      let chunk = toolCallChunk Nothing (Just "foo") (Just "{\"a\": \"b") (Just 0)
+          message =
+            newAIMessageChunk
+              (newAIMessage (baseMessage (TextContent "")) [] [] Nothing)
+              [chunk]
+              Nothing
+      aiToolCalls (aiChunkMessage message)
+        `shouldBe` [toolCall Nothing "foo" (object ["a" .= ("b" :: Text)])]
+
+    it "drops a trailing comma" $ do
+      let chunk = toolCallChunk Nothing (Just "foo") (Just "{\"a\": 1,") (Just 0)
+          message =
+            newAIMessageChunk
+              (newAIMessage (baseMessage (TextContent "")) [] [] Nothing)
+              [chunk]
+              Nothing
+      aiToolCalls (aiChunkMessage message)
+        `shouldBe` [toolCall Nothing "foo" (object ["a" .= (1 :: Int)])]
+
     it "converts an AI chunk x with identifier 1 to an AI message without chunks" $ do
       let chunk =
             newAIMessageChunk
@@ -372,6 +423,18 @@ spec = describe "LangChain.Core.Messages.AI" $ do
         (messageText . messageChunkToMessage)
         (addMessageChunk (AIChunk first) [AIChunk other])
         `shouldBe` Right "xy"
+
+    it "completes a partial tool-call fragment when the chunks are added" $ do
+      let first =
+            aiChunkWithChunks
+              [toolCallChunk (Just "1") (Just "foo") (Just "{\"a\": 1") (Just 0)]
+          other =
+            aiChunkWithChunks
+              [toolCallChunk Nothing Nothing (Just "}") (Just 0)]
+      fmap
+        (aiToolCalls . aiChunkMessage)
+        (addAIMessageChunks first [other])
+        `shouldBe` Right [toolCall (Just "1") "foo" (object ["a" .= (1 :: Int)])]
 
   describe "content-block view" $ do
     it "short-circuits a v1 block content" $ do
