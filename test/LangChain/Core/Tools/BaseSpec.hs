@@ -1,6 +1,6 @@
 module LangChain.Core.Tools.BaseSpec (spec) where
 
-import Control.Exception (throwIO)
+import Control.Exception (Exception, throwIO)
 import Data.Aeson
   ( Value (..)
   , eitherDecodeStrict'
@@ -42,6 +42,12 @@ import Test.Hspec
   , shouldBe
   , shouldThrow
   )
+
+-- | The error a tool raises when its input parsing is not implemented.
+newtype NotImplementedError = NotImplementedError ()
+  deriving stock (Eq, Show)
+
+instance Exception NotImplementedError
 
 -- | An argument declaration without a description.
 arg :: Text -> Text -> Bool -> ArgSpec
@@ -475,6 +481,31 @@ spec = describe "LangChain.Core.Tools.Base" $ do
           arguments
           run
       handlerResult `shouldBe` ToolResultValue (String "foo bar")
+
+    it "propagates the NotImplementedError raised while parsing the input" $ do
+      let failure = NotImplementedError ()
+          validArguments =
+            object
+              [ "bar" .= (1 :: Int)
+              , "baz" .= ("value" :: Text)
+              ]
+          settings =
+            [ ValidationErrorRaise
+            , ValidationErrorDefault
+            , ValidationErrorText "foo bar"
+            , ValidationErrorHandler (\_ -> pure (String "foo bar"))
+            ]
+          raisingTool setting =
+            (structuredTool Content)
+              { baseToolHandleValidationError = setting
+              , baseToolRun = \_ _ -> throwIO failure
+              }
+      mapM_
+        ( \setting ->
+            runTool (raisingTool setting) validArguments run
+              `shouldThrow` (== failure)
+        )
+        settings
 
   describe "declared schema" $ do
     it "renders the titles, descriptions and required names" $ do

@@ -495,25 +495,35 @@ runToolText tool value run = do
 -- A 'ToolException' raised by the call is subject to the tool error policy
 -- 'baseToolHandleToolError': an unhandled exception is re-raised, a handled one
 -- becomes the run's content, and a handled error invoked with a full tool call
--- becomes an error 'ToolMessage'. Every other exception propagates.
+-- becomes an error 'ToolMessage'. A validation failure raised while the
+-- arguments are checked is subject to the validation error policy
+-- 'baseToolHandleValidationError'. Every exception that is neither a tool
+-- exception nor a validation failure propagates unchanged, whatever either
+-- policy says.
 runTool :: BaseTool -> Value -> ToolRun -> IO ToolResult
 runTool tool arguments run = do
-  outcome <- try (runToolValue tool arguments run)
-  case outcome of
+  parsed <- try (parseArguments tool arguments)
+  case parsed of
     Left exception -> applyRunError tool run exception
-    Right value -> finalizeValue tool run value
+    Right () -> do
+      outcome <- try (baseToolRun tool run arguments)
+      case outcome of
+        Left exception -> applyToolError tool run exception
+        Right value -> finalizeValue tool run value
 
--- | The call path of 'runTool' before the tool error policy is applied.
+-- | Check the arguments of a run before the call.
 --
--- The single-input rule and argument validation raise 'ToolFailure' values;
--- the call itself raises whatever exception the tool chooses. 'runTool' wraps
--- the whole path so the policy sees a tool exception from any of them.
-runToolValue :: BaseTool -> Value -> ToolRun -> IO Value
-runToolValue tool arguments run = do
+-- The single-input rule and argument validation run here. A tool exception the
+-- single-input rule raises is subject to the tool error policy, a validation
+-- failure is subject to the validation error policy and every other exception
+-- propagates whatever that policy says. The call itself runs after this check,
+-- so an exception it raises is never mistaken for a validation failure.
+parseArguments :: BaseTool -> Value -> IO ()
+parseArguments tool arguments = do
   enforceSingleInput tool arguments
   case validateArgs (baseToolArgsSchema tool) arguments of
     Left message -> throwIO (ToolFailureValidation message)
-    Right () -> baseToolRun tool run arguments
+    Right () -> pure ()
 
 -- | Turn the value of a successful call into a run result.
 --
