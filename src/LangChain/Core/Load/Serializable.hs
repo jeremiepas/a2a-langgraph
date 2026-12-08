@@ -19,6 +19,8 @@ module LangChain.Core.Load.Serializable
   , toSerialized
   , serializedToValue
   , fromLoaded
+  , loadedObjectValue
+  , lcFieldsFromEnvelope
   ) where
 
 import Data.Aeson (Value (..), object, toJSON, (.=))
@@ -347,3 +349,61 @@ lcValueToValue = \case
   LCNested (SomeSerializable nested) -> serializedToValue (toSerialized nested)
   LCList values -> toJSON (map lcValueToValue values)
   LCMap values -> lcValueObject (LCFields values)
+
+-- | Write loaded constructor arguments as a JSON object.
+--
+-- The message declarations build their JSON form and hand it to
+-- 'lcFieldsFromEnvelope'; the reader hands the loaded arguments back to the
+-- same declarations, which convert them with this function before decoding.
+loadedObjectValue :: Map.Map Text Loaded -> Value
+loadedObjectValue values =
+  Object
+    ( KeyMap.fromList
+        [ (Key.fromText key, loadedToValue child)
+        | (key, child) <- Map.toList values
+        ]
+    )
+
+-- | Write a loaded value back as JSON without building its serializable
+-- objects again.
+loadedToValue :: Loaded -> Value
+loadedToValue = \case
+  LoadedNull -> Null
+  LoadedBool value -> Bool value
+  LoadedNumber value -> Number value
+  LoadedString value -> String value
+  LoadedArray values -> toJSON (map loadedToValue values)
+  LoadedObject values ->
+    Object
+      ( KeyMap.fromList
+          [ (Key.fromText key, loadedToValue child)
+          | (key, child) <- Map.toList values
+          ]
+      )
+  LoadedSerializable serializable ->
+    serializedToValue (toSerialized serializable)
+
+-- | Read the @data@ object of a message envelope, or a bare data object, as
+-- constructor arguments.
+--
+-- A message type's own JSON form is often an envelope with a @data@ object;
+-- the serialization form wants the constructor arguments themselves, so the
+-- @data@ object is unwrapped when it is present and the whole object is used
+-- otherwise.
+lcFieldsFromEnvelope :: Value -> LCFields
+lcFieldsFromEnvelope (Object envelope) =
+  case KeyMap.lookup "data" envelope of
+    Just dataValue@(Object _) -> lcFieldsFromValue dataValue
+    _ -> lcFieldsFromValue (Object envelope)
+lcFieldsFromEnvelope _ = LCFields Map.empty
+
+-- | Read a JSON object as plain constructor arguments.
+lcFieldsFromValue :: Value -> LCFields
+lcFieldsFromValue (Object objectValue) =
+  LCFields
+    ( Map.fromList
+        [ (Key.toText key, LCPlain child)
+        | (key, child) <- KeyMap.toList objectValue
+        ]
+    )
+lcFieldsFromValue _ = LCFields Map.empty

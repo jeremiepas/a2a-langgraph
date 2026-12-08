@@ -58,6 +58,14 @@ import LangChain.Core.Load.Validation
   , lcEscapedKey
   , unescapeValue
   )
+import LangChain.Core.Messages.AI (AIMessage, AIMessageChunk)
+import LangChain.Core.Messages.Base (BaseMessage)
+import LangChain.Core.Messages.Chat (ChatMessage, ChatMessageChunk)
+import LangChain.Core.Messages.Function (FunctionMessage, FunctionMessageChunk)
+import LangChain.Core.Messages.Human (HumanMessage, HumanMessageChunk)
+import LangChain.Core.Messages.Modifier (RemoveMessage)
+import LangChain.Core.Messages.System (SystemMessage, SystemMessageChunk)
+import LangChain.Core.Messages.Tool (ToolMessage, ToolMessageChunk)
 
 -- | The allowed list the reader builds from: the identifiers a caller permits
 -- and, for each, the decoder that constructs its value.
@@ -128,19 +136,48 @@ registryLookup registry identifier =
 
 -- | The named set of the modern message types.
 --
--- The ported message types are added once their declarations exist; the set is
--- kept as a named registry so a caller selects the same @messages@ mode as the
--- Python reader.
+-- It holds the nine types of the Python @_MESSAGES_ALLOWED_CLASS_NAMES@:
+-- 'AIMessage', 'AIMessageChunk', 'HumanMessage', 'HumanMessageChunk',
+-- 'SystemMessage', 'SystemMessageChunk', 'ToolMessage', 'ToolMessageChunk' and
+-- 'RemoveMessage'. The base, chat and function types are kept out, exactly as
+-- the Python @messages@ mode keeps them out.
 messagesRegistry :: Registry
-messagesRegistry = emptyRegistry
+messagesRegistry =
+  registryFromTypes
+    [ RegistryEntry (Proxy @AIMessage)
+    , RegistryEntry (Proxy @AIMessageChunk)
+    , RegistryEntry (Proxy @HumanMessage)
+    , RegistryEntry (Proxy @HumanMessageChunk)
+    , RegistryEntry (Proxy @SystemMessage)
+    , RegistryEntry (Proxy @SystemMessageChunk)
+    , RegistryEntry (Proxy @ToolMessage)
+    , RegistryEntry (Proxy @ToolMessageChunk)
+    , RegistryEntry (Proxy @RemoveMessage)
+    ]
 
 -- | The named set of the ported core types.
 --
--- The generation, agent and runnable types are added once their declarations
--- exist; the set is kept as a named registry so a caller selects the same
--- @core@ mode as the Python reader.
+-- It holds every ported message type, including the base, chat and function
+-- types the @messages@ mode excludes. The generations, agent actions and
+-- runnables of the Python @core@ mode are added by the changes that port them.
 coreRegistry :: Registry
-coreRegistry = emptyRegistry
+coreRegistry =
+  registryFromTypes
+    [ RegistryEntry (Proxy @AIMessage)
+    , RegistryEntry (Proxy @AIMessageChunk)
+    , RegistryEntry (Proxy @BaseMessage)
+    , RegistryEntry (Proxy @HumanMessage)
+    , RegistryEntry (Proxy @HumanMessageChunk)
+    , RegistryEntry (Proxy @SystemMessage)
+    , RegistryEntry (Proxy @SystemMessageChunk)
+    , RegistryEntry (Proxy @ChatMessage)
+    , RegistryEntry (Proxy @ChatMessageChunk)
+    , RegistryEntry (Proxy @FunctionMessage)
+    , RegistryEntry (Proxy @FunctionMessageChunk)
+    , RegistryEntry (Proxy @ToolMessage)
+    , RegistryEntry (Proxy @ToolMessageChunk)
+    , RegistryEntry (Proxy @RemoveMessage)
+    ]
 
 -- | The options that govern one read: the allowed registry, the accepted root
 -- namespaces, the caller's secret map, the nesting limit, the

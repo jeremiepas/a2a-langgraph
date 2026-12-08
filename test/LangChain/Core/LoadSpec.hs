@@ -77,6 +77,13 @@ import LangChain.Core.Load.Validation
   , needsEscaping
   , unescapeValue
   )
+import LangChain.Core.Messages
+  ( AIMessage
+  , Content (..)
+  , RemoveMessage
+  , aiMessage
+  , newRemoveMessage
+  )
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
 
 -- | A type that leaves the default serialization opt-out in place.
@@ -372,66 +379,6 @@ instance LCSerializable MixedList where
           ]
       )
 
--- | A message-like serializable type with the current message identifier. It is
--- used to prove that the message set admits a constructor, that an old message
--- identifier is translated to it, and that a @not_implemented@ argument is
--- refused or ignored before the message is built.
-data AIMessage = AIMessage
-  { aiMessageContent :: !Text
-  , aiMessageExtra :: !(Maybe Text)
-  }
-  deriving stock (Eq, Show)
-
-instance LCSerializable AIMessage where
-  lcId _ = ["langchain_core", "messages", "ai", "AIMessage"]
-  lcIsSerializable _ = True
-  lcToKwargs value =
-    objectFields
-      [ LCField
-          { lcFieldName = "content"
-          , lcFieldRequired = True
-          , lcFieldDefault = Nothing
-          , lcFieldValue = LCPlain (String (aiMessageContent value))
-          }
-      , LCField
-          { lcFieldName = "extra"
-          , lcFieldRequired = False
-          , lcFieldDefault = Just Null
-          , lcFieldValue =
-              maybe (LCPlain Null) (LCPlain . String) (aiMessageExtra value)
-          }
-      ]
-  lcFromKwargs kwargs = do
-    content <- expectText "content" kwargs
-    extra <- case Map.lookup "extra" kwargs of
-      Nothing -> Right Nothing
-      Just LoadedNull -> Right Nothing
-      Just (LoadedString text) -> Right (Just text)
-      Just _ -> Left (LCInvalidShape "extra")
-    Right (AIMessage content extra)
-
--- | A message type that declares the current @RemoveMessage@ identifier, used
--- to prove that the JavaScript identifier without the module segment is
--- translated to it before the registry lookup.
-data RemoveMessage = RemoveMessage
-  { removeMessageId :: !Text
-  }
-  deriving stock (Eq, Show)
-
-instance LCSerializable RemoveMessage where
-  lcId _ = ["langchain_core", "messages", "modifier", "RemoveMessage"]
-  lcIsSerializable _ = True
-  lcToKwargs value =
-    objectFields
-      [ LCField
-          { lcFieldName = "id"
-          , lcFieldRequired = True
-          , lcFieldDefault = Nothing
-          , lcFieldValue = LCPlain (String (removeMessageId value))
-          }
-      ]
-  lcFromKwargs kwargs = RemoveMessage <$> expectText "id" kwargs
-
 -- | The target of the caller-added mapping scenario, with the same constructor
 -- arguments as the old @Foo@.
 data Foo2 = Foo2
@@ -462,16 +409,6 @@ instance LCSerializable Foo2 where
     bar <- expectInt "bar" kwargs
     baz <- expectText "baz" kwargs
     Right (Foo2 bar baz)
-
--- | The test registry that stands in for the @messages@ set: it admits the
--- message type and refuses every other identifier.
-testMessagesRegistry :: Registry
-testMessagesRegistry =
-  registryFromTypes [RegistryEntry (Proxy :: Proxy AIMessage)]
-
--- | The policy that allows the test message type.
-testMessagesPolicy :: LoadPolicy
-testMessagesPolicy = defaultPolicy testMessagesRegistry
 
 -- | A type whose identifier is the bare root @["langchain"]@, used to prove
 -- that the root is not a valid namespace even when a registry declares it.
@@ -917,10 +854,10 @@ spec = describe "LangChain.Core.Load" $ do
                   .= (["langchain", "schema", "messages", "AIMessage"] :: [Text])
               , "kwargs" .= object ["content" .= ("hello" :: Text)]
               ]
-      case load testMessagesPolicy payload of
+      case load messagesPolicy payload of
         Right loaded ->
           (fromLoaded loaded :: Either LoadError AIMessage)
-            `shouldBe` Right (AIMessage "hello" Nothing)
+            `shouldBe` Right (aiMessage (TextContent "hello"))
         Left err -> expectationFailure ("unexpected load error: " <> show err)
     it "refuses langchain.chat_models.openai.ChatOpenAI under the messages registry" $ do
       let identifier = ["langchain", "chat_models", "openai", "ChatOpenAI"]
@@ -931,7 +868,7 @@ spec = describe "LangChain.Core.Load" $ do
               , "id" .= (identifier :: [Text])
               , "kwargs" .= object ["model" .= ("gpt-4" :: Text)]
               ]
-      case load testMessagesPolicy payload of
+      case load messagesPolicy payload of
         Left (LCIdentifierNotAllowed refused) -> refused `shouldBe` identifier
         Left err -> expectationFailure ("unexpected load error: " <> show err)
         Right _ -> expectationFailure "expected the messages registry to refuse the chat model"
@@ -982,6 +919,60 @@ spec = describe "LangChain.Core.Load" $ do
         Left (LCIdentifierNotAllowed ident) -> ident `shouldBe` identifier
         Left err -> expectationFailure ("unexpected error: " <> show err)
         Right _ -> expectationFailure "expected the core registry to refuse the caller type"
+  describe "The named registries hold every ported message type" $ do
+    let modernIdentifiers =
+          [ ["langchain_core", "messages", "ai", "AIMessage"]
+          , ["langchain_core", "messages", "ai", "AIMessageChunk"]
+          , ["langchain_core", "messages", "human", "HumanMessage"]
+          , ["langchain_core", "messages", "human", "HumanMessageChunk"]
+          , ["langchain_core", "messages", "system", "SystemMessage"]
+          , ["langchain_core", "messages", "system", "SystemMessageChunk"]
+          , ["langchain_core", "messages", "tool", "ToolMessage"]
+          , ["langchain_core", "messages", "tool", "ToolMessageChunk"]
+          , ["langchain_core", "messages", "modifier", "RemoveMessage"]
+          ] :: [LCId]
+        nonMessageIdentifiers =
+          [ ["langchain_core", "messages", "base", "BaseMessage"]
+          , ["langchain_core", "messages", "chat", "ChatMessage"]
+          , ["langchain_core", "messages", "chat", "ChatMessageChunk"]
+          , ["langchain_core", "messages", "function", "FunctionMessage"]
+          , ["langchain_core", "messages", "function", "FunctionMessageChunk"]
+          ] :: [LCId]
+        admits registry identifier =
+          case registryLookup registry identifier of
+            Left err -> expectationFailure ("unexpected registry error: " <> show err)
+            Right _ -> pure ()
+    it "admits the nine modern message identifiers in the messages registry" $ do
+      registryIds messagesRegistry `shouldBe` Set.fromList modernIdentifiers
+      mapM_ (admits messagesRegistry) modernIdentifiers
+    it "admits every ported message type in the core registry" $ do
+      registryIds coreRegistry
+        `shouldBe` Set.fromList (modernIdentifiers <> nonMessageIdentifiers)
+      mapM_ (admits coreRegistry) (modernIdentifiers <> nonMessageIdentifiers)
+    it "round-trips AIMessage content hello through the messages policy" $ do
+      let message = aiMessage (TextContent "hello")
+          payload =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id"
+                  .= (["langchain", "schema", "messages", "AIMessage"] :: [Text])
+              , "kwargs" .= object ["content" .= ("hello" :: Text)]
+              ]
+      loadAs messagesPolicy (dumpd message) `shouldBe` Right message
+      loadAs messagesPolicy payload `shouldBe` Right message
+    it "reads RemoveMessage msg-1 from the JavaScript identifier in the messages policy" $ do
+      let message = newRemoveMessage "msg-1"
+          payload =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id"
+                  .= (["langchain_core", "messages", "RemoveMessage"] :: [Text])
+              , "kwargs" .= object ["id" .= ("msg-1" :: Text)]
+              ]
+      loadAs messagesPolicy (dumpd message) `shouldBe` Right message
+      loadAs messagesPolicy payload `shouldBe` Right message
   describe "Load policy" $ do
     it "changes only the targeted field for each with function" $ do
       let registry = registryFromTypes [RegistryEntry (Proxy :: Proxy Point)]
@@ -1042,13 +1033,13 @@ spec = describe "LangChain.Core.Load" $ do
     it "reads valid text through the same reader as the value form" $ do
       let text =
             "{\"lc\":1,\"type\":\"constructor\",\"id\":[\"langchain\",\"schema\",\"messages\",\"AIMessage\"],\"kwargs\":{\"content\":\"hello\"}}"
-      case loads testMessagesPolicy text of
+      case loads messagesPolicy text of
         Right loaded ->
           (fromLoaded loaded :: Either LoadError AIMessage)
-            `shouldBe` Right (AIMessage "hello" Nothing)
+            `shouldBe` Right (aiMessage (TextContent "hello"))
         Left err -> expectationFailure ("unexpected load error: " <> show err)
     it "reports malformed text as LCJsonError" $ do
-      case loads testMessagesPolicy "{\"lc\": 1," of
+      case loads messagesPolicy "{\"lc\": 1," of
         Left (LCJsonError message) -> Text.null message `shouldBe` False
         Left err -> expectationFailure ("unexpected load error: " <> show err)
         Right _ -> expectationFailure "expected malformed text to be refused"
@@ -1118,7 +1109,7 @@ spec = describe "LangChain.Core.Load" $ do
       case load policy payload of
         Right loaded ->
           (fromLoaded loaded :: Either LoadError RemoveMessage)
-            `shouldBe` Right (RemoveMessage "msg-1")
+            `shouldBe` Right (newRemoveMessage "msg-1")
         Left err -> expectationFailure ("unexpected load error: " <> show err)
     it "maps langchain.schema.messages.AIMessage to ai.AIMessage and builds content hello" $ do
       let payload =
@@ -1129,10 +1120,10 @@ spec = describe "LangChain.Core.Load" $ do
                   .= (["langchain", "schema", "messages", "AIMessage"] :: [Text])
               , "kwargs" .= object ["content" .= ("hello" :: Text)]
               ]
-      case load testMessagesPolicy payload of
+      case load messagesPolicy payload of
         Right loaded ->
           (fromLoaded loaded :: Either LoadError AIMessage)
-            `shouldBe` Right (AIMessage "hello" Nothing)
+            `shouldBe` Right (aiMessage (TextContent "hello"))
         Left err -> expectationFailure ("unexpected load error: " <> show err)
     it "maps tests.load.Foo to tests.load.Foo2 with withMapping and builds Foo2 with the same arguments" $ do
       let mappings =
@@ -1238,17 +1229,17 @@ spec = describe "LangChain.Core.Load" $ do
                   ]
             ]
     it "refuses a not_implemented field with an error naming its identifier" $ do
-      case load testMessagesPolicy payload of
+      case load messagesPolicy payload of
         Left (LCNotImplemented refused repr) -> do
           refused `shouldBe` ["tests", "load", "Opaque"]
           repr `shouldBe` Just "Opaque(42)"
         Left err -> expectationFailure ("unexpected load error: " <> show err)
         Right _ -> expectationFailure "expected the not implemented field to be refused"
     it "turns the same field into null and builds the message with the ignore option" $ do
-      case load (withIgnoreUnserializableFields True testMessagesPolicy) payload of
+      case load (withIgnoreUnserializableFields True messagesPolicy) payload of
         Right loaded ->
           (fromLoaded loaded :: Either LoadError AIMessage)
-            `shouldBe` Right (AIMessage "hello" Nothing)
+            `shouldBe` Right (aiMessage (TextContent "hello"))
         Left err -> expectationFailure ("unexpected load error: " <> show err)
     it "turns a root not_implemented object into null when ignored" $ do
       case load (withIgnoreUnserializableFields True (defaultPolicy emptyRegistry)) notImplemented of
@@ -1296,28 +1287,28 @@ spec = describe "LangChain.Core.Load" $ do
             | otherwise = case Map.lookup "content" kwargs of
                 Just (LoadedString "Hello") -> Right ()
                 _ -> Left (LCValidationFailed identifier "unexpected arguments")
-          policy = withValidator checking testMessagesPolicy
+          policy = withValidator checking messagesPolicy
       case load policy (messagePayload "f-string") of
         Right loaded ->
           (fromLoaded loaded :: Either LoadError AIMessage)
-            `shouldBe` Right (AIMessage "Hello" Nothing)
+            `shouldBe` Right (aiMessage (TextContent "Hello"))
         Left err -> expectationFailure ("unexpected load error: " <> show err)
     it "refuses template_format jinja2 with the Jinja2 error while building f-string" $ do
-      case load testMessagesPolicy (messagePayload "jinja2") of
+      case load messagesPolicy (messagePayload "jinja2") of
         Left (LCValidationFailed identifier message) -> do
           identifier `shouldBe` expectedId
           ("Jinja2 templates are not allowed" `Text.isInfixOf` message)
             `shouldBe` True
         Left err -> expectationFailure ("unexpected load error: " <> show err)
         Right _ -> expectationFailure "expected the default validator to refuse jinja2"
-      case load testMessagesPolicy (messagePayload "f-string") of
+      case load messagesPolicy (messagePayload "f-string") of
         Right loaded ->
           (fromLoaded loaded :: Either LoadError AIMessage)
-            `shouldBe` Right (AIMessage "Hello" Nothing)
+            `shouldBe` Right (aiMessage (TextContent "Hello"))
         Left err -> expectationFailure ("unexpected load error: " <> show err)
     it "prevents construction when the validator returns an error" $ do
       let deny identifier _ = Left (LCValidationFailed identifier "blocked")
-          policy = withValidator deny testMessagesPolicy
+          policy = withValidator deny messagesPolicy
           payload = messagePayload "f-string"
       case load policy payload of
         Left (LCValidationFailed identifier message) -> do
@@ -1325,21 +1316,21 @@ spec = describe "LangChain.Core.Load" $ do
           message `shouldBe` "blocked"
         Left err -> expectationFailure ("unexpected load error: " <> show err)
         Right _ -> expectationFailure "expected the validator to prevent construction"
-      case load testMessagesPolicy payload of
+      case load messagesPolicy payload of
         Right loaded ->
           (fromLoaded loaded :: Either LoadError AIMessage)
-            `shouldBe` Right (AIMessage "Hello" Nothing)
+            `shouldBe` Right (aiMessage (TextContent "Hello"))
         Left err -> expectationFailure ("unexpected load error: " <> show err)
     it "passes the mapping key, not the resolved identifier, to the validator" $ do
       let checking identifier _ =
             if identifier == expectedId
               then Right ()
               else Left (LCValidationFailed identifier "unexpected identifier")
-          policy = withValidator checking testMessagesPolicy
+          policy = withValidator checking messagesPolicy
       case load policy (messagePayload "f-string") of
         Right loaded ->
           (fromLoaded loaded :: Either LoadError AIMessage)
-            `shouldBe` Right (AIMessage "Hello" Nothing)
+            `shouldBe` Right (aiMessage (TextContent "Hello"))
         Left err -> expectationFailure ("unexpected load error: " <> show err)
     it "exposes the default validator and refuses only jinja2 directly" $ do
       defaultInitValidator expectedId Map.empty `shouldBe` Right ()
