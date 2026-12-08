@@ -12,6 +12,8 @@
 --
 -- 'retryDelayFor' returns the wait before an attempt: the exponential wait of
 -- the call, capped at its maximum, plus a random jitter when one is configured.
+-- 'retryDelayForWithDraw' is the test hook of that wait: it takes the random
+-- draw of the jitter, so a test can fix it.
 -- 'retryCall' runs the action with the attempt number until it succeeds, until
 -- the maximum number of attempts is reached, or after a failure the predicate
 -- refuses; then the last failure reaches the caller. The action receives the
@@ -28,6 +30,7 @@ module LangChain.Core.Callbacks.Retry
   , RetrySettings (..)
   , defaultRetrySettings
   , retryDelayFor
+  , retryDelayForWithDraw
   , retryAttemptTag
   , retryCall
   , retryBatch
@@ -104,7 +107,16 @@ defaultRetrySettings =
 -- attempt minus one, capped at the maximum, plus a random value in
 -- @[0, jitterAmount)@ when the settings carry jitter.
 retryDelayFor :: RetrySettings -> Int -> IO Double
-retryDelayFor settings attempt
+retryDelayFor = retryDelayForWithDraw (\width -> randomRIO (0, width))
+
+-- | The wait in seconds before an attempt with a supplied random draw.
+--
+-- This is the test hook of 'retryDelayFor': the draw receives the width of
+-- the jitter of the settings and returns the jitter to add. 'retryDelayFor'
+-- draws a uniform random value in @[0, width)@. The attempt is counted from
+-- one, and the draw is called only when the settings carry jitter.
+retryDelayForWithDraw :: (Double -> IO Double) -> RetrySettings -> Int -> IO Double
+retryDelayForWithDraw drawJitter settings attempt
   | not (retryWaitExponential settings) = pure 0
   | otherwise = do
       let params = fromMaybe defaultExponentialJitter (retryJitter settings)
@@ -115,7 +127,7 @@ retryDelayFor settings attempt
       jitter <- case retryJitter settings of
         Just jitterParams
           | jitterAmount jitterParams > 0 ->
-              randomRIO (0, jitterAmount jitterParams)
+              drawJitter (jitterAmount jitterParams)
         _ -> pure 0
       pure (capped + jitter)
 

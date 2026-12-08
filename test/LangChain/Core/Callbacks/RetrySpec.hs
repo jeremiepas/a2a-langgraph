@@ -14,11 +14,15 @@ import LangChain.Core.Callbacks.Manager
   , childManager
   )
 import LangChain.Core.Callbacks.Retry
-  ( RetrySettings (..)
+  ( ExponentialJitter (..)
+  , RetrySettings (..)
+  , defaultExponentialJitter
   , defaultRetrySettings
   , retryAttemptTag
   , retryBatch
   , retryCall
+  , retryDelayFor
+  , retryDelayForWithDraw
   )
 import Test.Hspec
   ( Spec
@@ -36,6 +40,30 @@ import Test.Hspec
 -- and the result order.
 spec :: Spec
 spec = describe "LangChain.Core.Callbacks.Retry" $ do
+  describe "retryDelayFor" $ do
+    it "returns 1, 2 and 4 seconds for attempts 1, 2 and 3 with base 2 and no jitter" $ do
+      let jitter = defaultExponentialJitter {jitterBase = 2, jitterAmount = 0}
+          settings = defaultRetrySettings {retryJitter = Just jitter}
+      delays <- traverse (retryDelayFor settings) [1, 2, 3]
+      delays `shouldBe` [1, 2, 4]
+
+    it "caps the wait at the maximum" $ do
+      let jitter =
+            defaultExponentialJitter
+              { jitterBase = 2
+              , jitterMax = 3
+              , jitterAmount = 0
+              }
+          settings = defaultRetrySettings {retryJitter = Just jitter}
+      delay <- retryDelayFor settings 3
+      delay `shouldBe` 3
+
+    it "adds the fixed draw of the test hook to the exponential wait" $ do
+      let jitter = defaultExponentialJitter {jitterBase = 2, jitterAmount = 0.5}
+          settings = defaultRetrySettings {retryJitter = Just jitter}
+      delay <- retryDelayForWithDraw (const (pure 0.25)) settings 2
+      delay `shouldBe` 2.25
+
   describe "retryCall" $ do
     it "retries ValueError twice and lets RuntimeError through once" $ do
       acceptedCount <- newIORef (0 :: Int)
