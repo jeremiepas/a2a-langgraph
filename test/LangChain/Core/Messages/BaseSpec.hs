@@ -12,11 +12,16 @@ import LangChain.Core.Messages.Base
   , ensureId
   , lcAutoPrefix
   , lcIdPrefix
+  , mergeContent
   , messageFromJson
   , messageText
   , messageToJson
   , messageToObject
   , messagesToObject
+  )
+import LangChain.Core.Messages.Content
+  ( ContentBlock (..)
+  , TextContentBlock (..)
   )
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 
@@ -60,6 +65,23 @@ spec = describe "LangChain.Core.Messages.Base" $ do
                   ]
               )
       messageText content `shouldBe` "Hello World"
+
+  describe "mergeContent" $ do
+    it "adds Hello and World to Hello World" $ do
+      mergeContent (TextContent "Hello") [TextContent " World"]
+        `shouldBe` Right (TextContent "Hello World")
+
+    it "starts a list with the text when a text meets a list" $ do
+      mergeContent (TextContent "Hello") [BlockContent [textBlock " World"]]
+        `shouldBe` Right (BlockContent [textBlock "Hello", textBlock " World"])
+
+    it "appends a text to the last text element of a list" $ do
+      mergeContent (BlockContent [textBlock "Hello"]) [TextContent " World"]
+        `shouldBe` Right (BlockContent [textBlock "Hello World"])
+
+    it "treats an empty text as a no-op" $ do
+      mergeContent (BlockContent [textBlock "Hello"]) [TextContent ""]
+        `shouldBe` Right (BlockContent [textBlock "Hello"])
 
   describe "BaseMessage" $ do
     it "writes and reads back the human message Hi, m1, bob with every key" $ do
@@ -125,3 +147,7 @@ spec = describe "LangChain.Core.Messages.Base" $ do
       first `shouldSatisfy` Text.isPrefixOf lcAutoPrefix
       second `shouldSatisfy` Text.isPrefixOf lcAutoPrefix
       first `shouldSatisfy` (/= second)
+
+-- | Build a text block holding one text with no metadata.
+textBlock :: Text -> ContentBlock
+textBlock text = TextBlock (TextContentBlock text [] Nothing Nothing Map.empty)

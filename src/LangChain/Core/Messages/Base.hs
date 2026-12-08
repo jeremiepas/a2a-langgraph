@@ -13,6 +13,7 @@ module LangChain.Core.Messages.Base
   , contentToValue
   , contentFromValue
   , messageText
+  , mergeContent
   , BaseMessage (..)
   , MessageError (..)
   , messageToObject
@@ -29,17 +30,23 @@ import Data.Aeson.Key (Key)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Aeson.Types (Result (..))
+import Data.Foldable (foldlM)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.UUID as UUID
 import qualified Data.UUID.V4 as UUID
+import qualified Data.Vector as Vector
 import LangChain.Core.Messages.Content
   ( ContentBlock (..)
   , TextContentBlock (..)
   , blocksFromValue
   , blocksToValue
+  )
+import LangChain.Core.Messages.Merge
+  ( MergeError (..)
+  , mergeLists
   )
 
 -- | The content of a message.
@@ -82,6 +89,77 @@ messageText (BlockContent blocks) = Text.concat (map blockText blocks)
     blockText :: ContentBlock -> Text
     blockText (TextBlock block) = textBlockText block
     blockText (NonStandardBlock _) = ""
+
+-- | Merge message contents, following the Python @merge_content@.
+--
+-- The first content is folded together with every later content from left to
+-- right. Two texts concatenate. A text followed by a block list becomes a
+-- block list that starts with a text block holding the text. Two block lists
+-- are merged element by element with 'mergeLists'. A block list followed by a
+-- text appends the text to its last text block, or appends a fresh text block
+-- when the last block is not a text block; an empty text is a no-op, as is an
+-- empty list. A merge the list rules refuse is a 'MessageError'.
+mergeContent :: Content -> [Content] -> Either MessageError Content
+mergeContent first contents = foldlM mergeContentPair first contents
+
+-- | Merge one later content into the running content.
+mergeContentPair :: Content -> Content -> Either MessageError Content
+mergeContentPair (TextContent leftText) (TextContent rightText) =
+  Right (TextContent (leftText <> rightText))
+mergeContentPair (TextContent leftText) (BlockContent rightBlocks) =
+  Right (BlockContent (textContentBlock leftText : rightBlocks))
+mergeContentPair (BlockContent leftBlocks) (TextContent rightText)
+  | Text.null rightText = Right (BlockContent leftBlocks)
+  | otherwise = Right (BlockContent (appendTextToLast leftBlocks rightText))
+mergeContentPair (BlockContent leftBlocks) (BlockContent rightBlocks) =
+  BlockContent <$> mergeBlockLists leftBlocks rightBlocks
+
+-- | Append a text to the last text block of a block list.
+--
+-- When the last block is a text block the text is concatenated onto it. When
+-- the last block is not a text block a fresh text block is appended, and an
+-- empty list stays empty, following the Python @merge_content@.
+appendTextToLast :: [ContentBlock] -> Text -> [ContentBlock]
+appendTextToLast [] _ = []
+appendTextToLast blocks rightText =
+  case reverse blocks of
+    [] -> blocks
+    lastBlock : earlier -> case lastBlock of
+      TextBlock block ->
+        reverse
+          ( TextBlock block {textBlockText = textBlockText block <> rightText}
+              : earlier
+          )
+      NonStandardBlock _
+        | Text.null rightText -> blocks
+        | otherwise -> blocks ++ [textContentBlock rightText]
+
+-- | Build a text block holding one text with no metadata.
+textContentBlock :: Text -> ContentBlock
+textContentBlock text =
+  TextBlock (TextContentBlock text [] Nothing Nothing Map.empty)
+
+-- | Merge two block lists through the JSON list rules.
+mergeBlockLists ::
+  [ContentBlock] -> [ContentBlock] -> Either MessageError [ContentBlock]
+mergeBlockLists leftBlocks rightBlocks =
+  case mergeLists (Just (blockValues leftBlocks)) [Just (blockValues rightBlocks)] of
+    Left err -> Left (mergeContentError err)
+    Right Nothing -> Right []
+    Right (Just values) ->
+      Right (blocksFromValue (Array (Vector.fromList values)))
+
+-- | Read a block list as the JSON values the list rules merge.
+blockValues :: [ContentBlock] -> [Value]
+blockValues blocks =
+  case blocksToValue blocks of
+    Array values -> Vector.toList values
+    _ -> []
+
+-- | Recover a 'MessageError' from a refused merge.
+mergeContentError :: MergeError -> MessageError
+mergeContentError (MergeTypeError text) = MessageError text
+mergeContentError (MergeValueError text) = MessageError text
 
 -- | The fields every message carries.
 --
