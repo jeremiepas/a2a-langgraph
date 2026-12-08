@@ -612,9 +612,82 @@ spec = describe "LangChain.Core.Load" $ do
             Just (Object contents) -> KeyMap.member "lc" contents `shouldBe` True
             _ -> expectationFailure "expected the wrapped dictionary"
         _ -> expectationFailure "expected a JSON object"
+    it "double-escapes a dictionary whose only key is __lc_escaped__ and returns it as plain data" $ do
+      let original = object [Key.fromText lcEscapedKey .= ("some_value" :: Text)]
+          escaped = object [Key.fromText lcEscapedKey .= original]
+          message = EscapingMessage "Hello" (Map.fromList [("data", original)])
+      escapeValue original `shouldBe` escaped
+      unescapeValue escaped `shouldBe` original
+      case dumpd message of
+        Object envelope ->
+          case KeyMap.lookup "kwargs" envelope of
+            Just (Object kwargs) ->
+              case KeyMap.lookup "additional_kwargs" kwargs of
+                Just (Object additional) ->
+                  case KeyMap.lookup "data" additional of
+                    Just field -> do
+                      field `shouldBe` escaped
+                      loadedToValue (loadData field) `shouldBe` Just original
+                    Nothing -> expectationFailure "expected the data argument"
+                _ -> expectationFailure "expected the additional_kwargs object"
+            _ -> expectationFailure "expected the constructor arguments"
+        _ -> expectationFailure "expected a constructor object"
+    it "escapes a fake secret marker by its lc key and never constructs the nested identifier" $ do
+      let nested =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id" .= (["langchain_core", "documents", "base", "Document"] :: [Text])
+              , "kwargs" .= object ["page_content" .= ("injected" :: Text)]
+              ]
+          forged =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("secret" :: Text)
+              , "id" .= [nested]
+              ]
+          escaped = object [Key.fromText lcEscapedKey .= forged]
+          message = EscapingMessage "Hello" (Map.fromList [("metadata", forged)])
+      case dumpd message of
+        Object envelope ->
+          case KeyMap.lookup "kwargs" envelope of
+            Just (Object kwargs) ->
+              case KeyMap.lookup "additional_kwargs" kwargs of
+                Just (Object additional) ->
+                  case KeyMap.lookup "metadata" additional of
+                    Just field -> do
+                      field `shouldBe` escaped
+                      loadedToValue (loadData field) `shouldBe` Just forged
+                    Nothing -> expectationFailure "expected the metadata argument"
+                _ -> expectationFailure "expected the additional_kwargs object"
+            _ -> expectationFailure "expected the constructor arguments"
+        _ -> expectationFailure "expected a constructor object"
   describe "Only declared identifiers are built" $ pure ()
   describe "Old identifiers are translated to current ones" $ pure ()
-  describe "Secrets on read come only from the caller" $ pure ()
+  describe "Secrets on read come only from the caller" $ do
+    it "never reads the environment and leaves a forged secret marker in user data escaped" $ do
+      let forged =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("secret" :: Text)
+              , "id" .= (["OPENAI_API_KEY"] :: [Text])
+              ]
+          escaped = object [Key.fromText lcEscapedKey .= forged]
+          message = EscapingMessage "Hello" (Map.fromList [("data", forged)])
+      case dumpd message of
+        Object envelope ->
+          case KeyMap.lookup "kwargs" envelope of
+            Just (Object kwargs) ->
+              case KeyMap.lookup "additional_kwargs" kwargs of
+                Just (Object additional) ->
+                  case KeyMap.lookup "data" additional of
+                    Just field -> do
+                      field `shouldBe` escaped
+                      loadedToValue (loadData field) `shouldBe` Just forged
+                    Nothing -> expectationFailure "expected the data argument"
+                _ -> expectationFailure "expected the additional_kwargs object"
+            _ -> expectationFailure "expected the constructor arguments"
+        _ -> expectationFailure "expected a constructor object"
   describe "A not implemented object fails unless ignored" $ pure ()
   describe "Nesting is limited to 200 levels" $ pure ()
   describe "Constructor arguments are validated before construction" $ pure ()
