@@ -34,19 +34,22 @@ module LangChain.Core.Tools.Base
   , argsSchema
   , validateArgs
   , invokeTool
+  , runTool
   ) where
 
 import Control.Exception (Exception, displayException, throwIO)
-import Data.Aeson (Result (..), ToJSON (toJSON), Value (..), fromJSON)
+import Data.Aeson (Result (..), ToJSON (toJSON), Value (..), encode, fromJSON)
 import Data.Aeson.Key (fromText)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
+import qualified Data.ByteString.Lazy as LazyBytes
 import Data.Char (toUpper)
 import Data.Foldable (toList)
 import Data.Map.Strict (Map)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
+import Data.Text.Encoding (decodeUtf8)
 
 -- | The declaration of one argument and its JSON schema.
 --
@@ -445,43 +448,100 @@ matchesJsonType expected value =
 --
 -- A text is passed to the call as a JSON string and is not validated against
 -- an object schema: it is the single argument of a simple tool. An argument
--- object and the arguments of a full tool call are validated against the
--- tool's argument schema before the call. A full tool call also supplies its
--- identifier to the 'ToolRun' context and produces a 'ToolMessage' carrying
--- the call identifier, the tool name, the result and a success status.
+-- object and the arguments of a full tool call are run by 'runTool', which
+-- validates them and applies the simple-tool single-argument rule. A full tool
+-- call also supplies its identifier to the 'ToolRun' context and produces a
+-- 'ToolMessage' carrying the call identifier, the tool name, the result and a
+-- success status.
 invokeTool :: BaseTool -> ToolInput -> ToolRun -> IO ToolResult
 invokeTool tool input run =
   case input of
     ToolInputText text ->
       ToolResultValue <$> baseToolRun tool run (String text)
-    ToolInputArgs arguments -> do
-      checkArguments arguments
-      ToolResultValue <$> baseToolRun tool run arguments
-    ToolInputCall call -> do
-      checkArguments (toolCallArgs call)
-      value <-
-        baseToolRun
-          tool
-          run {toolRunCallId = toolCallId call}
-          (toolCallArgs call)
-      pure (callResult call value)
-  where
-    checkArguments arguments =
-      case validateArgs (baseToolArgsSchema tool) arguments of
-        Right () -> pure ()
-        Left message -> throwIO (ToolFailureValidation message)
-    callResult call value =
-      case toolCallId call of
-        Nothing -> ToolResultValue value
-        Just callId ->
-          ToolResultMessage
-            ToolMessage
-              { toolMessageCallId = callId
-              , toolMessageName = baseToolName tool
-              , toolMessageContent = value
-              , toolMessageArtifact = Nothing
-              , toolMessageStatus = MessageSuccess
-              }
+    ToolInputArgs arguments -> runTool tool arguments run
+    ToolInputCall call ->
+      runTool tool (toolCallArgs call) run {toolRunCallId = toolCallId call}
+
+-- | Run a tool over its arguments as a JSON object.
+--
+-- A simple tool, which carries the single default argument @tool_input@,
+-- accepts exactly one argument and raises a 'ToolException' naming the tool and
+-- its arguments when it is given more or fewer. Every other tool validates its
+-- arguments against the schema before the call. When the 'ToolRun' context
+-- carries a tool-call identifier, the value the call produced becomes a
+-- 'ToolMessage' of success status.
+runTool :: BaseTool -> Value -> ToolRun -> IO ToolResult
+runTool tool arguments run = do
+  enforceSingleInput tool arguments
+  case validateArgs (baseToolArgsSchema tool) arguments of
+    Left message -> throwIO (ToolFailureValidation message)
+    Right () -> do
+      value <- baseToolRun tool run arguments
+      pure $
+        case toolRunCallId run of
+          Nothing -> ToolResultValue value
+          Just callId ->
+            ToolResultMessage
+              ToolMessage
+                { toolMessageCallId = callId
+                , toolMessageName = baseToolName tool
+                , toolMessageContent = value
+                , toolMessageArtifact = Nothing
+                , toolMessageStatus = MessageSuccess
+                }
+
+-- | Enforce the single-argument rule of a simple tool.
+--
+-- A simple tool accepts exactly one argument; any other argument count raises
+-- a 'ToolException' that names the tool and its arguments.
+enforceSingleInput :: BaseTool -> Value -> IO ()
+enforceSingleInput tool arguments
+  | not (isSingleInputTool tool) = pure ()
+  | argumentCount arguments == 1 = pure ()
+  | otherwise =
+      throwIO
+        ( ToolFailureException
+            ( ToolException
+                ( Just
+                    ( "Too many arguments to single-input tool "
+                        <> baseToolName tool
+                        <> ". Consider using StructuredTool instead. Args: "
+                        <> argumentsJson arguments
+                    )
+                )
+            )
+        )
+
+-- | Whether a tool is the simple single-input kind.
+--
+-- A simple tool is built without a caller schema and exposes the single
+-- default argument @tool_input@. A declared tool is simple when its only
+-- model-visible argument is that default; a ready-made JSON schema is simple
+-- when its only property is the default.
+isSingleInputTool :: BaseTool -> Bool
+isSingleInputTool tool =
+  case baseToolArgsSchema tool of
+    ArgsJson value -> propertyNames value == ["tool_input"]
+    ArgsDeclared _ _ args ->
+      [argSpecName arg | arg <- schemaArgs args, isModelVisible arg]
+        == ["tool_input"]
+
+-- | The number of arguments in an argument object, or one for a non-object.
+argumentCount :: Value -> Int
+argumentCount (Object fields) = KeyMap.size fields
+argumentCount _ = 1
+
+-- | The JSON text of a tool's arguments, used in the single-input failure.
+argumentsJson :: Value -> Text
+argumentsJson = decodeUtf8 . LazyBytes.toStrict . encode
+
+-- | The property names of a ready-made JSON object schema.
+propertyNames :: Value -> [Text]
+propertyNames (Object schema) =
+  case KeyMap.lookup "properties" schema of
+    Just (Object properties) -> map Key.toText (KeyMap.keys properties)
+    _ -> []
+propertyNames _ = []
 
 -- | Whether an argument is part of the schema a model sees.
 --

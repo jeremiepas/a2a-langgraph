@@ -2,6 +2,7 @@ module Main (main) where
 
 import LangChain.Core.Tools.BaseSpec qualified as ToolsBaseSpec
 import LangChain.Core.Tools.RenderSpec qualified as ToolsRenderSpec
+import LangChain.Core.Tools.SimpleSpec qualified as ToolsSimpleSpec
 import LangChain.Core.Tools.StructuredSpec qualified as ToolsStructuredSpec
 import LangChain.Core.ToolsSpec qualified as ToolsSpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
@@ -56,6 +57,7 @@ main :: IO ()
 main = hspec $ do
   ToolsBaseSpec.spec
   ToolsRenderSpec.spec
+  ToolsSimpleSpec.spec
   ToolsStructuredSpec.spec
   ToolsSpec.spec
   MemoryCacheSpec.spec
