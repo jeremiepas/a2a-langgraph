@@ -237,6 +237,26 @@ mergeAttributes :: LCFields -> LCFields -> LCFields
 mergeAttributes fields attributes =
   LCFields (Map.union (unLCFields attributes) (unLCFields fields))
 
+-- | The secret marker written in place of a secret value, carrying the secret
+-- id as its identifier.
+secretMarker :: Text -> LCValue
+secretMarker secretId =
+  LCMap
+    ( Map.fromList
+        [ ("lc", LCPlain (Number 1))
+        , ("type", LCPlain (String "secret"))
+        , ("id", LCList [LCPlain (String secretId)])
+        ]
+    )
+
+-- | Replace every declared secret field's value with its secret marker.
+--
+-- A field named in the secret map is written even when it would otherwise be
+-- omitted, following the Python @to_json@, which includes every secret.
+replaceSecrets :: Map Text Text -> LCFields -> LCFields
+replaceSecrets secrets (LCFields kwargs) =
+  LCFields (Map.union (Map.map secretMarker secrets) kwargs)
+
 -- | Write a value as its LangChain JSON envelope.
 --
 -- A type that opts in becomes a constructor with its identifier and
@@ -247,7 +267,10 @@ toSerialized value
   | lcIsSerializable (Proxy @a) =
       SerializedConstructor
         { serializedId = lcId (Proxy @a)
-        , serializedKwargs = mergeAttributes (lcToKwargs value) (lcAttributes value)
+        , serializedKwargs =
+            replaceSecrets
+              (lcSecrets value)
+              (mergeAttributes (lcToKwargs value) (lcAttributes value))
         }
   | otherwise =
       SerializedNotImplemented

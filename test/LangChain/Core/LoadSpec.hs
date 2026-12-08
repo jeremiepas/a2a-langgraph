@@ -2,7 +2,9 @@
 -- requirement of the specification.
 module LangChain.Core.LoadSpec (spec) where
 
-import Data.Aeson (Value (..), toJSON)
+import Data.Aeson (Value (..), encode, object, toJSON, (.=))
+import qualified Data.ByteString.Lazy.Char8 as LBS
+import Data.List (isInfixOf)
 import Data.Map.Strict qualified as Map
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
@@ -111,11 +113,68 @@ instance LCSerializable Attributed where
           ]
       )
 
+-- | A type with two secret fields, used to prove that secrets are masked.
+data Secrets = Secrets
+
+instance LCSerializable Secrets where
+  lcId _ = ["tests", "load", "Secrets"]
+  lcIsSerializable _ = True
+  lcSecrets _ =
+    Map.fromList
+      [ ("secret", "MASKED_SECRET")
+      , ("secret_2", "MASKED_SECRET_2")
+      ]
+  lcToKwargs _ =
+    objectFields
+      [ LCField
+          { lcFieldName = "bar"
+          , lcFieldRequired = True
+          , lcFieldDefault = Nothing
+          , lcFieldValue = LCPlain (Number 1)
+          }
+      , LCField
+          { lcFieldName = "baz"
+          , lcFieldRequired = True
+          , lcFieldDefault = Nothing
+          , lcFieldValue = LCPlain (String "baz")
+          }
+      , LCField
+          { lcFieldName = "secret"
+          , lcFieldRequired = True
+          , lcFieldDefault = Nothing
+          , lcFieldValue = LCPlain (String "SUPER_SECRET")
+          }
+      , LCField
+          { lcFieldName = "secret_2"
+          , lcFieldRequired = True
+          , lcFieldDefault = Nothing
+          , lcFieldValue = LCPlain (String "SUPER_SECRET")
+          }
+      ]
+
 -- | The plain JSON value of a constructor argument, when it is not a nested
 -- serializable value.
 plainOf :: Maybe LCValue -> Maybe Value
 plainOf (Just (LCPlain value)) = Just value
 plainOf _ = Nothing
+
+-- | The JSON value of a constructor argument for the plain, list and map
+-- shapes the writer tests use.
+lcValueJson :: LCValue -> Value
+lcValueJson = \case
+  LCPlain value -> value
+  LCList values -> toJSON (map lcValueJson values)
+  LCMap values -> toJSON (Map.map lcValueJson values)
+  LCNested _ -> Null
+
+-- | The secret marker a declared secret id writes.
+secretMarker :: Text -> Value
+secretMarker secretId =
+  object
+    [ "lc" .= (1 :: Int)
+    , "type" .= ("secret" :: Text)
+    , "id" .= [secretId]
+    ]
 
 -- | The tests of the serializable declaration, the writer, the escaping rules,
 -- the allowlisted reader, the mapping tables and the validation rules.
@@ -153,7 +212,17 @@ spec = describe "LangChain.Core.Load" $ do
           plainOf (Map.lookup "text" kwargs) `shouldBe` Just (String "attribute")
           plainOf (Map.lookup "extra" kwargs) `shouldBe` Just (Number 1)
         _ -> expectationFailure "expected the constructor form"
-  describe "Secret values are written as secret markers" $ pure ()
+  describe "Secret values are written as secret markers" $ do
+    it "masks secret and secret_2 as MASKED_SECRET and MASKED_SECRET_2 and writes neither SUPER_SECRET" $
+      case toSerialized Secrets of
+        SerializedConstructor _ (LCFields kwargs) -> do
+          lcValueJson <$> Map.lookup "secret" kwargs
+            `shouldBe` Just (secretMarker "MASKED_SECRET")
+          lcValueJson <$> Map.lookup "secret_2" kwargs
+            `shouldBe` Just (secretMarker "MASKED_SECRET_2")
+          let written = encode (toJSON (Map.map lcValueJson kwargs))
+          "SUPER_SECRET" `isInfixOf` LBS.unpack written `shouldBe` False
+        _ -> expectationFailure "expected the constructor form"
   describe "A value that does not opt in is written as not implemented" $ do
     it "writes a null repr when the type gives none and keeps the identifier when only lcId is implemented" $
       case toSerialized OptOut of
