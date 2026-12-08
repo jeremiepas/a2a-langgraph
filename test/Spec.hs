@@ -2,6 +2,7 @@ module Main (main) where
 
 import LangChain.Core.Callbacks.BaseSpec qualified as CallbacksBaseSpec
 import LangChain.Core.Callbacks.LicenseSpec qualified as CallbacksLicenseSpec
+import LangChain.Core.Callbacks.ManagerSpec qualified as CallbacksManagerSpec
 import LangChain.Core.CachesSpec qualified as CachesSpec
 import LangChain.Core.Embeddings.FakeSpec qualified as EmbeddingsFakeSpec
 import LangChain.Core.Embeddings.LicenseSpec qualified as EmbeddingsLicenseSpec
@@ -69,6 +70,7 @@ main :: IO ()
 main = hspec $ do
   CallbacksBaseSpec.spec
   CallbacksLicenseSpec.spec
+  CallbacksManagerSpec.spec
   CachesSpec.spec
   EmbeddingsLicenseSpec.spec
   EmbeddingsSpec.spec

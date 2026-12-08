@@ -21,7 +21,9 @@
 -- implement falls back to the LLM start with the prompt strings of its
 -- batches.
 module LangChain.Core.Callbacks.Manager
-  ( StartOptions (..)
+  ( ConfigureOptions (..)
+  , configureManager
+  , StartOptions (..)
   , defaultStartOptions
   , RunManager (..)
   , freshRunId
@@ -43,13 +45,80 @@ import LangChain.Core.Callbacks.Base
   , CallbackEvent (..)
   , CallbackHandler (..)
   , CallbackManager (..)
+  , CallbackSpec (..)
   , EventMeta (..)
   , HandlerIgnore (..)
   , LlmResponse
   , RunId (..)
+  , addHandler
+  , addMetadata
+  , addTags
+  , copyManager
+  , emptyManager
   )
 import LangChain.Core.Messages (Message, MessageChunk)
 import System.IO.Unsafe (unsafePerformIO)
+
+-- | The inheritable and local values a manager is configured from.
+--
+-- The inheritable callbacks become both the handlers and the inheritable
+-- handlers of the new manager, while the local callbacks become handlers only.
+-- The inheritable tags and metadata are inheritable and the local ones are
+-- not.
+data ConfigureOptions = ConfigureOptions
+  { configureInheritableCallbacks :: !CallbackSpec
+  -- ^ The callbacks a child run inherits.
+  , configureLocalCallbacks :: !CallbackSpec
+  -- ^ The callbacks local to this run.
+  , configureInheritableTags :: ![Text]
+  -- ^ The tags a child run inherits.
+  , configureLocalTags :: ![Text]
+  -- ^ The tags local to this run.
+  , configureInheritableMetadata :: !(Map Text Value)
+  -- ^ The metadata a child run inherits.
+  , configureLocalMetadata :: !(Map Text Value)
+  -- ^ The metadata local to this run.
+  }
+
+-- | Build a callback manager from its inheritable and local values.
+--
+-- A list of inheritable callbacks is copied into both handler lists, so a
+-- change to the caller's list leaves the manager unchanged. When the
+-- inheritable callbacks are already a manager, its handlers, inheritable
+-- handlers, tags, metadata and parent run identifier are copied and the local
+-- values are added on top. This follows @_configure@ in the Python manager.
+configureManager :: ConfigureOptions -> CallbackManager
+configureManager options =
+  addMetadata
+    False
+    (configureLocalMetadata options)
+    ( addMetadata
+        True
+        (configureInheritableMetadata options)
+        ( addTags
+            False
+            (configureLocalTags options)
+            ( addTags
+                True
+                (configureInheritableTags options)
+                (foldl addLocalHandler base localHandlers)
+            )
+        )
+    )
+  where
+    base = case configureInheritableCallbacks options of
+      NoCallbacks -> emptyManager
+      HandlerList handlers ->
+        emptyManager
+          { managerHandlers = handlers
+          , managerInheritableHandlers = handlers
+          }
+      ManagerCallbacks manager -> copyManager manager
+    localHandlers = case configureLocalCallbacks options of
+      NoCallbacks -> []
+      HandlerList handlers -> handlers
+      ManagerCallbacks manager -> managerHandlers manager
+    addLocalHandler manager handler = addHandler False handler manager
 
 -- | The options of a start event.
 --
