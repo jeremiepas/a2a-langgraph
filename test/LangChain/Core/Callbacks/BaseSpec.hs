@@ -7,13 +7,24 @@ import LangChain.Core.Callbacks.Base
   ( CallbackError (..)
   , CallbackEvent (..)
   , CallbackHandler (..)
+  , CallbackManager (..)
   , EventMeta (..)
   , HandlerIgnore (..)
   , LlmResponse (..)
   , RetryState (..)
   , RunId (..)
+  , addHandler
+  , addMetadata
+  , addTags
+  , copyManager
   , defaultHandlerIgnore
+  , emptyManager
+  , mergeManagers
   , noopHandler
+  , removeHandler
+  , removeMetadata
+  , removeTags
+  , setHandlers
   )
 import LangChain.Core.Messages
   ( Content (..)
@@ -150,6 +161,131 @@ spec = describe "LangChain.Core.Callbacks.Base" $ do
           eventRunId meta `shouldBe` sampleRunId
           output `shouldBe` object ["result" .= (2 :: Int)]
         _ -> expectationFailure "expected a tool end"
+
+  describe "CallbackManager" $ do
+    it "removes a handler that appears in only one of the two lists" $ do
+      let handler1 = noopHandler "h1"
+          handler2 = noopHandler "h2"
+          manager =
+            emptyManager
+              { managerHandlers = [handler1]
+              , managerInheritableHandlers = [handler2]
+              }
+          afterFirst = removeHandler handler1 manager
+          afterBoth = removeHandler handler2 afterFirst
+      map handlerName (managerHandlers afterFirst) `shouldBe` []
+      map handlerName (managerInheritableHandlers afterFirst)
+        `shouldBe` ["h2"]
+      map handlerName (managerHandlers afterBoth) `shouldBe` []
+      map handlerName (managerInheritableHandlers afterBoth) `shouldBe` []
+
+    it "merges h1/ih1 with h2/ih2 into two separate handler lists" $ do
+      let handler1 = noopHandler "h1"
+          inheritable1 = noopHandler "ih1"
+          handler2 = noopHandler "h2"
+          inheritable2 = noopHandler "ih2"
+          left =
+            emptyManager
+              { managerHandlers = [handler1]
+              , managerInheritableHandlers = [inheritable1]
+              }
+          right =
+            emptyManager
+              { managerHandlers = [handler2]
+              , managerInheritableHandlers = [inheritable2]
+              }
+          merged = mergeManagers left right
+      map handlerName (managerHandlers merged) `shouldBe` ["h1", "h2"]
+      map handlerName (managerInheritableHandlers merged)
+        `shouldBe` ["ih1", "ih2"]
+
+    it "adds an inheritable handler to both lists and a local handler to one" $ do
+      let manager =
+            addHandler
+              False
+              (noopHandler "local")
+              (addHandler True (noopHandler "h") emptyManager)
+      map handlerName (managerHandlers manager) `shouldBe` ["h", "local"]
+      map handlerName (managerInheritableHandlers manager) `shouldBe` ["h"]
+
+    it "replaces both handler lists when the handlers are set" $ do
+      let old =
+            emptyManager
+              { managerHandlers = [noopHandler "old"]
+              , managerInheritableHandlers = [noopHandler "old-inheritable"]
+              }
+          manager =
+            setHandlers
+              True
+              [noopHandler "a", noopHandler "b"]
+              old
+      map handlerName (managerHandlers manager) `shouldBe` ["a", "b"]
+      map handlerName (managerInheritableHandlers manager)
+        `shouldBe` ["a", "b"]
+      map handlerName (managerHandlers old) `shouldBe` ["old"]
+
+    it "moves a repeated tag to the end after adding a, b then a, c" $ do
+      let manager =
+            addTags True ["a", "c"] (addTags True ["a", "b"] emptyManager)
+      managerTags manager `shouldBe` ["b", "a", "c"]
+      managerInheritableTags manager `shouldBe` ["b", "a", "c"]
+
+    it "removes a tag from both tag lists" $ do
+      let manager =
+            removeTags ["a"] (addTags True ["a", "b"] emptyManager)
+      managerTags manager `shouldBe` ["b"]
+      managerInheritableTags manager `shouldBe` ["b"]
+
+    it "merges metadata per key and the nested lc_versions one level deeper" $ do
+      let base =
+            Map.fromList
+              [ ("user_id", String "U1")
+              , ("lc_versions", object ["core" .= ("1" :: String)])
+              ]
+          incoming =
+            Map.fromList
+              [ ("correlation_id", String "C1")
+              , ("lc_versions", object ["openai" .= ("2" :: String)])
+              ]
+          manager =
+            addMetadata
+              True
+              incoming
+              emptyManager
+                { managerMetadata = base
+                , managerInheritableMetadata = base
+                }
+      Map.lookup "user_id" (managerMetadata manager)
+        `shouldBe` Just (String "U1")
+      Map.lookup "correlation_id" (managerMetadata manager)
+        `shouldBe` Just (String "C1")
+      Map.lookup "lc_versions" (managerMetadata manager)
+        `shouldBe` Just
+          ( object
+              [ "core" .= ("1" :: String)
+              , "openai" .= ("2" :: String)
+              ]
+          )
+
+    it "removes a metadata key from both metadata maps" $ do
+      let base = Map.fromList [("user_id", String "U1")]
+          manager =
+            removeMetadata
+              ["user_id"]
+              emptyManager
+                { managerMetadata = base
+                , managerInheritableMetadata = base
+                }
+      Map.lookup "user_id" (managerMetadata manager) `shouldBe` Nothing
+      Map.lookup "user_id" (managerInheritableMetadata manager)
+        `shouldBe` Nothing
+
+    it "copies a manager so a change to the copy leaves the source unchanged" $ do
+      let original = addHandler True (noopHandler "h1") emptyManager
+          copied =
+            addHandler True (noopHandler "h2") (copyManager original)
+      map handlerName (managerHandlers original) `shouldBe` ["h1"]
+      map handlerName (managerHandlers copied) `shouldBe` ["h1", "h2"]
 
 -- | The identifier every sample event names.
 sampleRunId :: RunId
