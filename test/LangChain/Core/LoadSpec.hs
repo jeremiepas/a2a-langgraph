@@ -2,13 +2,22 @@
 -- requirement of the specification.
 module LangChain.Core.LoadSpec (spec) where
 
-import Data.Aeson (Value (..), encode, object, toJSON, (.=))
+import Data.Aeson (Value (..), eitherDecode, encode, object, toJSON, (.=))
+import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.ByteString.Lazy.Char8 as LBS
+import Data.Foldable (toList)
 import Data.List (isInfixOf)
 import Data.Map.Strict qualified as Map
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import qualified Data.Text as Text
+import qualified Data.Text.Encoding as TextEncoding
+import LangChain.Core.Load.Dump
+  ( DumpsOptions (..)
+  , defaultDumpsOptions
+  , dumpd
+  , dumps
+  )
 import LangChain.Core.Load.Serializable
   ( LCField (..)
   , LCFields (..)
@@ -205,6 +214,10 @@ secretMarker secretId =
     , "id" .= [secretId]
     ]
 
+-- | Parse JSON text into a value, for the text-writer tests.
+decodeText :: Text -> Either String Value
+decodeText = eitherDecode . LBS.fromStrict . TextEncoding.encodeUtf8
+
 -- | The tests of the serializable declaration, the writer, the escaping rules,
 -- the allowlisted reader, the mapping tables and the validation rules.
 spec :: Spec
@@ -216,6 +229,67 @@ spec = describe "LangChain.Core.Load" $ do
           ident `shouldBe` ["tests", "load", "Explicit"]
           lcNamespace (Proxy :: Proxy Explicit) `shouldBe` ["tests", "load"]
         _ -> expectationFailure "expected the constructor form"
+    it "writes a serializable value as text that parses to the same object as the value form" $ do
+      let expected = serializedToValue (toSerialized Explicit)
+      case dumps defaultDumpsOptions Explicit of
+        Left err -> expectationFailure ("unexpected dump error: " <> show err)
+        Right text -> decodeText text `shouldBe` Right expected
+    it "pretty prints with a two-space indent and honours an explicit four-space indent while parsing to the same object" $ do
+      let expected = serializedToValue (toSerialized Explicit)
+      case dumps (defaultDumpsOptions {dumpsPretty = True}) Explicit of
+        Left err -> expectationFailure ("unexpected dump error: " <> show err)
+        Right text -> do
+          "  " `isInfixOf` Text.unpack text `shouldBe` True
+          decodeText text `shouldBe` Right expected
+      case dumps (defaultDumpsOptions {dumpsPretty = True, dumpsIndent = 4}) Explicit of
+        Left err -> expectationFailure ("unexpected dump error: " <> show err)
+        Right text -> do
+          "    " `isInfixOf` Text.unpack text `shouldBe` True
+          decodeText text `shouldBe` Right expected
+    it "writes a mixed dictionary and list structure with the constructor beside primitives" $ do
+      let listValue =
+            [toJSON (1 :: Int), toJSON (2 :: Int), object ["nested" .= ("value" :: Text)]]
+              :: [Value]
+          mixed :: Map.Map Text Value
+          mixed =
+            Map.fromList
+              [ ("serializable", dumpd Explicit)
+              , ("list", toJSON listValue)
+              , ("primitive", String "string")
+              ]
+      case dumps defaultDumpsOptions mixed of
+        Left err -> expectationFailure ("unexpected dump error: " <> show err)
+        Right text ->
+          case decodeText text of
+            Right (Object parsed) -> do
+              case KeyMap.lookup "serializable" parsed of
+                Just (Object serialized) ->
+                  KeyMap.lookup "type" serialized `shouldBe` Just (String "constructor")
+                _ -> expectationFailure "expected the serializable object"
+              KeyMap.lookup "list" parsed `shouldBe` Just (toJSON listValue)
+              KeyMap.lookup "primitive" parsed `shouldBe` Just (String "string")
+            Right _ -> expectationFailure "expected a JSON object"
+            Left err -> expectationFailure err
+    it "writes an opaque value in a list as not_implemented beside the constructor and offers no default encoder" $ do
+      let written = [dumpd (Opaque 42), dumpd Explicit]
+      case dumps defaultDumpsOptions written of
+        Left err -> expectationFailure ("unexpected dump error: " <> show err)
+        Right text ->
+          case decodeText text of
+            Right (Array elements) ->
+              case toList elements of
+                [opaque, constructor] -> do
+                  case opaque of
+                    Object fields ->
+                      KeyMap.lookup "type" fields `shouldBe` Just (String "not_implemented")
+                    _ -> expectationFailure "expected the not_implemented object"
+                  case constructor of
+                    Object fields ->
+                      KeyMap.lookup "type" fields `shouldBe` Just (String "constructor")
+                    _ -> expectationFailure "expected the constructor object"
+                _ -> expectationFailure "expected two elements"
+            Right _ -> expectationFailure "expected a JSON array"
+            Left err -> expectationFailure err
   describe "Which fields are written" $ do
     it "writes a required field even when it is falsy and omits an optional field equal to its declared default" $
       case toSerialized (Fields { fieldText = "", fieldType = "" }) of
