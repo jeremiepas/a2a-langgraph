@@ -150,7 +150,8 @@ test-suite spec
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Spec.hs
-  other-modules:    LangChain.Core.Callbacks.LicenseSpec
+  other-modules:    LangChain.Core.Callbacks.BaseSpec
+                   , LangChain.Core.Callbacks.LicenseSpec
                    , LangChain.Core.CachesSpec
                   , LangChain.Core.Embeddings.FakeSpec
                   , LangChain.Core.Embeddings.LicenseSpec

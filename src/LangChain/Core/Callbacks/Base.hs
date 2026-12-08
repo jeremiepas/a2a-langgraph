@@ -24,6 +24,7 @@ module LangChain.Core.Callbacks.Base
   ( RunId (..)
   , HandlerIgnore (..)
   , defaultHandlerIgnore
+  , RetryState (..)
   , EventMeta (..)
   , CallbackEvent (..)
   , CallbackHandler (..)
@@ -86,6 +87,18 @@ defaultHandlerIgnore =
     , ignoreRetry = False
     , ignoreCustomEvent = False
     }
+
+-- | The state of a retried attempt: its number, the failure that caused the
+-- retry and the delay before the next attempt.
+data RetryState = RetryState
+  { retryAttempt :: !Int
+  -- ^ The number of the attempt that failed, counted from one.
+  , retryLastFailure :: !(Maybe SomeException)
+  -- ^ The failure of that attempt, when there is one.
+  , retryDelaySeconds :: !Double
+  -- ^ The delay in seconds before the next attempt.
+  }
+  deriving stock (Show)
 
 -- | The identifiers, tags and metadata every event carries.
 data EventMeta = EventMeta
