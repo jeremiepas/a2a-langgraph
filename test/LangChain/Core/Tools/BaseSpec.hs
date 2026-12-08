@@ -13,6 +13,7 @@ import LangChain.Core.Tools.Base
   , ToolFailure (..)
   , ToolRun (..)
   , ValidationErrorHandler (..)
+  , argsSchema
   , toolArgs
   , toolCallSchema
   )
@@ -156,39 +157,41 @@ spec = describe "LangChain.Core.Tools.Base" $ do
           , "description" .= ("A foo tool." :: Text)
           ]
 
-    it "keeps run_manager and callbacks out of the schema" $ do
-      let tool =
+    it "keeps only some_arg when run_manager and callbacks are declared" $ do
+      let declaredArgs =
+            [ arg "some_arg" "string" True
+            , arg "run_manager" "object" True
+            , arg "callbacks" "object" True
+            ]
+          tool =
             (structuredTool Content)
               { baseToolArgsSchema =
                   ArgsDeclared
                     { argsDeclaredTitle = Nothing
                     , argsDeclaredDescription = Nothing
-                    , argsDeclaredArgs =
-                        [ arg "some_arg" "string" True
-                        , arg "run_manager" "object" False
-                        , arg "callbacks" "object" False
-                        ]
+                    , argsDeclaredArgs = declaredArgs
                     }
               }
-      toolArgs tool
+          onlySomeArg =
+            object
+              [ "some_arg"
+                  .= object
+                    [ "title" .= ("Some Arg" :: Text)
+                    , "type" .= ("string" :: Text)
+                    ]
+              ]
+      toolArgs tool `shouldBe` onlySomeArg
+      argsSchema Nothing (Just "Docstring thing.") declaredArgs
         `shouldBe` object
-          [ "some_arg"
-              .= object
-                [ "title" .= ("Some Arg" :: Text)
-                , "type" .= ("string" :: Text)
-                ]
+          [ "type" .= ("object" :: Text)
+          , "properties" .= onlySomeArg
+          , "required" .= (["some_arg"] :: [Text])
+          , "description" .= ("Docstring thing." :: Text)
           ]
       toolCallSchema tool
         `shouldBe` object
           [ "type" .= ("object" :: Text)
-          , "properties"
-              .= object
-                [ "some_arg"
-                    .= object
-                      [ "title" .= ("Some Arg" :: Text)
-                      , "type" .= ("string" :: Text)
-                      ]
-                ]
+          , "properties" .= onlySomeArg
           , "required" .= (["some_arg"] :: [Text])
           , "description" .= ("Docstring thing." :: Text)
           ]

@@ -242,14 +242,24 @@ toolCallSchema tool =
         (filter isModelVisible args)
 
 -- | Whether an argument is part of the schema a model sees.
+--
+-- An injected argument is declared on the tool but supplied by the caller, so
+-- the model never sees it. The callback arguments are removed by 'argsSchema'
+-- whatever their declaration says.
 isModelVisible :: ArgSpec -> Bool
-isModelVisible arg =
-  argSpecInjected arg == Nothing && not (isCallbackArg (argSpecName arg))
+isModelVisible arg = argSpecInjected arg == Nothing
 
 -- | Whether an argument is one of the callback arguments that never reach a
 -- schema.
 isCallbackArg :: Text -> Bool
 isCallbackArg name = name == "run_manager" || name == "callbacks"
+
+-- | The declared arguments that may reach a schema.
+--
+-- This is the single filter for the callback arguments: every declared schema
+-- drops @run_manager@ and @callbacks@ here, whether or not they are required.
+schemaArgs :: [ArgSpec] -> [ArgSpec]
+schemaArgs = filter (not . isCallbackArg . argSpecName)
 
 -- | The @properties@ object of a declared argument list.
 --
@@ -261,8 +271,7 @@ declaredProperties args =
   Object
     ( KeyMap.fromList
         [ (fromText (argSpecName arg), argSpecSchema arg)
-        | arg <- args
-        , not (isCallbackArg (argSpecName arg))
+        | arg <- schemaArgs args
         ]
     )
 
@@ -314,7 +323,7 @@ argsSchema title description args =
     )
   where
     requiredEntry =
-      case [argSpecName arg | arg <- args, argSpecRequired arg, not (isCallbackArg (argSpecName arg))] of
+      case [argSpecName arg | arg <- schemaArgs args, argSpecRequired arg] of
         [] -> []
         names -> [("required", toJSON names)]
 
