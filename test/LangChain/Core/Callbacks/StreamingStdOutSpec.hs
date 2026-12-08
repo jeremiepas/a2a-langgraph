@@ -1,5 +1,8 @@
 module LangChain.Core.Callbacks.StreamingStdOutSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * Tokens are streamed as they arrive
+
 import Data.Text (Text)
 import LangChain.Core.Callbacks.Base
   ( CallbackEvent (..)

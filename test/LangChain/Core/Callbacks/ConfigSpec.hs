@@ -1,5 +1,18 @@
 module LangChain.Core.Callbacks.ConfigSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * The default configuration
+-- * Ensuring keeps the input untouched
+-- * Two configurable keys are copied into the metadata
+-- * The metadata wins over the configurable value
+-- * A manager and a handler list merge without touching the inputs
+-- * Tags and metadata merge
+-- * The default recursion limit does not win
+-- * Replacing the callbacks drops the run name and identifier
+-- * A partial patch keeps the other values
+-- * A function receives its run's configuration
+-- * A plain function receives only its input
+
 import Data.Aeson (Value (String), object, toJSON, (.=))
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map

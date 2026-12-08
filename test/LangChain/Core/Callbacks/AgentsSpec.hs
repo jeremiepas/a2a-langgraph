@@ -1,5 +1,11 @@
 module LangChain.Core.Callbacks.AgentsSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * A plain action becomes one AI message
+-- * A message-log action keeps its messages
+-- * A non-text observation becomes JSON text
+-- * An agent action declares its serialization identity
+
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))

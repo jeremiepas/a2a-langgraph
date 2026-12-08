@@ -1,5 +1,10 @@
 module LangChain.Core.Callbacks.RootListenersSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * A successful call calls the start and end listeners once
+-- * A failing call calls the error listener
+-- * A child run calls no listener
+
 import Data.Aeson (object, (.=))
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import LangChain.Core.Callbacks.Base (RunId (..))

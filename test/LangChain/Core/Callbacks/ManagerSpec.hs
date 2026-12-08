@@ -1,5 +1,23 @@
 module LangChain.Core.Callbacks.ManagerSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * A handler that ignores chat models sees nothing
+-- * A chat model start falls back to an LLM start
+-- * A failing handler does not stop the run
+-- * A handler marked to raise stops the run
+-- * Inheritable and local values stay distinct
+-- * A list of inheritable callbacks is copied
+-- * A child manager inherits only what is inheritable
+-- * The per-run tag is not inherited further
+-- * Two message batches give two runs
+-- * A given run identifier is used for the first run
+-- * A custom event carries the active run
+-- * A dispatch outside a run fails
+-- * Extra arguments are refused
+-- * A normal group ends once
+-- * A failing group reports the error
+-- * An explicit end is not duplicated
+
 import Control.Exception (SomeException, fromException, throwIO, toException, try)
 import Data.Aeson (Value (Null, String), object, (.=))
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)

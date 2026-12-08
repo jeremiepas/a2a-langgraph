@@ -1,5 +1,12 @@
 module LangChain.Core.Callbacks.BaseSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * A chat model start carries its batches and run
+-- * A tool end carries the output
+-- * Merging keeps the two handler lists apart
+-- * Removing a handler that is only in one list
+-- * A repeated tag moves to the end
+
 import Control.Exception (SomeException, displayException, toException)
 import Data.Aeson (Value (Null, String), object, (.=))
 import qualified Data.Map.Strict as Map

@@ -1,5 +1,10 @@
 module LangChain.Core.Callbacks.InputSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * Colours repeat and can be excluded
+-- * No colour left is an error
+-- * A coloured text and a bold text
+
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text.IO as TextIO

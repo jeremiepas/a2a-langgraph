@@ -1,5 +1,10 @@
 module LangChain.Core.Callbacks.RetrySpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * An accepted failure is retried, another is not
+-- * A batch retries only the failed input
+-- * The second attempt carries the attempt tag
+
 import Control.Exception (Exception, SomeException, fromException, throwIO, try)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (isJust)

@@ -1,5 +1,8 @@
 module LangChain.Core.Callbacks.StdOutSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * A chain start and end are printed
+
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)

@@ -1,5 +1,9 @@
 module LangChain.Core.Callbacks.FileSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * Chain messages are appended to the file
+-- * Writing after close fails
+
 import Control.Exception (SomeException, throwIO, try)
 import Data.Aeson (Value (String), object)
 import Data.Either (isLeft)

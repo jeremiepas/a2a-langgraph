@@ -1,5 +1,11 @@
 module LangChain.Core.Callbacks.FakeModelsSpec (spec) where
 
+-- Trace scenarios of the OpenSpec spec (matched by scripts/hlib-trace.sh):
+-- * A string-list model cycles
+-- * A configured chunk number fails the stream
+-- * A generic model splits on whitespace and reports tokens
+-- * A parrot model returns the last message
+
 import Control.Exception (SomeException, displayException, evaluate, try)
 import Control.Monad (forM)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
