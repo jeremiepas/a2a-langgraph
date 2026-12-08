@@ -7,6 +7,7 @@ import LangChain.Core.Callbacks.LicenseSpec qualified as CallbacksLicenseSpec
 import LangChain.Core.Callbacks.ManagerSpec qualified as CallbacksManagerSpec
 import LangChain.Core.Callbacks.RetrySpec qualified as CallbacksRetrySpec
 import LangChain.Core.Callbacks.RootListenersSpec qualified as CallbacksRootListenersSpec
+import LangChain.Core.Callbacks.StdOutSpec qualified as CallbacksStdOutSpec
 import LangChain.Core.CachesSpec qualified as CachesSpec
 import LangChain.Core.Embeddings.FakeSpec qualified as EmbeddingsFakeSpec
 import LangChain.Core.Embeddings.LicenseSpec qualified as EmbeddingsLicenseSpec
@@ -79,6 +80,7 @@ main = hspec $ do
   CallbacksManagerSpec.spec
   CallbacksRetrySpec.spec
   CallbacksRootListenersSpec.spec
+  CallbacksStdOutSpec.spec
   CachesSpec.spec
   EmbeddingsLicenseSpec.spec
   EmbeddingsSpec.spec
