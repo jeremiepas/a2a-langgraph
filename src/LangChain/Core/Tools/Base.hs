@@ -767,16 +767,34 @@ finalizeValue tool run value =
         case toolRunCallId run of
           Nothing -> ToolResultValue content
           Just callId ->
-            callToolMessage tool callId content artifact MessageSuccess
+            successToolMessage tool callId content artifact
+
+-- | Build the success tool message of a run invoked with a tool call.
+--
+-- The identifier and name come from the run, the content is the value the call
+-- produced and the artifact is the optional second member of a
+-- content-and-artifact pair. The status is 'MessageSuccess'.
+successToolMessage :: BaseTool -> Text -> Value -> Maybe Value -> ToolResult
+successToolMessage tool callId content artifact =
+  toolMessageResult tool callId content artifact MessageSuccess
+
+-- | Build the error tool message of a handled failure.
+--
+-- The identifier and name come from the run and the content is the handled
+-- failure. A handled failure carries no artifact and its status is
+-- 'MessageError'.
+errorToolMessage :: BaseTool -> Text -> Value -> ToolResult
+errorToolMessage tool callId content =
+  toolMessageResult tool callId content Nothing MessageError
 
 -- | Build the tool message of a run invoked with a tool call.
 --
 -- The identifier and name come from the run, the content is normalized into
 -- message content and the caller supplies the optional artifact and the
--- status: a successful run passes 'MessageSuccess' and a handled tool error
+-- status: a successful run passes 'MessageSuccess' and a handled failure
 -- passes 'MessageError'.
-callToolMessage :: BaseTool -> Text -> Value -> Maybe Value -> MessageStatus -> ToolResult
-callToolMessage tool callId content artifact status =
+toolMessageResult :: BaseTool -> Text -> Value -> Maybe Value -> MessageStatus -> ToolResult
+toolMessageResult tool callId content artifact status =
   ToolResultMessage
     ToolMessage
       { toolMessageCallId = callId
@@ -908,7 +926,7 @@ handledErrorResult tool run content =
   case toolRunCallId run of
     Nothing -> ToolResultValue content
     Just callId ->
-      callToolMessage tool callId content Nothing MessageError
+      errorToolMessage tool callId content
 
 -- | Split the value a call produced according to the response format.
 --

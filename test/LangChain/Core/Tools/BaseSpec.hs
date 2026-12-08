@@ -199,6 +199,29 @@ artifactTool =
     , baseToolRun = \_ arguments -> pure (toJSON (String "1 True", arguments))
     }
 
+-- | The @structured_api@ tool of the Python tool-message test.
+--
+-- Its call produces the text the Python @_MockStructuredTool@ returns for the
+-- arguments of the test, so the success message content is
+-- @1 True {'img': 'base64string...'}@.
+structuredApiTool :: BaseTool
+structuredApiTool =
+  (structuredTool Content)
+    { baseToolName = "structured_api"
+    , baseToolDescription = "A Structured Tool"
+    , baseToolArgsSchema =
+        ArgsDeclared
+          { argsDeclaredTitle = Nothing
+          , argsDeclaredDescription = Nothing
+          , argsDeclaredArgs =
+              [ arg "arg1" "integer" True
+              , arg "arg2" "boolean" True
+              , arg "arg3" "object" True
+              ]
+          }
+    , baseToolRun = \_ _ -> pure (String "1 True {'img': 'base64string...'}")
+    }
+
 -- | A tool whose call raises the given exception.
 --
 -- Its argument schema is an empty JSON object, so no declared argument stands
@@ -317,6 +340,29 @@ spec = describe "LangChain.Core.Tools.Base" $ do
             { toolMessageCallId = "123"
             , toolMessageName = "foo"
             , toolMessageContent = normalizeContent arguments
+            , toolMessageArtifact = Nothing
+            , toolMessageStatus = MessageSuccess
+            }
+
+    it "returns a ToolMessage with content 1 True {'img': 'base64string...'}, id 123 and name structured_api" $ do
+      let call =
+            ToolCall
+              { toolCallId = Just "123"
+              , toolCallName = "structured_api"
+              , toolCallArgs =
+                  object
+                    [ "arg1" .= (1 :: Int)
+                    , "arg2" .= True
+                    , "arg3" .= object ["img" .= ("base64string..." :: Text)]
+                    ]
+              }
+      result <- invokeTool structuredApiTool (ToolInputCall call) run
+      result
+        `shouldBe` ToolResultMessage
+          ToolMessage
+            { toolMessageCallId = "123"
+            , toolMessageName = "structured_api"
+            , toolMessageContent = String "1 True {'img': 'base64string...'}"
             , toolMessageArtifact = Nothing
             , toolMessageStatus = MessageSuccess
             }
