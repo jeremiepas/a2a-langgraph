@@ -9,6 +9,8 @@ import LangChain.Core.Tools.Base
   , InjectedArg (..)
   , ResponseFormat (..)
   , ToolErrorHandler (..)
+  , ToolException (..)
+  , ToolFailure (..)
   , ToolRun (..)
   , ValidationErrorHandler (..)
   , toolArgs
@@ -40,6 +42,13 @@ injectedArg name jsonType injected =
   (arg name jsonType True)
     { argSpecInjected = Just injected
     }
+
+-- | The tool exception behind a failure, when the failure carries one.
+failureException :: ToolFailure -> Maybe ToolException
+failureException = \case
+  ToolFailureException exception -> Just exception
+  ToolFailureValidation _ -> Nothing
+  ToolFailureValue _ -> Nothing
 
 -- | The tool of the structured scenarios, in either response format.
 structuredTool :: ResponseFormat -> BaseTool
@@ -221,3 +230,17 @@ spec = describe "LangChain.Core.Tools.Base" $ do
               }
       toolRunCallId context `shouldBe` Just "call_1"
       toolRunInjectedArgs context `shouldBe` mempty
+
+  describe "ToolException and ToolFailure" $ do
+    it "constructs a tool exception and reads its message" $ do
+      toolExceptionMessage (ToolException (Just "boom")) `shouldBe` Just "boom"
+      toolExceptionMessage (ToolException Nothing) `shouldBe` Nothing
+
+    it "wraps the tool exception in the matching failure constructor" $ do
+      let exception = ToolException (Just "boom")
+      failureException (ToolFailureException exception) `shouldBe` Just exception
+      toolExceptionMessage exception `shouldBe` Just "boom"
+
+    it "constructs the validation and value failures" $ do
+      failureException (ToolFailureValidation "bad") `shouldBe` Nothing
+      failureException (ToolFailureValue "bad") `shouldBe` Nothing
