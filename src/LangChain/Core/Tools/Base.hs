@@ -500,7 +500,7 @@ runTool :: BaseTool -> Value -> ToolRun -> IO ToolResult
 runTool tool arguments run = do
   outcome <- try (runToolValue tool arguments run)
   case outcome of
-    Left exception -> applyToolError tool run exception
+    Left exception -> applyRunError tool run exception
     Right value -> finalizeValue tool run value
 
 -- | The call path of 'runTool' before the tool error policy is applied.
@@ -582,6 +582,63 @@ asToolException exception =
         ToolFailureException toolException -> Just toolException
         _ -> Nothing
     Nothing -> fromException exception
+
+-- | Apply the run error policies to an exception raised by 'runTool'.
+--
+-- A validation failure raised while the arguments are checked is subject to
+-- 'baseToolHandleValidationError'; every other exception is handed to
+-- 'applyToolError', which handles only a tool exception and re-raises every
+-- other exception.
+applyRunError :: BaseTool -> ToolRun -> SomeException -> IO ToolResult
+applyRunError tool run exception =
+  case asValidationFailure exception of
+    Just message -> applyValidationError tool run message
+    Nothing -> applyToolError tool run exception
+
+-- | The validation message an exception carries, when it is a validation
+-- failure.
+--
+-- The validation arm of 'ToolFailure' is the only validation failure; the
+-- exception and value arms, and every exception outside the type, are not.
+asValidationFailure :: SomeException -> Maybe Text
+asValidationFailure exception =
+  case fromException exception of
+    Just failure ->
+      case failure of
+        ToolFailureValidation message -> Just message
+        _ -> Nothing
+    Nothing -> Nothing
+
+-- | Apply the validation error policy to a message raised while checking the
+-- arguments.
+--
+-- 'ValidationErrorRaise' re-raises the validation failure,
+-- 'ValidationErrorDefault' uses the fixed validation-error text,
+-- 'ValidationErrorText' uses the given text and 'ValidationErrorHandler' uses
+-- the handler's result. A handled validation error marks the run as an error:
+-- it becomes an error 'ToolMessage' when the run carries a tool-call
+-- identifier.
+applyValidationError :: BaseTool -> ToolRun -> Text -> IO ToolResult
+applyValidationError tool run message = do
+  content <- validationErrorContent (baseToolHandleValidationError tool) message
+  pure (handledErrorResult tool run content)
+
+-- | The content of a handled validation error.
+--
+-- An unhandled setting keeps the failure, while the three handled settings
+-- produce their content. A handled error with a full tool call is wrapped by
+-- 'handledErrorResult'.
+validationErrorContent :: ValidationErrorHandler -> Text -> IO Value
+validationErrorContent handler message =
+  case handler of
+    ValidationErrorRaise -> throwIO (ToolFailureValidation message)
+    ValidationErrorDefault -> pure (String defaultValidationError)
+    ValidationErrorText text -> pure (String text)
+    ValidationErrorHandler runHandler -> runHandler message
+
+-- | The fixed content of a handled validation error.
+defaultValidationError :: Text
+defaultValidationError = "Tool input validation error"
 
 -- | The content of a handled tool exception.
 --

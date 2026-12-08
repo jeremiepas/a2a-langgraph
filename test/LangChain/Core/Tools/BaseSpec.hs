@@ -438,6 +438,44 @@ spec = describe "LangChain.Core.Tools.Base" $ do
         )
         settings
 
+  describe "validation error policy" $ do
+    let run =
+          ToolRun
+            { toolRunCallId = Nothing
+            , toolRunInjectedArgs = mempty
+            }
+        arguments = object []
+        withValidation handler =
+          (structuredTool Content)
+            { baseToolHandleValidationError = handler
+            }
+
+    it "re-raises the validation failure when the setting is off" $ do
+      runTool (withValidation ValidationErrorRaise) arguments run
+        `shouldThrow` (== ToolFailureValidation "missing required argument bar")
+
+    it "returns Tool input validation error for arguments that do not fit the schema" $ do
+      result <-
+        runTool
+          (withValidation ValidationErrorDefault)
+          arguments
+          run
+      result `shouldBe` ToolResultValue (String "Tool input validation error")
+
+    it "returns foo bar for the text setting and for the handler" $ do
+      textResult <-
+        runTool
+          (withValidation (ValidationErrorText "foo bar"))
+          arguments
+          run
+      textResult `shouldBe` ToolResultValue (String "foo bar")
+      handlerResult <-
+        runTool
+          (withValidation (ValidationErrorHandler (\_ -> pure (String "foo bar"))))
+          arguments
+          run
+      handlerResult `shouldBe` ToolResultValue (String "foo bar")
+
   describe "declared schema" $ do
     it "renders the titles, descriptions and required names" $ do
       let tool =
