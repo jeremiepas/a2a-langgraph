@@ -153,6 +153,7 @@ test-suite spec
   other-modules:    LangChain.Core.Callbacks.AgentsSpec
                    , LangChain.Core.Callbacks.BaseSpec
                    , LangChain.Core.Callbacks.ConfigSpec
+                   , LangChain.Core.Callbacks.FakeModelsSpec
                    , LangChain.Core.Callbacks.FileSpec
                    , LangChain.Core.Callbacks.InputSpec
                    , LangChain.Core.Callbacks.LicenseSpec

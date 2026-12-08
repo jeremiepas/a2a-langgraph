@@ -3,6 +3,7 @@ module Main (main) where
 import LangChain.Core.Callbacks.AgentsSpec qualified as CallbacksAgentsSpec
 import LangChain.Core.Callbacks.BaseSpec qualified as CallbacksBaseSpec
 import LangChain.Core.Callbacks.ConfigSpec qualified as CallbacksConfigSpec
+import LangChain.Core.Callbacks.FakeModelsSpec qualified as CallbacksFakeModelsSpec
 import LangChain.Core.Callbacks.FileSpec qualified as CallbacksFileSpec
 import LangChain.Core.Callbacks.InputSpec qualified as CallbacksInputSpec
 import LangChain.Core.Callbacks.LicenseSpec qualified as CallbacksLicenseSpec
@@ -80,6 +81,7 @@ main = hspec $ do
   CallbacksAgentsSpec.spec
   CallbacksBaseSpec.spec
   CallbacksConfigSpec.spec
+  CallbacksFakeModelsSpec.spec
   CallbacksFileSpec.spec
   CallbacksInputSpec.spec
   CallbacksLicenseSpec.spec

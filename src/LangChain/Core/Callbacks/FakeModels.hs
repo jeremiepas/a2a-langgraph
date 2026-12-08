@@ -23,8 +23,14 @@ module LangChain.Core.Callbacks.FakeModels
     -- ^ The stream options with no delay and no failure.
   , FakeMessagesListModel
     -- ^ A fake model holding a list of messages.
+  , FakeMessagesListModelOptions (..)
+    -- ^ The delay of a fake messages list model call.
+  , defaultFakeMessagesListModelOptions
+    -- ^ The message-list options with no delay.
   , newFakeMessagesListModel
     -- ^ Build a fake model that cycles through a message list.
+  , newFakeMessagesListModelWith
+    -- ^ Build a fake model that cycles through a message list with options.
   , FakeListModel
     -- ^ A fake model holding a list of texts.
   , newFakeListModel
@@ -106,15 +112,43 @@ defaultFakeListModelOptions = FakeListModelOptions Nothing Nothing
 -- | A fake model holding a list of messages.
 type FakeMessagesListModel = ChatModel
 
+-- | The options of a fake messages list model call.
+--
+-- A delay runs before each call, following the Python @sleep@ field.
+data FakeMessagesListModelOptions = FakeMessagesListModelOptions
+  { fakeMessagesListSleep :: !(Maybe Double)
+  -- ^ The delay before every call, in seconds.
+  }
+  deriving stock (Eq, Show)
+
+-- | The message-list options with no delay.
+defaultFakeMessagesListModelOptions :: FakeMessagesListModelOptions
+defaultFakeMessagesListModelOptions = FakeMessagesListModelOptions Nothing
+
 -- | Build a fake model that cycles through a message list.
 --
 -- Every call returns the current response and advances the cursor, wrapping
--- back to the first response after the last.
+-- back to the first response after the last. It uses
+-- 'defaultFakeMessagesListModelOptions': no delay.
 newFakeMessagesListModel :: [Message] -> IO FakeMessagesListModel
-newFakeMessagesListModel responses = do
+newFakeMessagesListModel = newFakeMessagesListModelWith defaultFakeMessagesListModelOptions
+
+-- | Build a fake model that cycles through a message list with options.
+--
+-- Every call waits for the delay of 'fakeMessagesListSleep' when one is set,
+-- returns the current response and advances the cursor, wrapping back to the
+-- first response after the last.
+newFakeMessagesListModelWith ::
+  FakeMessagesListModelOptions ->
+  [Message] ->
+  IO FakeMessagesListModel
+newFakeMessagesListModelWith options responses = do
   position <- newIORef 0
   pure $
-    simpleChatModel "fake-messages-list-chat-model" $ \_ ->
+    simpleChatModel "fake-messages-list-chat-model" $ \_ -> do
+      case fakeMessagesListSleep options of
+        Nothing -> pure ()
+        Just seconds -> threadDelay (max 0 (round (seconds * 1.0e6)))
       nextResponse position responses
 
 -- | A fake model holding a list of texts.
