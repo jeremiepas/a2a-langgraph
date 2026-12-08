@@ -86,6 +86,7 @@ import LangChain.Core.Messages
   , newRemoveMessage
   )
 import LangChain.Core.Outputs.Generation (Generation (..))
+import LangChain.Core.Runnables.Passthrough (RunnablePick (..))
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
 
 -- | A type that leaves the default serialization opt-out in place.
@@ -517,6 +518,48 @@ expectTooDeep limit result = case result of
   Left err -> expectationFailure ("unexpected load error: " <> show err)
   Right _ -> expectationFailure "expected the value to be refused as nested too deep"
 
+-- | The current identifiers of the nine modern message types.
+modernMessageIdentifiers :: [LCId]
+modernMessageIdentifiers =
+  [ ["langchain_core", "messages", "ai", "AIMessage"]
+  , ["langchain_core", "messages", "ai", "AIMessageChunk"]
+  , ["langchain_core", "messages", "human", "HumanMessage"]
+  , ["langchain_core", "messages", "human", "HumanMessageChunk"]
+  , ["langchain_core", "messages", "system", "SystemMessage"]
+  , ["langchain_core", "messages", "system", "SystemMessageChunk"]
+  , ["langchain_core", "messages", "tool", "ToolMessage"]
+  , ["langchain_core", "messages", "tool", "ToolMessageChunk"]
+  , ["langchain_core", "messages", "modifier", "RemoveMessage"]
+  ]
+
+-- | The current identifiers of the core types the @messages@ set excludes.
+coreOnlyIdentifiers :: [LCId]
+coreOnlyIdentifiers =
+  [ ["langchain_core", "messages", "base", "BaseMessage"]
+  , ["langchain_core", "messages", "chat", "ChatMessage"]
+  , ["langchain_core", "messages", "chat", "ChatMessageChunk"]
+  , ["langchain_core", "messages", "function", "FunctionMessage"]
+  , ["langchain_core", "messages", "function", "FunctionMessageChunk"]
+  , ["langchain_core", "outputs", "generation", "Generation"]
+  , ["langchain_core", "outputs", "generation", "GenerationChunk"]
+  , ["langchain_core", "outputs", "chat_generation", "ChatGeneration"]
+  , ["langchain_core", "outputs", "chat_generation", "ChatGenerationChunk"]
+  , ["langchain_core", "agents", "AgentAction"]
+  , ["langchain_core", "agents", "AgentActionMessageLog"]
+  , ["langchain_core", "agents", "AgentFinish"]
+  ]
+
+-- | The current identifiers of the serializable runnable types.
+runnableIdentifiers :: [LCId]
+runnableIdentifiers =
+  [ ["langchain_core", "runnables", "passthrough", "RunnablePick"]
+  ]
+
+-- | The current identifiers of every type the core registry declares.
+portedIdentifiers :: [LCId]
+portedIdentifiers =
+  modernMessageIdentifiers <> coreOnlyIdentifiers <> runnableIdentifiers
+
 -- | The tests of the serializable declaration, the writer, the escaping rules,
 -- the allowlisted reader, the mapping tables and the validation rules.
 spec :: Spec
@@ -921,43 +964,17 @@ spec = describe "LangChain.Core.Load" $ do
         Left (LCIdentifierNotAllowed ident) -> ident `shouldBe` identifier
         Left err -> expectationFailure ("unexpected error: " <> show err)
         Right _ -> expectationFailure "expected the core registry to refuse the caller type"
-  describe "The named registries hold every ported message type" $ do
-    let modernIdentifiers =
-          [ ["langchain_core", "messages", "ai", "AIMessage"]
-          , ["langchain_core", "messages", "ai", "AIMessageChunk"]
-          , ["langchain_core", "messages", "human", "HumanMessage"]
-          , ["langchain_core", "messages", "human", "HumanMessageChunk"]
-          , ["langchain_core", "messages", "system", "SystemMessage"]
-          , ["langchain_core", "messages", "system", "SystemMessageChunk"]
-          , ["langchain_core", "messages", "tool", "ToolMessage"]
-          , ["langchain_core", "messages", "tool", "ToolMessageChunk"]
-          , ["langchain_core", "messages", "modifier", "RemoveMessage"]
-          ] :: [LCId]
-        nonMessageIdentifiers =
-          [ ["langchain_core", "messages", "base", "BaseMessage"]
-          , ["langchain_core", "messages", "chat", "ChatMessage"]
-          , ["langchain_core", "messages", "chat", "ChatMessageChunk"]
-          , ["langchain_core", "messages", "function", "FunctionMessage"]
-          , ["langchain_core", "messages", "function", "FunctionMessageChunk"]
-          , ["langchain_core", "outputs", "generation", "Generation"]
-          , ["langchain_core", "outputs", "generation", "GenerationChunk"]
-          , ["langchain_core", "outputs", "chat_generation", "ChatGeneration"]
-          , ["langchain_core", "outputs", "chat_generation", "ChatGenerationChunk"]
-          , ["langchain_core", "agents", "AgentAction"]
-          , ["langchain_core", "agents", "AgentActionMessageLog"]
-          , ["langchain_core", "agents", "AgentFinish"]
-          ] :: [LCId]
-        admits registry identifier =
+  describe "The named registries hold every ported type" $ do
+    let admits registry identifier =
           case registryLookup registry identifier of
             Left err -> expectationFailure ("unexpected registry error: " <> show err)
             Right _ -> pure ()
     it "admits the nine modern message identifiers in the messages registry" $ do
-      registryIds messagesRegistry `shouldBe` Set.fromList modernIdentifiers
-      mapM_ (admits messagesRegistry) modernIdentifiers
-    it "admits every ported message, generation and agent type in the core registry" $ do
-      registryIds coreRegistry
-        `shouldBe` Set.fromList (modernIdentifiers <> nonMessageIdentifiers)
-      mapM_ (admits coreRegistry) (modernIdentifiers <> nonMessageIdentifiers)
+      registryIds messagesRegistry `shouldBe` Set.fromList modernMessageIdentifiers
+      mapM_ (admits messagesRegistry) modernMessageIdentifiers
+    it "admits every ported message, generation, agent and runnable type in the core registry" $ do
+      registryIds coreRegistry `shouldBe` Set.fromList portedIdentifiers
+      mapM_ (admits coreRegistry) portedIdentifiers
     it "round-trips AIMessage content hello through the messages policy" $ do
       let message = aiMessage (TextContent "hello")
           payload =
@@ -982,6 +999,50 @@ spec = describe "LangChain.Core.Load" $ do
               ]
       loadAs messagesPolicy (dumpd message) `shouldBe` Right message
       loadAs messagesPolicy payload `shouldBe` Right message
+  describe "The core registry holds the runnable types" $ do
+    let runnablePickId =
+          ["langchain_core", "runnables", "passthrough", "RunnablePick"] :: [Text]
+        pickPayload identifier =
+          object
+            [ "lc" .= (1 :: Int)
+            , "type" .= ("constructor" :: Text)
+            , "id" .= identifier
+            , "kwargs" .= object ["keys" .= (["a"] :: [Text])]
+            ]
+    it "round-trips RunnablePick keys [a] through the core registry" $ do
+      let pick = RunnablePick ["a"]
+          expected =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id" .= runnablePickId
+              , "kwargs" .= object ["keys" .= (["a"] :: [Text])]
+              ]
+      dumpd pick `shouldBe` expected
+      loadAs corePolicy (dumpd pick) `shouldBe` Right pick
+      loadAs corePolicy expected `shouldBe` Right pick
+    it "loads the old schema RunnablePick identifier through the core registry" $ do
+      let oldIdentifier =
+            ["langchain", "schema", "runnable", "RunnablePick"] :: [Text]
+      loadAs corePolicy (pickPayload oldIdentifier)
+        `shouldBe` Right (RunnablePick ["a"])
+    it "holds a registry entry for every mapping row of a ported type" $ do
+      let mappingTargets =
+            Set.fromList
+              [ current
+              | (_, current) <-
+                  concatMap
+                    idMapRows
+                    [ serializableMapping
+                    , ogSerializableMapping
+                    , oldCoreNamespacesMapping
+                    , jsSerializableMapping
+                    ]
+              ]
+          mappedPorted =
+            Set.intersection (Set.fromList portedIdentifiers) mappingTargets
+      Set.null mappedPorted `shouldBe` False
+      mappedPorted `Set.isSubsetOf` registryIds coreRegistry `shouldBe` True
   describe "The core registry holds the generation and agent types" $ do
     it "round-trips Generation text hello-world with the arguments text and type" $ do
       let generation = Generation "hello-world" Nothing

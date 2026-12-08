@@ -60,6 +60,7 @@ library
                   , LangChain.Core.Messages.Utils
                   , LangChain.Core.Outputs.ChatGeneration
                   , LangChain.Core.Outputs.Generation
+                  , LangChain.Core.Runnables.Passthrough
                   , LangGraph
                   , LangGraph.Cache.Base
                   , LangGraph.Cache.Memory

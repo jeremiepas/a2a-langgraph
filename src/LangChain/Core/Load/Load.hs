@@ -76,6 +76,7 @@ import LangChain.Core.Outputs.ChatGeneration
   , ChatGenerationChunk
   )
 import LangChain.Core.Outputs.Generation (Generation, GenerationChunk)
+import LangChain.Core.Runnables.Passthrough (RunnablePick)
 
 -- | The allowed list the reader builds from: the identifiers a caller permits
 -- and, for each, the decoder that constructs its value.
@@ -168,11 +169,11 @@ messagesRegistry =
 -- | The named set of the ported core types.
 --
 -- It holds every ported message type, including the base, chat and function
--- types the @messages@ mode excludes, and the ported generation and agent
--- action types: 'Generation', 'GenerationChunk', 'ChatGeneration',
+-- types the @messages@ mode excludes, the ported generation and agent action
+-- types: 'Generation', 'GenerationChunk', 'ChatGeneration',
 -- 'ChatGenerationChunk', 'AgentAction', 'AgentActionMessageLog' and
--- 'AgentFinish'. The runnables of the Python @core@ mode are added by the
--- change that ports them.
+-- 'AgentFinish', and the serializable runnable types this library ports,
+-- currently 'RunnablePick'.
 coreRegistry :: Registry
 coreRegistry =
   registryFromTypes
@@ -197,6 +198,7 @@ coreRegistry =
     , RegistryEntry (Proxy @AgentAction)
     , RegistryEntry (Proxy @AgentActionMessageLog)
     , RegistryEntry (Proxy @AgentFinish)
+    , RegistryEntry (Proxy @RunnablePick)
     ]
 
 -- | The options that govern one read: the allowed registry, the accepted root
