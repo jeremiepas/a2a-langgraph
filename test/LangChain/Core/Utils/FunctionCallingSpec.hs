@@ -200,26 +200,62 @@ spec = describe "LangChain.Core.Utils.FunctionCalling" $ do
     it "converts a simple dummy_function to the required string parameter __arg1" $ do
       let simple =
             simpleTool "dummy_function" "test description" (\_ -> pure Null)
+          expectedParameters =
+            object
+              [ "properties"
+                  .= object
+                    [ "__arg1"
+                        .= object
+                          [ "title" .= ("__arg1" :: Text)
+                          , "type" .= ("string" :: Text)
+                          ]
+                    ]
+              , "required" .= (["__arg1"] :: [Text])
+              , "type" .= ("object" :: Text)
+              ]
           expected =
             FunctionDescription
               { functionName = "dummy_function"
               , functionDescription = Just "test description"
-              , functionParameters =
-                  object
-                    [ "properties"
-                        .= object
-                          [ "__arg1"
-                              .= object
-                                [ "title" .= ("__arg1" :: Text)
-                                , "type" .= ("string" :: Text)
-                                ]
-                          ]
-                    , "required" .= (["__arg1"] :: [Text])
-                    , "type" .= ("object" :: Text)
-                    ]
+              , functionParameters = expectedParameters
               , functionStrict = Nothing
               }
       convertToOpenAIFunction (DefinitionTool (simpleBase simple)) Nothing
+        `shouldBe` (Right expected :: Either ConversionError FunctionDescription)
+      functionToValue <$> convertToOpenAIFunction (DefinitionTool (simpleBase simple)) Nothing
+        `shouldBe` ( Right
+                       ( object
+                           [ "name" .= ("dummy_function" :: Text)
+                           , "description" .= ("test description" :: Text)
+                           , "parameters" .= expectedParameters
+                           ]
+                       )
+                       :: Either ConversionError Value
+                   )
+
+    it "falls back to the __arg1 string parameter for a tool without a schema" $ do
+      let noSchema = toolWithSchema "dummy_function" "test description" Null
+          expectedParameters =
+            object
+              [ "properties"
+                  .= object
+                    [ "__arg1"
+                        .= object
+                          [ "title" .= ("__arg1" :: Text)
+                          , "type" .= ("string" :: Text)
+                          ]
+                    ]
+              , "required" .= (["__arg1"] :: [Text])
+              , "type" .= ("object" :: Text)
+              ]
+          expected =
+            FunctionDescription
+              { functionName = "dummy_function"
+              , functionDescription = Just "test description"
+              , functionParameters = expectedParameters
+              , functionStrict = Nothing
+              }
+      convertToOpenAIFunction (DefinitionTool noSchema) Nothing
         `shouldBe` (Right expected :: Either ConversionError FunctionDescription)
 
   describe "removeTitles" $ do

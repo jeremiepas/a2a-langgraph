@@ -165,15 +165,17 @@ toolFunction tool
 
 -- | Whether a tool has no argument schema the model should see.
 --
--- A tool whose argument schema is the JSON @null@ value has no schema at all.
--- The simple tool of the library carries the single default @tool_input@
--- string instead, so that schema is treated as schema-less too, following the
--- Python @Tool@ that exposes no @args_schema@.
+-- An argument schema is a JSON object. A ready-made schema that is any other
+-- JSON value, such as the JSON @null@ value, therefore declares no arguments
+-- at all. The simple tool of the library carries the single default
+-- @tool_input@ string instead, so that schema is treated as schema-less too,
+-- following the Python @Tool@ that exposes no @args_schema@. A declared schema,
+-- even an empty one, is a real schema and keeps its parameters.
 isSchemaLess :: BaseTool -> Bool
 isSchemaLess tool =
   case baseToolArgsSchema tool of
-    ArgsJson Null -> True
-    ArgsJson _ -> toolArgs tool == simpleInputProperties
+    ArgsJson (Object _) -> toolArgs tool == simpleInputProperties
+    ArgsJson _ -> True
     ArgsDeclared {} -> False
 
 -- | The @properties@ object of a simple tool's default argument.
