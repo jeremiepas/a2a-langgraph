@@ -40,7 +40,7 @@ module LangChain.Core.Callbacks.Config
   , configsForBatch
   ) where
 
-import Data.Aeson (Value)
+import Data.Aeson (Value (String))
 import Data.List (nub)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -130,17 +130,35 @@ defaultRunnableConfig =
     , rcExtra = Map.empty
     }
 
--- | Fill a missing configuration with the configuration of the parent call.
+-- | Ensure that a configuration carries all its keys and its copied values.
 --
--- The parent tags are prepended and the parent metadata fills the keys the
--- child does not set; the child wins on a shared key.
+-- The configuration of this call is ensured when there is one, otherwise the
+-- configuration of the parent call is. Every key outside the eight declared
+-- ones is folded into 'rcConfigurable' and cleared from 'rcExtra'. A text
+-- @model@ or @checkpoint_ns@ configurable value is also copied into the
+-- metadata under the same name when the metadata does not already hold that
+-- key. The input is left unchanged.
 ensureConfig :: RunnableConfig -> Maybe RunnableConfig -> RunnableConfig
-ensureConfig parent Nothing = parent
-ensureConfig parent (Just config) =
+ensureConfig parent Nothing = ensureConfigValues parent
+ensureConfig _ (Just config) = ensureConfigValues config
+
+-- | The shared body of 'ensureConfig': fold the extra keys into the
+-- configurable map and copy the two configurable metadata keys.
+ensureConfigValues :: RunnableConfig -> RunnableConfig
+ensureConfigValues config =
   config
-    { rcTags = rcTags parent <> rcTags config
-    , rcMetadata = Map.union (rcMetadata config) (rcMetadata parent)
+    { rcConfigurable = configurable
+    , rcExtra = Map.empty
+    , rcMetadata = foldl copyToMetadata (rcMetadata config) copyableKeys
     }
+  where
+    configurable = Map.union (rcExtra config) (rcConfigurable config)
+    copyableKeys = ["model", "checkpoint_ns"]
+    copyToMetadata metadata key =
+      case Map.lookup key configurable of
+        Just (String value)
+          | Map.notMember key metadata -> Map.insert key (String value) metadata
+        _ -> metadata
 
 -- | Merge several configurations from left to right.
 --
