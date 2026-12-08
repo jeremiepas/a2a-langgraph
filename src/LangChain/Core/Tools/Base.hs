@@ -23,10 +23,16 @@ module LangChain.Core.Tools.Base
   , ToolErrorHandler (..)
   , ValidationErrorHandler (..)
   , ToolRun (..)
+  , ToolCall (..)
+  , MessageStatus (..)
+  , ToolMessage (..)
+  , ToolInput (..)
+  , ToolResult (..)
   , BaseTool (..)
   , toolArgs
   , toolCallSchema
   , argsSchema
+  , invokeTool
   ) where
 
 import Control.Exception (Exception, displayException)
@@ -185,6 +191,76 @@ data ToolRun = ToolRun
   }
   deriving stock (Eq, Show)
 
+-- | A model tool call.
+--
+-- A tool call carries the identifier the model gave it, the name of the tool
+-- the model selected and the arguments as a JSON object. The identifier is
+-- optional because a provider may omit it; a call without one does not become
+-- a tool message.
+data ToolCall = ToolCall
+  { toolCallId :: !(Maybe Text)
+  -- ^ The identifier of the tool call.
+  , toolCallName :: !Text
+  -- ^ The name of the tool the model selected.
+  , toolCallArgs :: !Value
+  -- ^ The arguments of the call as a JSON object.
+  }
+  deriving stock (Eq, Show)
+
+-- | The status of a tool message.
+--
+-- A run that succeeds produces 'MessageSuccess'; a handled error produces
+-- 'MessageError'.
+data MessageStatus
+  = -- | The tool call succeeded.
+    MessageSuccess
+  | -- | The run handled an error.
+    MessageError
+  deriving stock (Eq, Show)
+
+-- | The message a run returns when it was invoked with a tool call.
+--
+-- The message carries the identifier of the call, the name of the tool, the
+-- content the run produced, an optional artifact and the run's status.
+data ToolMessage = ToolMessage
+  { toolMessageCallId :: !Text
+  -- ^ The identifier of the tool call the message answers.
+  , toolMessageName :: !Text
+  -- ^ The name of the tool that ran.
+  , toolMessageContent :: !Value
+  -- ^ The content the tool produced.
+  , toolMessageArtifact :: !(Maybe Value)
+  -- ^ The optional artifact of a content-and-artifact tool.
+  , toolMessageStatus :: !MessageStatus
+  -- ^ The status of the run.
+  }
+  deriving stock (Eq, Show)
+
+-- | The three forms a caller may pass to 'invokeTool'.
+--
+-- A text is the single input of a simple tool, an argument object is the
+-- arguments of a structured tool and a tool call carries the identifier and
+-- the arguments of a model call.
+data ToolInput
+  = -- | A single string argument.
+    ToolInputText !Text
+  | -- | An argument object.
+    ToolInputArgs !Value
+  | -- | A full model tool call.
+    ToolInputCall !ToolCall
+  deriving stock (Eq, Show)
+
+-- | The result of a run.
+--
+-- A run invoked without a tool call returns the value its call produced; a run
+-- invoked with a tool call returns a 'ToolMessage'.
+data ToolResult
+  = -- | The value the tool produced.
+    ToolResultValue !Value
+  | -- | The tool message built from a tool call.
+    ToolResultMessage !ToolMessage
+  deriving stock (Eq, Show)
+
 -- | A tool: a name, a description, an argument schema and a call.
 --
 -- The record follows the Python @BaseTool@. The argument schema is exposed
@@ -240,6 +316,41 @@ toolCallSchema tool =
         title
         (Just (fromMaybe (baseToolDescription tool) description))
         (filter isModelVisible args)
+
+-- | Run a tool over a text, an argument object or a tool call.
+--
+-- A text is passed to the call as a JSON string and an argument object is
+-- passed as it is; both return the value the call produced. A full tool call
+-- supplies its arguments to the call and its identifier to the 'ToolRun'
+-- context, and produces a 'ToolMessage' carrying the call identifier, the tool
+-- name, the result and a success status.
+invokeTool :: BaseTool -> ToolInput -> ToolRun -> IO ToolResult
+invokeTool tool input run =
+  case input of
+    ToolInputText text ->
+      ToolResultValue <$> baseToolRun tool run (String text)
+    ToolInputArgs arguments ->
+      ToolResultValue <$> baseToolRun tool run arguments
+    ToolInputCall call -> do
+      value <-
+        baseToolRun
+          tool
+          run {toolRunCallId = toolCallId call}
+          (toolCallArgs call)
+      pure (callResult call value)
+  where
+    callResult call value =
+      case toolCallId call of
+        Nothing -> ToolResultValue value
+        Just callId ->
+          ToolResultMessage
+            ToolMessage
+              { toolMessageCallId = callId
+              , toolMessageName = baseToolName tool
+              , toolMessageContent = value
+              , toolMessageArtifact = Nothing
+              , toolMessageStatus = MessageSuccess
+              }
 
 -- | Whether an argument is part of the schema a model sees.
 --

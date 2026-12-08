@@ -1,19 +1,25 @@
 module LangChain.Core.Tools.BaseSpec (spec) where
 
-import Data.Aeson (object, (.=))
+import Data.Aeson (Value (..), object, (.=))
 import Data.Text (Text)
 import LangChain.Core.Tools.Base
   ( ArgSpec (..)
   , ArgsSchema (..)
   , BaseTool (..)
   , InjectedArg (..)
+  , MessageStatus (..)
   , ResponseFormat (..)
+  , ToolCall (..)
   , ToolErrorHandler (..)
   , ToolException (..)
   , ToolFailure (..)
+  , ToolInput (..)
+  , ToolMessage (..)
+  , ToolResult (..)
   , ToolRun (..)
   , ValidationErrorHandler (..)
   , argsSchema
+  , invokeTool
   , toolArgs
   , toolCallSchema
   )
@@ -119,6 +125,44 @@ spec = describe "LangChain.Core.Tools.Base" $ do
           , "required" .= (["bar", "baz"] :: [Text])
           , "description" .= ("Docstring thing." :: Text)
           ]
+
+  describe "invokeTool" $ do
+    let run =
+          ToolRun
+            { toolRunCallId = Nothing
+            , toolRunInjectedArgs = mempty
+            }
+        arguments =
+          object
+            [ "bar" .= (1 :: Int)
+            , "baz" .= ("value" :: Text)
+            ]
+
+    it "runs a tool from its argument object without building a message" $ do
+      result <- invokeTool (structuredTool Content) (ToolInputArgs arguments) run
+      result `shouldBe` ToolResultValue arguments
+
+    it "reads the identifier and arguments of a full tool call" $ do
+      let call =
+            ToolCall
+              { toolCallId = Just "123"
+              , toolCallName = "foo"
+              , toolCallArgs = arguments
+              }
+      result <- invokeTool (structuredTool Content) (ToolInputCall call) run
+      result
+        `shouldBe` ToolResultMessage
+          ToolMessage
+            { toolMessageCallId = "123"
+            , toolMessageName = "foo"
+            , toolMessageContent = arguments
+            , toolMessageArtifact = Nothing
+            , toolMessageStatus = MessageSuccess
+            }
+
+    it "runs a text input as the tool argument" $ do
+      result <- invokeTool (structuredTool Content) (ToolInputText "hello") run
+      result `shouldBe` ToolResultValue (String "hello")
 
   describe "declared schema" $ do
     it "renders the titles, descriptions and required names" $ do
