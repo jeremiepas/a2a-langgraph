@@ -166,15 +166,15 @@ class AgentActionConvertible a where
 -- | The message that reconstructs a plain agent action.
 instance AgentActionConvertible AgentAction where
   actionToMessages action =
-    [AI (aiMessage (TextContent (actionLog action)))]
+    [MessageAI (aiMessage (TextContent (actionLog action)))]
   observationToMessages _ observation =
-    [Human (humanMessage (TextContent (observationText observation)))]
+    [MessageHuman (humanMessage (TextContent (observationText observation)))]
 
 -- | The messages that reconstruct a message-log agent action.
 instance AgentActionConvertible AgentActionMessageLog where
   actionToMessages = actionMessages
   observationToMessages action observation =
-    [ Function
+    [ MessageFunction
         ( functionMessage
             (maybe "<unknown>" id (actionMessageLogTool action))
             (TextContent (observationText observation))
@@ -184,7 +184,7 @@ instance AgentActionConvertible AgentActionMessageLog where
 -- | Convert an agent finish to the AI message that holds its log.
 finishToMessages :: AgentFinish -> [Message]
 finishToMessages finish =
-  [AI (aiMessage (TextContent (finishLog finish)))]
+  [MessageAI (aiMessage (TextContent (finishLog finish)))]
 
 -- | Render an observation as the text of its message.
 --

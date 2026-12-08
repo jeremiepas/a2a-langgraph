@@ -13,7 +13,7 @@ import LangChain.Core.LanguageModels.Base
   , getNumTokensFromMessages
   , getTokenIds
   )
-import LangChain.Core.Messages
+import LangChain.Core.LanguageModels.ChatModels
   ( Content (..)
   , Message (..)
   , humanMessage
@@ -30,13 +30,13 @@ spec = describe "LangChain.Core.LanguageModels.Base" $ do
 
   it "counts six tokens for the two-message buffer" $ do
     let messages =
-          [ System (systemMessage (TextContent "You are"))
-          , Human (humanMessage (TextContent "hi there"))
+          [ MessageSystem (systemMessage (TextContent "You are"))
+          , MessageHuman (humanMessage (TextContent "hi there"))
           ]
     getNumTokensFromMessages whitespaceModel messages [] `shouldBe` Right 6
 
   it "accepts tool schemas and ignores them" $ do
-    let messages = [Human (humanMessage (TextContent "a bb ccc"))]
+    let messages = [MessageHuman (humanMessage (TextContent "a bb ccc"))]
         tools =
           [ object ["type" .= ("function" :: Text), "name" .= ("Answer" :: Text)]
               :: Value

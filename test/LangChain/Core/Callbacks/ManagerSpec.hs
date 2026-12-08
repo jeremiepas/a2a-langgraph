@@ -149,8 +149,8 @@ spec = describe "LangChain.Core.Callbacks.Manager" $ do
       let handler = recordingHandler eventsRef
           manager = addHandler False handler emptyManager
           batches =
-            [ [Human (humanMessage (TextContent "a"))]
-            , [Human (humanMessage (TextContent "b"))]
+            [ [MessageHuman (humanMessage (TextContent "a"))]
+            , [MessageHuman (humanMessage (TextContent "b"))]
             ]
           prompts = [["Human: a"], ["Human: b"]]
       runs <-
@@ -172,8 +172,8 @@ spec = describe "LangChain.Core.Callbacks.Manager" $ do
       let given = RunId "00000000-0000-0000-0000-000000000007"
           options = defaultStartOptions {startRunId = Just given}
           batches =
-            [ [Human (humanMessage (TextContent "a"))]
-            , [Human (humanMessage (TextContent "b"))]
+            [ [MessageHuman (humanMessage (TextContent "a"))]
+            , [MessageHuman (humanMessage (TextContent "b"))]
             ]
       runs <-
         onChatModelStart
@@ -196,7 +196,7 @@ spec = describe "LangChain.Core.Callbacks.Manager" $ do
               False
               (unimplementedChatHandler "fallback" eventsRef)
               emptyManager
-          batches = [[Human (humanMessage (TextContent "hello"))]]
+          batches = [[MessageHuman (humanMessage (TextContent "hello"))]]
       runs <-
         onChatModelStart
           manager
@@ -443,7 +443,7 @@ spec = describe "LangChain.Core.Callbacks.Manager" $ do
           receiving = (recordingHandler receivedRef) {handlerName = "receiving"}
           manager =
             addHandler False ignoring (addHandler False receiving emptyManager)
-          batches = [[Human (humanMessage (TextContent "hello"))]]
+          batches = [[MessageHuman (humanMessage (TextContent "hello"))]]
       _ <-
         onChatModelStart
           manager

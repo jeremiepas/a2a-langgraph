@@ -52,7 +52,7 @@ spec = describe "LangChain.Core.Callbacks.Agents" $ do
 
   describe "AgentActionMessageLog" $ do
     it "builds a message log holding the messages that produced the action" $ do
-      let messages = [AI (aiMessage (TextContent "thinking"))]
+      let messages = [MessageAI (aiMessage (TextContent "thinking"))]
           actionLogRecord = agentActionMessageLog messages
       actionMessages actionLogRecord `shouldBe` messages
 
@@ -78,10 +78,10 @@ spec = describe "LangChain.Core.Callbacks.Agents" $ do
               (object ["q" .= ("x" :: String)])
               "I should search"
       actionToMessages action
-        `shouldBe` [AI (aiMessage (TextContent "I should search"))]
+        `shouldBe` [MessageAI (aiMessage (TextContent "I should search"))]
 
     it "returns exactly the messages of an AgentActionMessageLog" $ do
-      let messages = [AI (aiMessage (TextContent "thinking"))]
+      let messages = [MessageAI (aiMessage (TextContent "thinking"))]
           actionLogRecord = agentActionMessageLog messages
       actionToMessages actionLogRecord `shouldBe` messages
 
@@ -93,13 +93,13 @@ spec = describe "LangChain.Core.Callbacks.Agents" $ do
               "I should search"
           step = agentStep action (object ["a" .= (1 :: Int)])
       observationToMessages (stepAction step) (stepObservation step)
-        `shouldBe` [Human (humanMessage (TextContent "{\"a\": 1}"))]
+        `shouldBe` [MessageHuman (humanMessage (TextContent "{\"a\": 1}"))]
 
     it "renders the observation of a message-log action as a function message named after the tool" $ do
-      let messages = [AI (aiMessage (TextContent "thinking"))]
+      let messages = [MessageAI (aiMessage (TextContent "thinking"))]
           actionLogRecord = agentActionMessageLogWithTool "search" messages
       observationToMessages actionLogRecord (String "found")
-        `shouldBe` [Function (functionMessage "search" (TextContent "found"))]
+        `shouldBe` [MessageFunction (functionMessage "search" (TextContent "found"))]
 
     it "converts an AgentFinish to one AI message holding its log" $ do
       let finish =
@@ -107,7 +107,7 @@ spec = describe "LangChain.Core.Callbacks.Agents" $ do
               (Map.fromList [("output", String "done")])
               "finished"
       finishToMessages finish
-        `shouldBe` [AI (aiMessage (TextContent "finished"))]
+        `shouldBe` [MessageAI (aiMessage (TextContent "finished"))]
 
   describe "LCSerializable" $ do
     it "declares LC serializable, type AgentAction and namespace langchain/schema/agent" $ do

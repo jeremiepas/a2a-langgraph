@@ -6,13 +6,14 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
-import LangChain.Core.Load.Serializable (LCSerializable (..), lcNamespace)
-import LangChain.Core.Messages
+import LangChain.Core.Outputs
   ( Content (..)
+  , LCSerializable (..)
   , Message (..)
   , MessageChunk (..)
   , aiMessage
   , humanMessageChunk
+  , lcNamespace
   )
 import LangChain.Core.Outputs qualified as Outputs
 import LangChain.Core.Outputs.ChatGeneration
@@ -36,6 +37,7 @@ import LangChain.Core.Outputs.LLMResult
   , flattenLLMResult
   )
 import LangChain.Core.Outputs.RunInfo (RunId (..), RunInfo (..))
+import LangChain.Core.Messages.Content (contentBlockFromValue)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | The tests of the result types and their concatenation.
@@ -90,18 +92,18 @@ spec = do
       textOf (TextContent "foo") `shouldBe` "foo"
 
     it "gives foo for a list holding one string" $ do
-      textOf (BlockContent ["foo"]) `shouldBe` "foo"
+      textOf (blocks ["foo"]) `shouldBe` "foo"
 
     it "gives foobar for two string elements" $ do
-      textOf (BlockContent ["foo", "bar"]) `shouldBe` "foobar"
+      textOf (blocks ["foo", "bar"]) `shouldBe` "foobar"
 
     it "gives foo for a typed text block" $ do
-      textOf (BlockContent [block [("text", "foo"), ("type", "text")]])
+      textOf (blocks [block [("text", "foo"), ("type", "text")]])
         `shouldBe` "foo"
 
     it "The text of a chat generation follows the message content: gives foobar for a text, reasoning and text content" $ do
       let content =
-            BlockContent
+            blocks
               [ block [("type", "text"), ("text", "foo")]
               , block [("type", "reasoning"), ("reasoning", "...")]
               , block [("type", "text"), ("text", "bar")]
@@ -109,17 +111,17 @@ spec = do
       textOf content `shouldBe` "foobar"
 
     it "gives foo for a legacy text block without a type" $ do
-      textOf (BlockContent [block [("text", "foo")]]) `shouldBe` "foo"
+      textOf (blocks [block [("text", "foo")]]) `shouldBe` "foo"
 
     it "gives foobar for a legacy text block and a string" $ do
-      textOf (BlockContent [block [("text", "foo")], "bar"]) `shouldBe` "foobar"
+      textOf (blocks [block [("text", "foo")], "bar"]) `shouldBe` "foobar"
 
     it "gives the empty string for an empty content list" $ do
-      textOf (BlockContent []) `shouldBe` ""
+      textOf (blocks []) `shouldBe` ""
 
     it "A message with no text gives an empty text: gives the empty string for a tool_use block" $ do
       let content =
-            BlockContent
+            blocks
               [object [("type" .= ("tool_use" :: Text)), ("tool_use" .= object [])]]
       textOf content `shouldBe` ""
 
@@ -268,7 +270,7 @@ info = Map.fromList
 
 -- | Build an assistant message with the given content.
 assistant :: Content -> Message
-assistant = AI . aiMessage
+assistant = MessageAI . aiMessage
 
 -- | The text a chat generation derives from the given content.
 textOf :: Content -> Text
@@ -284,5 +286,9 @@ chunk text pairs =
     }
 
 -- | Build one JSON block from key and value pairs.
+-- | Build a block content from raw JSON blocks.
+blocks :: [Value] -> Content
+blocks = BlockContent . map contentBlockFromValue
+
 block :: [(Text, Text)] -> Value
 block = object . map (\(key, value) -> fromText key .= value)

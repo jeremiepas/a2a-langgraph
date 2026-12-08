@@ -6,19 +6,26 @@ import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
-import LangChain.Core.Callbacks.Config (defaultRunnableConfig)
 import LangChain.Core.LanguageModels.ChatModels
-  ( ChatModel (..)
+  ( AIMessage (..)
+  , ChatModel (..)
   , ChatModelError (..)
+  , Content (..)
   , GenerateRequest (..)
+  , Message (..)
   , ModelInput (..)
   , StructuredStrategy (..)
   , ToolChoice (..)
   , ToolDefinition (..)
+  , aiMessage
   , chatModelRunnable
+  , defaultRunnableConfig
+  , humanMessage
   , invoke
   , simpleChatModel
   )
+import LangChain.Core.Messages.Base (BaseMessage (messageAdditionalKwargs, messageResponseMetadata))
+import LangChain.Core.Messages.Content (contentBlockFromValue)
 import LangChain.Core.LanguageModels.Structured
   ( ModelRefusalError (..)
   , StructuredError (..)
@@ -27,14 +34,6 @@ import LangChain.Core.LanguageModels.Structured
   , defaultStructuredOptions
   , resolveSchemaName
   , withStructuredOutput
-  )
-import LangChain.Core.Messages
-  ( AIMessage (..)
-  , BaseMessage (..)
-  , Content (..)
-  , Message (..)
-  , aiMessage
-  , humanMessage
   )
 import Test.Hspec
   ( Expectation
@@ -48,14 +47,17 @@ import Test.Hspec
   , shouldThrow
   )
 
+-- | Build a block content from raw JSON blocks.
+blocks :: [Value] -> Content
+blocks = BlockContent . map contentBlockFromValue
+
 -- | The tests of the structured-output wrapper.
 spec :: Spec
 spec = describe "LangChain.Core.LanguageModels.Structured" $ do
   it "A tool call is parsed into the schema value: returns the argument object of a matching Answer tool call" $ do
     let message =
-          AI
-            ( aiMessage
-                (BlockContent [toolCall "Answer" (object ["answer" .= ("yes" :: Text)])])
+          MessageAI            ( aiMessage
+                (blocks [toolCall "Answer" (object ["answer" .= ("yes" :: Text)])])
             )
     output <- callStructured (structuredModel message) defaultStructuredOptions
     case output of
@@ -65,9 +67,8 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
 
   it "returns Nothing when no tool call matches the schema name" $ do
     let message =
-          AI
-            ( aiMessage
-                (BlockContent [toolCall "Other" (object [])])
+          MessageAI            ( aiMessage
+                (blocks [toolCall "Other" (object [])])
             )
     output <- callStructured (structuredModel message) defaultStructuredOptions
     case output of
@@ -75,7 +76,7 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
       _ -> expectationFailure "expected no parsed value"
 
   it "No tool call gives no parsed value: returns the raw message with no parsed value and no error when no call matches" $ do
-    let message = AI (aiMessage (TextContent "no call"))
+    let message = MessageAI (aiMessage (TextContent "no call"))
     output <-
       callStructured
         (structuredModel message)
@@ -94,9 +95,8 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
 
   it "A refusal fails the call or becomes the parsing failure: returns a model refusal error as the parsing failure with the raw message" $ do
     let message =
-          AI
-            ( aiMessage
-                ( BlockContent
+          MessageAI            ( aiMessage
+                ( blocks
                     [ object
                         [ "type" .= ("refusal" :: Text)
                         , "category" .= ("safety" :: Text)
@@ -166,9 +166,8 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
 
   it "fails with StructuredArgumentsNotJson when the matching arguments are not JSON" $ do
     let message =
-          AI
-            ( aiMessage
-                (BlockContent [toolCall "Answer" (String "not-json")])
+          MessageAI            ( aiMessage
+                (blocks [toolCall "Answer" (String "not-json")])
             )
     callStructured (structuredModel message) defaultStructuredOptions
       `shouldThrow` \failure ->
@@ -178,9 +177,8 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
 
   it "returns invalid argument JSON as the parsing failure with the raw message" $ do
     let message =
-          AI
-            ( aiMessage
-                (BlockContent [toolCall "Answer" (String "not-json")])
+          MessageAI            ( aiMessage
+                (blocks [toolCall "Answer" (String "not-json")])
             )
     output <-
       callStructured
@@ -199,11 +197,10 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
   it "parses an OpenAI tool call carried in additional data" $ do
     let assistant = aiMessage (TextContent "")
         message =
-          AI
-            assistant
+          MessageAI            assistant
               { aiMessageBase =
                   (aiMessageBase assistant)
-                    { baseMessageAdditionalKwargs =
+                    { messageAdditionalKwargs =
                         Map.singleton
                           "tool_calls"
                           ( toJSON
@@ -232,7 +229,7 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
           ( simpleChatModel "test" $ \request -> do
               modifyIORef' toolsRef (const (generateTools request))
               modifyIORef' choiceRef (const (generateToolChoice request))
-              pure (AI (aiMessage (TextContent "done")))
+              pure (MessageAI (aiMessage (TextContent "done")))
           )
             { chatModelSupportsTools = True
             }
@@ -263,7 +260,7 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
       `shouldBe` "Custom"
 
   it "refuses the JSON-mode and JSON-schema strategies unless the model lists them and supplies a structured call" $ do
-    let model = structuredModel (AI (aiMessage (TextContent "done")))
+    let model = structuredModel (MessageAI (aiMessage (TextContent "done")))
         jsonMode =
           defaultStructuredOptions
             { structuredStrategy = StructuredJsonMode
@@ -293,7 +290,7 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
     let model =
           simpleChatModel
             "test"
-            (\_ -> pure (AI (aiMessage (TextContent "done"))))
+            (\_ -> pure (MessageAI (aiMessage (TextContent "done"))))
     case withStructuredOutput model answerSchema defaultStructuredOptions of
       Left failure -> do
         failure `shouldBe` StructuredOutputNotImplemented
@@ -303,9 +300,8 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
 
   it "invokes the structured runnable over ModelInput and returns the parsed value" $ do
     let message =
-          AI
-            ( aiMessage
-                (BlockContent [toolCall "Answer" (object ["answer" .= ("yes" :: Text)])])
+          MessageAI            ( aiMessage
+                (blocks [toolCall "Answer" (object ["answer" .= ("yes" :: Text)])])
             )
     case withStructuredOutput (structuredModel message) answerSchema defaultStructuredOptions of
       Left failure ->
@@ -318,7 +314,7 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
           _ -> expectationFailure "expected the parsed Answer argument object"
 
   it "invokes the chat model runnable over a ModelInput and returns the message" $ do
-    let response = AI (aiMessage (TextContent "hello"))
+    let response = MessageAI (aiMessage (TextContent "hello"))
         model = simpleChatModel "test" (\_ -> pure response)
     message <-
       invoke (chatModelRunnable model) defaultRunnableConfig (ModelText "hello")
@@ -328,8 +324,8 @@ spec = describe "LangChain.Core.LanguageModels.Structured" $ do
     let textInput = ModelText "hello"
         messageInput =
           ModelMessages
-            [ Human (humanMessage (TextContent "hi"))
-            , AI (aiMessage (TextContent "hello"))
+            [ MessageHuman (humanMessage (TextContent "hi"))
+            , MessageAI (aiMessage (TextContent "hello"))
             ]
     (fromJSON (toJSON textInput) :: Result ModelInput) `shouldBe` Success textInput
     (fromJSON (toJSON messageInput) :: Result ModelInput)
@@ -387,9 +383,8 @@ toolCall name arguments =
 -- | An assistant message with one refusal block.
 refusalMessage :: Message
 refusalMessage =
-  AI
-    ( aiMessage
-        ( BlockContent
+  MessageAI    ( aiMessage
+        ( blocks
             [ object
                 [ "type" .= ("refusal" :: Text)
                 , "category" .= ("safety" :: Text)
@@ -403,24 +398,23 @@ refusalMessage =
 stopRefusalMessage :: Message
 stopRefusalMessage =
   withResponseMetadata
-    (aiMessage (BlockContent []))
+    (aiMessage (blocks []))
     (stopRefusalMetadata "cyber" "cannot comply")
 
 -- | A refusing assistant message that also carries a tool call.
 stopRefusalWithToolCall :: Message
 stopRefusalWithToolCall =
   withResponseMetadata
-    (aiMessage (BlockContent [toolCall "Answer" (object ["answer" .= ("yes" :: Text)])]))
+    (aiMessage (blocks [toolCall "Answer" (object ["answer" .= ("yes" :: Text)])]))
     (stopRefusalMetadata "cyber" "cannot comply")
 
 -- | Add response metadata to an assistant message.
 withResponseMetadata :: AIMessage -> Map.Map Text Value -> Message
 withResponseMetadata assistant metadata =
-  AI
-    assistant
+  MessageAI    assistant
       { aiMessageBase =
           (aiMessageBase assistant)
-            { baseMessageResponseMetadata = metadata
+            { messageResponseMetadata = metadata
             }
       }
 

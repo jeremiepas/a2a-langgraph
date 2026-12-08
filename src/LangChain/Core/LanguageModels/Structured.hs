@@ -63,9 +63,11 @@ import LangChain.Core.LanguageModels.ChatModels
   , runnableLambda
   )
 import LangChain.Core.Messages
-  ( BaseMessage (..)
-  , Content (..)
+  ( Content (..)
   , Message
+  , baseMessageAdditionalKwargs
+  , baseMessageResponseMetadata
+  , contentBlockToValue
   , messageBase
   , messageContent
   , messageText
@@ -242,7 +244,8 @@ messageToolCalls message =
 -- | The tool calls carried by standard content blocks.
 contentToolCalls :: Content -> [ExtractedToolCall]
 contentToolCalls (TextContent _) = []
-contentToolCalls (BlockContent blocks) = mapMaybe blockToolCall blocks
+contentToolCalls (BlockContent blocks) =
+  mapMaybe (blockToolCall . contentBlockToValue) blocks
 
 -- | Read one standard content block as a tool call.
 blockToolCall :: Value -> Maybe ExtractedToolCall
@@ -325,7 +328,8 @@ decodeArguments value =
 -- | The first refusal block of a content.
 refusalBlock :: Content -> Maybe (Text, Text)
 refusalBlock (TextContent _) = Nothing
-refusalBlock (BlockContent blocks) = firstJust (map blockRefusal blocks)
+refusalBlock (BlockContent blocks) =
+  firstJust (map (blockRefusal . contentBlockToValue) blocks)
 
 -- | Read one content block as a refusal carrying its category and text.
 --

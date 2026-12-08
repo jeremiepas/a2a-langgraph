@@ -89,7 +89,7 @@ spec = describe "LangChain.Core.Callbacks.Base" $ do
 
   describe "LlmResponse" $ do
     it "keeps the message of its one generation with its provider output and raw JSON" $ do
-      let message = Human (humanMessage (TextContent "hello"))
+      let message = MessageHuman (humanMessage (TextContent "hello"))
           response =
             LlmResponse
               { llmResponseGenerations = [[message]]
@@ -123,7 +123,7 @@ spec = describe "LangChain.Core.Callbacks.Base" $ do
             EvChatModelStart
               sampleEventMeta
               (object ["id" .= (["chat_model"] :: [String])])
-              [[Human (humanMessage (TextContent "hello"))]]
+              [[MessageHuman (humanMessage (TextContent "hello"))]]
               [["Human: hello"]]
               mempty
               mempty
@@ -152,7 +152,7 @@ spec = describe "LangChain.Core.Callbacks.Base" $ do
             EvChatModelStart
               meta
               (object ["id" .= (["chat_model"] :: [String])])
-              [[Human (humanMessage (TextContent "hello"))]]
+              [[MessageHuman (humanMessage (TextContent "hello"))]]
               [["Human: hello"]]
               mempty
               mempty
@@ -163,7 +163,7 @@ spec = describe "LangChain.Core.Callbacks.Base" $ do
           eventParentRunId meta' `shouldBe` Nothing
           eventTags meta' `shouldBe` ["alpha"]
           Map.lookup "user_id" (eventMetadata meta') `shouldBe` Just (String "U1")
-          batches `shouldBe` [[Human (humanMessage (TextContent "hello"))]]
+          batches `shouldBe` [[MessageHuman (humanMessage (TextContent "hello"))]]
         _ -> expectationFailure "expected a chat model start"
 
     it "carries the tool output and the run identifier without a start-only field" $ do
@@ -328,7 +328,7 @@ sampleEvents =
     , EvChatModelStart
         sampleEventMeta
         (object ["id" .= (["chat_model"] :: [String])])
-        [[Human (humanMessage (TextContent "hello"))]]
+        [[MessageHuman (humanMessage (TextContent "hello"))]]
         [["Human: hello"]]
         mempty
         mempty

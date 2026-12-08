@@ -2,7 +2,11 @@ module LangChain.Core.LanguageModelsSpec (spec) where
 
 import Data.Proxy (Proxy (..))
 import LangChain.Core.LanguageModels qualified as LanguageModels
-import LangChain.Core.Messages (Content (..), Message (..), aiMessage)
+import LangChain.Core.LanguageModels.ChatModels
+  ( Content (..)
+  , Message (..)
+  , aiMessage
+  )
 import LangChain.Core.Outputs qualified as Outputs
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -185,14 +189,14 @@ spec = do
     it "builds and invokes a chat model through the umbrella" $ do
       let model =
             LanguageModels.simpleChatModel "umbrella-model" $ \_ ->
-              pure (AI (aiMessage (TextContent "hello")))
+              pure (MessageAI (aiMessage (TextContent "hello")))
       LanguageModels.chatModelType model `shouldBe` "umbrella-model"
       message <-
         LanguageModels.invokeChatModel
           model
           (LanguageModels.ModelText "hello")
           LanguageModels.defaultCallOptions
-      message `shouldBe` AI (aiMessage (TextContent "hello"))
+      message `shouldBe` MessageAI (aiMessage (TextContent "hello"))
 
   describe "LangChain.Core.Outputs" $ do
     it "re-exports every documented result name" $ do

@@ -36,26 +36,25 @@ common shared
 library
   import:           shared
   hs-source-dirs:   src
-  exposed-modules:  LangChain.Core.Caches
+  exposed-modules:  LangChain.Core.Agents
+                  , LangChain.Core.Caches
                   , LangChain.Core.Callbacks
+                  , LangChain.Core.Callbacks.Agents
                   , LangChain.Core.Callbacks.Base
-                  , LangChain.Core.Callbacks.Manager
                   , LangChain.Core.Callbacks.Config
+                  , LangChain.Core.Callbacks.FakeModels
+                  , LangChain.Core.Callbacks.File
+                  , LangChain.Core.Callbacks.Input
+                  , LangChain.Core.Callbacks.Manager
                   , LangChain.Core.Callbacks.Retry
                   , LangChain.Core.Callbacks.RootListeners
                   , LangChain.Core.Callbacks.StdOut
                   , LangChain.Core.Callbacks.StreamingStdOut
-                  , LangChain.Core.Callbacks.File
-                  , LangChain.Core.Callbacks.Input
-                  , LangChain.Core.Callbacks.Agents
-                  , LangChain.Core.Callbacks.FakeModels
-                  , LangChain.Core.Utils.Input
-                  , LangChain.Core.Agents
                   , LangChain.Core.Embeddings
                   , LangChain.Core.Embeddings.Fake
+                  , LangChain.Core.Embeddings.VectorStore
                   , LangChain.Core.Embeddings.VectorStore.InMemory
                   , LangChain.Core.Embeddings.VectorStore.Types
-                  , LangChain.Core.Embeddings.VectorStore
                   , LangChain.Core.Embeddings.VectorStore.Utils
                   , LangChain.Core.Globals
                   , LangChain.Core.LanguageModels
@@ -64,8 +63,26 @@ library
                   , LangChain.Core.LanguageModels.Fake
                   , LangChain.Core.LanguageModels.ModelProfile
                   , LangChain.Core.LanguageModels.Structured
+                  , LangChain.Core.Load
+                  , LangChain.Core.Load.Dump
+                  , LangChain.Core.Load.Load
                   , LangChain.Core.Load.Serializable
+                  , LangChain.Core.Load.Validation
                   , LangChain.Core.Messages
+                  , LangChain.Core.Messages.AI
+                  , LangChain.Core.Messages.Base
+                  , LangChain.Core.Messages.Chat
+                  , LangChain.Core.Messages.Content
+                  , LangChain.Core.Messages.Function
+                  , LangChain.Core.Messages.Human
+                  , LangChain.Core.Messages.Merge
+                  , LangChain.Core.Messages.Modifier
+                  , LangChain.Core.Messages.Notification
+                  , LangChain.Core.Messages.System
+                  , LangChain.Core.Messages.Tool
+                  , LangChain.Core.Messages.Types
+                  , LangChain.Core.Messages.Usage
+                  , LangChain.Core.Messages.Utils
                   , LangChain.Core.Outputs
                   , LangChain.Core.Outputs.ChatGeneration
                   , LangChain.Core.Outputs.ChatResult
@@ -73,6 +90,7 @@ library
                   , LangChain.Core.Outputs.LLMResult
                   , LangChain.Core.Outputs.RunInfo
                   , LangChain.Core.RateLimiters
+                  , LangChain.Core.Utils.Input
                   , LangGraph
                   , LangGraph.Cache.Base
                   , LangGraph.Cache.Memory
@@ -93,6 +111,9 @@ library
                   , LangGraph.Checkpoint.Serde.EventHooks
                   , LangGraph.Checkpoint.Serde.JsonPlus
                   , LangGraph.Checkpoint.Serde.Types
+                  , LangGraph.Checkpoint.Sqlite
+                  , LangGraph.Checkpoint.Sqlite.Delta
+                  , LangGraph.Checkpoint.Sqlite.Utils
                   , LangGraph.Store.Base
                   , LangGraph.Store.Base.Embed
                   , LangGraph.Store.Filter
@@ -108,8 +129,7 @@ library
                   , Network.A2A.Server
                   , Network.A2A.TaskStore
                   , Network.A2A.Types
-  other-modules:    LangChain.Core.Load
-                  , LangGraph.Checkpoint.Conformance.Check
+  other-modules:    LangGraph.Checkpoint.Conformance.Check
                   , LangGraph.Checkpoint.Conformance.Spec.CopyThread
                   , LangGraph.Checkpoint.Conformance.Spec.DeleteForRuns
                   , LangGraph.Checkpoint.Conformance.Spec.DeleteThread
@@ -138,11 +158,13 @@ library
                   , http-types >=0.12 && <0.13
                   , memory >=0.18 && <0.19
                   , random >=1.2 && <1.4
+                  , scientific >=0.3 && <0.4
                   , sqlite-simple >=0.4 && <0.5
                   , stm >=2.5 && <2.6
                   , text >=2.0 && <2.2
                   , time >=1.12 && <1.15
                   , uuid >=1.3 && <1.4
+                  , vector >=0.13 && <0.14
                   , wai >=3.2 && <3.3
 
 test-suite spec
@@ -151,20 +173,20 @@ test-suite spec
   hs-source-dirs:   test
   main-is:          Spec.hs
   other-modules:    LangChain.Core.Callbacks.AgentsSpec
-                   , LangChain.Core.Callbacks.BaseSpec
-                   , LangChain.Core.Callbacks.ConfigSpec
-                   , LangChain.Core.Callbacks.FakeModelsSpec
-                   , LangChain.Core.Callbacks.FileSpec
-                   , LangChain.Core.Callbacks.InputSpec
-                   , LangChain.Core.Callbacks.LicenseSpec
-                   , LangChain.Core.Callbacks.ManagerSpec
-                   , LangChain.Core.Callbacks.ReExportSpec
-                   , LangChain.Core.Callbacks.RetrySpec
-                   , LangChain.Core.Callbacks.RootListenersSpec
-                   , LangChain.Core.Callbacks.StdOutSpec
-                   , LangChain.Core.Callbacks.StreamingStdOutSpec
-                   , LangChain.Core.Callbacks.TestSupport
-                   , LangChain.Core.CachesSpec
+                  , LangChain.Core.Callbacks.BaseSpec
+                  , LangChain.Core.Callbacks.ConfigSpec
+                  , LangChain.Core.Callbacks.FakeModelsSpec
+                  , LangChain.Core.Callbacks.FileSpec
+                  , LangChain.Core.Callbacks.InputSpec
+                  , LangChain.Core.Callbacks.LicenseSpec
+                  , LangChain.Core.Callbacks.ManagerSpec
+                  , LangChain.Core.Callbacks.ReExportSpec
+                  , LangChain.Core.Callbacks.RetrySpec
+                  , LangChain.Core.Callbacks.RootListenersSpec
+                  , LangChain.Core.Callbacks.StdOutSpec
+                  , LangChain.Core.Callbacks.StreamingStdOutSpec
+                  , LangChain.Core.Callbacks.TestSupport
+                  , LangChain.Core.CachesSpec
                   , LangChain.Core.Embeddings.FakeSpec
                   , LangChain.Core.Embeddings.LicenseSpec
                   , LangChain.Core.Embeddings.VectorStore.InMemorySpec
@@ -177,6 +199,19 @@ test-suite spec
                   , LangChain.Core.LanguageModels.ModelProfileSpec
                   , LangChain.Core.LanguageModels.StructuredSpec
                   , LangChain.Core.LanguageModelsSpec
+                  , LangChain.Core.Messages.AISpec
+                  , LangChain.Core.Messages.BaseSpec
+                  , LangChain.Core.Messages.ChatSpec
+                  , LangChain.Core.Messages.FunctionSpec
+                  , LangChain.Core.Messages.HumanSpec
+                  , LangChain.Core.Messages.MergeSpec
+                  , LangChain.Core.Messages.ModifierSpec
+                  , LangChain.Core.Messages.NotificationSpec
+                  , LangChain.Core.Messages.SystemSpec
+                  , LangChain.Core.Messages.ToolSpec
+                  , LangChain.Core.Messages.TypesSpec
+                  , LangChain.Core.Messages.UsageSpec
+                  , LangChain.Core.Messages.UtilsSpec
                   , LangChain.Core.OutputsSpec
                   , LangChain.Core.RateLimitersSpec
                   , LangGraph.Cache.MemoryCacheSpec
@@ -187,6 +222,12 @@ test-suite spec
                   , LangGraph.Checkpoint.IdSpec
                   , LangGraph.Checkpoint.MemorySpec
                   , LangGraph.Checkpoint.PutWritesSpec
+                  , LangGraph.Checkpoint.Sqlite.ConcurrencySpec
+                  , LangGraph.Checkpoint.Sqlite.ConformanceSpec
+                  , LangGraph.Checkpoint.Sqlite.DeltaSpec
+                  , LangGraph.Checkpoint.Sqlite.ListSpec
+                  , LangGraph.Checkpoint.Sqlite.OperationsSpec
+                  , LangGraph.Checkpoint.Sqlite.SchemaSpec
                   , LangGraph.Checkpoint.Serde.AllowlistSpec
                   , LangGraph.Checkpoint.Serde.EncryptedSpec
                   , LangGraph.Checkpoint.Serde.EventHooksSpec
@@ -234,6 +275,8 @@ test-suite spec
                   , containers >=0.6 && <0.8
                   , Decimal >=0.5 && <0.6
                   , directory >=1.3 && <1.4
+                  , direct-sqlite >=2.3 && <2.4
+                  , filepath >=1.4 && <1.6
                   , hspec >=2.10 && <3
                   , http-client >=0.7 && <0.8
                   , http-types >=0.12 && <0.13

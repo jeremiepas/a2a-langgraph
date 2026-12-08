@@ -26,6 +26,19 @@ import LangChain.Core.LanguageModels.FakeSpec qualified as LanguageModelsFakeSpe
 import LangChain.Core.LanguageModels.ModelProfileSpec qualified as LanguageModelsModelProfileSpec
 import LangChain.Core.LanguageModels.StructuredSpec qualified as LanguageModelsStructuredSpec
 import LangChain.Core.LanguageModelsSpec qualified as LanguageModelsSpec
+import LangChain.Core.Messages.AISpec qualified as MessagesAISpec
+import LangChain.Core.Messages.BaseSpec qualified as MessagesBaseSpec
+import LangChain.Core.Messages.ChatSpec qualified as MessagesChatSpec
+import LangChain.Core.Messages.FunctionSpec qualified as MessagesFunctionSpec
+import LangChain.Core.Messages.HumanSpec qualified as MessagesHumanSpec
+import LangChain.Core.Messages.MergeSpec qualified as MessagesMergeSpec
+import LangChain.Core.Messages.ModifierSpec qualified as MessagesModifierSpec
+import LangChain.Core.Messages.NotificationSpec qualified as MessagesNotificationSpec
+import LangChain.Core.Messages.SystemSpec qualified as MessagesSystemSpec
+import LangChain.Core.Messages.ToolSpec qualified as MessagesToolSpec
+import LangChain.Core.Messages.TypesSpec qualified as MessagesTypesSpec
+import LangChain.Core.Messages.UsageSpec qualified as MessagesUsageSpec
+import LangChain.Core.Messages.UtilsSpec qualified as MessagesUtilsSpec
 import LangChain.Core.OutputsSpec qualified as OutputsSpec
 import LangChain.Core.RateLimitersSpec qualified as RateLimitersSpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
@@ -53,6 +66,12 @@ import LangGraph.Checkpoint.DeltaHistorySpec qualified as DeltaHistorySpec
 import LangGraph.Checkpoint.IdSpec qualified as IdSpec
 import LangGraph.Checkpoint.MemorySpec qualified as MemorySpec
 import LangGraph.Checkpoint.PutWritesSpec qualified as PutWritesSpec
+import LangGraph.Checkpoint.Sqlite.ConcurrencySpec qualified as SqliteConcurrencySpec
+import LangGraph.Checkpoint.Sqlite.ConformanceSpec qualified as SqliteConformanceSpec
+import LangGraph.Checkpoint.Sqlite.DeltaSpec qualified as SqliteDeltaSpec
+import LangGraph.Checkpoint.Sqlite.ListSpec qualified as SqliteListSpec
+import LangGraph.Checkpoint.Sqlite.OperationsSpec qualified as SqliteOperationsSpec
+import LangGraph.Checkpoint.Sqlite.SchemaSpec qualified as SchemaSpec
 import LangGraph.Checkpoint.Serde.AllowlistSpec qualified as AllowlistSpec
 import LangGraph.Checkpoint.Serde.EncryptedSpec qualified as EncryptedSpec
 import LangGraph.Checkpoint.Serde.EventHooksSpec qualified as EventHooksSpec
@@ -104,6 +123,19 @@ main = hspec $ do
   LanguageModelsModelProfileSpec.spec
   LanguageModelsStructuredSpec.spec
   LanguageModelsSpec.spec
+  MessagesAISpec.spec
+  MessagesBaseSpec.spec
+  MessagesChatSpec.spec
+  MessagesFunctionSpec.spec
+  MessagesHumanSpec.spec
+  MessagesMergeSpec.spec
+  MessagesModifierSpec.spec
+  MessagesNotificationSpec.spec
+  MessagesSystemSpec.spec
+  MessagesToolSpec.spec
+  MessagesTypesSpec.spec
+  MessagesUsageSpec.spec
+  MessagesUtilsSpec.spec
   OutputsSpec.spec
   RateLimitersSpec.spec
   MemoryCacheSpec.spec
@@ -131,6 +163,12 @@ main = hspec $ do
   IdSpec.spec
   MemorySpec.spec
   PutWritesSpec.spec
+  SqliteConcurrencySpec.spec
+  SqliteConformanceSpec.spec
+  SqliteDeltaSpec.spec
+  SqliteListSpec.spec
+  SqliteOperationsSpec.spec
+  SchemaSpec.spec
   AllowlistSpec.spec
   EncryptedSpec.spec
   EventHooksSpec.spec
