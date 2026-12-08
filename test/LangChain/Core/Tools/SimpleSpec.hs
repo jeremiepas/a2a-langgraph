@@ -1,54 +1,46 @@
 module LangChain.Core.Tools.SimpleSpec (spec) where
 
 import Control.Exception (try)
-import Data.Aeson (object, (.=))
+import Data.Aeson (Value (..), object, (.=))
 import Data.Text (Text)
 import qualified Data.Text as Text
 import LangChain.Core.Tools.Base
-  ( ArgSpec (..)
-  , ArgsSchema (..)
-  , BaseTool (..)
-  , ResponseFormat (..)
-  , ToolErrorHandler (..)
+  ( BaseTool (..)
   , ToolException (..)
   , ToolFailure (..)
-  , ToolResult
+  , ToolInput (..)
+  , ToolResult (..)
   , ToolRun (..)
-  , ValidationErrorHandler (..)
+  , invokeTool
   , runTool
+  , toolArgs
   )
-import Test.Hspec (Spec, describe, expectationFailure, it, shouldSatisfy)
+import LangChain.Core.Tools.Simple
+  ( SimpleTool (..)
+  , simpleTool
+  , simpleToolFromFunction
+  )
+import Test.Hspec
+  ( Spec
+  , describe
+  , expectationFailure
+  , it
+  , shouldBe
+  , shouldSatisfy
+  )
+
+-- | A callable that returns the single text argument it receives.
+echo :: Text -> IO Value
+echo text = pure (String text)
 
 -- | The simple tool of the single-input scenarios.
 --
 -- It is built without a caller schema and carries the single default
 -- @tool_input@ argument that every simple tool exposes.
-simpleTool :: BaseTool
-simpleTool =
-  BaseTool
-    { baseToolName = "structured_tool_input"
-    , baseToolDescription = "Return the arguments directly."
-    , baseToolArgsSchema =
-        ArgsDeclared
-          { argsDeclaredTitle = Nothing
-          , argsDeclaredDescription = Nothing
-          , argsDeclaredArgs =
-              [ ArgSpec
-                  { argSpecName = "tool_input"
-                  , argSpecType = "string"
-                  , argSpecRequired = True
-                  , argSpecDescription = Nothing
-                  , argSpecInjected = Nothing
-                  }
-              ]
-          }
-    , baseToolReturnDirect = False
-    , baseToolResponseFormat = Content
-    , baseToolExtras = Nothing
-    , baseToolHandleToolError = ToolErrorRaise
-    , baseToolHandleValidationError = ValidationErrorRaise
-    , baseToolRun = \_ arguments -> pure arguments
-    }
+simpleUnderTest :: BaseTool
+simpleUnderTest =
+  simpleBase
+    (simpleTool "structured_tool_input" "Return the arguments directly." echo)
 
 -- | The run context of the simple-tool scenarios.
 runContext :: ToolRun
@@ -61,6 +53,41 @@ runContext =
 -- | The tests of a simple tool.
 spec :: Spec
 spec = describe "LangChain.Core.Tools.Simple" $ do
+  describe "default argument schema" $ do
+    it "defaults the argument schema to {\"tool_input\": {\"type\": \"string\"}}" $ do
+      let expected =
+            object
+              [ "tool_input"
+                  .= object ["type" .= ("string" :: Text)]
+              ]
+      toolArgs (simpleBase (simpleTool "echo" "Echo the input." echo))
+        `shouldBe` expected
+      toolArgs
+        (simpleBase (simpleToolFromFunction "echo" (Just "Echo the input.") echo))
+        `shouldBe` expected
+
+    it "keeps the name and the explicit description" $ do
+      let tool = simpleBase (simpleToolFromFunction "echo" (Just "Echo.") echo)
+      baseToolName tool `shouldBe` "echo"
+      baseToolDescription tool `shouldBe` "Echo."
+
+  describe "invokeTool" $ do
+    it "runs the single argument of a one-argument text call" $ do
+      result <-
+        invokeTool
+          (simpleBase (simpleToolFromFunction "echo" (Just "Echo.") echo))
+          (ToolInputText "hello")
+          runContext
+      result `shouldBe` ToolResultValue (String "hello")
+
+    it "runs the single argument of a one-argument object call" $ do
+      result <-
+        invokeTool
+          (simpleBase (simpleToolFromFunction "echo" (Just "Echo.") echo))
+          (ToolInputArgs (object ["tool_input" .= ("hello" :: Text)]))
+          runContext
+      result `shouldBe` ToolResultValue (String "hello")
+
   describe "runTool" $ do
     it "raises a ToolException naming structured_tool_input and its three arguments" $ do
       let arguments =
@@ -70,7 +97,7 @@ spec = describe "LangChain.Core.Tools.Simple" $ do
               , "opt_arg" .= object ["foo" .= ("bar" :: Text)]
               ]
       outcome <-
-        ( try (runTool simpleTool arguments runContext)
+        ( try (runTool simpleUnderTest arguments runContext)
             :: IO (Either ToolFailure ToolResult)
         )
       case outcome of

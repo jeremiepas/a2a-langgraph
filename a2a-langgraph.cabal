@@ -39,6 +39,7 @@ library
   exposed-modules:  LangChain.Core.Tools
                   , LangChain.Core.Tools.Base
                   , LangChain.Core.Tools.Render
+                  , LangChain.Core.Tools.Simple
                   , LangGraph
                   , LangGraph.Cache.Base
                   , LangGraph.Cache.Memory
