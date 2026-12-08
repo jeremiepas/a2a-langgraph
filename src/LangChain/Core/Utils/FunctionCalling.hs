@@ -354,22 +354,23 @@ removeTitlesWith _ value = value
 -- Following Python's recursive helper, an object with a non-empty @properties@
 -- object first lists every property in its @required@ list. An object then
 -- receives @additionalProperties = false@ when it has a @required@ list, an
--- empty @properties@ object or an @additionalProperties@ key. Arrays are
--- walked element by element so nested schemas are covered too.
+-- empty @properties@ object or an @additionalProperties@ key. The nested
+-- schemas of @anyOf@, @allOf@, @properties@, @items@, @$defs@ and
+-- @definitions@ are walked, as the Python helper walks them, so nested objects
+-- are made strict without touching unrelated values.
 setAdditionalPropertiesFalse :: Value -> Value
 setAdditionalPropertiesFalse schema =
   case schema of
     Object fields ->
-      let processed = KeyMap.map setAdditionalPropertiesFalse fields
-          requiredAdded =
-            case KeyMap.lookup "properties" processed of
+      let requiredAdded =
+            case KeyMap.lookup "properties" fields of
               Just (Object properties)
                 | not (KeyMap.null properties) ->
                     KeyMap.insert
                       "required"
                       (toJSON (map Key.toText (KeyMap.keys properties)))
-                      processed
-              _ -> processed
+                      fields
+              _ -> fields
           hasRequired = KeyMap.member "required" requiredAdded
           hasEmptyProperties =
             case KeyMap.lookup "properties" requiredAdded of
@@ -377,18 +378,36 @@ setAdditionalPropertiesFalse schema =
               _ -> False
           hasAdditional =
             KeyMap.member "additionalProperties" requiredAdded
-       in if hasRequired || hasEmptyProperties || hasAdditional
-            then
-              Object
-                ( KeyMap.insert
-                    "additionalProperties"
-                    (Bool False)
-                    requiredAdded
-                )
-            else Object requiredAdded
-    Array values ->
-      Array (fmap setAdditionalPropertiesFalse values)
+          withAdditional =
+            if hasRequired || hasEmptyProperties || hasAdditional
+              then
+                KeyMap.insert
+                  "additionalProperties"
+                  (Bool False)
+                  requiredAdded
+              else requiredAdded
+       in Object (descend withAdditional)
     value -> value
+  where
+    descend =
+      adjust "definitions" recurseValues
+        . adjust "$defs" recurseValues
+        . adjust "items" setAdditionalPropertiesFalse
+        . adjust "properties" recurseValues
+        . adjust "allOf" recurseList
+        . adjust "anyOf" recurseList
+    adjust key transform fields =
+      case KeyMap.lookup (Key.fromText key) fields of
+        Nothing -> fields
+        Just value ->
+          KeyMap.insert (Key.fromText key) (transform value) fields
+    recurseValues = \case
+      Object fields ->
+        Object (KeyMap.map setAdditionalPropertiesFalse fields)
+      value -> value
+    recurseList = \case
+      Array values -> Array (fmap setAdditionalPropertiesFalse values)
+      value -> value
 
 -- | A text description, when it is not empty.
 optionalText :: Text -> Maybe Text

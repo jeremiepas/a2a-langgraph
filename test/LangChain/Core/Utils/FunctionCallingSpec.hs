@@ -15,7 +15,9 @@ import LangChain.Core.Utils.FunctionCalling
   , FunctionDescription (..)
   , ToolDefinition (..)
   , convertToOpenAIFunction
+  , functionToValue
   , removeTitles
+  , setAdditionalPropertiesFalse
   )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -174,8 +176,26 @@ spec = describe "LangChain.Core.Utils.FunctionCalling" $ do
                     ]
               , functionStrict = Just True
               }
-      convertToOpenAIFunction (DefinitionTool emptyTool) (Just True)
+      let result =
+            convertToOpenAIFunction (DefinitionTool emptyTool) (Just True)
+      result
         `shouldBe` (Right expected :: Either ConversionError FunctionDescription)
+      functionToValue <$> result
+        `shouldBe` ( Right
+                       ( object
+                           [ "name" .= ("empty_tool" :: Text)
+                           , "description" .= ("No args." :: Text)
+                           , "parameters"
+                               .= object
+                                 [ "properties" .= object []
+                                 , "additionalProperties" .= False
+                                 , "type" .= ("object" :: Text)
+                                 ]
+                           , "strict" .= True
+                           ]
+                       )
+                       :: Either ConversionError Value
+                   )
 
     it "converts a simple dummy_function to the required string parameter __arg1" $ do
       let simple =
@@ -231,3 +251,55 @@ spec = describe "LangChain.Core.Utils.FunctionCalling" $ do
                     .= object ["type" .= ("integer" :: Text)]
                 ]
           ]
+
+  describe "setAdditionalPropertiesFalse" $ do
+    it "makes a nested object strict and lists its properties as required" $ do
+      let schema =
+            object
+              [ "type" .= ("object" :: Text)
+              , "properties"
+                  .= object
+                    [ "inner"
+                        .= object
+                          [ "type" .= ("object" :: Text)
+                          , "properties"
+                              .= object
+                                [ "value"
+                                    .= object
+                                      ["type" .= ("string" :: Text)]
+                                ]
+                          ]
+                    ]
+              ]
+          expected =
+            object
+              [ "type" .= ("object" :: Text)
+              , "properties"
+                  .= object
+                    [ "inner"
+                        .= object
+                          [ "type" .= ("object" :: Text)
+                          , "properties"
+                              .= object
+                                [ "value"
+                                    .= object
+                                      ["type" .= ("string" :: Text)]
+                                ]
+                          , "required" .= (["value"] :: [Text])
+                          , "additionalProperties" .= False
+                          ]
+                    ]
+              , "required" .= (["inner"] :: [Text])
+              , "additionalProperties" .= False
+              ]
+      setAdditionalPropertiesFalse schema `shouldBe` expected
+
+    it "leaves an object outside the schema locations untouched" $ do
+      let schema =
+            object
+              [ "type" .= ("object" :: Text)
+              , "default"
+                  .= object
+                    ["properties" .= object []]
+              ]
+      setAdditionalPropertiesFalse schema `shouldBe` schema
