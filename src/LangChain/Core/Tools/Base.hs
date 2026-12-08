@@ -38,7 +38,14 @@ module LangChain.Core.Tools.Base
   , normalizeContent
   ) where
 
-import Control.Exception (Exception, displayException, throwIO)
+import Control.Exception
+  ( Exception
+  , SomeException
+  , displayException
+  , fromException
+  , throwIO
+  , try
+  )
 import Data.Aeson (Result (..), ToJSON (toJSON), Value (..), encode, fromJSON)
 import Data.Aeson.Key (fromText)
 import qualified Data.Aeson.Key as Key
@@ -458,10 +465,22 @@ invokeTool :: BaseTool -> ToolInput -> ToolRun -> IO ToolResult
 invokeTool tool input run =
   case input of
     ToolInputText text ->
-      ToolResultValue <$> baseToolRun tool run (String text)
+      runToolText tool (String text) run
     ToolInputArgs arguments -> runTool tool arguments run
     ToolInputCall call ->
       runTool tool (toolCallArgs call) run {toolRunCallId = toolCallId call}
+
+-- | Run a tool over a text input without argument validation.
+--
+-- A text is the single input of a simple tool, so it is passed to the call as
+-- it is. A tool exception the call raises is still subject to the tool error
+-- policy of 'runTool'; the value of a successful call is returned unchanged.
+runToolText :: BaseTool -> Value -> ToolRun -> IO ToolResult
+runToolText tool value run = do
+  outcome <- try (baseToolRun tool run value)
+  case outcome of
+    Left exception -> applyToolError tool run exception
+    Right result -> pure (ToolResultValue result)
 
 -- | Run a tool over its arguments as a JSON object.
 --
@@ -472,28 +491,120 @@ invokeTool tool input run =
 -- split according to the response format by 'formatOutput'. When the 'ToolRun'
 -- context carries a tool-call identifier, the content and artifact become a
 -- 'ToolMessage' of success status; otherwise the content is the result.
+--
+-- A 'ToolException' raised by the call is subject to the tool error policy
+-- 'baseToolHandleToolError': an unhandled exception is re-raised, a handled one
+-- becomes the run's content, and a handled error invoked with a full tool call
+-- becomes an error 'ToolMessage'. Every other exception propagates.
 runTool :: BaseTool -> Value -> ToolRun -> IO ToolResult
 runTool tool arguments run = do
+  outcome <- try (runToolValue tool arguments run)
+  case outcome of
+    Left exception -> applyToolError tool run exception
+    Right value -> finalizeValue tool run value
+
+-- | The call path of 'runTool' before the tool error policy is applied.
+--
+-- The single-input rule and argument validation raise 'ToolFailure' values;
+-- the call itself raises whatever exception the tool chooses. 'runTool' wraps
+-- the whole path so the policy sees a tool exception from any of them.
+runToolValue :: BaseTool -> Value -> ToolRun -> IO Value
+runToolValue tool arguments run = do
   enforceSingleInput tool arguments
   case validateArgs (baseToolArgsSchema tool) arguments of
     Left message -> throwIO (ToolFailureValidation message)
-    Right () -> do
-      value <- baseToolRun tool run arguments
-      case formatOutput (baseToolResponseFormat tool) value of
-        Left message -> throwIO (ToolFailureValue message)
-        Right (content, artifact) ->
-          pure $
-            case toolRunCallId run of
-              Nothing -> ToolResultValue content
-              Just callId ->
-                ToolResultMessage
-                  ToolMessage
-                    { toolMessageCallId = callId
-                    , toolMessageName = baseToolName tool
-                    , toolMessageContent = normalizeContent content
-                    , toolMessageArtifact = artifact
-                    , toolMessageStatus = MessageSuccess
-                    }
+    Right () -> baseToolRun tool run arguments
+
+-- | Turn the value of a successful call into a run result.
+--
+-- The value is split according to the response format. A run with a tool-call
+-- identifier returns a success 'ToolMessage' with the identifier, the tool name
+-- and the normalized content; a run without one returns the content as a
+-- value.
+finalizeValue :: BaseTool -> ToolRun -> Value -> IO ToolResult
+finalizeValue tool run value =
+  case formatOutput (baseToolResponseFormat tool) value of
+    Left message -> throwIO (ToolFailureValue message)
+    Right (content, artifact) ->
+      pure $
+        case toolRunCallId run of
+          Nothing -> ToolResultValue content
+          Just callId ->
+            ToolResultMessage
+              ToolMessage
+                { toolMessageCallId = callId
+                , toolMessageName = baseToolName tool
+                , toolMessageContent = normalizeContent content
+                , toolMessageArtifact = artifact
+                , toolMessageStatus = MessageSuccess
+                }
+
+-- | Apply the tool error policy to an exception raised by a run.
+--
+-- Only a failure of the tool-exception kind is handled. A 'ToolErrorRaise'
+-- setting re-raises the exception, 'ToolErrorMessage' uses its message or the
+-- fixed execution-error text, 'ToolErrorText' uses the given text and
+-- 'ToolErrorHandler' uses the handler's result. The handled content becomes a
+-- value, or an error 'ToolMessage' when the run carries a tool-call
+-- identifier. Every other exception propagates unchanged.
+applyToolError :: BaseTool -> ToolRun -> SomeException -> IO ToolResult
+applyToolError tool run exception =
+  case fromException exception of
+    Just failure -> handleFailure failure
+    Nothing ->
+      case fromException exception of
+        Just toolException -> handleToolException (toolException :: ToolException)
+        Nothing -> throwIO exception
+  where
+    handleFailure failure =
+      case failure of
+        ToolFailureException toolException -> handleToolException toolException
+        _ -> throwIO exception
+
+    handleToolException :: ToolException -> IO ToolResult
+    handleToolException toolException = do
+      content <- toolErrorContent (baseToolHandleToolError tool) toolException
+      pure (handledErrorResult tool run content)
+
+-- | The content of a handled tool exception.
+--
+-- An unhandled setting keeps the failure, while the three handled settings
+-- produce their content. A handled error with a full tool call is wrapped by
+-- 'handledErrorResult'.
+toolErrorContent :: ToolErrorHandler -> ToolException -> IO Value
+toolErrorContent handler exception =
+  case handler of
+    ToolErrorRaise -> throwIO (ToolFailureException exception)
+    ToolErrorMessage ->
+      pure
+        ( String
+            (fromMaybe defaultToolExecutionError (toolExceptionMessage exception))
+        )
+    ToolErrorText text -> pure (String text)
+    ToolErrorHandler runHandler -> runHandler exception
+
+-- | The fixed content of a handled tool exception without a message.
+defaultToolExecutionError :: Text
+defaultToolExecutionError = "Tool execution error"
+
+-- | The result of a handled tool error.
+--
+-- A run with a tool-call identifier returns an error 'ToolMessage' carrying the
+-- identifier, the tool name and the normalized handled content. A run without
+-- one returns the handled content as a value.
+handledErrorResult :: BaseTool -> ToolRun -> Value -> ToolResult
+handledErrorResult tool run content =
+  case toolRunCallId run of
+    Nothing -> ToolResultValue content
+    Just callId ->
+      ToolResultMessage
+        ToolMessage
+          { toolMessageCallId = callId
+          , toolMessageName = baseToolName tool
+          , toolMessageContent = normalizeContent content
+          , toolMessageArtifact = Nothing
+          , toolMessageStatus = MessageError
+          }
 
 -- | Split the value a call produced according to the response format.
 --

@@ -1,5 +1,6 @@
 module LangChain.Core.Tools.BaseSpec (spec) where
 
+import Control.Exception (throwIO)
 import Data.Aeson
   ( Value (..)
   , eitherDecodeStrict'
@@ -29,6 +30,7 @@ import LangChain.Core.Tools.Base
   , argsSchema
   , invokeTool
   , normalizeContent
+  , runTool
   , toolArgs
   , toolCallSchema
   )
@@ -112,6 +114,25 @@ artifactTool =
               ]
           }
     , baseToolRun = \_ arguments -> pure (toJSON (String "1 True", arguments))
+    }
+
+-- | A tool whose call raises the given exception.
+--
+-- Its argument schema is an empty JSON object, so no declared argument stands
+-- between the run and the call that raises. The handler is the tool error
+-- policy the run applies.
+exceptionTool :: ToolErrorHandler -> IO Value -> BaseTool
+exceptionTool handler action =
+  BaseTool
+    { baseToolName = "exception"
+    , baseToolDescription = "an exception-throwing tool"
+    , baseToolArgsSchema = ArgsJson (object ["type" .= ("object" :: Text)])
+    , baseToolReturnDirect = False
+    , baseToolResponseFormat = Content
+    , baseToolExtras = Nothing
+    , baseToolHandleToolError = handler
+    , baseToolHandleValidationError = ValidationErrorRaise
+    , baseToolRun = \_ _ -> action
     }
 
 -- | Whether a failure is the non-pair value failure of the response format.
@@ -306,6 +327,98 @@ spec = describe "LangChain.Core.Tools.Base" $ do
               expectationFailure ("expected JSON text content, got " <> show content)
         ToolResultValue content ->
           expectationFailure ("expected a tool message, got " <> show content)
+
+  describe "tool error policy" $ do
+    let run =
+          ToolRun
+            { toolRunCallId = Nothing
+            , toolRunInjectedArgs = mempty
+            }
+        arguments = object ["x" .= (1 :: Int)]
+        raised = ToolException (Just "boom")
+        raising = throwIO raised
+        handledBlocks =
+          toJSON
+            [ object
+                [ "type" .= ("text" :: Text)
+                , "text" .= ("handled error" :: Text)
+                ]
+            ]
+        call =
+          ToolCall
+            { toolCallId = Just "call_1"
+            , toolCallName = "exception"
+            , toolCallArgs = object []
+            }
+
+    it "re-raises the tool exception when the setting is off" $ do
+      runTool (exceptionTool ToolErrorRaise raising) arguments run
+        `shouldThrow` (== ToolFailureException raised)
+
+    it "uses the exception message for the message setting" $ do
+      result <- runTool (exceptionTool ToolErrorMessage raising) arguments run
+      result `shouldBe` ToolResultValue (String "boom")
+
+    it "returns Tool execution error for a tool exception with no message" $ do
+      result <-
+        runTool
+          (exceptionTool ToolErrorMessage (throwIO (ToolException Nothing)))
+          arguments
+          run
+      result `shouldBe` ToolResultValue (String "Tool execution error")
+
+    it "returns foo bar for the text setting" $ do
+      result <- runTool (exceptionTool (ToolErrorText "foo bar") raising) arguments run
+      result `shouldBe` ToolResultValue (String "foo bar")
+
+    it "returns the handler's content-block list for a handled tool exception" $ do
+      result <-
+        runTool
+          (exceptionTool (ToolErrorHandler (\_ -> pure handledBlocks)) raising)
+          arguments
+          run
+      result `shouldBe` ToolResultValue handledBlocks
+
+    it "returns an error ToolMessage with the handler block and call id call_1" $ do
+      result <-
+        invokeTool
+          (exceptionTool (ToolErrorHandler (\_ -> pure handledBlocks)) raising)
+          (ToolInputCall call)
+          run
+      result
+        `shouldBe` ToolResultMessage
+          ToolMessage
+            { toolMessageCallId = "call_1"
+            , toolMessageName = "exception"
+            , toolMessageContent = handledBlocks
+            , toolMessageArtifact = Nothing
+            , toolMessageStatus = MessageError
+            }
+
+    it "stringifies an invalid handler block sequence" $ do
+      let invalid = toJSON [object ["text" .= ("foo" :: Text)]]
+      result <-
+        invokeTool
+          (exceptionTool (ToolErrorHandler (\_ -> pure invalid)) raising)
+          (ToolInputCall call)
+          run
+      result
+        `shouldBe` ToolResultMessage
+          ToolMessage
+            { toolMessageCallId = "call_1"
+            , toolMessageName = "exception"
+            , toolMessageContent = String "[{\"text\": \"foo\"}]"
+            , toolMessageArtifact = Nothing
+            , toolMessageStatus = MessageError
+            }
+
+    it "propagates the ValueError some error even when handling is on" $ do
+      let failure = ToolFailureValue "some error"
+      runTool
+        (exceptionTool ToolErrorMessage (throwIO failure))
+        arguments
+        run
+        `shouldThrow` (== failure)
 
   describe "declared schema" $ do
     it "renders the titles, descriptions and required names" $ do
