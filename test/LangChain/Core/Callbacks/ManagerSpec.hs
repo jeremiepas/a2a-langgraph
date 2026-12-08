@@ -1,9 +1,11 @@
 module LangChain.Core.Callbacks.ManagerSpec (spec) where
 
-import Control.Exception (SomeException, toException)
+import Control.Exception (SomeException, throwIO, toException)
 import Data.Aeson (Value (Null, String), object, (.=))
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map
+import Data.Text (Text)
+import qualified Data.Text as Text
 import LangChain.Core.Callbacks.Base
   ( CallbackError (..)
   , CallbackEvent (..)
@@ -35,6 +37,7 @@ import LangChain.Core.Callbacks.Manager
   , llmError
   , llmNewToken
   , onChatModelStart
+  , onChainStart
   , onCustomEvent
   , retrieverEnd
   , retrieverError
@@ -55,6 +58,7 @@ import Test.Hspec
   , it
   , shouldBe
   , shouldNotBe
+  , shouldSatisfy
   , shouldThrow
   )
 
@@ -154,6 +158,65 @@ spec = describe "LangChain.Core.Callbacks.Manager" $ do
       length runs `shouldBe` 2
       runManagerId (runs !! 0) `shouldBe` given
       runManagerId (runs !! 1) `shouldNotBe` given
+
+    it "falls back to an LLM start carrying the prompt Human: hello" $ do
+      eventsRef <- newIORef []
+      let runId = RunId "00000000-0000-0000-0000-000000000007"
+          serialized = object ["id" .= (["chat_model"] :: [String])]
+          options = defaultStartOptions {startRunId = Just runId}
+          manager =
+            addHandler
+              False
+              (unimplementedChatHandler "fallback" eventsRef)
+              emptyManager
+          batches = [[Human (humanMessage (TextContent "hello"))]]
+      runs <-
+        onChatModelStart
+          manager
+          options
+          serialized
+          batches
+          [["Human: hello"]]
+      recorded <- reverse <$> readIORef eventsRef
+      map runManagerId runs `shouldBe` [runId]
+      case recorded of
+        [EvLlmStart meta serialized' prompts] -> do
+          eventRunId meta `shouldBe` runId
+          serialized' `shouldBe` serialized
+          prompts `shouldBe` ["Human: hello"]
+        _ -> expectationFailure "expected one LLM start fallback"
+
+  describe "handler failures" $ do
+    it "reports a failing handler through managerLog and still delivers the event to the next handler" $ do
+      logsRef <- newIORef []
+      eventsRef <- newIORef []
+      let failing = raisingHandler "failing"
+          receiving = (recordingHandler eventsRef) {handlerName = "receiving"}
+          manager =
+            (addHandler False receiving (addHandler False failing emptyManager))
+              { managerLog = \message -> modifyIORef' logsRef (message :)
+              }
+      _ <-
+        onChainStart
+          manager
+          defaultStartOptions
+          (object ["id" .= (["chain"] :: [String])])
+          Null
+      logs <- readIORef logsRef
+      length logs `shouldBe` 1
+      Text.concat logs `shouldSatisfy` Text.isInfixOf "failing"
+      received <- reverse <$> readIORef eventsRef
+      map eventTag received `shouldBe` ["chainStart"]
+
+    it "rethrows the failure of a handler marked to raise" $ do
+      let failing = (raisingHandler "failing") {handlerRaiseError = True}
+          manager = addHandler False failing emptyManager
+      onChainStart
+        manager
+        defaultStartOptions
+        (object ["id" .= (["chain"] :: [String])])
+        Null
+        `shouldThrow` (== userError "boom")
 
   describe "childManager" $ do
     it "gives a child manager only the inheritable handlers, tags and metadata" $ do
@@ -373,4 +436,27 @@ recordingHandler eventsRef =
     , handlerIgnore = defaultHandlerIgnore
     , handlerRaiseError = False
     , handlerOn = \event -> modifyIORef' eventsRef (event :)
+    }
+
+-- | A handler that does not implement the chat model start and records every
+-- other event it receives.
+unimplementedChatHandler :: Text -> IORef [CallbackEvent] -> CallbackHandler
+unimplementedChatHandler name eventsRef =
+  CallbackHandler
+    { handlerName = name
+    , handlerIgnore = defaultHandlerIgnore
+    , handlerRaiseError = False
+    , handlerOn = \case
+        EvChatModelStart {} -> throwIO (EventNotImplemented name)
+        event -> modifyIORef' eventsRef (event :)
+    }
+
+-- | A handler that fails on every event.
+raisingHandler :: Text -> CallbackHandler
+raisingHandler name =
+  CallbackHandler
+    { handlerName = name
+    , handlerIgnore = defaultHandlerIgnore
+    , handlerRaiseError = False
+    , handlerOn = \_ -> throwIO (userError "boom")
     }

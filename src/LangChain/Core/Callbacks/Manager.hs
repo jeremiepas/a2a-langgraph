@@ -472,21 +472,32 @@ dispatchRunEvent manager event =
 
 -- | Dispatch one event to a handler list.
 --
--- A handler that opts out of the event is skipped. A handler that raises
--- 'EventNotImplemented' is skipped as well; any other failure is logged, or
--- rethrown when the handler asks for it.
+-- A handler that opts out of the event is skipped. A handler that does not
+-- implement the chat-model start receives the equivalent LLM start with the
+-- prompt strings of the event instead; an unimplemented other event is logged
+-- and skipped. Any other failure is logged, or rethrown when the handler asks
+-- for it, and the remaining handlers still receive the event.
 dispatchEvent :: (Text -> IO ()) -> [CallbackHandler] -> CallbackEvent -> IO ()
 dispatchEvent logSink handlers event =
   forM_ handlers $ \handler ->
     if ignores (handlerIgnore handler) event
       then pure ()
-      else handlerOn handler event `catch` handleFailure handler
+      else handlerOn handler event `catch` handleFailure event handler
   where
-    handleFailure handler failure
-      | isNotImplemented failure = pure ()
+    handleFailure currentEvent handler failure
+      | isNotImplemented failure =
+          case currentEvent of
+            EvChatModelStart meta serialized _ prompts _ _ _ -> do
+              let fallback = EvLlmStart meta serialized (concat prompts)
+              if ignoreLlm (handlerIgnore handler)
+                then pure ()
+                else handlerOn handler fallback `catch` handleFailure fallback handler
+            _ -> report handler failure
       | handlerRaiseError handler = throwIO failure
-      | otherwise =
-          logSink (handlerName handler <> ": " <> Text.pack (show failure))
+      | otherwise = report handler failure
+
+    report handler failure =
+      logSink (handlerName handler <> ": " <> Text.pack (show failure))
 
 -- | Whether a handler opts out of an event.
 ignores :: HandlerIgnore -> CallbackEvent -> Bool
