@@ -7,11 +7,10 @@
 --
 -- A run is named by a 'RunId'. Every 'CallbackEvent' carries an 'EventMeta'
 -- with the run identifier, the parent run identifier when there is one, the
--- tags and the metadata. The start events, the new-token event, the model end
--- and model error events, the custom event and the tool start event also carry
--- the tags and the metadata of the run; a start event carries the payload of
--- its run, such as the serialized model and the message batches of a chat model
--- start.
+-- tags and the metadata. A start event carries the payload of its run, such as
+-- the serialized model and the message batches of a chat model start, and the
+-- other events carry the outputs, the failures or the data of the moment they
+-- report.
 --
 -- A 'CallbackHandler' declares the event categories it ignores through
 -- 'HandlerIgnore' and says with 'handlerRaiseError' whether its failure reaches
@@ -130,10 +129,13 @@ data LlmResponse = LlmResponse
 
 -- | One callback event.
 --
--- The chat-model start carries the serialized model, the messages of every
--- prompt, the prompt strings, the invocation parameters, the call options and
--- the batch size. The error event carries the failure and the response
--- received so far, when there is one.
+-- Every constructor carries the 'EventMeta' of its run: the run identifier, the
+-- parent run identifier when there is one, the tags and the metadata. The
+-- chat-model start carries the serialized model, the messages of every prompt,
+-- the prompt strings, the invocation parameters, the call options and the batch
+-- size. The error events carry the failure and, for a language-model run, the
+-- response received so far when there is one. The two agent events carry their
+-- payload as JSON until the typed agent records arrive.
 data CallbackEvent
   = -- | The start of a plain language-model run.
     EvLlmStart EventMeta Value [Text]
@@ -152,6 +154,36 @@ data CallbackEvent
     EvLlmEnd EventMeta LlmResponse
   | -- | The failure of a language-model run with the response so far.
     EvLlmError EventMeta SomeException (Maybe LlmResponse)
+  | -- | The start of a chain run with the serialized chain and its inputs.
+    EvChainStart EventMeta Value Value
+  | -- | The end of a chain run with its outputs.
+    EvChainEnd EventMeta Value
+  | -- | The failure of a chain run.
+    EvChainError EventMeta SomeException
+  | -- | The start of a tool run with the serialized tool, the input text and
+    -- the input data.
+    EvToolStart EventMeta Value Text (Maybe Value)
+  | -- | The end of a tool run with its output.
+    EvToolEnd EventMeta Value
+  | -- | The failure of a tool run.
+    EvToolError EventMeta SomeException
+  | -- | The start of a retriever run with the serialized retriever and the
+    -- query.
+    EvRetrieverStart EventMeta Value Text
+  | -- | The end of a retriever run with its documents as JSON values.
+    EvRetrieverEnd EventMeta [Value]
+  | -- | The failure of a retriever run.
+    EvRetrieverError EventMeta SomeException
+  | -- | A retry with its attempt number, last failure and delay.
+    EvRetry EventMeta RetryState
+  | -- | Arbitrary text emitted by a run.
+    EvText EventMeta Text
+  | -- | An agent action.
+    EvAgentAction EventMeta Value
+  | -- | An agent finish.
+    EvAgentFinish EventMeta Value
+  | -- | A custom event with its name and its free-form data.
+    EvCustom EventMeta Text Value
   deriving stock (Show)
 
 -- | One callback handler.

@@ -229,6 +229,20 @@ ignores ignore (EvChatModelStart {}) = ignoreChatModel ignore
 ignores ignore (EvLlmNewToken {}) = ignoreLlm ignore
 ignores ignore (EvLlmEnd {}) = ignoreLlm ignore
 ignores ignore (EvLlmError {}) = ignoreLlm ignore
+ignores ignore (EvChainStart {}) = ignoreChain ignore
+ignores ignore (EvChainEnd {}) = ignoreChain ignore
+ignores ignore (EvChainError {}) = ignoreChain ignore
+ignores _ (EvToolStart {}) = False
+ignores _ (EvToolEnd {}) = False
+ignores _ (EvToolError {}) = False
+ignores ignore (EvRetrieverStart {}) = ignoreRetriever ignore
+ignores ignore (EvRetrieverEnd {}) = ignoreRetriever ignore
+ignores ignore (EvRetrieverError {}) = ignoreRetriever ignore
+ignores ignore (EvRetry {}) = ignoreRetry ignore
+ignores _ (EvText {}) = False
+ignores ignore (EvAgentAction {}) = ignoreAgent ignore
+ignores ignore (EvAgentFinish {}) = ignoreAgent ignore
+ignores ignore (EvCustom {}) = ignoreCustomEvent ignore
 
 -- | Whether a failure is the unimplemented-event marker.
 isNotImplemented :: SomeException -> Bool
