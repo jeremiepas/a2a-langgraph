@@ -2,6 +2,7 @@ module Main (main) where
 
 import LangChain.Core.Tools.BaseSpec qualified as ToolsBaseSpec
 import LangChain.Core.Tools.ConvertSpec qualified as ToolsConvertSpec
+import LangChain.Core.Tools.LicenseSpec qualified as ToolsLicenseSpec
 import LangChain.Core.Tools.RenderSpec qualified as ToolsRenderSpec
 import LangChain.Core.Tools.SimpleSpec qualified as ToolsSimpleSpec
 import LangChain.Core.Tools.StructuredSpec qualified as ToolsStructuredSpec
@@ -60,6 +61,7 @@ main :: IO ()
 main = hspec $ do
   ToolsBaseSpec.spec
   ToolsConvertSpec.spec
+  ToolsLicenseSpec.spec
   ToolsRenderSpec.spec
   ToolsSimpleSpec.spec
   ToolsStructuredSpec.spec

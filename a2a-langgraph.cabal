@@ -119,6 +119,7 @@ test-suite spec
   main-is:          Spec.hs
   other-modules:    LangChain.Core.Tools.BaseSpec
                   , LangChain.Core.Tools.ConvertSpec
+                  , LangChain.Core.Tools.LicenseSpec
                   , LangChain.Core.Tools.RenderSpec
                   , LangChain.Core.Tools.SimpleSpec
                   , LangChain.Core.Tools.StructuredSpec
