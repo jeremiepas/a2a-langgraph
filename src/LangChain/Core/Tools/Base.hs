@@ -32,14 +32,17 @@ module LangChain.Core.Tools.Base
   , toolArgs
   , toolCallSchema
   , argsSchema
+  , validateArgs
   , invokeTool
   ) where
 
-import Control.Exception (Exception, displayException)
-import Data.Aeson (ToJSON (toJSON), Value (..))
+import Control.Exception (Exception, displayException, throwIO)
+import Data.Aeson (Result (..), ToJSON (toJSON), Value (..), fromJSON)
 import Data.Aeson.Key (fromText)
+import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Char (toUpper)
+import Data.Foldable (toList)
 import Data.Map.Strict (Map)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
@@ -317,21 +320,145 @@ toolCallSchema tool =
         (Just (fromMaybe (baseToolDescription tool) description))
         (filter isModelVisible args)
 
+-- | Validate an argument object against an argument schema.
+--
+-- Every required argument must be present and every argument that is present
+-- must have the JSON type the schema declares. A declared schema ignores its
+-- injected arguments and its callback arguments, which the model never
+-- supplies; a ready-made JSON schema contributes its own @properties@ and
+-- @required@ lists. A value that is not an object does not fit an object
+-- schema.
+validateArgs :: ArgsSchema -> Value -> Either Text ()
+validateArgs schema arguments =
+  case schema of
+    ArgsJson value -> validateJsonArgs value arguments
+    ArgsDeclared _ _ args ->
+      validateDeclaredArgs
+        (filter isModelVisible (schemaArgs args))
+        arguments
+
+-- | Validate an argument object against a declared argument list.
+validateDeclaredArgs :: [ArgSpec] -> Value -> Either Text ()
+validateDeclaredArgs args arguments =
+  case arguments of
+    Object fields -> mapM_ (checkArg fields) args
+    _ -> Left "tool arguments must be a JSON object"
+  where
+    checkArg fields arg =
+      case KeyMap.lookup (fromText (argSpecName arg)) fields of
+        Nothing
+          | argSpecRequired arg ->
+              Left ("missing required argument " <> argSpecName arg)
+          | otherwise -> Right ()
+        Just value ->
+          checkJsonType (argSpecName arg) (Just (argSpecType arg)) value
+
+-- | Validate an argument object against a ready-made JSON object schema.
+validateJsonArgs :: Value -> Value -> Either Text ()
+validateJsonArgs schema arguments =
+  case (schema, arguments) of
+    (Object schemaObject, Object fields) -> do
+      mapM_ (checkRequired fields) (jsonRequiredNames schemaObject)
+      mapM_ (checkProperty fields) (jsonProperties schemaObject)
+    (Object _, _) -> Left "tool arguments must be a JSON object"
+    _ -> Right ()
+  where
+    checkRequired fields name =
+      case KeyMap.lookup (fromText name) fields of
+        Nothing -> Left ("missing required argument " <> name)
+        Just _ -> Right ()
+    checkProperty fields (name, property) =
+      case KeyMap.lookup (fromText name) fields of
+        Nothing -> Right ()
+        Just value -> checkJsonType name (jsonType property) value
+
+-- | The @required@ names of a ready-made JSON schema.
+jsonRequiredNames :: KeyMap.KeyMap Value -> [Text]
+jsonRequiredNames schema =
+  case KeyMap.lookup "required" schema of
+    Just (Array values) -> [name | String name <- toList values]
+    _ -> []
+
+-- | The @properties@ object of a ready-made JSON schema.
+jsonProperties :: KeyMap.KeyMap Value -> [(Text, Value)]
+jsonProperties schema =
+  case KeyMap.lookup "properties" schema of
+    Just (Object properties) ->
+      [(Key.toText key, value) | (key, value) <- KeyMap.toList properties]
+    _ -> []
+
+-- | The JSON type declared by a property schema, when it declares one.
+jsonType :: Value -> Maybe Text
+jsonType (Object property) =
+  case KeyMap.lookup "type" property of
+    Just (String name) -> Just name
+    _ -> Nothing
+jsonType _ = Nothing
+
+-- | Check a value against a declared JSON type.
+checkJsonType :: Text -> Maybe Text -> Value -> Either Text ()
+checkJsonType name jsonTypeName value =
+  case jsonTypeName of
+    Nothing -> Right ()
+    Just expected
+      | matchesJsonType expected value -> Right ()
+      | otherwise ->
+          Left ("argument " <> name <> " must be of type " <> expected)
+
+-- | Whether a value has the given JSON type.
+matchesJsonType :: Text -> Value -> Bool
+matchesJsonType expected value =
+  case expected of
+    "string" -> isString
+    "integer" -> isInteger
+    "number" -> isNumber
+    "boolean" -> isBoolean
+    "object" -> isObject
+    "array" -> isArray
+    "null" -> isNull
+    _ -> True
+  where
+    isString = case value of
+      String _ -> True
+      _ -> False
+    isInteger =
+      case fromJSON value of
+        Success (_ :: Int) -> True
+        Error _ -> False
+    isNumber = case value of
+      Number _ -> True
+      _ -> False
+    isBoolean = case value of
+      Bool _ -> True
+      _ -> False
+    isObject = case value of
+      Object _ -> True
+      _ -> False
+    isArray = case value of
+      Array _ -> True
+      _ -> False
+    isNull = case value of
+      Null -> True
+      _ -> False
+
 -- | Run a tool over a text, an argument object or a tool call.
 --
--- A text is passed to the call as a JSON string and an argument object is
--- passed as it is; both return the value the call produced. A full tool call
--- supplies its arguments to the call and its identifier to the 'ToolRun'
--- context, and produces a 'ToolMessage' carrying the call identifier, the tool
--- name, the result and a success status.
+-- A text is passed to the call as a JSON string and is not validated against
+-- an object schema: it is the single argument of a simple tool. An argument
+-- object and the arguments of a full tool call are validated against the
+-- tool's argument schema before the call. A full tool call also supplies its
+-- identifier to the 'ToolRun' context and produces a 'ToolMessage' carrying
+-- the call identifier, the tool name, the result and a success status.
 invokeTool :: BaseTool -> ToolInput -> ToolRun -> IO ToolResult
 invokeTool tool input run =
   case input of
     ToolInputText text ->
       ToolResultValue <$> baseToolRun tool run (String text)
-    ToolInputArgs arguments ->
+    ToolInputArgs arguments -> do
+      checkArguments arguments
       ToolResultValue <$> baseToolRun tool run arguments
     ToolInputCall call -> do
+      checkArguments (toolCallArgs call)
       value <-
         baseToolRun
           tool
@@ -339,6 +466,10 @@ invokeTool tool input run =
           (toolCallArgs call)
       pure (callResult call value)
   where
+    checkArguments arguments =
+      case validateArgs (baseToolArgsSchema tool) arguments of
+        Right () -> pure ()
+        Left message -> throwIO (ToolFailureValidation message)
     callResult call value =
       case toolCallId call of
         Nothing -> ToolResultValue value
