@@ -8,21 +8,25 @@ module LangChain.Core.Load.Serializable
   ( LCId
   , LCValue (..)
   , LCFields (..)
+  , LCField (..)
   , SomeSerializable (..)
   , Serialized (..)
   , Loaded (..)
   , LoadError (..)
   , LCSerializable (..)
   , lcNamespace
+  , objectFields
   , toSerialized
   ) where
 
-import Data.Aeson (Value)
+import Data.Aeson (Value (..), toJSON)
+import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import Data.Scientific (Scientific)
 import Data.Text (Text)
+import qualified Data.Text as Text
 import Data.Typeable (Typeable)
 
 -- | The identifier of a serialized object: the namespace segments followed by
@@ -48,6 +52,18 @@ data LCValue
 newtype LCFields = LCFields
   { -- | The constructor arguments the wrapper holds.
     unLCFields :: Map Text LCValue
+  }
+
+-- | One constructor argument the writer may include.
+data LCField = LCField
+  { -- | The constructor argument name.
+    lcFieldName :: !Text
+  , -- | Whether the field is required, and therefore always written.
+    lcFieldRequired :: !Bool
+  , -- | The declared default, compared with the value for an optional field.
+    lcFieldDefault :: !(Maybe Value)
+  , -- | The value written when the field is useful.
+    lcFieldValue :: !LCValue
   }
 
 -- | A serializable value whose concrete type is hidden behind the declaration.
@@ -153,6 +169,74 @@ class Typeable a => LCSerializable a where
 lcNamespace :: LCSerializable a => Proxy a -> [Text]
 lcNamespace = init . lcId
 
+-- | The constructor arguments of an object from its declared fields.
+--
+-- A required field is always written. An optional field is written only when
+-- its value is truthy or differs from its declared default, following
+-- @_is_field_useful@. A value that cannot be compared with JSON is treated as
+-- different, so it is written.
+objectFields :: [LCField] -> LCFields
+objectFields fields =
+  LCFields
+    ( Map.fromList
+        [ (lcFieldName field, lcFieldValue field)
+        | field <- fields
+        , isFieldUseful field
+        ]
+    )
+
+-- | Whether a field is written: required always, optional when truthy or not
+-- its declared default.
+isFieldUseful :: LCField -> Bool
+isFieldUseful field
+  | lcFieldRequired field = True
+  | lcValueTruthy (lcFieldValue field) = True
+  | otherwise =
+      maybe
+        (lcValueDiffersFrom Null (lcFieldValue field))
+        (\declared -> lcValueDiffersFrom declared (lcFieldValue field))
+        (lcFieldDefault field)
+
+-- | Python truthiness for a constructor-argument value.
+lcValueTruthy :: LCValue -> Bool
+lcValueTruthy = \case
+  LCPlain value -> valueTruthy value
+  LCNested _ -> True
+  LCList values -> not (null values)
+  LCMap values -> not (Map.null values)
+
+-- | Python truthiness for a JSON value.
+valueTruthy :: Value -> Bool
+valueTruthy = \case
+  Null -> False
+  Bool value -> value
+  Number value -> value /= 0
+  String value -> not (Text.null value)
+  Array values -> not (null values)
+  Object values -> not (KeyMap.null values)
+
+-- | Whether a constructor-argument value differs from a JSON default.
+lcValueDiffersFrom :: Value -> LCValue -> Bool
+lcValueDiffersFrom declared value =
+  case lcValueAsJson value of
+    Just json -> json /= declared
+    Nothing -> True
+
+-- | The JSON form of a constructor-argument value, when it can be compared
+-- with a declared default. A nested serializable object cannot be compared.
+lcValueAsJson :: LCValue -> Maybe Value
+lcValueAsJson = \case
+  LCPlain value -> Just value
+  LCNested _ -> Nothing
+  LCList values -> toJSON <$> traverse lcValueAsJson values
+  LCMap values -> toJSON <$> traverse lcValueAsJson values
+
+-- | Merge the declared attributes after the fields, so an attribute overrides
+-- a field of the same name.
+mergeAttributes :: LCFields -> LCFields -> LCFields
+mergeAttributes fields attributes =
+  LCFields (Map.union (unLCFields attributes) (unLCFields fields))
+
 -- | Write a value as its LangChain JSON envelope.
 --
 -- A type that opts in becomes a constructor with its identifier and
@@ -163,7 +247,7 @@ toSerialized value
   | lcIsSerializable (Proxy @a) =
       SerializedConstructor
         { serializedId = lcId (Proxy @a)
-        , serializedKwargs = lcToKwargs value
+        , serializedKwargs = mergeAttributes (lcToKwargs value) (lcAttributes value)
         }
   | otherwise =
       SerializedNotImplemented
