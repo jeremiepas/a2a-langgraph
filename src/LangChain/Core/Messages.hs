@@ -33,6 +33,8 @@ import LangChain.Core.Messages.AI
 -- graph layer uses. The tool call and the tool status are likewise taken from
 -- 'Types', which re-exports them, so an importer of this umbrella sees one set
 -- of names that the state-graph layer can adopt by changing only its import.
+-- The chunk adapter is hidden from 'Utils' and taken from 'Types', where the
+-- streaming layer can reach it beside the message and chunk sums.
 import LangChain.Core.Messages.Base
   hiding
     ( MessageError
@@ -59,3 +61,6 @@ import LangChain.Core.Messages.Tool
 import LangChain.Core.Messages.Types
 import LangChain.Core.Messages.Usage
 import LangChain.Core.Messages.Utils
+  hiding
+    ( messageChunkToMessage
+    )

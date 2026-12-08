@@ -106,7 +106,11 @@ import LangChain.Core.Messages.Merge
 import qualified LangChain.Core.Messages.Modifier as Modifier
 import qualified LangChain.Core.Messages.System as System
 import qualified LangChain.Core.Messages.Tool as Tool
-import LangChain.Core.Messages.Types (Message (..), MessageChunk (..))
+import LangChain.Core.Messages.Types
+  ( Message (..)
+  , MessageChunk (..)
+  , messageChunkToMessage
+  )
 import qualified LangChain.Core.Messages.Types as Types
 
 -- | The accepted message-like input forms.
@@ -391,25 +395,6 @@ messageFromJson value
 -- conversion, following the Python @messages_from_dict@.
 messagesFromJson :: [Value] -> Either MessageError [Message]
 messagesFromJson = traverse messageFromJson
-
--- | Convert a message chunk to its parent message.
---
--- The chunk's common fields, its parsed tool calls and its extra data are kept.
--- The chunk type, the tool-call fragments and the chunk position are dropped,
--- following the Python @message_chunk_to_message@.
-messageChunkToMessage :: MessageChunk -> Message
-messageChunkToMessage (HumanChunk chunk) =
-  MessageHuman (Human.humanChunkMessage chunk)
-messageChunkToMessage (SystemChunk chunk) =
-  MessageSystem (System.systemChunkMessage chunk)
-messageChunkToMessage (AIChunk chunk) =
-  MessageAI (AI.aiChunkMessage chunk)
-messageChunkToMessage (ToolChunk chunk) =
-  MessageTool (Tool.toolChunkMessage chunk)
-messageChunkToMessage (ChatChunk chunk) =
-  MessageChat (Chat.chatChunkMessage chunk)
-messageChunkToMessage (FunctionChunk chunk) =
-  MessageFunction (Function.functionChunkMessage chunk)
 
 -- | The output form of 'getBufferString'.
 data BufferFormat

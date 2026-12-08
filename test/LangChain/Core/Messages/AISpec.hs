@@ -41,10 +41,15 @@ import LangChain.Core.Messages.Tool
   , toolCallChunk
   , toolCallTypeName
   )
-import LangChain.Core.Messages.Types (Message (..), MessageChunk (..))
+import LangChain.Core.Messages.Types
+  ( Message (..)
+  , MessageChunk (..)
+  , messageChunkToMessage
+  , messageText
+  , messageToChunk
+  )
 import LangChain.Core.Messages.Utils
   ( contentBlocks
-  , messageChunkToMessage
   )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -196,6 +201,27 @@ spec = describe "LangChain.Core.Messages.AI" $ do
               []
               Nothing
       messageChunkToMessage (AIChunk chunk) `shouldBe` MessageAI expected
+
+    it "converts an AI chunk to an AI message and back with the content kept" $ do
+      let chunk =
+            newAIMessageChunk
+              ( newAIMessage
+                  ((baseMessage (TextContent "x")) {messageId = Just "1"})
+                  []
+                  []
+                  Nothing
+              )
+              [ toolCallChunk
+                  (Just "1")
+                  (Just "foo")
+                  (Just "{\"a\": 1}")
+                  (Just 0)
+              ]
+              (Just ChunkLast)
+          message = messageChunkToMessage (AIChunk chunk)
+      messageText message `shouldBe` "x"
+      fmap (messageText . messageChunkToMessage) (messageToChunk message)
+        `shouldBe` Just "x"
 
   describe "AI chunk addition" $ do
     it "sums 4/6/10 with input audio 1, cache read 1, output audio 1 and reasoning 2" $ do

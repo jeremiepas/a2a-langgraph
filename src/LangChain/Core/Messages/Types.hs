@@ -33,6 +33,8 @@ module LangChain.Core.Messages.Types
   , messageInvalidToolCalls
   , messageToolCallId
   , messageStatus
+  , messageChunkToMessage
+  , messageToChunk
   , addMessageChunk
   ) where
 
@@ -188,6 +190,48 @@ messageToolCallId _ = Nothing
 messageStatus :: Message -> Maybe MessageStatus
 messageStatus (MessageTool message) = Just (ToolModule.toolMessageStatus message)
 messageStatus _ = Nothing
+
+-- | Convert a message chunk to its parent message.
+--
+-- The chunk's common fields, its parsed tool calls and its extra data are kept.
+-- The chunk type, the tool-call fragments and the chunk position are dropped,
+-- following the Python @message_chunk_to_message@. This is the adapter a message
+-- stream handle uses when it turns its accumulated chunk into the final message.
+messageChunkToMessage :: MessageChunk -> Message
+messageChunkToMessage (HumanChunk chunk) =
+  MessageHuman (HumanModule.humanChunkMessage chunk)
+messageChunkToMessage (SystemChunk chunk) =
+  MessageSystem (SystemModule.systemChunkMessage chunk)
+messageChunkToMessage (AIChunk chunk) =
+  MessageAI (AI.aiChunkMessage chunk)
+messageChunkToMessage (ToolChunk chunk) =
+  MessageTool (ToolModule.toolChunkMessage chunk)
+messageChunkToMessage (ChatChunk chunk) =
+  MessageChat (Chat.chatChunkMessage chunk)
+messageChunkToMessage (FunctionChunk chunk) =
+  MessageFunction (Function.functionChunkMessage chunk)
+
+-- | Convert a message to a chunk of its own type.
+--
+-- This is the inverse of 'messageChunkToMessage' for the six streamable message
+-- types. The chunk's embedded message keeps every field of the message; an AI
+-- chunk has no position and derives its tool-call fragments from the message's
+-- parsed valid and invalid calls. A remove message has no chunk variant and
+-- therefore no chunk.
+messageToChunk :: Message -> Maybe MessageChunk
+messageToChunk (MessageHuman message) =
+  Just (HumanChunk (HumanModule.HumanMessageChunk message))
+messageToChunk (MessageSystem message) =
+  Just (SystemChunk (SystemModule.SystemMessageChunk message))
+messageToChunk (MessageAI message) =
+  Just (AIChunk (AI.newAIMessageChunk message [] Nothing))
+messageToChunk (MessageTool message) =
+  Just (ToolChunk (ToolModule.ToolMessageChunk message))
+messageToChunk (MessageChat message) =
+  Just (ChatChunk (Chat.ChatMessageChunk message))
+messageToChunk (MessageFunction message) =
+  Just (FunctionChunk (Function.FunctionMessageChunk message))
+messageToChunk (MessageRemove _) = Nothing
 
 -- | Read the common fields of a message.
 --
