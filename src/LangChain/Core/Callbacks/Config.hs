@@ -51,7 +51,6 @@ module LangChain.Core.Callbacks.Config
   ) where
 
 import Data.Aeson (Value (..))
-import qualified Data.Aeson.KeyMap as KeyMap
 import Data.List (nub, sort)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -66,6 +65,7 @@ import LangChain.Core.Callbacks.Base
   , copyManager
   , emptyManager
   , mergeManagers
+  , mergeMetadata
   )
 import LangChain.Core.Callbacks.Manager (freshRunId, onCustomEventWith)
 import System.IO.Unsafe (unsafePerformIO)
@@ -192,7 +192,7 @@ mergeConfigs (first : rest) = foldl mergeOne first rest
     mergeOne left right =
       left
         { rcTags = sort (nub (rcTags left <> rcTags right))
-        , rcMetadata = mergeMetadataDicts (rcMetadata left) (rcMetadata right)
+        , rcMetadata = mergeMetadata (rcMetadata left) (rcMetadata right)
         , rcCallbacks = mergeCallbacks (rcCallbacks left) (rcCallbacks right)
         , rcRunName = later (rcRunName left) (rcRunName right)
         , rcMaxConcurrency = later (rcMaxConcurrency left) (rcMaxConcurrency right)
@@ -215,29 +215,6 @@ mergeRecursionLimit :: Maybe Int -> Maybe Int -> Maybe Int
 mergeRecursionLimit left Nothing = left
 mergeRecursionLimit left (Just 25) = left
 mergeRecursionLimit _ (Just value) = Just value
-
--- | Merge two metadata maps, with the later value winning per key.
---
--- The nested @lc_versions@ map accumulates so versions of several packages
--- coexist; a package present in both maps keeps the incoming version. Every
--- other nested value is replaced as a whole. This follows
--- @_merge_metadata_dicts@.
-mergeMetadataDicts :: Map Text Value -> Map Text Value -> Map Text Value
-mergeMetadataDicts base incoming =
-  case mergedLcVersions of
-    Just versions -> Map.insert "lc_versions" versions merged
-    Nothing -> merged
-  where
-    merged = Map.union incoming base
-    mergedLcVersions =
-      case (Map.lookup "lc_versions" base, Map.lookup "lc_versions" incoming) of
-        (Just (Object baseVersions), Just (Object incomingVersions)) ->
-          Just (Object (KeyMap.union incomingVersions baseVersions))
-        (_, Just (Object incomingVersions)) ->
-          Just (Object incomingVersions)
-        (Just (Object baseVersions), Nothing) ->
-          Just (Object baseVersions)
-        _ -> Map.lookup "lc_versions" merged
 
 -- | Merge two callback specifications.
 --

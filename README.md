@@ -1442,7 +1442,7 @@ and the tool start event also carry the tags and the metadata of the run.
 A `CallbackHandler` has a name, a `HandlerIgnore` record, a flag that says whether its failure must
 reach the caller, and the function that receives an event. `HandlerIgnore` declares that the handler
 ignores models, chat models, chains, agents, retrievers, retries or custom events, and an event of an
-ignored class is never delivered to that handler. `noopHandler` ignores every event, and a chat model
+ignored class is never delivered to that handler. `noopHandler` accepts every event without acting, and a chat model
 start reaches it as an unimplemented event.
 
 A handler that raises does not stop the run. Its failure is written to the manager's log and every
@@ -1634,24 +1634,6 @@ and streams an AI message by splitting its content on whitespace while keeping t
 reporting each piece through the run manager's new-token event. A parrot model returns the last
 message it receives and fails with an error that says the message list cannot be empty when it
 receives none.
-
-## Callback Layer
-
-The callback layer provides an event-driven interface for tracking the progress of runs, configuring callbacks, and managing run metadata.
-
-- **Modules**:
-  - `LangChain.Core.Callbacks.Base`: core types (RunId, EventMeta, CallbackEvent, HandlerIgnore, etc.) and the basic handler interface.
-  - `LangChain.Core.Callbacks.Manager`: manager record, run manager, event dispatchers and helper functions such as `onChatModelStart`.
-  - `LangChain.Core.Callbacks.Config`: run configuration record, helpers for ensuring, merging and patching configurations, and functions to extract callback manager and run id.
-  - `LangChain.Core.Callbacks.Retry`: retry logic, exponential jitter, and retry settings.
-  - `LangChain.Core.Callbacks.RootListeners`: root-listener tracer that calls user-defined listeners for the start, end, and error of the root run.
-  - `LangChain.Core.Callbacks.StdOut` and `LangChain.Core.Callbacks.StreamingStdOut`: console handlers that log progress and token streams.
-  - `LangChain.Core.Callbacks.File`: file handler that writes the same messages as console handlers into a file.
-  - `LangChain.Core.Callbacks.Input`: color and printing helpers.
-  - `LangChain.Core.Callbacks.Agents`: types for agent actions, steps, and finishes.
-  - `LangChain.Core.Callbacks.FakeModels`: public test-support fake chat models.
-
-The public API is fully documented via Haddock. All public symbols are exported as documented.
 
 ## Build and test
 

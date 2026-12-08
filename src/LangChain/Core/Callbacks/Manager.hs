@@ -202,8 +202,9 @@ runCounter = unsafePerformIO (newIORef 0)
 
 -- | Generate a fresh run identifier.
 --
--- The callbacks layer of the final change takes its identifiers from the UUID
--- package; this stub counts, which is enough for the chat-model tests.
+-- Identifiers are a monotonic counter until @LangChain.Core.Utils.Uuid.uuid7@
+-- from the event-stream change is wired in; the specification only requires
+-- them to be unique.
 freshRunId :: IO RunId
 freshRunId = do
   number <- atomicModifyIORef' runCounter (\current -> (current + 1, current + 1))

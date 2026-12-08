@@ -39,6 +39,7 @@ module LangChain.Core.Callbacks.Base
   , removeTags
   , addMetadata
   , removeMetadata
+  , mergeMetadata
   , copyManager
   , mergeManagers
   , CallbackError (..)
@@ -207,8 +208,8 @@ data CallbackHandler = CallbackHandler
   -- ^ The function called for every event the handler accepts.
   }
 
--- | A handler that ignores every event and reports an unimplemented chat-model
--- start.
+-- | A handler that accepts every event without acting, except a chat-model
+-- start, which it reports as unimplemented.
 noopHandler :: Text -> CallbackHandler
 noopHandler name =
   CallbackHandler
