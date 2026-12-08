@@ -1,6 +1,6 @@
 module LangChain.Core.Callbacks.ManagerSpec (spec) where
 
-import Control.Exception (SomeException, throwIO, toException)
+import Control.Exception (SomeException, fromException, throwIO, toException, try)
 import Data.Aeson (Value (Null, String), object, (.=))
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map
@@ -23,7 +23,9 @@ import LangChain.Core.Callbacks.Base
   , noopHandler
   )
 import LangChain.Core.Callbacks.Manager
-  ( ConfigureOptions (..)
+  ( ChainGroup (..)
+  , ConfigureOptions (..)
+  , GroupOptions (..)
   , RunManager (..)
   , StartOptions (..)
   , agentAction
@@ -45,6 +47,7 @@ import LangChain.Core.Callbacks.Manager
   , sendText
   , toolEnd
   , toolError
+  , withChainGroup
   )
 import LangChain.Core.Messages
   ( Content (..)
@@ -58,6 +61,7 @@ import Test.Hspec
   , it
   , shouldBe
   , shouldNotBe
+  , shouldReturn
   , shouldSatisfy
   , shouldThrow
   )
@@ -314,6 +318,79 @@ spec = describe "LangChain.Core.Callbacks.Manager" $ do
         `shouldThrow` (== NoParentRun)
       recorded <- readIORef eventsRef
       length recorded `shouldBe` 0
+
+  describe "withChainGroup" $ do
+    it "dispatches one chain start and one chain end for a normal group" $ do
+      eventsRef <- newIORef []
+      let manager = addHandler False (recordingHandler eventsRef) emptyManager
+          inputs = object ["input" .= ("Foo" :: String)]
+          options =
+            GroupOptions
+              { groupInputs = inputs
+              , groupTags = []
+              , groupMetadata = Map.empty
+              , groupRunId = Nothing
+              }
+      groupId <-
+        withChainGroup manager "test" options $ \group -> do
+          managerParentRunId (groupManager group)
+            `shouldBe` Just (runManagerId (groupRun group))
+          pure (runManagerId (groupRun group))
+      recorded <- reverse <$> readIORef eventsRef
+      case recorded of
+        [EvChainStart meta serialized receivedInputs, EvChainEnd endMeta outputs] -> do
+          eventRunId meta `shouldBe` groupId
+          serialized `shouldBe` object ["name" .= ("test" :: String)]
+          receivedInputs `shouldBe` inputs
+          eventRunId endMeta `shouldBe` groupId
+          outputs `shouldBe` object []
+        _ -> expectationFailure "expected one chain start and one chain end"
+
+    it "dispatches one chain error and no chain end for a failing group" $ do
+      eventsRef <- newIORef []
+      let manager = addHandler False (recordingHandler eventsRef) emptyManager
+          options =
+            GroupOptions
+              { groupInputs = object ["input" .= ("Foo" :: String)]
+              , groupTags = []
+              , groupMetadata = Map.empty
+              , groupRunId = Nothing
+              }
+      outcome <-
+        try
+          ( withChainGroup manager "test" options $ \_ ->
+              throwIO (userError "boom")
+          ) ::
+          IO (Either SomeException ())
+      case outcome of
+        Left failure -> fromException failure `shouldBe` Just (userError "boom")
+        Right () -> expectationFailure "expected the body failure to be re-raised"
+      recorded <- reverse <$> readIORef eventsRef
+      case recorded of
+        [EvChainStart meta _ _, EvChainError endMeta failure] -> do
+          eventRunId meta `shouldBe` eventRunId endMeta
+          fromException failure `shouldBe` Just (userError "boom")
+        _ -> expectationFailure "expected one chain start and one chain error"
+
+    it "does not duplicate the end when the body ends the group" $ do
+      eventsRef <- newIORef []
+      let manager = addHandler False (recordingHandler eventsRef) emptyManager
+          options =
+            GroupOptions
+              { groupInputs = object ["input" .= ("Foo" :: String)]
+              , groupTags = []
+              , groupMetadata = Map.empty
+              , groupRunId = Nothing
+              }
+          explicitOutput = object ["result" .= (1 :: Int)]
+      withChainGroup manager "test" options $ \group -> do
+        groupEnd group explicitOutput
+        groupEnded group `shouldReturn` True
+      recorded <- reverse <$> readIORef eventsRef
+      let ends = [outputs | EvChainEnd _ outputs <- recorded]
+          errors = [() | EvChainError {} <- recorded]
+      ends `shouldBe` [explicitOutput]
+      length errors `shouldBe` 0
 
   describe "run events" $ do
     it "does not deliver a chat model start to a handler that ignores chat models" $ do
