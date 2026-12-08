@@ -11,9 +11,14 @@ module LangChain.Core.Load.Mapping
   , oldCoreNamespacesMapping
   , jsSerializableMapping
   , allMappings
+  , resolveId
+  , legacyIdsFor
+  , withMapping
   ) where
 
 import qualified Data.Map.Strict as Map
+import Data.Set (Set)
+import qualified Data.Set as Set
 import LangChain.Core.Load.Serializable (LCId)
 
 -- | A table that translates an old identifier to the current one.
@@ -176,6 +181,35 @@ allMappings =
         , unIdMap serializableMapping
         ]
     )
+
+-- | Translate an old identifier to the current one.
+--
+-- An identifier the table does not list is returned unchanged, as the Python
+-- @ALL_SERIALIZABLE_MAPPINGS.get(mapping_key, mapping_key)@ does.
+resolveId :: IdMap -> LCId -> LCId
+resolveId (IdMap mapping) identifier =
+  Map.findWithDefault identifier identifier mapping
+
+-- | Every old identifier the table translates to the given current identifier.
+--
+-- This is the reverse of 'resolveId': it is how the reader accepts the legacy
+-- keys of a type the registry lists, following
+-- @_compute_allowed_class_paths@.
+legacyIdsFor :: IdMap -> LCId -> Set LCId
+legacyIdsFor (IdMap mapping) current =
+  Set.fromList
+    [ old
+    | (old, target) <- Map.toList mapping
+    , target == current
+    ]
+
+-- | Add a caller's old-to-current mapping.
+--
+-- A row for the same old identifier is overridden, so a caller's mapping takes
+-- precedence over the ported tables, as @additional_import_mappings@ does.
+withMapping :: LCId -> LCId -> IdMap -> IdMap
+withMapping old current (IdMap mapping) =
+  IdMap (Map.insert old current mapping)
 
 -- | The rows of a table as a map, used to build the union.
 unIdMap :: IdMap -> Map.Map LCId LCId

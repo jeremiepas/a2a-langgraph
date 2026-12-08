@@ -31,6 +31,7 @@ module LangChain.Core.Load.Load
   , loadData
   ) where
 
+import Control.Applicative ((<|>))
 import Data.Aeson (Value (..), eitherDecode)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
@@ -43,6 +44,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
+import LangChain.Core.Load.Mapping (IdMap, allMappings, resolveId)
 import LangChain.Core.Load.Serializable
   ( LCId
   , LCSerializable (..)
@@ -146,6 +148,9 @@ coreRegistry = emptyRegistry
 data LoadPolicy = LoadPolicy
   { -- | The identifiers the caller permits and their decoders.
     loadRegistry :: !Registry
+  , -- | The old-to-current identifier mappings the reader applies before the
+    -- registry lookup.
+    loadMappings :: !IdMap
   , -- | The first identifier segments the reader accepts as a namespace.
     loadNamespaces :: !(Set Text)
   , -- | The secret values the caller supplies, keyed by secret id.
@@ -169,6 +174,7 @@ defaultPolicy :: Registry -> LoadPolicy
 defaultPolicy registry =
   LoadPolicy
     { loadRegistry = registry
+    , loadMappings = allMappings
     , loadNamespaces = defaultNamespaces
     , loadSecrets = Map.empty
     , loadMaxDepth = 200
@@ -295,17 +301,18 @@ loads policy text = parseJsonValue text >>= load policy
 
 -- | Read a JSON value at the type the caller names.
 --
--- The root object's identifier must equal the identifier the requested type
--- declares, and the policy's registry must declare it; otherwise the read is
--- refused with 'LCIdentifierNotAllowed' naming the identifier. A matching
--- identifier is read by 'load' and recovered at the declared type by
--- 'fromLoaded'.
+-- The root object's identifier is translated through the policy's mappings and
+-- must equal the identifier the requested type declares, and the policy's
+-- registry must declare it; otherwise the read is refused with
+-- 'LCIdentifierNotAllowed' naming the payload identifier. A matching identifier
+-- is read by 'load' and recovered at the declared type by 'fromLoaded'.
 loadAs :: forall a. LCSerializable a => LoadPolicy -> Value -> Either LoadError a
 loadAs policy value =
   case rootIdentifier value of
     Nothing -> Left (LCIdentifierNotAllowed [])
     Just identifier
-      | identifier /= expected -> Left (LCIdentifierNotAllowed identifier)
+      | resolveId (loadMappings policy) identifier /= expected ->
+          Left (LCIdentifierNotAllowed identifier)
       | otherwise -> load policy value >>= fromLoaded
   where
     expected = lcId (Proxy @a)
@@ -366,22 +373,29 @@ reviveObject policy fields
     lc = Map.lookup "lc" fields
     typ = Map.lookup "type" fields
 
--- | Build a constructor after the allowlist and namespace checks.
+-- | Build a constructor after the mapping, allowlist and namespace checks.
 --
--- The identifier must be in the registry before anything else; an identifier
--- that is not declared is refused with 'LCIdentifierNotAllowed' and is never
--- built. The first identifier segment must then be an allowed namespace, and
--- the bare root @["langchain"]@ is refused. The validator receives the
--- identifier exactly as it appears in the payload and the already-loaded
--- constructor arguments, and runs before the registry's decoder; a validator
--- that returns an error prevents construction.
+-- The payload identifier is first translated through the policy's mappings, so
+-- a JavaScript or old message identifier is built with its current identifier's
+-- decoder. An identifier whose translated form (or the payload form itself) the
+-- registry does not declare is refused with 'LCIdentifierNotAllowed' naming the
+-- payload identifier and is never built. The first identifier segment must then
+-- be an allowed namespace, and the bare root @["langchain"]@ is refused. The
+-- validator receives the identifier exactly as it appears in the payload (the
+-- mapping key, not the resolved identifier) and the already-loaded constructor
+-- arguments, and runs before the registry's decoder; a validator that returns
+-- an error prevents construction.
 loadConstructor
   :: LoadPolicy
   -> LCId
   -> Map.Map Text Loaded
   -> Either LoadError Loaded
 loadConstructor policy identifier fields = do
-  decoder <- registryLookup (loadRegistry policy) identifier
+  let decoders = registryDecoders (loadRegistry policy)
+      resolved = resolveId (loadMappings policy) identifier
+  decoder <- case Map.lookup resolved decoders <|> Map.lookup identifier decoders of
+    Just decoder -> Right decoder
+    Nothing -> Left (LCIdentifierNotAllowed identifier)
   checkNamespace policy identifier
   kwargs <- case Map.lookup "kwargs" fields of
     Nothing -> Right Map.empty

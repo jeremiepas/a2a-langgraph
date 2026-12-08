@@ -48,9 +48,12 @@ import LangChain.Core.Load.Mapping
   ( IdMap (..)
   , allMappings
   , jsSerializableMapping
+  , legacyIdsFor
   , ogSerializableMapping
   , oldCoreNamespacesMapping
+  , resolveId
   , serializableMapping
+  , withMapping
   )
 import LangChain.Core.Load.Serializable
   ( LCField (..)
@@ -369,9 +372,10 @@ instance LCSerializable MixedList where
           ]
       )
 
--- | A message-like serializable type with the old message identifier. It is
--- used to prove that the message set admits a constructor and that a
--- @not_implemented@ argument is refused or ignored before the message is built.
+-- | A message-like serializable type with the current message identifier. It is
+-- used to prove that the message set admits a constructor, that an old message
+-- identifier is translated to it, and that a @not_implemented@ argument is
+-- refused or ignored before the message is built.
 data AIMessage = AIMessage
   { aiMessageContent :: !Text
   , aiMessageExtra :: !(Maybe Text)
@@ -379,7 +383,7 @@ data AIMessage = AIMessage
   deriving stock (Eq, Show)
 
 instance LCSerializable AIMessage where
-  lcId _ = ["langchain", "schema", "messages", "AIMessage"]
+  lcId _ = ["langchain_core", "messages", "ai", "AIMessage"]
   lcIsSerializable _ = True
   lcToKwargs value =
     objectFields
@@ -405,6 +409,59 @@ instance LCSerializable AIMessage where
       Just (LoadedString text) -> Right (Just text)
       Just _ -> Left (LCInvalidShape "extra")
     Right (AIMessage content extra)
+
+-- | A message type that declares the current @RemoveMessage@ identifier, used
+-- to prove that the JavaScript identifier without the module segment is
+-- translated to it before the registry lookup.
+data RemoveMessage = RemoveMessage
+  { removeMessageId :: !Text
+  }
+  deriving stock (Eq, Show)
+
+instance LCSerializable RemoveMessage where
+  lcId _ = ["langchain_core", "messages", "modifier", "RemoveMessage"]
+  lcIsSerializable _ = True
+  lcToKwargs value =
+    objectFields
+      [ LCField
+          { lcFieldName = "id"
+          , lcFieldRequired = True
+          , lcFieldDefault = Nothing
+          , lcFieldValue = LCPlain (String (removeMessageId value))
+          }
+      ]
+  lcFromKwargs kwargs = RemoveMessage <$> expectText "id" kwargs
+
+-- | The target of the caller-added mapping scenario, with the same constructor
+-- arguments as the old @Foo@.
+data Foo2 = Foo2
+  { foo2Bar :: !Int
+  , foo2Baz :: !Text
+  }
+  deriving stock (Eq, Show)
+
+instance LCSerializable Foo2 where
+  lcId _ = ["tests", "load", "Foo2"]
+  lcIsSerializable _ = True
+  lcToKwargs value =
+    objectFields
+      [ LCField
+          { lcFieldName = "bar"
+          , lcFieldRequired = True
+          , lcFieldDefault = Nothing
+          , lcFieldValue = LCPlain (toJSON (foo2Bar value))
+          }
+      , LCField
+          { lcFieldName = "baz"
+          , lcFieldRequired = True
+          , lcFieldDefault = Nothing
+          , lcFieldValue = LCPlain (String (foo2Baz value))
+          }
+      ]
+  lcFromKwargs kwargs = do
+    bar <- expectInt "bar" kwargs
+    baz <- expectText "baz" kwargs
+    Right (Foo2 bar baz)
 
 -- | The test registry that stands in for the @messages@ set: it admits the
 -- message type and refuses every other identifier.
@@ -1029,6 +1086,81 @@ spec = describe "LangChain.Core.Load" $ do
             , "output_parsers"
             ]
       filter (`elem` segments) forbidden `shouldBe` []
+    it "maps langchain_core.messages.RemoveMessage to modifier.RemoveMessage and builds id msg-1" $ do
+      let registry = registryFromTypes [RegistryEntry (Proxy :: Proxy RemoveMessage)]
+          policy = defaultPolicy registry
+          payload =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id"
+                  .= (["langchain_core", "messages", "RemoveMessage"] :: [Text])
+              , "kwargs" .= object ["id" .= ("msg-1" :: Text)]
+              ]
+      case load policy payload of
+        Right loaded ->
+          (fromLoaded loaded :: Either LoadError RemoveMessage)
+            `shouldBe` Right (RemoveMessage "msg-1")
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+    it "maps langchain.schema.messages.AIMessage to ai.AIMessage and builds content hello" $ do
+      let payload =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id"
+                  .= (["langchain", "schema", "messages", "AIMessage"] :: [Text])
+              , "kwargs" .= object ["content" .= ("hello" :: Text)]
+              ]
+      case load testMessagesPolicy payload of
+        Right loaded ->
+          (fromLoaded loaded :: Either LoadError AIMessage)
+            `shouldBe` Right (AIMessage "hello" Nothing)
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+    it "maps tests.load.Foo to tests.load.Foo2 with withMapping and builds Foo2 with the same arguments" $ do
+      let mappings =
+            withMapping
+              ["tests", "load", "Foo"]
+              ["tests", "load", "Foo2"]
+              allMappings
+          policy =
+            ( defaultPolicy
+                (registryFromTypes [RegistryEntry (Proxy :: Proxy Foo2)])
+            )
+              { loadMappings = mappings
+              , loadNamespaces = Set.fromList ["tests"]
+              }
+          payload =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id" .= (["tests", "load", "Foo"] :: [Text])
+              , "kwargs"
+                  .= object
+                    [ "bar" .= (1 :: Int)
+                    , "baz" .= ("hello" :: Text)
+                    ]
+              ]
+      case load policy payload of
+        Right loaded ->
+          (fromLoaded loaded :: Either LoadError Foo2)
+            `shouldBe` Right (Foo2 1 "hello")
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+    it "resolves a current identifier, reverses it to its legacy ids and adds a caller row with withMapping" $ do
+      let current = ["langchain_core", "messages", "modifier", "RemoveMessage"] :: [Text]
+          old = ["tests", "load", "Foo"] :: [Text]
+          target = ["tests", "load", "Foo2"] :: [Text]
+          added = withMapping old target allMappings
+      resolveId allMappings ["langchain_core", "messages", "RemoveMessage"]
+        `shouldBe` current
+      resolveId allMappings ["tests", "load", "Unmapped"]
+        `shouldBe` ["tests", "load", "Unmapped"]
+      resolveId added old `shouldBe` target
+      current
+        `Set.member` legacyIdsFor allMappings current
+        `shouldBe` False
+      ["langchain_core", "messages", "RemoveMessage"]
+        `Set.member` legacyIdsFor allMappings current
+        `shouldBe` True
   describe "Secrets on read come only from the caller" $ do
     it "never reads the environment and leaves a forged secret marker in user data escaped" $ do
       let forged =
