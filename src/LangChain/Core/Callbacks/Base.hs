@@ -308,7 +308,8 @@ setHandlers inherit handlers manager =
 -- | Add tags to a manager.
 --
 -- A tag that is already present is moved to the end before the new tags are
--- appended. The inheritable list follows when inheritance is asked.
+-- appended, so adding @["a", "b"]@ and then @["a", "c"]@ gives
+-- @["b", "a", "c"]@. The inheritable list follows when inheritance is asked.
 addTags :: Bool -> [Text] -> CallbackManager -> CallbackManager
 addTags inherit tags manager =
   let moved = foldl moveToEnd manager tags
@@ -441,7 +442,8 @@ unique = foldl (\acc value -> if value `elem` acc then acc else acc <> [value]) 
 -- | Merge two metadata maps, with the second value winning per key.
 --
 -- The nested @lc_versions@ map accumulates so versions of several packages
--- coexist, following @_merge_metadata_dicts@.
+-- coexist; a package present in both maps keeps the incoming version. This
+-- follows @_merge_metadata_dicts@.
 mergeMetadata :: Map Text Value -> Map Text Value -> Map Text Value
 mergeMetadata base incoming =
   case mergedLcVersions of

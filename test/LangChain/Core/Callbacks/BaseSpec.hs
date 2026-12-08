@@ -267,6 +267,23 @@ spec = describe "LangChain.Core.Callbacks.Base" $ do
               ]
           )
 
+    it "lets the new lc_versions value win for a package present in both maps" $ do
+      let base =
+            Map.fromList
+              [("lc_versions", object ["core" .= ("1" :: String)])]
+          incoming =
+            Map.fromList
+              [("lc_versions", object ["core" .= ("2" :: String)])]
+          manager =
+            addMetadata
+              False
+              incoming
+              emptyManager
+                { managerMetadata = base
+                }
+      Map.lookup "lc_versions" (managerMetadata manager)
+        `shouldBe` Just (object ["core" .= ("2" :: String)])
+
     it "removes a metadata key from both metadata maps" $ do
       let base = Map.fromList [("user_id", String "U1")]
           manager =
