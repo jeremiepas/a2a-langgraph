@@ -17,13 +17,19 @@ import LangChain.Core.Callbacks.Base
   , noopHandler
   )
 import LangChain.Core.Callbacks.Config
-  ( RunnableConfig (..)
+  ( ConfigPatch (..)
+  , RunnableConfig (..)
+  , configCallbackManager
   , configRecursionLimit
+  , configRunId
+  , configurableValue
+  , configsForBatch
   , defaultRunnableConfig
   , dispatchCustomEvent
   , dispatchCustomEventWith
   , ensureConfig
   , mergeConfigs
+  , patchConfig
   )
 import Test.Hspec
   ( Spec
@@ -395,6 +401,79 @@ spec = describe "LangChain.Core.Callbacks.Config" $ do
             )
           ]
 
+  describe "patchConfig" $ do
+    it "drops the run name and run identifier when the callbacks are replaced" $ do
+      let runId = RunId "00000000-0000-0000-0000-000000000007"
+          oldManager = emptyManager {managerHandlers = [noopHandler "old"]}
+          newManager = emptyManager {managerHandlers = [noopHandler "new"]}
+          config =
+            defaultRunnableConfig
+              { rcCallbacks = ManagerCallbacks oldManager
+              , rcRunName = Just "test"
+              , rcRunId = Just runId
+              }
+          patched =
+            patchConfig emptyPatch {patchCallbacks = Just newManager} config
+      managerHandlerNames (rcCallbacks patched) `shouldBe` ["new"]
+      rcRunName patched `shouldBe` Nothing
+      rcRunId patched `shouldBe` Nothing
+      managerHandlerNames (rcCallbacks config) `shouldBe` ["old"]
+      rcRunName config `shouldBe` Just "test"
+      rcRunId config `shouldBe` Just runId
+
+    it "keeps maximum concurrency and merges configurable values in a partial patch" $ do
+      let config =
+            defaultRunnableConfig
+              { rcRecursionLimit = Just 100
+              , rcMaxConcurrency = Just 4
+              , rcConfigurable = Map.fromList [("thread_id", String "T1")]
+              }
+          patched =
+            patchConfig
+              emptyPatch
+                { patchRecursionLimit = Just 5
+                , patchConfigurable =
+                    Map.fromList [("user_id", String "U1")]
+                }
+              config
+      configRecursionLimit patched `shouldBe` 5
+      rcMaxConcurrency patched `shouldBe` Just 4
+      rcConfigurable patched
+        `shouldBe` Map.fromList
+          [ ("thread_id", String "T1")
+          , ("user_id", String "U1")
+          ]
+      rcRecursionLimit config `shouldBe` Just 100
+      rcMaxConcurrency config `shouldBe` Just 4
+
+  describe "configsForBatch" $ do
+    it "gives the run identifier to the first of three configurations only" $ do
+      let runId = RunId "00000000-0000-0000-0000-000000000007"
+          config = defaultRunnableConfig {rcRunId = Just runId}
+          configs = configsForBatch config 3
+      length configs `shouldBe` 3
+      map rcRunId configs `shouldBe` [Just runId, Nothing, Nothing]
+      map rcRunId (configsForBatch defaultRunnableConfig 3)
+        `shouldBe` [Nothing, Nothing, Nothing]
+
+  describe "accessors" $ do
+    it "reads the run identifier, the configurable value and the manager of a configuration" $ do
+      let runId = RunId "00000000-0000-0000-0000-000000000007"
+          config =
+            defaultRunnableConfig
+              { rcRunId = Just runId
+              , rcTags = ["alpha"]
+              , rcMetadata = Map.fromList [("user_id", String "U1")]
+              , rcConfigurable = Map.fromList [("thread_id", String "T1")]
+              }
+          manager = configCallbackManager config
+      configRunId config `shouldBe` runId
+      configurableValue "thread_id" config `shouldBe` Just (String "T1")
+      configurableValue "missing" config `shouldBe` Nothing
+      managerParentRunId manager `shouldBe` Just runId
+      managerTags manager `shouldBe` ["alpha"]
+      managerMetadata manager `shouldBe` Map.fromList [("user_id", String "U1")]
+
   describe "dispatchCustomEvent" $ do
     it "dispatches event1 and event2 with run identifier 00000000-0000-0000-0000-000000000007, no tags and no metadata" $ do
       eventsRef <- newIORef []
@@ -477,6 +556,17 @@ mergeMetadataConfigs leftMetadata rightMetadata =
         , defaultRunnableConfig {rcMetadata = rightMetadata}
         ]
     )
+
+-- | A patch that keeps every value of the configuration.
+emptyPatch :: ConfigPatch
+emptyPatch =
+  ConfigPatch
+    { patchCallbacks = Nothing
+    , patchRecursionLimit = Nothing
+    , patchMaxConcurrency = Nothing
+    , patchRunName = Nothing
+    , patchConfigurable = Map.empty
+    }
 
 -- | A handler that appends every event it receives to a reference.
 recordingHandler :: IORef [CallbackEvent] -> CallbackHandler

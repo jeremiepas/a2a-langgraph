@@ -31,6 +31,8 @@ module LangChain.Core.Callbacks.Config
   , defaultRunnableConfig
   , ensureConfig
   , mergeConfigs
+  , ConfigPatch (..)
+  , patchConfig
   , configCallbackManager
   , configRunId
   , configurableValue
@@ -251,6 +253,62 @@ mergeCallbacks (ManagerCallbacks left) (ManagerCallbacks right) =
 addInheritableHandlers :: [CallbackHandler] -> CallbackManager -> CallbackManager
 addInheritableHandlers handlers manager =
   foldl (\acc handler -> addHandler True handler acc) manager handlers
+
+-- | The values a 'patchConfig' replaces in an existing configuration.
+--
+-- A field left as 'Nothing' keeps the value of the configuration, and an empty
+-- 'patchConfigurable' adds no configurable value. Replacing the callbacks also
+-- removes the run name and the run identifier, because they belong to the run
+-- the old callbacks observed.
+data ConfigPatch = ConfigPatch
+  { patchCallbacks :: !(Maybe CallbackManager)
+  -- ^ The new callback manager, when the callbacks are replaced.
+  , patchRecursionLimit :: !(Maybe Int)
+  -- ^ The new recursion limit, when it is set.
+  , patchMaxConcurrency :: !(Maybe Int)
+  -- ^ The new maximum concurrency, when it is set.
+  , patchRunName :: !(Maybe Text)
+  -- ^ The new run name, when it is set.
+  , patchConfigurable :: !(Map Text Value)
+  -- ^ The configurable values to merge into the configuration.
+  }
+
+-- | Patch an existing configuration.
+--
+-- A field left absent from the patch keeps its value. Replacing the callbacks
+-- drops the run name and the run identifier, because they belong to the run
+-- the old callbacks observed. Configurable values merge per key with the patch
+-- winning. The configuration is ensured first, so extra keys are folded into
+-- its configurable map, and the input is left unchanged.
+patchConfig :: ConfigPatch -> RunnableConfig -> RunnableConfig
+patchConfig patch config = withConfigurable
+  where
+    ensured = ensureConfig defaultRunnableConfig (Just config)
+    withCallbacks = case patchCallbacks patch of
+      Nothing -> ensured
+      Just manager ->
+        ensured
+          { rcCallbacks = ManagerCallbacks manager
+          , rcRunName = Nothing
+          , rcRunId = Nothing
+          }
+    withRecursion = case patchRecursionLimit patch of
+      Nothing -> withCallbacks
+      Just limit -> withCallbacks {rcRecursionLimit = Just limit}
+    withConcurrency = case patchMaxConcurrency patch of
+      Nothing -> withRecursion
+      Just concurrency ->
+        withRecursion {rcMaxConcurrency = Just concurrency}
+    withName = case patchRunName patch of
+      Nothing -> withConcurrency
+      Just name -> withConcurrency {rcRunName = Just name}
+    withConfigurable =
+      withName
+        { rcConfigurable =
+            Map.union
+              (patchConfigurable patch)
+              (rcConfigurable withName)
+        }
 
 -- | The callback manager of a configuration.
 --
