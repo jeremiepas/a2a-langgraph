@@ -6,12 +6,14 @@ import qualified Data.Map.Strict as Map
 import LangChain.Core.Callbacks.Base
   ( CallbackError (..)
   , CallbackEvent (..)
+  , CallbackHandler (..)
   , EventMeta (..)
   , HandlerIgnore (..)
   , LlmResponse (..)
   , RetryState (..)
   , RunId (..)
   , defaultHandlerIgnore
+  , noopHandler
   )
 import LangChain.Core.Messages
   ( Content (..)
@@ -27,7 +29,9 @@ import Test.Hspec
   , it
   , shouldBe
   , shouldNotBe
+  , shouldReturn
   , shouldSatisfy
+  , shouldThrow
   )
 
 -- | The tests of the callback vocabulary: the run identifier, the ignore flags,
@@ -73,6 +77,36 @@ spec = describe "LangChain.Core.Callbacks.Base" $ do
       llmResponseLlmOutput response
         `shouldBe` Just (object ["token" .= ("hello" :: String)])
       llmResponseRaw response `shouldBe` object ["generations" .= ([] :: [Int])]
+
+  describe "CallbackHandler" $ do
+    it "keeps the name, the ignore record and the raise flag of a noop handler" $ do
+      let handler = noopHandler "noop"
+      handlerName handler `shouldBe` "noop"
+      handlerIgnore handler `shouldBe` defaultHandlerIgnore
+      handlerRaiseError handler `shouldBe` False
+
+    it "receives a chain start without failing" $ do
+      let handler = noopHandler "noop"
+          event =
+            EvChainStart
+              sampleMeta
+              (object ["id" .= (["chain"] :: [String])])
+              Null
+      handlerOn handler event `shouldReturn` ()
+
+    it "raises EventNotImplemented on a chat model start" $ do
+      let handler = noopHandler "noop"
+          event =
+            EvChatModelStart
+              sampleMeta
+              (object ["id" .= (["chat_model"] :: [String])])
+              [[Human (humanMessage (TextContent "hello"))]]
+              [["Human: hello"]]
+              mempty
+              mempty
+              1
+      handlerOn handler event
+        `shouldThrow` (== EventNotImplemented "noop")
 
   describe "CallbackError" $ do
     it "shows a non-empty message for FileNotOpen" $ do
