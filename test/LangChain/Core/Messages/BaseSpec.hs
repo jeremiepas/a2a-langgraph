@@ -90,6 +90,10 @@ spec = describe "LangChain.Core.Messages.Base" $ do
       mergeContent (BlockContent [textBlock "Hello"]) [TextContent ""]
         `shouldBe` Right (BlockContent [textBlock "Hello"])
 
+    it "appends a text to an empty list as a new text block" $ do
+      mergeContent (BlockContent []) [TextContent "x"]
+        `shouldBe` Right (BlockContent [textBlock "x"])
+
   describe "BaseMessage" $ do
     it "writes and reads back the human message Hi, m1, bob with every key" $ do
       let message =

@@ -119,8 +119,9 @@ messageText (BlockContent blocks) = Text.concat (map blockText blocks)
 -- block list that starts with a text block holding the text. Two block lists
 -- are merged element by element with 'mergeLists'. A block list followed by a
 -- text appends the text to its last text block, or appends a fresh text block
--- when the last block is not a text block; an empty text is a no-op, as is an
--- empty list. A merge the list rules refuse is a 'MessageError'.
+-- when the last block is not a text block; an empty left list gains a fresh
+-- text block, an empty text is a no-op, and an empty right list is a no-op. A
+-- merge the list rules refuse is a 'MessageError'.
 mergeContent :: Content -> [Content] -> Either MessageError Content
 mergeContent first contents = foldlM mergeContentPair first contents
 
@@ -139,10 +140,13 @@ mergeContentPair (BlockContent leftBlocks) (BlockContent rightBlocks) =
 -- | Append a text to the last text block of a block list.
 --
 -- When the last block is a text block the text is concatenated onto it. When
--- the last block is not a text block a fresh text block is appended, and an
--- empty list stays empty, following the Python @merge_content@.
+-- the last block is not a text block a fresh text block is appended. An empty
+-- list gains a fresh text block, unless the text is empty, following the
+-- Python @merge_content@.
 appendTextToLast :: [ContentBlock] -> Text -> [ContentBlock]
-appendTextToLast [] _ = []
+appendTextToLast [] rightText
+  | Text.null rightText = []
+  | otherwise = [textContentBlock rightText]
 appendTextToLast blocks rightText =
   case reverse blocks of
     [] -> blocks

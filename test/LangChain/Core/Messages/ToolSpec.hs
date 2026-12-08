@@ -414,6 +414,15 @@ spec = describe "LangChain.Core.Messages.Tool" $ do
             toolChunkFor (TextContent "abc") "call_1" Nothing MessageSuccess
       addMessageChunk first others `shouldBe` Right expected
 
+    it "merges two equal scalar artifacts" $ do
+      let first =
+            toolChunkFor (TextContent "") "call_1" (Just (Number 42)) MessageSuccess
+          other =
+            toolChunkFor (TextContent "") "call_1" (Just (Number 42)) MessageSuccess
+          expected =
+            toolChunkFor (TextContent "") "call_1" (Just (Number 42)) MessageSuccess
+      addMessageChunk first [other] `shouldBe` Right expected
+
 -- | Build a tool message chunk with the common fields the tests use.
 toolChunkFor :: Content -> Text -> Maybe Value -> MessageStatus -> MessageChunk
 toolChunkFor content callId artifact status =

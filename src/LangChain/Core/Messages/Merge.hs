@@ -277,9 +277,10 @@ mergeLists initial others = foldlM addRight initial others
 -- @mergeObj left Nothing@ is @left@ and @mergeObj Nothing right@ is @right@.
 -- Two values of a different type are a 'MergeValueError'. Two texts are
 -- concatenated, two objects are merged by 'mergeDicts', and two lists by
--- 'mergeLists'. Any other pair that shares a type, such as two integers or two
--- booleans, is a 'MergeValueError' because only strings, objects, lists and
--- nulls can take part in the merge.
+-- 'mergeLists'. Any other pair that shares a type is a 'MergeValueError',
+-- except that two equal values, such as two integers or two booleans, are
+-- returned as the left value, following the final equality arm of the Python
+-- @merge_obj@.
 mergeObj :: Value -> Value -> Either MergeError Value
 mergeObj left right
   | isNull right = Right left
@@ -303,7 +304,9 @@ mergeObj left right
               Left (MergeValueError onlyMergeableText)
               -- Unreachable: both arrays are present, so the merge keeps its
               -- elements.
-      _ -> Left (MergeValueError onlyMergeableText)
+      _
+        | left == right -> Right left
+        | otherwise -> Left (MergeValueError onlyMergeableText)
 
 -- | The @not compatible!@ text of the Python @merge_obj@ when two values have a
 -- different type: @<class 'left'> and <class 'right'> are not compatible!@.

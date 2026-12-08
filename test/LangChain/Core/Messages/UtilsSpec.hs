@@ -917,6 +917,19 @@ spec = describe "LangChain.Core.Messages.Utils" $ do
       unscaled `shouldBe` 24
       scaled `shouldBe` 30
 
+    it "does not scale a single message" $ do
+      let messages =
+            [ LikeMessage
+                (aiMessageWithUsage (Base.TextContent "text") "openai" 100)
+            ]
+          unscaled =
+            countTokensApproximately defaultTokenCountOptions messages
+          scaled =
+            countTokensApproximately
+              (defaultTokenCountOptions {tokenUseUsageScaling = True})
+              messages
+      scaled `shouldBe` unscaled
+
 -- | Build a human message with the given content.
 humanMessageWith :: Base.Content -> Message
 humanMessageWith content =

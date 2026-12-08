@@ -2460,10 +2460,11 @@ defaultTokenCountOptions =
 -- characters, a text block counts its text, and any other block counts its
 -- value. The character total is divided by 'tokenCharsPerToken' and rounded up
 -- per message, then 'tokenExtraPerMessage' is added. The JSON encoding of every
--- tool schema is counted once. When 'tokenUseUsageScaling' is set and every AI
--- message names the same model provider, the count up to the most recent AI
--- message with usage metadata is scaled by its total over the approximate
--- count, clamped to @[1.0, 1.25]@. The result is a whole number.
+-- tool schema is counted once. When 'tokenUseUsageScaling' is set, there is
+-- more than one message and every AI message names the same model provider,
+-- the count up to the most recent AI message with usage metadata is scaled by
+-- its total over the approximate count, clamped to @[1.0, 1.25]@, following the
+-- Python @count_tokens_approximately@. The result is a whole number.
 countTokensApproximately :: TokenCountOptions -> [MessageLike] -> Int
 countTokensApproximately options messages =
   ceiling (scale finalState)

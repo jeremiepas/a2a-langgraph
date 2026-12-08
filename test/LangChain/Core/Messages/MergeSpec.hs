@@ -101,6 +101,12 @@ spec =
                 ([object ["index" .= Number 0, "text" .= String "ab"]] :: [Value])
         mergeObj left right `shouldBe` Right expected
 
+      it "keeps two equal numbers" $ do
+        mergeObj (Number 42) (Number 42) `shouldBe` Right (Number 42)
+
+      it "keeps two equal booleans" $ do
+        mergeObj (Bool True) (Bool True) `shouldBe` Right (Bool True)
+
       it "refuses two values of different types" $ do
         let left = String "a"
             right = object ["a" .= (1 :: Int)]
