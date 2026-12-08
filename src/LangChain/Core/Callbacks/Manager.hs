@@ -27,7 +27,13 @@ module LangChain.Core.Callbacks.Manager
   , defaultStartOptions
   , RunManager (..)
   , freshRunId
+  , childManager
+  , onLlmStart
   , onChatModelStart
+  , onChainStart
+  , onToolStart
+  , onRetrieverStart
+  , onCustomEvent
   , llmNewToken
   , llmEnd
   , llmError
@@ -187,6 +193,67 @@ freshRunId = do
   number <- atomicModifyIORef' runCounter (\current -> (current + 1, current + 1))
   pure (RunId ("lc_run-" <> Text.pack (show number)))
 
+-- | The run manager of one run opened by a start dispatcher.
+--
+-- The run manager copies the parent identifier, the handlers, the tags and the
+-- metadata of the manager, next to the identifier of the new run.
+runManagerFor :: CallbackManager -> RunId -> RunManager
+runManagerFor manager identifier =
+  RunManager
+    { runManagerId = identifier
+    , runManagerParentId = managerParentRunId manager
+    , runManagerHandlers = managerHandlers manager
+    , runManagerInheritableHandlers = managerInheritableHandlers manager
+    , runManagerTags = managerTags manager
+    , runManagerInheritableTags = managerInheritableTags manager
+    , runManagerMetadata = managerMetadata manager
+    , runManagerInheritableMetadata = managerInheritableMetadata manager
+    , runManagerLog = managerLog manager
+    }
+
+-- | The manager a called run starts from.
+--
+-- Its parent run identifier is the identifier of the run manager, and it
+-- carries only the inheritable handlers, tags and metadata of that run, so the
+-- non-inheritable values do not reach the child. The optional extra tag, such
+-- as @retry:attempt:2@, is added to the child's tags but not to its inheritable
+-- tags, so a grandchild does not inherit it.
+childManager :: RunManager -> Maybe Text -> CallbackManager
+childManager run extraTag =
+  CallbackManager
+    { managerHandlers = runManagerInheritableHandlers run
+    , managerInheritableHandlers = runManagerInheritableHandlers run
+    , managerParentRunId = Just (runManagerId run)
+    , managerTags = foldl addExtraTag (runManagerInheritableTags run) extraTag
+    , managerInheritableTags = runManagerInheritableTags run
+    , managerMetadata = runManagerInheritableMetadata run
+    , managerInheritableMetadata = runManagerInheritableMetadata run
+    , managerLog = runManagerLog run
+    }
+  where
+    addExtraTag tags tag = tags <> [tag]
+
+-- | Open one run per prompt and report the LLM start event.
+--
+-- The first run uses the identifier of the start options when it carries one;
+-- every other run gets a fresh identifier. Each run receives its own event
+-- with the common tags and metadata of the manager.
+onLlmStart ::
+  CallbackManager ->
+  StartOptions ->
+  Value ->
+  [Text] ->
+  IO [RunManager]
+onLlmStart manager options serialized prompts = do
+  identifiers <- promptRunIds (startRunId options) (length prompts)
+  forM (zip identifiers prompts) $ \(identifier, prompt) -> do
+    let runManager = runManagerFor manager identifier
+    dispatchEvent
+      (managerLog manager)
+      (managerHandlers manager)
+      (EvLlmStart (runMeta runManager) serialized [prompt])
+    pure runManager
+
 -- | Open one run per prompt and report the chat-model start event.
 --
 -- The first run uses the identifier of the start options when it carries one;
@@ -202,30 +269,12 @@ onChatModelStart ::
 onChatModelStart manager options serialized messages prompts = do
   identifiers <- promptRunIds (startRunId options) (length messages)
   forM (zip3 identifiers messages prompts) $ \(identifier, promptMessages, promptTexts) -> do
-    let meta =
-          EventMeta
-            { eventRunId = identifier
-            , eventParentRunId = managerParentRunId manager
-            , eventTags = managerTags manager
-            , eventMetadata = managerMetadata manager
-            }
-        runManager =
-          RunManager
-            { runManagerId = identifier
-            , runManagerParentId = managerParentRunId manager
-            , runManagerHandlers = managerHandlers manager
-            , runManagerInheritableHandlers = managerInheritableHandlers manager
-            , runManagerTags = managerTags manager
-            , runManagerInheritableTags = managerInheritableTags manager
-            , runManagerMetadata = managerMetadata manager
-            , runManagerInheritableMetadata = managerInheritableMetadata manager
-            , runManagerLog = managerLog manager
-            }
+    let runManager = runManagerFor manager identifier
         -- One event per prompt, each carrying a batch of one, as the Python
         -- @on_chat_model_start@ does with @[message_list]@.
         event =
           EvChatModelStart
-            meta
+            (runMeta runManager)
             serialized
             [promptMessages]
             [promptTexts]
@@ -234,6 +283,93 @@ onChatModelStart manager options serialized messages prompts = do
             (startBatchSize options)
     dispatchEvent (managerLog manager) (managerHandlers manager) event
     pure runManager
+
+-- | Open one chain run and report the chain start event.
+--
+-- The run uses the identifier of the start options when it carries one and a
+-- fresh identifier otherwise.
+onChainStart ::
+  CallbackManager ->
+  StartOptions ->
+  Value ->
+  Value ->
+  IO RunManager
+onChainStart manager options serialized inputs = do
+  runManager <- startRunManager manager options
+  dispatchEvent
+    (managerLog manager)
+    (managerHandlers manager)
+    (EvChainStart (runMeta runManager) serialized inputs)
+  pure runManager
+
+-- | Open one tool run and report the tool start event.
+--
+-- The event carries the serialized tool, the input as text and the input as
+-- data.
+onToolStart ::
+  CallbackManager ->
+  StartOptions ->
+  Value ->
+  Text ->
+  Maybe Value ->
+  IO RunManager
+onToolStart manager options serialized inputText inputData = do
+  runManager <- startRunManager manager options
+  dispatchEvent
+    (managerLog manager)
+    (managerHandlers manager)
+    (EvToolStart (runMeta runManager) serialized inputText inputData)
+  pure runManager
+
+-- | Open one retriever run and report the retriever start event.
+--
+-- The event carries the serialized retriever and the query.
+onRetrieverStart ::
+  CallbackManager ->
+  StartOptions ->
+  Value ->
+  Text ->
+  IO RunManager
+onRetrieverStart manager options serialized query = do
+  runManager <- startRunManager manager options
+  dispatchEvent
+    (managerLog manager)
+    (managerHandlers manager)
+    (EvRetrieverStart (runMeta runManager) serialized query)
+  pure runManager
+
+-- | Dispatch a custom event from inside a run.
+--
+-- The active run is the parent run identifier of the manager; a manager that
+-- carries none fails with 'NoParentRun' and dispatches nothing. The event
+-- carries the manager's tags and metadata, which include the inherited ones.
+-- The handlers that ignore custom events are skipped by the dispatcher.
+onCustomEvent :: CallbackManager -> Text -> Value -> IO ()
+onCustomEvent manager name value =
+  case managerParentRunId manager of
+    Nothing -> throwIO NoParentRun
+    Just identifier ->
+      dispatchEvent
+        (managerLog manager)
+        (managerHandlers manager)
+        ( EvCustom
+            EventMeta
+              { eventRunId = identifier
+              , eventParentRunId = Nothing
+              , eventTags = managerTags manager
+              , eventMetadata = managerMetadata manager
+              }
+            name
+            value
+        )
+
+-- | Open one run of a start event that returns a single run manager.
+startRunManager :: CallbackManager -> StartOptions -> IO RunManager
+startRunManager manager options = do
+  identifier <- case startRunId options of
+    Just given -> pure given
+    Nothing -> freshRunId
+  pure (runManagerFor manager identifier)
 
 -- | The identifiers of the runs of a start event.
 promptRunIds :: Maybe RunId -> Int -> IO [RunId]
