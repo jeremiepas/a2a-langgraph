@@ -53,6 +53,7 @@ import LangChain.Core.Messages.Utils
   , defaultTokenCountOptions
   , filterMessages
   , getBufferString
+  , mergeMessageRuns
   , messagesFromJson
   , textFormatFromText
   , toMessages
@@ -383,6 +384,65 @@ spec = describe "LangChain.Core.Messages.Utils" $ do
           options = defaultFilterOptions {filterToolCalls = DropAllToolCalls}
       filterMessages defaultFilterOptions original `shouldBe` original
       filterMessages options original `shouldBe` []
+      original `shouldBe` snapshot
+
+  describe "mergeMessageRuns" $ do
+    it "merges foo, bar and baz into foo\nbar\nbaz" $ do
+      let messages =
+            [ humanMessageWith (Base.TextContent "foo")
+            , humanMessageWith (Base.TextContent "bar")
+            , humanMessageWith (Base.TextContent "baz")
+            ]
+      mergeMessageRuns "\n" messages
+        `shouldBe` Right
+          [humanMessageWith (Base.TextContent "foo\nbar\nbaz")]
+
+    it "merges the same three with <sep>" $ do
+      let messages =
+            [ humanMessageWith (Base.TextContent "foo")
+            , humanMessageWith (Base.TextContent "bar")
+            , humanMessageWith (Base.TextContent "baz")
+            ]
+      mergeMessageRuns "<sep>" messages
+        `shouldBe` Right
+          [humanMessageWith (Base.TextContent "foo<sep>bar<sep>baz")]
+
+    it "produces a list when one side is a list" $ do
+      let messages =
+            [ humanMessageWith (Base.TextContent "foo")
+            , humanMessageWith (Base.BlockContent [plainTextBlock "bar"])
+            ]
+      mergeMessageRuns "\n" messages
+        `shouldBe` Right
+          [ humanMessageWith
+              ( Base.BlockContent
+                  [plainTextBlock "foo", plainTextBlock "bar"]
+              )
+          ]
+
+    it "keeps two tool messages apart" $ do
+      let first = toolAnswerWith (Base.TextContent "one") "call_1"
+          second = toolAnswerWith (Base.TextContent "two") "call_2"
+      mergeMessageRuns "\n" [first, second]
+        `shouldBe` Right [first, second]
+
+    it "keeps the first response metadata and does not change the input" $ do
+      let first =
+            humanMessageWithMetadata
+              (Base.TextContent "foo")
+              (Map.fromList [("source", String "first")])
+          second =
+            humanMessageWithMetadata
+              (Base.TextContent "bar")
+              (Map.fromList [("source", String "second")])
+          original = [first, second]
+          snapshot = original
+      mergeMessageRuns "\n" original
+        `shouldBe` Right
+          [ humanMessageWithMetadata
+              (Base.TextContent "foo\nbar")
+              (Map.fromList [("source", String "first")])
+          ]
       original `shouldBe` snapshot
 
   describe "trimMessages" $ do
@@ -909,6 +969,17 @@ trimOptions strategy maxTokens counter =
     , trimIncludeSystem = False
     , trimTextSplitter = defaultTextSplitter
     }
+
+-- | Build a human message with the given response metadata.
+humanMessageWithMetadata :: Base.Content -> Map.Map Text Value -> Message
+humanMessageWithMetadata content metadata =
+  MessageHuman
+    ( Human.HumanMessage
+        ( (baseMessage content)
+            { Base.messageResponseMetadata = metadata
+            }
+        )
+    )
 
 -- | Build a message's common fields with no additional data.
 baseMessage :: Base.Content -> Base.BaseMessage

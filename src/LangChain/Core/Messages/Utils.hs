@@ -6,9 +6,9 @@
 -- buffer string, the OpenAI format and the approximate token counter.
 --
 -- This module currently ports the accepted message-like input forms, their
--- conversion to messages, the buffer string, message filtering, message
--- trimming, the OpenAI format and the approximate token counter. The remaining
--- utilities are added by later tasks.
+-- conversion to messages, the buffer string, message filtering, the merge of
+-- consecutive message runs, message trimming, the OpenAI format and the
+-- approximate token counter. The remaining utilities are added by later tasks.
 module LangChain.Core.Messages.Utils
   ( MessageLike (..)
   , convertToMessage
@@ -26,6 +26,7 @@ module LangChain.Core.Messages.Utils
   , FilterOptions (..)
   , defaultFilterOptions
   , filterMessages
+  , mergeMessageRuns
   , TrimStrategy (..)
   , trimStrategyFromText
   , TokenCounter (..)
@@ -51,7 +52,7 @@ import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Aeson.Types (Pair, Result (..))
 import qualified Data.ByteString.Lazy as Lazy
-import Data.Foldable (toList)
+import Data.Foldable (foldlM, toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (mapMaybe)
@@ -64,6 +65,7 @@ import LangChain.Core.Messages.Base
   , Content (..)
   , MessageError (..)
   , contentFromValue
+  , mergeContent
   , messageText
   )
 import qualified LangChain.Core.Messages.Chat as Chat
@@ -75,6 +77,10 @@ import LangChain.Core.Messages.Content
   )
 import qualified LangChain.Core.Messages.Function as Function
 import qualified LangChain.Core.Messages.Human as Human
+import LangChain.Core.Messages.Merge
+  ( MergeError (..)
+  , mergeDicts
+  )
 import qualified LangChain.Core.Messages.Modifier as Modifier
 import qualified LangChain.Core.Messages.System as System
 import qualified LangChain.Core.Messages.Tool as Tool
@@ -1350,6 +1356,141 @@ isExcludedToolUseBlock excluded block =
       case objectValue >>= KeyMap.lookup "id" of
         Just (String text) -> Just text
         _ -> nonStandardBlockId block
+
+-- | Merge consecutive messages of the same type into one message.
+--
+-- A run of two or more messages of one type becomes a single message, except
+-- that two tool messages are never merged because each answers a distinct call.
+-- When both contents are non-empty texts the separator is inserted between them
+-- before the contents are merged; when at least one content is a list the result
+-- is a list. The later message's response metadata is cleared before the merge,
+-- so the first message's response metadata and identifier are kept. Tool calls
+-- are concatenated. The input messages are never changed, following the Python
+-- @merge_message_runs@.
+mergeMessageRuns ::
+  Text ->
+  [Message] ->
+  Either MessageError [Message]
+mergeMessageRuns separator messages =
+  reverse <$> foldlM mergeRun [] messages
+  where
+    mergeRun [] message = Right [message]
+    mergeRun accumulated@(lastMessage : earlier) message
+      | staysApart message lastMessage = Right (message : accumulated)
+      | otherwise = do
+          merged <- mergeMessagePair separator lastMessage message
+          Right (merged : earlier)
+
+-- | Whether a message starts a new run rather than joining the previous one.
+--
+-- A tool message always starts a new run, even next to another tool message,
+-- and a message of a different type starts a new run too.
+staysApart :: Message -> Message -> Bool
+staysApart message lastMessage =
+  isToolMessage message
+    || Types.messageType message /= Types.messageType lastMessage
+
+-- | Whether a message is a tool message.
+isToolMessage :: Message -> Bool
+isToolMessage (MessageTool _) = True
+isToolMessage _ = False
+
+-- | Merge two consecutive messages of the same type into the first one.
+mergeMessagePair ::
+  Text ->
+  Message ->
+  Message ->
+  Either MessageError Message
+mergeMessagePair separator left right = do
+  base <- mergeRunBase separator left right
+  case left of
+    MessageHuman _ -> Right (MessageHuman (Human.HumanMessage base))
+    MessageSystem _ -> Right (MessageSystem (System.SystemMessage base))
+    MessageAI leftAI ->
+      case right of
+        MessageAI rightAI ->
+          Right
+            ( MessageAI
+                leftAI
+                  { AI.aiMessageBase = base
+                  , AI.aiToolCalls =
+                      AI.aiToolCalls leftAI <> AI.aiToolCalls rightAI
+                  , AI.aiInvalidToolCalls =
+                      AI.aiInvalidToolCalls leftAI
+                        <> AI.aiInvalidToolCalls rightAI
+                  , AI.aiUsageMetadata =
+                      mergeRunUsage
+                        (AI.aiUsageMetadata leftAI)
+                        (AI.aiUsageMetadata rightAI)
+                  }
+            )
+        _ -> Right left
+    MessageTool _ -> Right left
+    MessageChat leftChat ->
+      Right (MessageChat leftChat{Chat.chatMessageBase = base})
+    MessageFunction leftFunction ->
+      Right
+        ( MessageFunction
+            leftFunction{Function.functionMessageBase = base}
+        )
+    MessageRemove _ -> Right left
+
+-- | Merge the common fields of two messages of a run.
+--
+-- The separator joins two non-empty text contents before 'Base.mergeContent'
+-- merges them. The additional data merge with the dictionary rules, while the
+-- response metadata, name and identifier are taken from the first message, as
+-- the Python run merge clears the later response metadata and keeps the first
+-- identifier.
+mergeRunBase ::
+  Text ->
+  Message ->
+  Message ->
+  Either MessageError BaseMessage
+mergeRunBase separator left right = do
+  content <- mergeContent adjustedLeft [rightContent]
+  additional <-
+    case
+        mergeDicts
+          (Types.messageAdditionalKwargs left)
+          [Types.messageAdditionalKwargs right]
+      of
+      Left err -> Left (mergeRunError err)
+      Right merged -> Right merged
+  pure
+    BaseMessage
+      { messageContent = content
+      , messageAdditionalKwargs = additional
+      , messageResponseMetadata = Types.messageResponseMetadata left
+      , messageName = Types.messageName left
+      , messageId = Types.messageId left
+      }
+  where
+    leftContent = Types.messageContent left
+    rightContent = Types.messageContent right
+    adjustedLeft =
+      case (leftContent, rightContent) of
+        (TextContent leftText, TextContent rightText)
+          | not (Text.null leftText)
+          , not (Text.null rightText) ->
+              TextContent (leftText <> separator)
+        _ -> leftContent
+
+-- | Sum the usage metadata of two merged AI messages.
+--
+-- Two absent usages stay absent; otherwise the optional usages add recursively
+-- through 'AI.addUsage', following the Python chunk addition.
+mergeRunUsage ::
+  Maybe AI.UsageMetadata ->
+  Maybe AI.UsageMetadata ->
+  Maybe AI.UsageMetadata
+mergeRunUsage Nothing Nothing = Nothing
+mergeRunUsage left right = Just (AI.addUsage left right)
+
+-- | Recover a message error from a refused run merge.
+mergeRunError :: MergeError -> MessageError
+mergeRunError (MergeTypeError text) = MessageError text
+mergeRunError (MergeValueError text) = MessageError text
 
 -- | The trimming strategy of 'trimMessages'.
 data TrimStrategy
