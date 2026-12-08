@@ -15,12 +15,20 @@
 module LangChain.Core.Callbacks.Agents
   ( AgentAction (..)
   -- ^ A tool call decided by an agent, with its tool, input and log.
+  , agentAction
+  -- ^ Build an agent action from its tool, input and log.
   , AgentActionMessageLog (..)
   -- ^ An agent action that keeps the messages that produced it.
+  , agentActionMessageLog
+  -- ^ Build an agent action message log from its messages.
   , AgentStep (..)
   -- ^ One agent action and the observation it returned.
+  , agentStep
+  -- ^ Build an agent step from its action and observation.
   , AgentFinish (..)
   -- ^ The return values of an agent and its log.
+  , agentFinish
+  -- ^ Build an agent finish from its return values and log.
   ) where
 
 import Data.Aeson (Value)
@@ -42,6 +50,15 @@ data AgentAction = AgentAction
   }
   deriving stock (Eq, Show)
 
+-- | Build an agent action from its tool name, tool input and log.
+agentAction :: Text -> Value -> Text -> AgentAction
+agentAction tool input logText =
+  AgentAction
+    { actionTool = tool
+    , actionToolInput = input
+    , actionLog = logText
+    }
+
 -- | An agent action that keeps the messages that produced it.
 --
 -- A chat model returns messages rather than one text, so this record keeps
@@ -52,6 +69,10 @@ newtype AgentActionMessageLog = AgentActionMessageLog
   }
   deriving stock (Eq, Show)
 
+-- | Build an agent action message log from the messages that produced it.
+agentActionMessageLog :: [Message] -> AgentActionMessageLog
+agentActionMessageLog = AgentActionMessageLog
+
 -- | One executed agent action and the observation it returned.
 data AgentStep = AgentStep
   { stepAction :: !AgentAction
@@ -61,6 +82,14 @@ data AgentStep = AgentStep
   }
   deriving stock (Eq, Show)
 
+-- | Build an agent step from the action it ran and the observation it returned.
+agentStep :: AgentAction -> Value -> AgentStep
+agentStep action observation =
+  AgentStep
+    { stepAction = action
+    , stepObservation = observation
+    }
+
 -- | The return values of an agent and its log.
 data AgentFinish = AgentFinish
   { finishReturnValues :: !(Map Text Value)
@@ -69,3 +98,11 @@ data AgentFinish = AgentFinish
   -- ^ The log that explains the finish.
   }
   deriving stock (Eq, Show)
+
+-- | Build an agent finish from its return values and its log.
+agentFinish :: Map Text Value -> Text -> AgentFinish
+agentFinish values logText =
+  AgentFinish
+    { finishReturnValues = values
+    , finishLog = logText
+    }

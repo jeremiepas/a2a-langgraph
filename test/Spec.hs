@@ -1,5 +1,6 @@
 module Main (main) where
 
+import LangChain.Core.Callbacks.AgentsSpec qualified as CallbacksAgentsSpec
 import LangChain.Core.Callbacks.BaseSpec qualified as CallbacksBaseSpec
 import LangChain.Core.Callbacks.ConfigSpec qualified as CallbacksConfigSpec
 import LangChain.Core.Callbacks.FileSpec qualified as CallbacksFileSpec
@@ -76,6 +77,7 @@ import Test.Hspec (hspec)
 
 main :: IO ()
 main = hspec $ do
+  CallbacksAgentsSpec.spec
   CallbacksBaseSpec.spec
   CallbacksConfigSpec.spec
   CallbacksFileSpec.spec
