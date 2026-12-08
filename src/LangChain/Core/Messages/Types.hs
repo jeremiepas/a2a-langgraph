@@ -33,6 +33,7 @@ module LangChain.Core.Messages.Types
   , messageInvalidToolCalls
   , messageToolCallId
   , messageStatus
+  , messageBase
   , messageChunkToMessage
   , messageToChunk
   , addMessageChunk
@@ -286,11 +287,8 @@ addChunkPair (FunctionChunk (Function.FunctionMessageChunk left)) (FunctionChunk
   (FunctionChunk . Function.FunctionMessageChunk) <$> mergeFunctionChunk left right
 addChunkPair (ToolChunk (ToolModule.ToolMessageChunk left)) (ToolChunk (ToolModule.ToolMessageChunk right)) =
   (ToolChunk . ToolModule.ToolMessageChunk) <$> mergeToolChunk left right
-addChunkPair (AIChunk _) (AIChunk _) =
-  Left
-    ( Base.MessageError
-        "addMessageChunk: AI message chunks are merged by addAIMessageChunks"
-    )
+addChunkPair (AIChunk left) (AIChunk right) =
+  AIChunk <$> AI.addAIMessageChunks left [right]
 addChunkPair left right =
   Left
     ( Base.MessageError

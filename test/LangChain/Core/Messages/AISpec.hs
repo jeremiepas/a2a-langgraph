@@ -58,6 +58,7 @@ import LangChain.Core.Messages.Tool
 import LangChain.Core.Messages.Types
   ( Message (..)
   , MessageChunk (..)
+  , addMessageChunk
   , messageChunkToMessage
   , messageText
   , messageToChunk
@@ -322,6 +323,56 @@ spec = describe "LangChain.Core.Messages.AI" $ do
       fmap aiChunkPosition (addAIMessageChunks first [first])
         `shouldBe` Right Nothing
 
+    it "merges the content of the first chunk with the others, not with itself" $ do
+      let first = aiChunkFor Nothing (TextContent "x") Nothing Nothing
+          other = aiChunkFor Nothing (TextContent "y") Nothing Nothing
+      fmap
+        (messageContent . aiMessageBase . aiChunkMessage)
+        (addAIMessageChunks first [other])
+        `shouldBe` Right (TextContent "xy")
+
+    it "keeps the first chunk when there are no others" $ do
+      let first = aiChunkFor Nothing (TextContent "x") Nothing Nothing
+      fmap
+        (messageContent . aiMessageBase . aiChunkMessage)
+        (addAIMessageChunks first [])
+        `shouldBe` Right (TextContent "x")
+
+    it "merges non-empty additional data and response metadata without duplicating the first chunk" $ do
+      let first =
+            aiChunkWithMeta
+              (TextContent "x")
+              (Map.fromList [("k", String "a"), ("list", toJSON [1 :: Int])])
+              (Map.fromList [("m", String "a")])
+          other =
+            aiChunkWithMeta
+              (TextContent "y")
+              (Map.fromList [("k", String "b"), ("list", toJSON [2 :: Int])])
+              (Map.fromList [("m", String "b")])
+          merged = addAIMessageChunks first [other]
+      fmap
+        ( \chunk ->
+            ( messageAdditionalKwargs (aiMessageBase (aiChunkMessage chunk))
+            , messageResponseMetadata (aiMessageBase (aiChunkMessage chunk))
+            )
+        )
+        merged
+        `shouldBe` Right
+          ( Map.fromList
+              [ ("k", String "ab")
+              , ("list", toJSON [1 :: Int, 2 :: Int])
+              ]
+          , Map.fromList [("m", String "ab")]
+          )
+
+    it "adds two AI chunks through the generic chunk addition" $ do
+      let first = aiChunkFor Nothing (TextContent "x") Nothing Nothing
+          other = aiChunkFor Nothing (TextContent "y") Nothing Nothing
+      fmap
+        (messageText . messageChunkToMessage)
+        (addMessageChunk (AIChunk first) [AIChunk other])
+        `shouldBe` Right "xy"
+
   describe "content-block view" $ do
     it "short-circuits a v1 block content" $ do
       let block = plainTextBlock "pre"
@@ -395,6 +446,7 @@ spec = describe "LangChain.Core.Messages.AI" $ do
               , usageTotalTokens = 3
               , usageInputTokenDetails = Map.empty
               , usageOutputTokenDetails = Map.empty
+              , usageTotalCost = Nothing
               }
           message =
             newAIMessage
@@ -463,6 +515,7 @@ spec = describe "LangChain.Core.Messages.AI" $ do
                     [ ("audio", 10)
                     , ("reasoning", 200)
                     ]
+              , usageTotalCost = Nothing
               }
       usageMetadataFromJson input `shouldBe` Right expected
       usageMetadataToJson expected `shouldBe` input
@@ -481,6 +534,7 @@ spec = describe "LangChain.Core.Messages.AI" $ do
               , usageTotalTokens = 3
               , usageInputTokenDetails = Map.empty
               , usageOutputTokenDetails = Map.empty
+              , usageTotalCost = Nothing
               }
       usageMetadataFromJson input `shouldBe` Right expected
       usageMetadataToJson expected `shouldBe` input
@@ -577,6 +631,30 @@ aiChunkFor identifier content usage position =
     []
     position
 
+-- | Build an AI chunk with non-empty additional data and response metadata.
+aiChunkWithMeta ::
+  Content ->
+  Map.Map Text Value ->
+  Map.Map Text Value ->
+  AIMessageChunk
+aiChunkWithMeta content additionalKwargs responseMetadata =
+  newAIMessageChunk
+    ( newAIMessage
+        ( BaseMessage
+            { messageContent = content
+            , messageAdditionalKwargs = additionalKwargs
+            , messageResponseMetadata = responseMetadata
+            , messageName = Nothing
+            , messageId = Nothing
+            }
+        )
+        []
+        []
+        Nothing
+    )
+    []
+    Nothing
+
 -- | Build an AI chunk that carries the given tool-call fragments.
 aiChunkWithChunks :: [ToolCallChunk] -> AIMessageChunk
 aiChunkWithChunks chunks =
@@ -600,6 +678,7 @@ usageMetadata inputTokens outputTokens totalTokens inputDetails outputDetails =
     , usageTotalTokens = totalTokens
     , usageInputTokenDetails = inputDetails
     , usageOutputTokenDetails = outputDetails
+    , usageTotalCost = Nothing
     }
 
 -- | The zero usage metadata.

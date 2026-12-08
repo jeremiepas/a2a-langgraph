@@ -13,3 +13,5 @@ breaks, `C` when something is added and `D` for a fix.
 - Add a checkpoint saver conformance suite.
 - Add the typed serializer (`LangGraph.Checkpoint.Serde.*`) and the task cache (`LangGraph.Cache.*`).
 - Port the message layer of `langchain-core` 1.8.6.
+- Add the chat model interface (`LangChain.Core.LanguageModels.*`): its result types, the response cache, the global settings, the rate limiter, the model profile and the scripted fake models.
+- Add the embedding model interface, the fake embedding models and the in-memory vector store.

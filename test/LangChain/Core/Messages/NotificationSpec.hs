@@ -51,7 +51,7 @@ spec = describe "LangChain.Core.Messages.Notification" $ do
               { toolMessageBase = humanBase "denied" (Just "msg_1") (Map.fromList [("other", Number 1)])
               , toolMessageCallId = "call_1"
               , toolMessageArtifact = Just artifact
-              , toolMessageStatus = MessageError
+              , toolMessageStatus = MessageStatusError
               }
           marked =
             addNotificationMetadata
@@ -60,7 +60,7 @@ spec = describe "LangChain.Core.Messages.Notification" $ do
               (Just (Map.fromList [("decision", String "reject")]))
       toolMessageCallId marked `shouldBe` "call_1"
       toolMessageArtifact marked `shouldBe` Just artifact
-      toolMessageStatus marked `shouldBe` MessageError
+      toolMessageStatus marked `shouldBe` MessageStatusError
       messageAdditionalKwargs (toolMessageBase original)
         `shouldBe` Map.fromList [("other", Number 1)]
       getNotificationMetadata marked

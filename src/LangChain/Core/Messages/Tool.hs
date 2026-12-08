@@ -97,19 +97,19 @@ toolMessageChunkType = "ToolMessageChunk"
 data MessageStatus
   = MessageSuccess
   -- ^ The tool invocation succeeded.
-  | MessageError
+  | MessageStatusError
   -- ^ The tool invocation failed.
   deriving stock (Eq, Ord, Show)
 
 -- | Write a message status as the Python string.
 messageStatusText :: MessageStatus -> Text
 messageStatusText MessageSuccess = "success"
-messageStatusText MessageError = "error"
+messageStatusText MessageStatusError = "error"
 
 -- | Read a message status from its Python string.
 messageStatusFromText :: Text -> Maybe MessageStatus
 messageStatusFromText "success" = Just MessageSuccess
-messageStatusFromText "error" = Just MessageError
+messageStatusFromText "error" = Just MessageStatusError
 messageStatusFromText _ = Nothing
 
 -- | A message that answers a tool call.

@@ -43,6 +43,7 @@ import Data.Foldable (toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (mapMaybe)
+import Data.Scientific (toRealFloat)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
@@ -106,6 +107,8 @@ data UsageMetadata = UsageMetadata
   -- ^ The provider-specific input token counts.
   , usageOutputTokenDetails :: !(Map Text Int)
   -- ^ The provider-specific output token counts.
+  , usageTotalCost :: !(Maybe Double)
+  -- ^ The optional total cost the provider reports.
   }
   deriving stock (Eq, Show)
 
@@ -287,15 +290,15 @@ addAIMessageChunks ::
   [AIMessageChunk] ->
   Either MessageError AIMessageChunk
 addAIMessageChunks first others = do
-  content <- mergeContent (messageContent leftBase) (map chunkContent allChunks)
+  content <- mergeContent (messageContent leftBase) (map chunkContent others)
   additionalKwargs <-
     mergeChunkMaps
       (messageAdditionalKwargs leftBase)
-      (map (messageAdditionalKwargs . chunkBase) allChunks)
+      (map (messageAdditionalKwargs . chunkBase) others)
   responseMetadata <-
     mergeChunkMaps
       (messageResponseMetadata leftBase)
-      (map (messageResponseMetadata . chunkBase) allChunks)
+      (map (messageResponseMetadata . chunkBase) others)
   toolCallChunks <- mergeChunkToolCalls (map aiChunkToolCallChunks allChunks)
   let message =
         AIMessage
@@ -412,6 +415,7 @@ usageMetadataToJson usage =
       ]
         <> detailField "input_token_details" (usageInputTokenDetails usage)
         <> detailField "output_token_details" (usageOutputTokenDetails usage)
+        <> maybe [] (\cost -> ["total_cost" .= cost]) (usageTotalCost usage)
     )
 
 -- | Read usage metadata from the Python JSON form.
@@ -426,6 +430,7 @@ usageMetadataFromJson (Object objectValue) = do
   totalTokens <- requiredInt "total_tokens" objectValue
   inputDetails <- detailMap "input_token_details" objectValue
   outputDetails <- detailMap "output_token_details" objectValue
+  totalCost <- optionalNumber "total_cost" objectValue
   pure
     UsageMetadata
       { usageInputTokens = inputTokens
@@ -433,6 +438,7 @@ usageMetadataFromJson (Object objectValue) = do
       , usageTotalTokens = totalTokens
       , usageInputTokenDetails = inputDetails
       , usageOutputTokenDetails = outputDetails
+      , usageTotalCost = totalCost
       }
 usageMetadataFromJson _ =
   Left
@@ -450,7 +456,10 @@ addUsage ::
   Maybe UsageMetadata ->
   Maybe UsageMetadata ->
   UsageMetadata
-addUsage = combineUsage (+)
+addUsage left right =
+  (combineUsage (+) left right)
+    { usageTotalCost = combineCost (+) left right
+    }
 
 -- | Subtract the right usage metadata from the left.
 --
@@ -461,7 +470,11 @@ subtractUsage ::
   Maybe UsageMetadata ->
   Maybe UsageMetadata ->
   UsageMetadata
-subtractUsage = combineUsage (\left right -> max (left - right) 0)
+subtractUsage left right =
+  (combineUsage (\leftCount rightCount -> max (leftCount - rightCount) 0) left right)
+    { usageTotalCost =
+        combineCost (\leftCost rightCost -> max (leftCost - rightCost) 0) left right
+    }
 
 -- | Combine two optional usages with the given integer operation.
 --
@@ -478,12 +491,40 @@ combineUsage _ Nothing Nothing = zeroUsage
 combineUsage _ (Just usage) Nothing = usage
 combineUsage _ Nothing (Just usage) = usage
 combineUsage operation (Just left) (Just right) =
-  case dictIntOp operation 0 0 (usageMetadataToJson left) (usageMetadataToJson right) of
+  case
+    dictIntOp
+      operation
+      0
+      0
+      (stripTotalCost (usageMetadataToJson left))
+      (stripTotalCost (usageMetadataToJson right))
+  of
     Right value ->
       case usageMetadataFromJson value of
         Right usage -> usage
         Left _ -> zeroUsage
     Left _ -> zeroUsage
+
+-- | Drop the fractional total cost before an integer-only dict operation.
+stripTotalCost :: Value -> Value
+stripTotalCost (Object objectValue) = Object (KeyMap.delete "total_cost" objectValue)
+stripTotalCost value = value
+
+-- | Combine the optional total cost of two usages.
+combineCost ::
+  (Double -> Double -> Double) ->
+  Maybe UsageMetadata ->
+  Maybe UsageMetadata ->
+  Maybe Double
+combineCost _ Nothing Nothing = Nothing
+combineCost _ (Just usage) Nothing = usageTotalCost usage
+combineCost _ Nothing (Just usage) = usageTotalCost usage
+combineCost operation (Just left) (Just right) =
+  case (usageTotalCost left, usageTotalCost right) of
+    (Nothing, Nothing) -> Nothing
+    (Just leftCost, Nothing) -> Just leftCost
+    (Nothing, Just rightCost) -> Just rightCost
+    (Just leftCost, Just rightCost) -> Just (operation leftCost rightCost)
 
 -- | The zero usage metadata, with no detail keys.
 zeroUsage :: UsageMetadata
@@ -494,6 +535,7 @@ zeroUsage =
     , usageTotalTokens = 0
     , usageInputTokenDetails = Map.empty
     , usageOutputTokenDetails = Map.empty
+    , usageTotalCost = Nothing
     }
 
 -- | Write an AI message as the Python @{type, data}@ envelope.
@@ -790,5 +832,21 @@ requiredInt key objectValue =
             ( "usageMetadataFromJson: the "
                 <> Key.toText key
                 <> " field is missing or not an integer"
+            )
+        )
+
+-- | Read an optional numeric field.
+optionalNumber :: Key -> KeyMap.KeyMap Value -> Either MessageError (Maybe Double)
+optionalNumber key objectValue =
+  case KeyMap.lookup key objectValue of
+    Nothing -> Right Nothing
+    Just Null -> Right Nothing
+    Just (Number value) -> Right (Just (toRealFloat value))
+    Just _ ->
+      Left
+        ( MessageError
+            ( "usageMetadataFromJson: the "
+                <> Key.toText key
+                <> " field is not a number"
             )
         )

@@ -1022,6 +1022,7 @@ aiMessageWithUsage content provider total =
               , AI.usageTotalTokens = total
               , AI.usageInputTokenDetails = Map.empty
               , AI.usageOutputTokenDetails = Map.empty
+              , AI.usageTotalCost = Nothing
               }
         )
     )

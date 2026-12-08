@@ -19,6 +19,17 @@ module LangChain.Core.Messages.Base
   , normalizeMessages
   , messageWithContentBlocks
   , BaseMessage (..)
+  , emptyBaseMessage
+  , baseMessageContent
+  , baseMessageAdditionalKwargs
+  , baseMessageResponseMetadata
+  , baseMessageName
+  , baseMessageId
+  , setMessageContent
+  , setMessageAdditionalKwargs
+  , setMessageResponseMetadata
+  , setMessageName
+  , setMessageId
   , MessageError (..)
   , messageToObject
   , messagesToObject
@@ -29,6 +40,7 @@ module LangChain.Core.Messages.Base
   , ensureId
   ) where
 
+import Control.Exception (Exception)
 import Data.Aeson (Value (..), fromJSON, object, toJSON, (.=))
 import Data.Aeson.Key (Key)
 import qualified Data.Aeson.Key as Key
@@ -242,6 +254,58 @@ data BaseMessage = BaseMessage
   }
   deriving stock (Eq, Show)
 
+-- | Build a message with empty additional data, response metadata, name and
+-- identifier.
+emptyBaseMessage :: Content -> BaseMessage
+emptyBaseMessage content =
+  BaseMessage
+    { messageContent = content
+    , messageAdditionalKwargs = Map.empty
+    , messageResponseMetadata = Map.empty
+    , messageName = Nothing
+    , messageId = Nothing
+    }
+
+-- | Read the content of a common message record.
+baseMessageContent :: BaseMessage -> Content
+baseMessageContent = messageContent
+
+-- | Read the additional data of a common message record.
+baseMessageAdditionalKwargs :: BaseMessage -> Map Text Value
+baseMessageAdditionalKwargs = messageAdditionalKwargs
+
+-- | Read the response metadata of a common message record.
+baseMessageResponseMetadata :: BaseMessage -> Map Text Value
+baseMessageResponseMetadata = messageResponseMetadata
+
+-- | Read the optional name of a common message record.
+baseMessageName :: BaseMessage -> Maybe Text
+baseMessageName = messageName
+
+-- | Read the optional identifier of a common message record.
+baseMessageId :: BaseMessage -> Maybe Text
+baseMessageId = messageId
+
+-- | Replace the content of a common message record.
+setMessageContent :: Content -> BaseMessage -> BaseMessage
+setMessageContent value message = message {messageContent = value}
+
+-- | Replace the additional data of a common message record.
+setMessageAdditionalKwargs :: Map Text Value -> BaseMessage -> BaseMessage
+setMessageAdditionalKwargs value message = message {messageAdditionalKwargs = value}
+
+-- | Replace the response metadata of a common message record.
+setMessageResponseMetadata :: Map Text Value -> BaseMessage -> BaseMessage
+setMessageResponseMetadata value message = message {messageResponseMetadata = value}
+
+-- | Replace the optional name of a common message record.
+setMessageName :: Maybe Text -> BaseMessage -> BaseMessage
+setMessageName value message = message {messageName = value}
+
+-- | Replace the optional identifier of a common message record.
+setMessageId :: Maybe Text -> BaseMessage -> BaseMessage
+setMessageId value message = message {messageId = value}
+
 -- | The content normalisation view of the common message record.
 instance ContentNormalizable BaseMessage where
   normalizableContent = contentToValue . messageContent
@@ -276,6 +340,8 @@ newtype MessageError = MessageError
   -- ^ A human-readable description of the failure.
   }
   deriving stock (Eq, Show)
+
+instance Exception MessageError
 
 -- | The prefix of an identifier that LangChain generated automatically.
 --

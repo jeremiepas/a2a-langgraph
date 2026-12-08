@@ -63,7 +63,7 @@ module LangChain.Core.Messages.Utils
   , countTokensApproximately
   ) where
 
-import Data.Aeson (Value (..), eitherDecodeStrict', encode, fromJSON, object, toJSON, (.=))
+import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), eitherDecodeStrict', encode, fromJSON, object, toJSON, (.=))
 import Data.Aeson.Key (Key)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
@@ -132,6 +132,39 @@ data MessageLike
   | LikeEnvelope !Value
   -- ^ A serializable constructor envelope, read structurally.
   deriving stock (Eq, Show)
+
+-- | Write a message in its Python JSON form.
+messageToValue :: Message -> Value
+messageToValue (MessageHuman message) = Human.humanMessageToJson message
+messageToValue (MessageSystem message) = System.systemMessageToJson message
+messageToValue (MessageAI message) = AI.aiMessageToJson message
+messageToValue (MessageTool message) = Tool.toolMessageToJson message
+messageToValue (MessageChat message) = Chat.chatMessageToJson message
+messageToValue (MessageFunction message) = Function.functionMessageToJson message
+messageToValue (MessageRemove message) = Modifier.removeMessageToJson message
+
+-- | Write a message-like value in its Python JSON form.
+instance ToJSON MessageLike where
+  toJSON (LikeMessage message) = messageToValue message
+  toJSON (LikeText text) = String text
+  toJSON (LikePair role content) =
+    toJSON [String role, contentToValue content]
+  toJSON (LikeObject value) = value
+  toJSON (LikeEnvelope value) = value
+
+-- | Read a message-like value from its Python JSON form.
+instance FromJSON MessageLike where
+  parseJSON (String text) = pure (LikeText text)
+  parseJSON (Array values) =
+    case toList values of
+      [String role, content] ->
+        pure (LikePair role (contentFromValue content))
+      _ -> pure (LikeObject (Array values))
+  parseJSON (Object objectValue) =
+    case messageFromJson (Object objectValue) of
+      Right message -> pure (LikeMessage message)
+      Left _ -> pure (LikeObject (Object objectValue))
+  parseJSON value = pure (LikeObject value)
 
 -- | Convert a list of message-like inputs to messages.
 --

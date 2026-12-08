@@ -49,7 +49,7 @@ spec = describe "LangChain.Core.Messages.Types" $ do
       messageRole aiMsg `shouldBe` Assistant
       messageToolCalls aiMsg `shouldBe` [aiCall]
       messageToolCallId toolMsg `shouldBe` Just "call_1"
-      messageStatus toolMsg `shouldBe` Just MessageError
+      messageStatus toolMsg `shouldBe` Just MessageStatusError
 
   describe "messageId" $ do
     it "reads the identifier from every constructor" $ do
@@ -117,7 +117,7 @@ spec = describe "LangChain.Core.Messages.Types" $ do
 
   describe "messageStatus" $ do
     it "reads the status of the tool message and none from a human" $ do
-      messageStatus toolMsg `shouldBe` Just MessageError
+      messageStatus toolMsg `shouldBe` Just MessageStatusError
       messageStatus humanMsg `shouldBe` Nothing
 
   describe "MessageChunk" $ do
@@ -127,8 +127,8 @@ spec = describe "LangChain.Core.Messages.Types" $ do
 
   describe "state-graph names" $ do
     it "exports the same message, role, tool call and status types through the umbrella" $ do
-      sameTypeSets (humanMsg, Human, aiCall, MessageError)
-        `shouldBe` (humanMsg, Human, aiCall, MessageError)
+      sameTypeSets (humanMsg, Human, aiCall, MessageStatusError)
+        `shouldBe` (humanMsg, Human, aiCall, MessageStatusError)
 
     it "reads the same message through the union and the umbrella" $ do
       let throughUnion =
@@ -258,7 +258,7 @@ toolMessage =
         baseMessage (Base.TextContent "42") (Just "tool") (Just "m4")
     , ToolModule.toolMessageCallId = "call_1"
     , ToolModule.toolMessageArtifact = Nothing
-    , ToolModule.toolMessageStatus = MessageError
+    , ToolModule.toolMessageStatus = MessageStatusError
     }
 
 -- | A chat message with the role judge.

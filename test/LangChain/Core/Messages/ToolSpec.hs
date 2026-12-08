@@ -104,6 +104,18 @@ spec = describe "LangChain.Core.Messages.Tool" $ do
                    , [invalidToolCall (Just "call_2") (Just "bar") (Just "{") Nothing]
                    )
 
+    it "turns a raw call without arguments into an invalid call" $ do
+      let rawCalls =
+            [ object
+                [ "id" .= ("call_3" :: Text)
+                , "function" .= object ["name" .= ("baz" :: Text)]
+                ]
+            ]
+      defaultToolParser rawCalls
+        `shouldBe` ( []
+                   , [invalidToolCall (Just "call_3") (Just "baz") Nothing Nothing]
+                   )
+
   describe "defaultToolChunkParser" $ do
     it "reads the function shape into one chunk" $ do
       let rawCalls =
@@ -248,12 +260,12 @@ spec = describe "LangChain.Core.Messages.Tool" $ do
                     Nothing
               , toolMessageCallId = "call_1"
               , toolMessageArtifact = Just artifact
-              , toolMessageStatus = MessageError
+              , toolMessageStatus = MessageStatusError
               }
       messageText (messageContent (toolMessageBase message))
         `shouldBe` "42"
       toolMessageCallId message `shouldBe` "call_1"
-      toolMessageStatus message `shouldBe` MessageError
+      toolMessageStatus message `shouldBe` MessageStatusError
       toolMessageArtifact message `shouldBe` Just artifact
 
     it "defaults the status to success" $ do
@@ -288,7 +300,7 @@ spec = describe "LangChain.Core.Messages.Tool" $ do
               { toolMessageBase = baseMessage (TextContent "foo") Nothing (Just "1")
               , toolMessageCallId = "call_1"
               , toolMessageArtifact = Just artifact
-              , toolMessageStatus = MessageError
+              , toolMessageStatus = MessageStatusError
               }
           dataObject =
             object
@@ -348,7 +360,7 @@ spec = describe "LangChain.Core.Messages.Tool" $ do
               { toolMessageBase = baseMessage (TextContent "foo") Nothing (Just "1")
               , toolMessageCallId = "call_1"
               , toolMessageArtifact = Just artifact
-              , toolMessageStatus = MessageError
+              , toolMessageStatus = MessageStatusError
               }
           chunk = ToolMessageChunk message
       loadAs corePolicy (dumpd message) `shouldBe` Right message
@@ -359,9 +371,9 @@ spec = describe "LangChain.Core.Messages.Tool" $ do
       let first =
             toolChunkFor (TextContent "ok") "call_1" Nothing MessageSuccess
           other =
-            toolChunkFor (TextContent "") "call_1" Nothing MessageError
+            toolChunkFor (TextContent "") "call_1" Nothing MessageStatusError
           expected =
-            toolChunkFor (TextContent "ok") "call_1" Nothing MessageError
+            toolChunkFor (TextContent "ok") "call_1" Nothing MessageStatusError
       addMessageChunk first [other] `shouldBe` Right expected
 
     it "merges the artifact and refuses two different call identifiers" $ do
