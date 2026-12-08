@@ -8,5 +8,10 @@ breaks, `C` when something is added and `D` for a fix.
 
 - First version, extracted from two applications that each had their own copy of this code.
 - Add the checkpoint model, the saver interface and the in-memory saver.
+- Add the long-term store, its in-memory implementation and its SQLite implementation.
+- Add the A2A 1.0 protocol over JSON-RPC: the data model, the client, the WAI server and the in-memory task store.
 - Add a checkpoint saver conformance suite.
 - Add the SQLite checkpoint saver.
+- Add the typed serializer (`LangGraph.Checkpoint.Serde.*`) and the task cache (`LangGraph.Cache.*`).
+- Add the chat model interface (`LangChain.Core.LanguageModels.*`): its result types, the response cache, the global settings, the rate limiter, the model profile and the scripted fake models.
+- Add the embedding model interface, the fake embedding models and the in-memory vector store.

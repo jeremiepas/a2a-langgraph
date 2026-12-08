@@ -279,6 +279,829 @@ the channel; a plain value stored before the delta channel works as a seed. Writ
 path, then task identifier, then index, so a write without a task path comes first and parallel
 tasks replay in path order.
 
+## Serialization
+
+The serializer writes a value as a type tag and a payload of bytes and reads it back only for a
+declared type. `LangGraph.Checkpoint.Serde.Base` holds the core the checkpoint layer already uses;
+this change adds the richer encoding, the allowlist, the event hooks and the AES layer:
+
+- `LangGraph.Checkpoint.Serde.JsonPlus`: the default serializer. It covers the value types of the
+  Python `jsonplus` serializer and is the one to use for a graph.
+- `LangGraph.Checkpoint.Serde.Allowlist`: collects the type tags reachable from a state record and
+  its channels and builds a serializer allowlist from them.
+- `LangGraph.Checkpoint.Serde.Encrypted`: the AES-GCM serializer.
+- `LangGraph.Checkpoint.Serde.EventHooks`: the listener registry and the events a read emits.
+
+### The typed serializer
+
+`dumpsTyped` writes a value as a `TypedValue`: the tag of its type and its payload. `loadsTyped`
+reads a `TypedValue` at the type the caller asks for, and only at that type. A `ByteString` is
+written under the reserved `bytes` tag and read back unchanged; `Nothing` is written under the
+reserved `null` tag with an empty payload.
+
+The default instances cover booleans, integers, floating-point numbers, text, bytes, lists, maps,
+sets, sequences, tuples, dates, times, time zones, UUIDs, decimal numbers, records and enums. A
+value written and read back at the same type is equal to the original, including a map whose keys
+are tuples and a record whose fields are themselves records.
+
+A tag the serializer does not recognize is an error and never a fallback. An unknown wire encoding
+is an `UnknownEncoding`, an unknown type tag is an `UnknownTypeTag`, and a payload that cannot be
+decoded is a `DecodeFailed` that carries the tag and a short reason. A truncated payload, a field of
+the wrong type or a record whose constructor rejects its fields yields no partial value and no raw
+payload.
+
+### Declaring a state type
+
+A caller makes its own state type serializable by defining a `SerdeType` instance: a stable tag, an
+encoder and a decoder, and the tags its fields reach. Writing needs no further registration; reading
+also needs the tag in the serializer allowlist. A declaration exposes its field tags through
+`serdeTags` so the allowlist can collect them.
+
+### The allowlist
+
+The serializer decodes only types declared for the graph. Its `SerdeConfig` carries the set of tags
+a read may decode; a tag outside the set is a `BlockedType` and the payload is never used to
+construct a value. The built-in safe tags (`null`, `bytes` and the primitive value tags) are always
+allowed, and `withAllowedTags` adds the graph's own tags.
+
+`collectSerdeTags` walks a state record and the value and update types of its channels, recursing
+through `Maybe`, lists, sequences, sets, maps and tuples. It includes the tag of each record or enum
+it meets and stops at `Any` and literal types. `buildSerdeAllowlist` unions the collected tags with
+the built-in safe tags and returns a `SerdeConfig` that can be used directly as an allowlist.
+
+### Event hooks
+
+`LangGraph.Checkpoint.Serde.EventHooks` holds a registry of listeners. Registering a listener returns
+an action that unregisters it. Every allowlist decision emits one `SerdeEvent` with a
+`SerdeEventKind`, a module and a name, and, for a method decision, the method name: `TypeBlocked` for
+a tag outside the allowlist, `TypeUnregistered` for a declared tag outside the graph allowlist, and
+`MethodBlocked` for a refused method. A type in the built-in safe set or in the allowlist emits no
+event. The IO-facing `Serde` record and `loadsTypedIO` emit the events the pure decoder returns. A
+listener that throws is caught and written to standard error; the other listeners still receive the
+event and the read returns its normal result.
+
+### Encryption
+
+`LangGraph.Checkpoint.Serde.Encrypted` implements the encrypted serializer with AES in GCM mode,
+named `aes`. The cipher is built by `newAesCipher` from an `AESKey`: `mkAESKey` builds a key from an
+explicit argument and `aesCipherFromEnv` from the `LANGGRAPH_AES_KEY` environment variable. A key
+must be 16, 24 or 32 bytes long; a missing or wrong-length key is a `SerdeConfigError` before any
+value is written.
+
+`encryptedDumpsTyped` writes the inner type tag followed by `+aes` and a payload of a 12-byte nonce,
+a 16-byte authentication tag and the ciphertext. `encryptedLoadsTyped` reads it back, and a tag
+without `+` is delegated to the inner serializer, so a plain value still reads. A value whose cipher
+is unknown is an `UnsupportedCipher`, and a payload shorter than the 28-byte nonce and tag, a bad
+authentication tag or altered ciphertext is a `DecryptionFailed`; no ciphertext, plaintext or default
+value is returned on failure. `encryptedWithAllowlist` returns a new encrypted serializer that shares
+the cipher and merges the tag into the inner allowlist, and the original keeps its old allowlist.
+
+## Caches
+
+The cache layer stores serialized values under a namespace and a key, in process memory or in a
+SQLite file. It lives in three modules:
+
+- `LangGraph.Cache.Base`: the namespace, full key, error and `Cache` contract.
+- `LangGraph.Cache.Memory`: the in-memory cache.
+- `LangGraph.Cache.Sqlite`: the SQLite cache.
+
+### The cache contract
+
+A `Namespace` is a list of text segments, and a `FullKey` pairs a `Namespace` with a text key. A
+`Cache v` holds `cacheGet`, `cacheSet` and `cacheClear`, each returning an `Either CacheError`.
+
+`cacheSet` takes an optional time to live in seconds; a write with no time to live never expires,
+and a time to live of `n` seconds expires the entry `n` seconds after the write. `cacheGet` takes a
+list of full keys and returns a map keyed by the full key that holds only the entries that exist and
+have not expired; an empty list returns an empty map, and an expired entry is removed from the store
+when the read finds it. `cacheClear` with no namespace removes every entry, and with a list of
+namespaces removes only those namespaces.
+
+A stored value is written through the configured serializer and read back through the same
+serializer. A stored payload the serializer cannot decode is a `CacheDecodeError` that names the full
+key and the serializer error; it is never silently dropped as if the key were absent.
+
+### The in-memory cache
+
+`newInMemoryCache` keeps its entries in process memory and is safe to use from several threads. Two
+namespaces with the same key hold different values, and clearing one namespace leaves the other
+untouched. Each value is written through the serializer at write time, so changing the caller's value
+afterwards does not change the stored entry. A serializer that blocks the stored type makes the read
+fail with its `BlockedType` error rather than return a value.
+
+### The SQLite cache
+
+`openSqliteCache` opens a cache in a file at a caller-supplied path, and `sqliteClose` closes it. It
+creates the `cache` table when it opens a new file and stores each entry with its namespace, key,
+expiry, encoding and serialized value. Closing the cache and opening a new one at the same path
+returns the entries written before. The namespace is stored as a JSON array, so a segment that
+contains a comma keeps its place. The get, set and clear operations have the same semantics as the
+in-memory cache, including deleting an expired row during the read that finds it. A SQLite failure is
+a `CacheBackendError`, and a stored value that does not decode is a `CacheDecodeError`; no exception
+escapes the interface.
+
+## Long-term store
+
+The store keeps JSON objects by namespace and key, separately from the checkpoint layer, and lives in
+six modules:
+
+- `LangGraph.Store.Base`: the item and search result, the namespace rules, the operation types, the
+  `Store` record and its get, search, put, delete and listing wrappers.
+- `LangGraph.Store.Base.Embed`: the embedding function, cosine similarity and the index paths that
+  turn a value into texts.
+- `LangGraph.Store.Filter`: the filter language.
+- `LangGraph.Store.Memory`: the in-memory store.
+- `LangGraph.Store.Sqlite`: the SQLite store, its set-up, its TTL sweep and its background sweeper.
+- `LangGraph.Store.Sqlite.Schema`: the migrations, the namespace predicates and the SQL form of a
+  filter.
+
+### Items and namespaces
+
+An `Item` has a namespace path, a key unique inside that namespace, a value that is a JSON object, a
+creation time and an update time. A read returns the same namespace, key and value that were written.
+A `SearchItem` carries the same five fields plus an optional score; the score is absent from a result
+produced without a query.
+
+A namespace is a list of labels. Every operation rejects a label that is empty, contains a period or
+contains a NUL. A put also rejects an empty namespace and a namespace whose first label is
+`langgraph`; a get, a search, a delete and a listing accept it in any position, and a search or a
+listing accepts the empty prefix. A listing pattern accepts `*` as a wildcard that matches
+exactly one label. `validateLabels`, `validatePutTarget` and `validateOp` enforce these rules and
+report a `StoreError`. A batch validates the namespace of every operation before it executes any of
+them, so a batch that holds one invalid operation changes nothing.
+
+### Reading and writing
+
+A get returns the item stored at a namespace and key, or nothing when no item is stored there. A key
+is visible only inside its own namespace. A put inserts or replaces the item at a namespace and key,
+so a second put at the same place replaces the value; a delete removes the item and every vector
+stored for it.
+
+The store interface accepts a list of get, search, list-namespaces and put operations and returns one
+result per operation at the same position: a get gives an item or nothing, a search and a listing
+give a list, and a put gives nothing. When two puts of one batch address the same namespace and key,
+the last one wins. `storeGet`, `storeSearch`, `storePut`, `storeDelete` and `storeListNamespaces`
+wrap the operations; `storeSupportsTTL` and `storeTTLConfig` report the time-to-live behaviour.
+
+### Searching
+
+A search returns the items whose namespace starts with the given prefix, comparing whole labels, so
+the prefix `("a",)` matches `("a",)` and `("a", "b")` but not `("ab",)`. The empty prefix matches every
+namespace. The search keeps only the items that match its filter, skips the first `offset` items and
+holds at most `limit` items; the default limit is `10` and the default offset is `0`. The order is
+stable, so concatenating pages of one size reproduces the full listing. With an index configuration
+and a query the search ranks by score (see below); without a query the result has no score.
+
+A filter maps a key to a value or to a map of operators, and an item matches when all its entries
+match. A plain value compares equal to the item's value under that key, a nested map compares field
+by field, and an array compares element by element with the same length. The operators are `$eq`,
+`$ne`, `$gt`, `$gte`, `$lt` and `$lte`; the ordering operators compare numbers as floating-point
+numbers, and an unknown operator fails with the filter error. `filterFromValue` builds a filter,
+`matchesFilter` tests one, and `filterToSql` translates it for the SQLite store.
+
+### Listing namespaces
+
+A namespace listing returns the namespaces that hold at least one item, filtered by a prefix that
+matches from the start and a suffix that matches from the end, both compared on whole labels, where
+`*` matches exactly one label. `max_depth` truncates every result to that many labels and removes the
+duplicates; without it the full paths are kept. The result is sorted, then the first `offset` items
+are removed and at most `limit` are kept; the default limit is `100` and the default offset is `0`. An
+empty store gives an empty list.
+
+### Time to live
+
+A store that supports time to live accepts a TTL in minutes on a put, either for one item or as a
+default in its `TTLConfig`; an item without a TTL never expires. A store that does not support TTL
+refuses an explicit TTL and leaves the item unchanged. On a read or a search that refreshes, the
+expiry of a returned item that has a TTL moves to the current time plus its TTL in minutes;
+refreshing is off unless the TTL configuration asks for it.
+
+### Index, text paths and ranking
+
+A store may be created with an `IndexConfig` carrying the number of dimensions of its vectors, an
+embedding function that turns a list of texts into a list of vectors, and the field paths to index.
+Without an index configuration semantic search is off, a query behaves like a search without a
+query, and the `index` argument of a put is ignored. The default field is `$`, the whole value. The
+embedding function is given one text per vector it returns, and the store fails when the number of
+returned vectors differs from the number of texts.
+
+An index path is split on periods and supports the array forms `[0]`, `[-1]` and `[*]`, the wildcard
+`*` and the multi-field form `{field1,field2}`. It returns one text per match: a string, number or
+boolean as its text form, a list or an object as compact JSON with its keys sorted, and nothing for a
+null, a missing field or an invalid index. An empty path or `$` returns the whole value as one JSON
+text. `tokenizePath` splits a path, `getTextAtPath` returns its texts, `ensureEmbeddings` checks the
+vector count and `cosineSimilarity` scores two vectors.
+
+With an index configuration and a query, a search embeds the query, compares it to the vectors of the
+candidate items by cosine similarity, keeps the best score of each item, sorts the items by
+descending score, applies the offset and the limit, and sets the score on each result. A put with the
+index disabled stores no vector for the item, and a put that updates an indexed value replaces its
+vectors. An empty query behaves like a search without a query.
+
+### The in-memory store
+
+`newMemoryStore` builds a `MemoryStore` that keeps its items and vectors in memory, keyed by namespace
+and key, and loses them when the process exits. It answers get, put, delete, search and list
+namespaces exactly like the interface, and it refuses time to live because it does not support it. In
+a search with a query, an item without a vector fills the remaining room after the scored items and
+carries no score. A new store is empty.
+
+### The SQLite store
+
+`sqliteSetup` creates the `store` table with the columns `prefix`, `key`, `value`, `created_at`,
+`updated_at`, `expires_at` and `ttl_minutes`, a primary key on `prefix` and `key`, an index on
+`prefix` and an index on `expires_at` where it is not null, and records the applied migrations in
+`store_migrations`. With an index configuration it also creates `store_vectors` with `prefix`, `key`,
+`field_name`, `embedding`, `created_at` and `updated_at`, a primary key on the first three, a cascade
+delete from `store`, and records the applied vector migrations in `vector_migrations`. The set-up
+runs before the first operation and does nothing on a second call.
+
+The SQLite store scopes a search and a listing by whole namespace labels: the prefix `("foo",)`
+matches `("foo",)` and `("foo", "child")` but not `("foobar",)`, `("foobar", "baz")` or `("foo2",)`.
+Matching is case sensitive, and a label that contains a `LIKE` or `GLOB` metacharacter is matched
+literally, so `("user_1",)` does not match `("userX1",)`. A listing suffix matches whole trailing
+labels, so the suffix `("alice",)` does not match `("uid", "users", "malice")`, and `*` matches
+exactly one label. An empty prefix matches every namespace.
+
+The store writes an expiry time and the TTL in minutes for each item that has a TTL. `sqliteSweepTTL`
+deletes the items whose expiry is in the past and returns how many it deleted. `startTTLSweeper`
+starts a background sweeper that deletes expired items at an interval, `5` minutes by default, and
+keeps running until `stopTTLSweeper` stops it; a store without a TTL configuration has no sweeper. A
+read or a search with refresh enabled moves the expiry of the returned items that have a TTL to the
+current time plus their TTL.
+
+With an index configuration and a query, the SQLite store embeds the query, compares it to the
+stored vectors by cosine similarity, keeps the best score of each item, sorts by descending score,
+then applies the filter, the offset and the limit and sets the score on each result. It stores one
+vector of 32-bit floats per indexed text, stores no vector for an item put with the index disabled,
+and deletes the vectors of an item when the item is deleted. Only items that have at least one vector
+appear in a search with a query.
+
+## Embeddings and vector stores
+
+The embedding layer ports the embedding and vector-store half of LangChain `core`: an embedding model
+abstraction, two fake models for tests, the vector helpers the searches share and an in-memory
+vector store that ranks stored documents by cosine similarity. The vector store is independent of the
+long-term store above: it keeps one vector per identifier instead of JSON items per namespace. The
+layer lives in six modules:
+
+- `LangChain.Core.Embeddings`: the embedding model interface.
+- `LangChain.Core.Embeddings.Fake`: two fake models for tests, one pseudo-random and one
+  deterministic.
+- `LangChain.Core.Embeddings.VectorStore`: the entry point that brings the layer under one import.
+- `LangChain.Core.Embeddings.VectorStore.Types`: the document, the stored entry and the in-memory
+  store record.
+- `LangChain.Core.Embeddings.VectorStore.InMemory`: adding, getting, deleting and searching, and
+  saving and loading the store.
+- `LangChain.Core.Embeddings.VectorStore.Utils`: the row-wise cosine similarity of two matrices and
+  the maximal marginal relevance selection.
+
+### The embedding interface
+
+An `Embeddings` model holds two operations, both in `IO`. `embedDocuments` takes a list of texts and
+returns one vector per text, in the same order as the texts, and `embedQuery` takes one text and
+returns a single vector, not a list of vectors. A vector is a list of `Double` whose length is the
+dimension of the model, so a model of dimension 3 answers two texts with two vectors of 3 numbers and
+a query with one vector of 3. The two operations may use different implementations for documents and
+queries, so a query vector is not required to equal the vector of the same text embedded as a
+document. A model returns exactly one vector per text it is given, and `embeddingFunction` presents
+the document operation in the plain function form, a list of texts to a list of vectors.
+
+### The fake models
+
+Both fake models of `LangChain.Core.Embeddings.Fake` are for tests, and both are created from a
+vector size: every vector they return holds exactly that many coordinates.
+
+`fakeEmbeddingModel` draws a new pseudo-random vector on every call, so the same text is no promise
+of the same vector on two calls. It answers a list of texts with one vector per text and a query with
+one vector.
+
+`deterministicEmbeddingModel` derives a seed from the text instead: the SHA-256 hash of the UTF-8
+text, read as an unsigned big-endian integer, modulo 100,000,000. The same text gives the same vector
+on every call, for a query and for a document alike, and two texts that differ give different
+vectors. `deterministicSeed` is that derivation on its own.
+
+### The in-memory store
+
+`newInMemoryVectorStore` creates a store with an embedding model and keeps one `VectorEntry` per
+identifier. An entry holds the identifier, the vector of its text, the document text and the metadata
+object, and the store record exposes the model it was created with, so a search embeds its query with
+that model's query operation. A `Document` is an identifier, a text and a metadata object; a metadata
+object is a JSON value, and a document without one is stored with empty metadata.
+
+### Adding documents, texts and metadata
+
+`addDocuments` embeds the texts of all its documents in one call to the model, then stores the
+entries and returns the identifiers in document order. Adding a document whose identifier already
+exists replaces its entry rather than adding a second one.
+
+An identifier list given to the add is used in document order and wins over the identifier each
+document carries; an empty identifier list behaves like no list, and then the identifier of the
+document is used, with a fresh random version 4 UUID for a document that carries none. A metadata
+list holds one object per text, and a text without metadata is stored with empty metadata. Both
+counts fail closed: when a non-empty identifier list has another length than the documents, or a
+non-empty metadata list another length than the texts, or the model returns another number of vectors
+than it was given texts, the operation fails with a `StoreError` — `StoreVectorCountMismatch` for the
+vector count — and the store is unchanged.
+
+`addTexts` takes bare texts with an optional metadata list and an optional identifier list and runs
+the same rules, and `fromTexts` creates a store from texts: the smallest way to build one for a test.
+
+### Getting and deleting by identifier
+
+`getByIds` returns, for a list of identifiers, the documents that exist, in the order of the requested
+identifiers and skipping the identifiers that do not exist. Each returned document carries the stored
+identifier, text and metadata, and a repeated identifier returns its document again.
+
+`deleteByIds` deletes every requested identifier that exists, ignores the identifiers that do not,
+and leaves the store unchanged when no list is given or the list is empty.
+
+### Similarity search
+
+The four searches read the store and change nothing. `similaritySearch` and
+`similaritySearchWithScore` take a query text, which the model's query operation embeds;
+`similaritySearchByVector` and `similaritySearchWithScoreByVector` take a query vector and never call
+the model, so they also work with a model whose query operation fails. Each search keeps the
+documents its filter accepts, scores them by cosine similarity with the query vector, sorts by
+descending score — documents with equal scores come in ascending identifier order — and returns the
+first `k` documents. `k` defaults to 4: a search returns nothing when `k` is zero or when the store
+is empty, and every document when `k` is larger than the number of documents.
+
+`similaritySearchWithScore` pairs every returned document with its score, the cosine similarity
+between the query vector and the document's vector. A score lies between -1 and 1, an identical text
+scores 1, and the order and the scores are the same as those of the search without scores.
+
+A filter is a predicate on a document with its identifier, text and metadata, and every search takes
+one. It applies before the scores and before the `k`, so a document the filter refuses is never
+scored or returned, and a filter that matches nothing returns nothing. With the texts `foo` and
+`bar` added with the metadata objects whose `id` is 1 and 2, the filter that asks for `id` 1 returns
+only `foo`.
+
+Scoring goes through the row-wise cosine helper below, so it has its limits: a stored document whose
+vector is all zeros scores 0, because the cosine of a zero vector is not a number, and a search whose
+query vector is all zeros fails, because then every score is not a number.
+
+### Maximal marginal relevance
+
+`maxMarginalRelevanceSearch` and `maxMarginalRelevanceSearchByVector` trade relevance for diversity.
+Both first take the best `min(fetch_k, matching documents)` candidates by similarity search with the
+filter — the text form embeds its query first, the vector form never calls the model — then select at
+most `k` of them with the maximal marginal relevance rule and return them in selection order, which
+is not the score order. `k` defaults to 4, `fetch_k` to 20 and `lambda_mult` to 0.5. A search returns
+every candidate when `k` is larger than the number of candidates, and nothing when `k` is zero or
+negative. With the texts `foo`, `foo`, `fou` and `foy`, the first result for the query `foo` is
+`foo` and the second is not the duplicate: the identical text adds nothing over what is already
+selected, so a different text is more useful.
+
+### The vector helpers
+
+`LangChain.Core.Embeddings.VectorStore.Utils` holds the two pure helpers of the searches.
+
+`cosineSimilarityMatrix` computes the row-wise cosine similarity of two matrices of equal width: `n`
+rows against `k` rows give `n * k` scores, each the dot product of the two rows divided by the
+product of their lengths. A score that is not finite becomes 0, and when every score is not a number,
+as with a zero vector, the helper fails with `CosineAllNaN`; a width mismatch fails with
+`CosineDimensionMismatch`. A matrix without rows gives a matrix with one empty row, and a finite
+score lies between -1 and 1 and does not depend on the scale of the vectors.
+
+`maximalMarginalRelevance` selects indices into a list of candidate vectors: the first is the
+candidate with the highest cosine similarity to the query, and each next maximizes
+`lambda_mult * similarity(query, candidate)` minus `(1 - lambda_mult)` times the similarity to the
+closest document already selected, where equal scores pick the lowest index. It returns no indices
+when `k` or the number of candidates is zero or negative, and every candidate when `k` exceeds the
+candidate count. For the query `[1, 0]` against the candidates `[1, 0]`, `[1, 0]` and `[0, 1]`, the
+selection with `lambda_mult` 0.1 is the indices `[0, 2, 1]`.
+
+### Saving and loading
+
+`dumpStore` writes a store to a JSON file: one object keyed by identifier, whose entries hold the
+fields `id`, `vector`, `text` and `metadata` of the stored entries. It creates the parent
+directories of the path when they are missing and writes the file pretty-printed with two spaces.
+`loadStore` reads such a file back with a supplied embedding model and restores the identifiers,
+vectors, texts and metadata without calling the model, so a store that is saved and loaded answers
+the same searches with the same model. A file that does not parse, or that does not have the saved
+shape, fails with a `StoreJsonError` or a `StoreLoadError`.
+
+## Agent2Agent protocol
+
+The library also speaks version 1.0 of the [Agent2Agent](https://a2a-protocol.org) (A2A) protocol
+over its JSON-RPC binding. The protocol layer does not depend on the graph engine: the data model,
+the client, the WAI server and the in-memory task store work in any program that depends on this
+package.
+
+The protocol is in the modules under `Network.A2A`: five public modules and three internal helpers:
+
+- `Network.A2A.Types`: the data model and its JSON encoding.
+- `Network.A2A.JsonRpc`: the JSON-RPC envelope, the error codes and the protocol version.
+- `Network.A2A.TaskStore`: the task store interface and its in-memory implementation.
+- `Network.A2A.Client`: discovery of the agent card and the calls a client makes.
+- `Network.A2A.Server`: the WAI application and the agent handler it runs.
+- `Network.A2A.Internal.Json`, `Network.A2A.Internal.Sse` and `Network.A2A.Internal.Streams`: the
+  encoding helpers, the event-stream parser and the fan-out to subscribers.
+
+### The data model
+
+A `Task` is an identifier, an optional context identifier, a `TaskStatus`, zero or more `Artifact`s,
+zero or more history `Message`s and optional metadata. A `TaskStatus` couples a `TaskState` with an
+optional message and an optional timestamp. `isTerminal` reports that completed, failed, canceled
+and rejected never change again; `isInterrupted` reports that input-required and auth-required wait
+for the client. `taskStateName` gives the protocol name of a state, and `taskText` joins the text
+of a task's artifacts.
+
+A `Message` has an identifier, optional context and task identifiers, a `Role`, one or more
+`Part`s, optional metadata, extension URIs and referenced task identifiers. A `Part` holds exactly
+one of a text, raw bytes, a URL or a JSON value through `PartContent`, plus optional metadata,
+filename and media type. `textPart`, `dataPart`, `urlPart` and `rawPart` build the four kinds;
+`partsText`, `messageText`, `newMessage` and `newId` are the conveniences around them. An
+`Artifact` has an identifier, an optional name and description, one or more parts, optional
+metadata and extension URIs; `artifactOf` builds one.
+
+`TaskStatusUpdateEvent` and `TaskArtifactUpdateEvent` report a change of a task to its subscribers;
+an artifact update carries the `append` and `lastChunk` flags, and an absent flag reads as false.
+`StreamResponse` is exactly one of a task, a message, a status update or an artifact update.
+
+The parameters of the six core methods have a record each: `SendMessageRequest` and its
+`SendMessageConfiguration` for `SendMessage` and `SendStreamingMessage`, `GetTaskRequest`,
+`CancelTaskRequest`, `SubscribeToTaskRequest`, `ListTasksRequest` and `ListTasksResponse`.
+`SendMessageResponse` is exactly one of a task and a message. `sendRequest`, `defaultConfiguration`
+and `defaultListTasksRequest` build the common cases: the default configuration waits for the task
+with the whole history, and the default listing asks for 50 tasks a page without their artifacts.
+
+An `AgentCard` describes an agent: its name, description, ordered `AgentInterface`s, optional
+provider, version, optional documentation URL, `AgentCapabilities`, security schemes and
+requirements as JSON, default input and output media types, `AgentSkill`s, signatures as JSON and
+an optional icon URL. An interface is a URL, a protocol binding, an optional tenant and a protocol
+version; a skill is an identifier, a name, a description, tags, examples, input and output media
+types and security requirements. `noCapabilities` is the capability set of an agent that declares
+no optional feature, and a capability that is absent reads as not supported.
+
+### JSON encoding
+
+The encoding follows the protocol rather than the protocol buffer definition. Every field name is
+camelCase, so `messageId`, `contextId`, `taskId`, `referenceTaskIds`, `defaultInputModes` and
+`lastChunk` are the keys that are read and written. An enumeration is its protocol name, a
+timestamp is an ISO 8601 UTC string of the form `YYYY-MM-DDTHH:mm:ss.sssZ`, and raw bytes are a
+base64 string. Both the standard and the URL-safe alphabets are read, with or without padding; the
+library writes the standard alphabet.
+
+A field that is absent decodes to the default of its type: an empty text, an empty list, false for
+a flag, and no value for an optional message or scalar. A field the library does not know is
+ignored, so a newer peer can add one. A field the protocol marks as required must be present; its
+absence fails the decode with the invalid-parameters error.
+
+### The JSON-RPC envelope and its errors
+
+`RpcRequest` is the version string `2.0`, an identifier that is a text, a number or null, a method
+name and optional parameters. `RpcResponse` is the version `2.0`, the identifier of the call it
+answers and exactly one of a result and an error. An identifier is echoed as it was sent, including
+null, so a client can pair an answer with its call. A document whose `jsonrpc` member is not `2.0`
+is refused as an invalid request.
+
+The envelope carries the method names of the protocol: `SendMessage`, `SendStreamingMessage`,
+`GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask`, `CreateTaskPushNotificationConfig`,
+`GetTaskPushNotificationConfig`, `ListTaskPushNotificationConfigs`,
+`DeleteTaskPushNotificationConfig` and `GetExtendedAgentCard`.
+
+`A2AError` names the errors of JSON-RPC and of the protocol. `errorCode` gives the number of an
+error, `errorFromCode` reads an error back from its number, `errorReason` gives the reason a
+protocol error carries and `standardMessage` the message it uses when nothing more precise is
+known. The five standard errors are `-32700` for invalid JSON, `-32600` for an invalid request,
+`-32601` for an unknown method, `-32602` for invalid parameters and `-32603` for an internal error.
+The nine protocol errors are `-32001` for a task not found, `-32002` for a task not cancelable,
+`-32003` for push notifications not supported, `-32004` for an unsupported operation, `-32005` for
+a content type not supported, `-32006` for an invalid agent response, `-32007` for an extended
+agent card not configured, `-32008` for an extension the client did not declare and `-32009` for a
+version not supported.
+
+`rpcError` builds the error object of an error with a message, and `rpcErrorWith` adds the metadata
+a server knows, such as the task identifier. A protocol error carries the `ErrorInfo` detail with
+its reason and the domain `a2a-protocol.org`; `invalidParams` builds the `BadRequest` detail whose
+field violations name the fields that failed. The other standard errors carry no data. `errorOf`
+reads the error of an error object back.
+
+### The protocol version
+
+`protocolVersion` is `1.0` and `protocolBinding` is `JSONRPC`. A server reads the requested version
+from the `A2A-Version` request header and, when the header is absent, from the request parameter of
+the same name. When both are absent or empty the version is `0.3`. Only the major and the minor
+number are compared, so `1.0.1` is the version `1.0`, and every version other than `1.0` is
+answered with `VersionNotSupportedError` (`-32009`), including `0.3` and a value that is not a
+version. A client sends `A2A-Version: 1.0` on every request it makes. `ProtocolVersion`,
+`parseVersion` and `negotiate` hold this rule.
+
+### The client
+
+`Client` is built over a caller-supplied `http-client` `Manager` and a base URL. `fetchAgentCard`
+reads the card at `<base URL>/.well-known/agent-card.json`; `clientFromCard` builds a client from a
+card already read, and `newClient` fetches and builds in one step. `Endpoint` is the interface the
+client selected and `ClientError` the failures it reports.
+
+The client uses the first interface of the card whose protocol binding is `JSONRPC` and whose major
+and minor version are `1.0`, and copies the tenant of that interface into every request,
+omitting it when the interface has no tenant. It reports a card it cannot fetch, a card with no
+interface it can speak and a card it cannot decode as distinct errors, and it refuses a streaming
+call on a card that does not declare streaming without opening a connection.
+
+`sendMessage` sends a message and returns the task the agent created or the direct message it
+answered. It waits for a terminal or interrupted state unless the configuration asks to return
+immediately, and returns a server error with its code and detail. `sendStreamingMessage` and
+`subscribeToTask` read a server-sent event stream and hand every event to a caller-supplied
+callback in order; the parser reassembles an event split across chunks and reads several events
+that arrive in one chunk. `getTask` takes an optional history length, `listTasks` takes the filter
+and the page of the request, and `cancelTask` returns the task the server answers with.
+
+The client reports five distinct failures, so a caller can tell a network fault from a refused
+task: a failure to reach the server, an HTTP status other than a success, an answer it cannot
+decode, a JSON-RPC error and a truncated event stream.
+
+### The server
+
+`newServer` builds a `Server` from a `ServerConfig`, which holds the agent card, the JSON-RPC path
+and the body bound `serverMaxRequestBytes` (1 048 576 bytes by default). `serverApplication` is the
+WAI application. `AgentHandler` is the function the server calls once per incoming message, in a
+thread of its own, with the task, the message, an `AgentJob` to publish status and artifact
+updates and observe a cancellation, and it answers with an `AgentOutcome`.
+
+The application answers `GET /.well-known/agent-card.json` with the card as `application/json`, an
+`ETag` derived from the card's version and a `Cache-Control` max age of 3600 seconds, and answers
+304 with no body when the request carries that `ETag` in `If-None-Match`. It answers a method other
+than `GET` on that path with 405. It answers a `POST` to its JSON-RPC path as a JSON-RPC 2.0
+endpoint: the six core methods are dispatched, the four push notification methods answer `-32003`,
+an unknown task answers `-32001`, undecodable parameters `-32602`, an unknown method `-32601` and a
+document that is not a JSON-RPC 2.0 request `-32600`. A body that is not JSON gives `-32700`; every
+JSON-RPC error is an HTTP 200 answer holding the error object and the identifier of the call, or
+null when it could not be read. A body above the bound is answered with 413 and is not processed.
+Another path gives 404 and another method on the JSON-RPC path gives 405.
+
+The server owns every state transition and every write to the task store. It creates a task in
+`TASK_STATE_SUBMITTED`, moves it to `TASK_STATE_WORKING` before the handler runs, appends the
+incoming message and every message the handler publishes to the history in order, and stops at the
+first terminal state. A message that names an unknown task gives `-32001`, a message whose context
+identifier disagrees with its task gives `-32602`, a message for a terminal task gives `-32004`, a
+message naming only a context identifier opens a new task in that context, and a message naming a
+task continues it, from an interrupted state back to `TASK_STATE_WORKING`. An exception escaping
+the handler ends the task in `TASK_STATE_FAILED` with a status message rather than failing the
+call.
+
+A send that does not ask to return immediately waits for a terminal or interrupted state and
+answers with the task as it then is; with `returnImmediately` it answers as soon as the task exists
+and the handler continues in the background. The flag has no effect on a direct answer. A
+streaming send and a subscription answer with `text/event-stream`, each event a `data:` field
+holding one JSON-RPC answer. The stream of a send begins with the task, or with the single message
+of a direct answer, and closes at the terminal state; a subscription begins with the current task
+and closes at the first terminal state. Several subscribers of one task each receive every event
+in the same order, and closing one does not affect another. A subscription to an unknown task gives
+`-32001` and to a terminal task `-32004`, both as a JSON answer and not as a stream.
+
+`CancelTask` moves a submitted or working task to `TASK_STATE_CANCELED`, publishes that status to
+its subscribers and makes the cancellation visible to the handler; a terminal task, including one
+already canceled, gives `-32002` and an unknown task `-32001`. `ListTasks` filters on the context
+identifier, the state and the status timestamp (at or after the given time), sorts from the most
+recent status timestamp to the oldest, and takes a page size between 1 and 100, defaulting to 50. A
+page size outside that range or a token the server did not issue gives `-32602`. The answer always
+carries `nextPageToken`, empty on the last page, and `totalSize`, the number of tasks that match
+before paging. Without `includeArtifacts` the `artifacts` member is absent rather than empty; a
+history length of 0 omits `history`, a length of N keeps the last N messages and an absent length
+keeps all of them. `trimTask` applies the same trimming to a task.
+
+The server refuses an operation whose capability the card does not declare:
+`SendStreamingMessage` and `SubscribeToTask` give `-32004` when streaming is false or absent, the
+four push notification methods give `-32003` when push notifications are false or absent, and
+`GetExtendedAgentCard` gives `-32004` when the extended agent card is false or absent and `-32007`
+when it is declared but none is configured. A request must also name, in its `A2A-Extensions`
+header, every extension the card declares with `required` true, or it gives `-32008`; the header is
+a comma-separated list of URIs and the spaces around a URI are ignored. These checks run before the
+handler is called, so a refused call creates no task.
+
+### The task store
+
+`TaskStore` is a record of operations over `IO`: put a task, inserting it or replacing the task of
+the same identifier; get a task by identifier; list a page of tasks through a `TaskFilter`; and
+delete a task. A listing returns the matching tasks from the most recently updated to the oldest,
+the total number that match before paging and a `TaskPage` with a token for the next page, or the
+empty text on the last page. The token is a cursor that names the last task of the previous page,
+so a task written between two pages does not shift the second page. `TaskStoreError` reports a page
+size outside 1 to 100 and a token the store did not issue.
+
+`newMemoryTaskStore` holds its tasks in memory only. It implements the same interface over a
+`TVar` of a map, which is enough for tests and for a single process; another store can keep the
+same pagination elsewhere.
+
+## Chat models
+
+The chat-model layer turns messages into a chat message, streams the answer chunk by chunk,
+caches repeated calls, rate-limits the provider, binds tools and parses structured output. It is a
+port of the chat-model layer of `langchain-core`, following `langchain_core.language_models`,
+`langchain_core.outputs`, `langchain_core.caches`, `langchain_core.globals` and
+`langchain_core.rate_limiters`. It lives in fifteen modules under `LangChain.Core`:
+
+- `LangChain.Core.Outputs.Generation`: the `Generation` with its text, generation info and type
+  marker, the `GenerationChunk`, `mergeGenerationInfo` and the `Semigroup` instance.
+- `LangChain.Core.Outputs.ChatGeneration`: the `ChatGeneration`, the `chatGeneration` smart
+  constructor, the `ChatGenerationChunk`, `addChatGenerationChunk` and `mergeChatGenerationChunks`.
+- `LangChain.Core.Outputs.ChatResult`: the `ChatResult` and the `GenerationValue` sum.
+- `LangChain.Core.Outputs.LLMResult`: the `LLMResult` and `flattenLLMResult`.
+- `LangChain.Core.Outputs.RunInfo`: the `RunInfo` and `runInfoRunId`.
+- `LangChain.Core.Outputs`: the umbrella that re-exports the five output modules.
+- `LangChain.Core.LanguageModels.Base`: the `BaseLanguageModel`, `defaultBufferOptions` and token
+  counting.
+- `LangChain.Core.LanguageModels.ChatModels`: the `ModelInput`, `CallOptions`, `GenerateRequest`
+  and `ChatModel` records, `defaultChatModel`, `simpleChatModel` and `newChatModel`, invoking,
+  batching, streaming, the callbacks, the streaming switch, the output version and tool binding.
+- `LangChain.Core.LanguageModels.Structured`: `withStructuredOutput`, the `StructuredRaw` result
+  and the tool-call strategy.
+- `LangChain.Core.LanguageModels.ModelProfile`: the `ModelProfile` map, its declared keys, the
+  typed accessors and the unknown-key warning.
+- `LangChain.Core.LanguageModels.Fake`: the fake chat models for tests.
+- `LangChain.Core.LanguageModels`: the umbrella that re-exports `Base`, `ChatModels`, `Structured`,
+  `ModelProfile` and `Fake`.
+- `LangChain.Core.Caches`: the `Cache` record, `CacheSetting`, `CacheError` and the in-memory cache.
+- `LangChain.Core.Globals`: the process-wide cache, verbose and debug settings.
+- `LangChain.Core.RateLimiters`: the `RateLimiter`, `MonotonicClock`, `systemClock`,
+  `RateLimiterOptions` and the in-memory token bucket.
+
+### A model and its input
+
+A `ChatModel` is defined by one required generation operation and one optional stream operation.
+It also carries the text name of its type, a map of identifying parameters and the settings a call
+reads: the cache setting, an optional rate limiter, the streaming switch, the output version and an
+optional model profile. `defaultChatModel` fills the defaults and `simpleChatModel` builds a model
+from operations; `newChatModel` reads `LC_OUTPUT_VERSION` and emits the profile warning. A model
+without a stream operation stays usable: streaming reports that it is unavailable and falls back to
+one chunk built from the generated result.
+
+`ModelInput` is a text, a list of messages or a list of message-like values; a text becomes one
+human message. `CallOptions` carries the run configuration, the stop words, the call parameters and
+the call tools and tool choice, and `GenerateRequest` is the request the generation operation
+receives.
+
+### Invoking and batching
+
+`invokeChatModel` runs one call and returns the first candidate message, and
+`generatePromptChatModel` is the prompt-taking variant. `generateChatModel` runs the call: it
+formats the messages, opens one run per prompt, calls `onChatModelStart`, calls the provider and
+closes each run with `llmEnd`, then combines the provider outputs. `batchChatModel` runs one call
+per input, keeps the input order, reports each run with a batch size of one and returns one message
+per input. Stop words cut the output at the first occurrence of any of them. The library does not
+compute token usage: the usage metadata of a returned message is the one the provider put there.
+
+### Streaming
+
+`streamChatModel` yields the message chunks of one input. When the model supplies a stream
+operation and streaming is allowed, it yields one message chunk per model chunk, gives every chunk
+an identifier, copies each chunk's generation info into the response metadata and reports every
+chunk through `llmNewToken`. The identifier is the provider identifier when the provider assigns
+one and one derived from the run otherwise. When the model marked no last chunk, the library
+appends a final empty chunk marked as the last chunk. Without a stream operation, or when streaming
+is disabled for the call, the streaming call yields exactly one chunk holding the result of the
+non-streaming call. A stream that produced no chunk fails with `NoGenerationChunks`, a fallback
+generation that is not an assistant message fails with `StreamChunkNotAssistant`, and a failure
+during streaming reports the chunks received so far through `llmError` and is raised.
+
+### Streaming switch
+
+`StreamingSwitch` has three settings: always use the stream operation when the model has one, never
+use it, and use it only when neither the call nor the model carries tools. `shouldStream` applies
+the switch. A disabled streaming call is served by the generation operation, and an invocation uses
+the stream operation only when the call asks for streaming and the switch allows it.
+
+### Output version
+
+The output version of message content is either the provider version or the standard version. With
+the provider version the content stays as the provider wrote it. With the standard version every
+generated message has its content replaced by its standard content blocks and its response
+metadata records `output_version = v1`. In a streamed answer, a content block without an index
+receives one that increases each time the block type changes. `outputVersionOf` resolves the
+version of a model from `LC_OUTPUT_VERSION` when it is set and from the provider version otherwise.
+`formatForTracing` converts a data image or file block to the OpenAI form and adds a `type` key to
+a block that has a single key and no type.
+
+### Callbacks
+
+A call reports `onChatModelStart`, one `llmNewToken` per streamed chunk, `llmEnd` and `llmError`.
+The start event carries a description of the model, the messages of each prompt, the invocation
+parameters and the call options; the end event carries an `LLMResult` with one generation list per
+prompt; the error event carries the failure and the generations received so far. Every run carries
+the identifier and the parent identifier of the configuration, the tags and metadata of the
+configuration and of the model, and its batch size is one. The messages reported at the start have
+their data image and file blocks converted to the OpenAI form, and a block with a single key and no
+type gains a `type` key.
+
+### Binding tools
+
+`bindTools` binds a list of tool definitions and a tool choice to a model and returns a model of
+the same interface that passes both to the provider on every call. The bound tools and choice are
+also part of the cache key, so calls bound to different tools never share a cached answer. A tool
+definition is a tool, a JSON schema or a declared function in the sense of
+`a2a-langgraph-core-tools`. The `ToolChoice` is
+one of let the model choose, require any tool, require no tool, or require one named tool. Binding
+changes neither the messages nor the result types. A model that does not implement binding raises
+`BindToolsNotImplemented` and stays usable for calls without tools; asked for structured output,
+it fails with `with_structured_output is not implemented for this model.`.
+
+### Structured output
+
+`withStructuredOutput` takes a JSON schema and options and returns a callable that asks the model
+for a value matching the schema. It names three strategies: a tool call, JSON mode and JSON schema.
+The base implementation implements the tool-call strategy by binding the schema as one tool and
+requiring a tool call, and refuses a strategy the model does not offer with an error that names the
+strategy. The options say whether the raw message is returned. Without it the result is the
+argument object of the first tool call whose name is the schema name, and nothing when the model
+made no such call; arguments that are not valid JSON fail the call. With it the result is a
+`StructuredRaw` holding the raw message, the parsed value or nothing, and the parsing failure or
+nothing. A refusal of the model fails the call with `ModelRefusalError` without the raw message and
+appears as the parsing failure with it, even when a tool call is present. The JSON mode and JSON
+schema strategies are refused unless the model lists them and supplies `chatModelStructuredCall`.
+`chatModelRunnable` exposes the model as a runnable over `ModelInput`, and the structured wrapper is
+built with `runnableLambda`.
+
+### Result types
+
+A `Generation` carries the text a model produces, its generation info and a type marker, and a
+`GenerationChunk` is the same value for one chunk of a stream. A `ChatGeneration` is a generation
+whose text is a chat message, and a `ChatGenerationChunk` holds a message chunk. A `ChatResult` is
+one call's list of chat generations with optional provider output; an `LLMResult` is one list of
+candidates per prompt with optional provider output, optional run infos and a flatten operation; a
+`RunInfo` carries a run identifier. The text of a chat generation is the text of its message. Two
+results compare equal by their generations and their provider output, ignoring run info.
+`flattenLLMResult` produces one result per prompt and keeps token usage only on the first; the other
+results have an empty token usage when there was a provider output. A batch's provider output is
+the combination of the provider outputs of its prompts, and the default combination is an empty
+object. `GenerationValue` is either a generation or a chat generation.
+
+### Concatenating chunks
+
+`mergeGenerationInfo` follows the merge rules of `a2a-langgraph-core-messages`: an absent key is
+taken from the other side, two texts concatenate, two integers add and any other key takes the
+right value. Two generation chunks concatenate their texts and merge their generation info, and two
+chat generation chunks concatenate their messages the same way. `mergeChatGenerationChunks` gives
+nothing for an empty list, the chunk itself for one and the left-to-right concatenation for many.
+
+### Token counting
+
+`getNumTokens` counts a text by the length of its token identifier list, and
+`getNumTokensFromMessages` sums the buffered form of each message; tool schemas are accepted and
+ignored. Both use the token encoder the caller supplies. With no encoder, counting fails with
+`No token encoder is configured for this model.` because the Python fallback uses the GPT-2
+tokenizer of `transformers`, which is not a dependency of the library.
+
+### Caching
+
+A `Cache` looks a response up by a prompt text and a model-configuration text, updates the
+generations for that pair and clears its entries; a miss answers nothing. `newInMemoryCache` starts
+empty, accepts an optional maximum number of entries, fails with `maxsize must be greater than 0`
+for a maximum of zero or less and removes the oldest insertion when a write would exceed the
+maximum. A write of an existing pair replaces its value without moving it, and a write of a new
+pair appends it. `CacheSetting` is one of disabled, the global cache, the global setting when
+unset, or a cache the caller supplied. A call looks its response up before calling the model and
+writes the generated candidates back after a successful call. A setting of the global cache with
+no global cache fails with an error saying the call was asked to cache but found no cache. The key
+is the JSON dump of the messages with their identifiers removed and the model-configuration text of
+the sorted invocation parameters, without the rate limiter and the other non-serializable settings.
+A cache hit sets the total token cost to zero and consumes no rate-limiter token. A cached plain
+generation becomes a chat generation whose message holds its text.
+
+### Global settings
+
+`LangChain.Core.Globals` keeps one process-wide response cache, one verbose flag and one debug
+flag. `setLlmCache` and `getLlmCache` read and write the cache; setting it to nothing disables the
+global cache. `setVerbose` and `getVerbose`, and `setDebug` and `getDebug`, do the same for the two
+flags.
+
+### Rate limiter
+
+A `RateLimiter` has an acquire operation that takes a blocking flag and answers whether a token was
+taken. `newInMemoryRateLimiter` and `newInMemoryRateLimiterWith` build a token bucket from
+`RateLimiterOptions`: it starts empty, adds `requests_per_second` tokens per second, caps the
+bucket at `max_bucket_size`, which must be at least one token, and consumes one token per request.
+The bucket starts counting at the first acquire, so a fresh limiter does not start full. A
+non-blocking acquire answers at once; a blocking acquire waits and retries every
+`check_every_n_seconds` until a token is available. The bucket is safe to use from several threads
+and reads time from a `MonotonicClock`; `systemClock` is the real one. A model call acquires one
+token after the cache lookup and before calling the model, so a cache hit consumes no token.
+
+### Model profile
+
+A model may carry a `ModelProfile`, a map of optional capabilities: the model name, status, release
+and update dates and open-weight flag; the maximum input and output tokens; the text, image, PDF,
+audio and video inputs and outputs; the support of an image or a PDF in a tool message; tool
+calling, tool choice and structured tool-call streaming; reasoning output, its effort levels and
+default effort; mid-conversation system messages and tools; structured output; attachments; and the
+temperature parameter. Every field is optional, and a key the library does not declare is kept as
+data. `modelProfileUnknownKeys` lists the unrecognised keys and `modelProfileWarning` writes one
+warning that names them in sorted order and says to consider upgrading langchain-core; a profile
+with only declared keys, or an empty profile, warns nothing. The `profile*` accessors read the
+typed fields.
+
+### Fake models
+
+`LangChain.Core.LanguageModels.Fake` provides the fake chat models. A fake model consumes a list of
+responses in order and wraps back to the first after the last. It accepts an optional delay before
+each streamed piece and an optional index of a streamed piece at which the call fails; the failure
+is raised after the pieces before that index were delivered. The streaming fake splits a response
+into pieces and marks the
+last piece as the last chunk. The fake models need no network, provider client or tokenizer.
+
 ## Build and test
 
 The compiler and cabal are pinned with [devenv](https://devenv.sh):
