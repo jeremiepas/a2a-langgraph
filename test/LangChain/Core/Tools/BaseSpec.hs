@@ -193,7 +193,7 @@ spec = describe "LangChain.Core.Tools.Base" $ do
           , "description" .= ("Docstring thing." :: Text)
           ]
 
-    it "leaves the injected tool-call identifier out of the model schema" $ do
+    it "leaves tool_call_id out of the tool-call schema and keeps only x" $ do
       let tool =
             (structuredTool Content)
               { baseToolArgsSchema =
@@ -206,6 +206,19 @@ spec = describe "LangChain.Core.Tools.Base" $ do
                         ]
                     }
               }
+      toolArgs tool
+        `shouldBe` object
+          [ "x"
+              .= object
+                [ "title" .= ("X" :: Text)
+                , "type" .= ("integer" :: Text)
+                ]
+          , "tool_call_id"
+              .= object
+                [ "title" .= ("Tool Call Id" :: Text)
+                , "type" .= ("string" :: Text)
+                ]
+          ]
       toolCallSchema tool
         `shouldBe` object
           [ "type" .= ("object" :: Text)
