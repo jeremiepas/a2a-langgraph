@@ -8,10 +8,13 @@ import LangChain.Core.Callbacks.Base
   ( CallbackError (..)
   , CallbackEvent (..)
   , CallbackHandler (..)
+  , CallbackManager (..)
   , CallbackSpec (..)
   , EventMeta (..)
   , RunId (..)
   , defaultHandlerIgnore
+  , emptyManager
+  , noopHandler
   )
 import LangChain.Core.Callbacks.Config
   ( RunnableConfig (..)
@@ -20,6 +23,7 @@ import LangChain.Core.Callbacks.Config
   , dispatchCustomEvent
   , dispatchCustomEventWith
   , ensureConfig
+  , mergeConfigs
   )
 import Test.Hspec
   ( Spec
@@ -135,6 +139,262 @@ spec = describe "LangChain.Core.Callbacks.Config" $ do
       Map.lookup "model" (rcConfigurable ensured)
         `shouldBe` Just (String "from-configurable")
 
+  describe "mergeConfigs" $ do
+    it "merges a manager with a handler list without mutating either input" $ do
+      let stdoutHandler = noopHandler "stdout"
+          consoleHandler = noopHandler "console"
+          managerConfig =
+            defaultRunnableConfig
+              { rcCallbacks =
+                  ManagerCallbacks
+                    emptyManager {managerHandlers = [stdoutHandler]}
+              }
+          listConfig =
+            defaultRunnableConfig {rcCallbacks = HandlerList [consoleHandler]}
+          managerFirst = mergeConfigs [managerConfig, listConfig]
+          listFirst = mergeConfigs [listConfig, managerConfig]
+      managerHandlerNames (rcCallbacks managerFirst)
+        `shouldBe` ["stdout", "console"]
+      managerHandlerNames (rcCallbacks listFirst)
+        `shouldBe` ["stdout", "console"]
+      managerHandlerNames (rcCallbacks managerConfig) `shouldBe` ["stdout"]
+      handlerNames (rcCallbacks listConfig) `shouldBe` ["console"]
+
+    it "concatenates two handler lists" $ do
+      let consoleHandler = noopHandler "console"
+          streamingHandler = noopHandler "streaming"
+          merged =
+            mergeConfigs
+              [ defaultRunnableConfig {rcCallbacks = HandlerList [consoleHandler]}
+              , defaultRunnableConfig {rcCallbacks = HandlerList [streamingHandler]}
+              ]
+      handlerNames (rcCallbacks merged) `shouldBe` ["console", "streaming"]
+
+    it "merges two callback managers" $ do
+      let stdoutHandler = noopHandler "stdout"
+          consoleHandler = noopHandler "console"
+          merged =
+            mergeConfigs
+              [ defaultRunnableConfig
+                  { rcCallbacks =
+                      ManagerCallbacks
+                        emptyManager {managerHandlers = [stdoutHandler]}
+                  }
+              , defaultRunnableConfig
+                  { rcCallbacks =
+                      ManagerCallbacks
+                        emptyManager {managerHandlers = [consoleHandler]}
+                  }
+              ]
+      managerHandlerNames (rcCallbacks merged) `shouldBe` ["stdout", "console"]
+
+    it "keeps only the handler list when merging with a handlerless group manager" $ do
+      let consoleHandler = noopHandler "console"
+          stdoutHandler = noopHandler "stdout"
+          emptyGroup =
+            defaultRunnableConfig {rcCallbacks = ManagerCallbacks emptyManager}
+          listConfig =
+            defaultRunnableConfig {rcCallbacks = HandlerList [consoleHandler]}
+          managerConfig =
+            defaultRunnableConfig
+              { rcCallbacks =
+                  ManagerCallbacks
+                    emptyManager {managerHandlers = [stdoutHandler]}
+              }
+      managerHandlerNames (rcCallbacks (mergeConfigs [emptyGroup, listConfig]))
+        `shouldBe` ["console"]
+      managerHandlerNames (rcCallbacks (mergeConfigs [listConfig, emptyGroup]))
+        `shouldBe` ["console"]
+      managerHandlerNames (rcCallbacks (mergeConfigs [emptyGroup, managerConfig]))
+        `shouldBe` ["stdout"]
+
+    it "sorts and deduplicates tags and merges lc_versions one level deeper" $ do
+      let left =
+            defaultRunnableConfig
+              { rcTags = ["b", "a"]
+              , rcMetadata =
+                  Map.fromList
+                    [ ("user_id", String "U1")
+                    , ("lc_versions", object ["core" .= ("1" :: String)])
+                    ]
+              }
+          right =
+            defaultRunnableConfig
+              { rcTags = ["a", "c"]
+              , rcMetadata =
+                  Map.fromList
+                    [ ("correlation_id", String "C1")
+                    , ("lc_versions", object ["openai" .= ("2" :: String)])
+                    ]
+              }
+          merged = mergeConfigs [left, right]
+      rcTags merged `shouldBe` ["a", "b", "c"]
+      rcMetadata merged
+        `shouldBe` Map.fromList
+          [ ("user_id", String "U1")
+          , ("correlation_id", String "C1")
+          , ( "lc_versions"
+            , object
+                [ "core" .= ("1" :: String)
+                , "openai" .= ("2" :: String)
+                ]
+            )
+          ]
+      rcTags left `shouldBe` ["b", "a"]
+      Map.lookup "lc_versions" (rcMetadata left)
+        `shouldBe` Just (object ["core" .= ("1" :: String)])
+
+    it "merges configurable values with the later value winning" $ do
+      let left =
+            defaultRunnableConfig
+              { rcConfigurable =
+                  Map.fromList
+                    [ ("thread_id", String "T1")
+                    , ("user_id", String "old")
+                    ]
+              }
+          right =
+            defaultRunnableConfig
+              { rcConfigurable = Map.fromList [("user_id", String "U1")]
+              }
+          merged = mergeConfigs [left, right]
+      rcConfigurable merged
+        `shouldBe` Map.fromList
+          [ ("thread_id", String "T1")
+          , ("user_id", String "U1")
+          ]
+      rcConfigurable left
+        `shouldBe` Map.fromList
+          [ ("thread_id", String "T1")
+          , ("user_id", String "old")
+          ]
+
+    it "keeps recursion limit 50 when the other configuration carries the default 25" $ do
+      let limited = defaultRunnableConfig {rcRecursionLimit = Just 50}
+          defaulted = defaultRunnableConfig {rcRecursionLimit = Just 25}
+          unset = defaultRunnableConfig
+      configRecursionLimit (mergeConfigs [limited, defaulted]) `shouldBe` 50
+      configRecursionLimit (mergeConfigs [limited, unset]) `shouldBe` 50
+      configRecursionLimit (mergeConfigs [defaulted, limited]) `shouldBe` 50
+      configRecursionLimit (mergeConfigs [defaulted]) `shouldBe` 25
+
+    it "lets any other recursion limit replace the earlier one" $ do
+      let limited = defaultRunnableConfig {rcRecursionLimit = Just 50}
+          higher = defaultRunnableConfig {rcRecursionLimit = Just 100}
+      configRecursionLimit (mergeConfigs [limited, higher]) `shouldBe` 100
+      rcRecursionLimit (mergeConfigs [limited, higher]) `shouldBe` Just 100
+
+  describe "mergeConfigs metadata" $ do
+    it "preserves both nested lc_versions maps" $ do
+      mergeMetadataConfigs
+        ( Map.fromList
+            [ ( "lc_versions"
+              , object ["langchain-core" .= ("0.3.1" :: String)]
+              )
+            , ("user_id", String "abc")
+            ]
+        )
+        ( Map.fromList
+            [ ( "lc_versions"
+              , object ["langchain-anthropic" .= ("1.3.3" :: String)]
+              )
+            , ("run", String "x")
+            ]
+        )
+        `shouldBe` Map.fromList
+          [ ( "lc_versions"
+            , object
+                [ "langchain-core" .= ("0.3.1" :: String)
+                , "langchain-anthropic" .= ("1.3.3" :: String)
+                ]
+            )
+          , ("user_id", String "abc")
+          , ("run", String "x")
+          ]
+
+    it "lets the last writer win within lc_versions" $ do
+      mergeMetadataConfigs
+        (Map.fromList [("lc_versions", object ["pkg" .= ("1.0" :: String)])])
+        (Map.fromList [("lc_versions", object ["pkg" .= ("2.0" :: String)])])
+        `shouldBe` Map.fromList
+          [("lc_versions", object ["pkg" .= ("2.0" :: String)])]
+
+    it "replaces generic nested metadata as a whole" $ do
+      mergeMetadataConfigs
+        ( Map.fromList
+            [ ("versions", object ["app" .= ("1.0" :: String)])
+            , ("nested", object ["a" .= ("1" :: String)])
+            ]
+        )
+        ( Map.fromList
+            [ ("versions", object ["plugin" .= ("2.0" :: String)])
+            , ("nested", object ["b" .= ("2" :: String)])
+            ]
+        )
+        `shouldBe` Map.fromList
+          [ ("versions", object ["plugin" .= ("2.0" :: String)])
+          , ("nested", object ["b" .= ("2" :: String)])
+          ]
+
+    it "lets a non-map overwrite an lc_versions map" $ do
+      mergeMetadataConfigs
+        (Map.fromList [("lc_versions", object ["nested" .= ("value" :: String)])])
+        (Map.fromList [("lc_versions", String "flat")])
+        `shouldBe` Map.fromList [("lc_versions", String "flat")]
+
+    it "lets an lc_versions map overwrite a non-map" $ do
+      mergeMetadataConfigs
+        (Map.fromList [("lc_versions", String "flat")])
+        (Map.fromList [("lc_versions", object ["nested" .= ("value" :: String)])])
+        `shouldBe` Map.fromList
+          [("lc_versions", object ["nested" .= ("value" :: String)])]
+
+    it "copies a non-overlapping lc_versions map" $ do
+      mergeMetadataConfigs
+        ( Map.fromList
+            [ ("lc_versions", object ["a" .= ("1" :: String)])
+            , ("extras", object ["x" .= ("y" :: String)])
+            ]
+        )
+        Map.empty
+        `shouldBe` Map.fromList
+          [ ("lc_versions", object ["a" .= ("1" :: String)])
+          , ("extras", object ["x" .= ("y" :: String)])
+          ]
+
+    it "merges two empty metadata maps to the empty map" $ do
+      mergeMetadataConfigs Map.empty Map.empty `shouldBe` Map.empty
+
+    it "keeps the incoming lc_versions when the base is empty" $ do
+      let incoming =
+            Map.fromList [("lc_versions", object ["pkg" .= ("1.0" :: String)])]
+      mergeMetadataConfigs Map.empty incoming `shouldBe` incoming
+
+    it "keeps the base lc_versions when the incoming is empty" $ do
+      let base =
+            Map.fromList [("lc_versions", object ["pkg" .= ("1.0" :: String)])]
+      mergeMetadataConfigs base Map.empty `shouldBe` base
+
+    it "accumulates lc_versions over three configurations" $ do
+      let config metadata =
+            defaultRunnableConfig {rcMetadata = metadata}
+          merged =
+            mergeConfigs
+              [ config (Map.fromList [("lc_versions", object ["a" .= ("1" :: String)])])
+              , config (Map.fromList [("lc_versions", object ["b" .= ("2" :: String)])])
+              , config (Map.fromList [("lc_versions", object ["c" .= ("3" :: String)])])
+              ]
+      rcMetadata merged
+        `shouldBe` Map.fromList
+          [ ( "lc_versions"
+            , object
+                [ "a" .= ("1" :: String)
+                , "b" .= ("2" :: String)
+                , "c" .= ("3" :: String)
+                ]
+            )
+          ]
+
   describe "dispatchCustomEvent" $ do
     it "dispatches event1 and event2 with run identifier 00000000-0000-0000-0000-000000000007, no tags and no metadata" $ do
       eventsRef <- newIORef []
@@ -198,6 +458,25 @@ isNoCallbacks _ = False
 handlerNames :: CallbackSpec -> [Text]
 handlerNames (HandlerList handlers) = map handlerName handlers
 handlerNames _ = []
+
+-- | The names of the handlers of the manager inside a callback specification.
+managerHandlerNames :: CallbackSpec -> [Text]
+managerHandlerNames (ManagerCallbacks manager) =
+  map handlerName (managerHandlers manager)
+managerHandlerNames _ = []
+
+-- | Merge two metadata maps through two configurations and keep the metadata.
+mergeMetadataConfigs ::
+  Map.Map Text Value ->
+  Map.Map Text Value ->
+  Map.Map Text Value
+mergeMetadataConfigs leftMetadata rightMetadata =
+  rcMetadata
+    ( mergeConfigs
+        [ defaultRunnableConfig {rcMetadata = leftMetadata}
+        , defaultRunnableConfig {rcMetadata = rightMetadata}
+        ]
+    )
 
 -- | A handler that appends every event it receives to a reference.
 recordingHandler :: IORef [CallbackEvent] -> CallbackHandler

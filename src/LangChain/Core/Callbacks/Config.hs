@@ -40,17 +40,22 @@ module LangChain.Core.Callbacks.Config
   , configsForBatch
   ) where
 
-import Data.Aeson (Value (String))
-import Data.List (nub)
+import Data.Aeson (Value (..))
+import qualified Data.Aeson.KeyMap as KeyMap
+import Data.List (nub, sort)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import LangChain.Core.Callbacks.Base
-  ( CallbackManager (..)
+  ( CallbackHandler
+  , CallbackManager (..)
   , CallbackSpec (..)
   , RunId (..)
+  , addHandler
+  , copyManager
   , emptyManager
+  , mergeManagers
   )
 import LangChain.Core.Callbacks.Manager (freshRunId, onCustomEventWith)
 import System.IO.Unsafe (unsafePerformIO)
@@ -162,20 +167,27 @@ ensureConfigValues config =
 
 -- | Merge several configurations from left to right.
 --
--- Later values win on a shared key, tags are deduplicated and a callbacks list
--- is combined with the later list.
+-- Tags are combined into a sorted list without duplicates. Metadata merges
+-- per key with the later value winning, except the nested @lc_versions@ map,
+-- which merges one level deeper so the versions of several packages coexist.
+-- Configurable values merge per key with the later value winning, and a later
+-- recursion limit replaces the earlier one unless it is the default of
+-- twenty-five. A later run name, maximum concurrency or run identifier
+-- replaces the earlier one when it is set, and the key outside the eight
+-- declared ones keeps the later value per key. Neither input is changed.
 mergeConfigs :: [RunnableConfig] -> RunnableConfig
 mergeConfigs [] = defaultRunnableConfig
 mergeConfigs (first : rest) = foldl mergeOne first rest
   where
     mergeOne left right =
       left
-        { rcTags = nub (rcTags left <> rcTags right)
-        , rcMetadata = Map.union (rcMetadata right) (rcMetadata left)
+        { rcTags = sort (nub (rcTags left <> rcTags right))
+        , rcMetadata = mergeMetadataDicts (rcMetadata left) (rcMetadata right)
         , rcCallbacks = mergeCallbacks (rcCallbacks left) (rcCallbacks right)
         , rcRunName = later (rcRunName left) (rcRunName right)
         , rcMaxConcurrency = later (rcMaxConcurrency left) (rcMaxConcurrency right)
-        , rcRecursionLimit = later (rcRecursionLimit left) (rcRecursionLimit right)
+        , rcRecursionLimit =
+            mergeRecursionLimit (rcRecursionLimit left) (rcRecursionLimit right)
         , rcConfigurable = Map.union (rcConfigurable right) (rcConfigurable left)
         , rcRunId = later (rcRunId left) (rcRunId right)
         , rcExtra = Map.union (rcExtra right) (rcExtra left)
@@ -183,28 +195,62 @@ mergeConfigs (first : rest) = foldl mergeOne first rest
     later _ (Just value) = Just value
     later value Nothing = value
 
+-- | Merge two recursion limits.
+--
+-- A later limit equal to the default of twenty-five does not replace the
+-- earlier limit, so merging a limited configuration with one that carries the
+-- default keeps the limited one. Any other later limit replaces the earlier
+-- one.
+mergeRecursionLimit :: Maybe Int -> Maybe Int -> Maybe Int
+mergeRecursionLimit left Nothing = left
+mergeRecursionLimit left (Just 25) = left
+mergeRecursionLimit _ (Just value) = Just value
+
+-- | Merge two metadata maps, with the later value winning per key.
+--
+-- The nested @lc_versions@ map accumulates so versions of several packages
+-- coexist; a package present in both maps keeps the incoming version. Every
+-- other nested value is replaced as a whole. This follows
+-- @_merge_metadata_dicts@.
+mergeMetadataDicts :: Map Text Value -> Map Text Value -> Map Text Value
+mergeMetadataDicts base incoming =
+  case mergedLcVersions of
+    Just versions -> Map.insert "lc_versions" versions merged
+    Nothing -> merged
+  where
+    merged = Map.union incoming base
+    mergedLcVersions =
+      case (Map.lookup "lc_versions" base, Map.lookup "lc_versions" incoming) of
+        (Just (Object baseVersions), Just (Object incomingVersions)) ->
+          Just (Object (KeyMap.union incomingVersions baseVersions))
+        (_, Just (Object incomingVersions)) ->
+          Just (Object incomingVersions)
+        (Just (Object baseVersions), Nothing) ->
+          Just (Object baseVersions)
+        _ -> Map.lookup "lc_versions" merged
+
 -- | Merge two callback specifications.
 --
--- A plain handler list is added to the later manager, and two lists
--- concatenate. An empty specification leaves the other side unchanged.
+-- The six cases follow @merge_configs@: two plain lists concatenate, a plain
+-- list next to a manager is added to a copy of the manager as inheritable
+-- handlers, two managers merge, and an absent callbacks value leaves the other
+-- side unchanged.
 mergeCallbacks :: CallbackSpec -> CallbackSpec -> CallbackSpec
 mergeCallbacks NoCallbacks right = right
 mergeCallbacks left NoCallbacks = left
 mergeCallbacks (HandlerList left) (HandlerList right) =
   HandlerList (left <> right)
 mergeCallbacks (HandlerList left) (ManagerCallbacks manager) =
-  ManagerCallbacks
-    manager {managerHandlers = left <> managerHandlers manager}
+  ManagerCallbacks (addInheritableHandlers left (copyManager manager))
 mergeCallbacks (ManagerCallbacks manager) (HandlerList right) =
-  ManagerCallbacks
-    manager {managerHandlers = managerHandlers manager <> right}
+  ManagerCallbacks (addInheritableHandlers right (copyManager manager))
 mergeCallbacks (ManagerCallbacks left) (ManagerCallbacks right) =
-  ManagerCallbacks
-    left
-      { managerHandlers = managerHandlers left <> managerHandlers right
-      , managerMetadata = Map.union (managerMetadata right) (managerMetadata left)
-      , managerTags = nub (managerTags left <> managerTags right)
-      }
+  ManagerCallbacks (mergeManagers left right)
+
+-- | Add handlers to a manager as inheritable handlers, keeping their order.
+addInheritableHandlers :: [CallbackHandler] -> CallbackManager -> CallbackManager
+addInheritableHandlers handlers manager =
+  foldl (\acc handler -> addHandler True handler acc) manager handlers
 
 -- | The callback manager of a configuration.
 --
