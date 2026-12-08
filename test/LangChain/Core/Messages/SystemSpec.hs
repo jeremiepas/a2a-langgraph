@@ -14,6 +14,7 @@ import LangChain.Core.Messages.System
   , systemMessageToJson
   , systemMessageType
   )
+import LangChain.Core.Messages.Types (MessageChunk (..), addMessageChunk)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 spec :: Spec
@@ -63,6 +64,18 @@ spec = describe "LangChain.Core.Messages.System" $ do
               ]
       systemMessageChunkToJson message `shouldBe` expected
       systemMessageChunkFromJson expected `shouldBe` Right message
+
+  describe "chunk addition" $ do
+    it "adds a list of system chunks into one" $ do
+      let first = SystemChunk (SystemMessageChunk (SystemMessage (baseMessage "You are " Nothing Nothing)))
+          others =
+            [ SystemChunk (SystemMessageChunk (SystemMessage (baseMessage "a " Nothing Nothing)))
+            , SystemChunk (SystemMessageChunk (SystemMessage (baseMessage "helper" Nothing Nothing)))
+            ]
+          expected =
+            SystemChunk
+              (SystemMessageChunk (SystemMessage (baseMessage "You are a helper" Nothing Nothing)))
+      addMessageChunk first others `shouldBe` Right expected
 
 -- | Build a system message with the common fields the tests use.
 baseMessage :: Text -> Maybe Text -> Maybe Text -> BaseMessage

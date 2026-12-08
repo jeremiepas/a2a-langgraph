@@ -26,9 +26,11 @@ module LangChain.Core.Messages.Types
   , messageInvalidToolCalls
   , messageToolCallId
   , messageStatus
+  , addMessageChunk
   ) where
 
 import Data.Aeson (Value)
+import Data.Foldable (foldlM)
 import Data.Map.Strict (Map)
 import Data.Text (Text)
 import qualified LangChain.Core.Messages.AI as AI
@@ -36,6 +38,11 @@ import qualified LangChain.Core.Messages.Base as Base
 import qualified LangChain.Core.Messages.Chat as Chat
 import qualified LangChain.Core.Messages.Function as Function
 import qualified LangChain.Core.Messages.Human as HumanModule
+import LangChain.Core.Messages.Merge
+  ( MergeError (..)
+  , mergeDicts
+  , mergeObj
+  )
 import qualified LangChain.Core.Messages.Modifier as Modifier
 import qualified LangChain.Core.Messages.System as SystemModule
 import LangChain.Core.Messages.Tool (InvalidToolCall, MessageStatus (..), ToolCall)
@@ -195,3 +202,197 @@ messageBase (MessageRemove message) =
     , Base.messageName = Nothing
     , Base.messageId = Just (Modifier.removeMessageId message)
     }
+
+-- | Add message chunks of one type into the first chunk.
+--
+-- The first chunk is folded together with every later chunk from left to
+-- right. Every chunk must be of the same type as the first one, so the result
+-- keeps that type. The content merges with 'Base.mergeContent' and the
+-- additional data and the response metadata merge with 'mergeDicts'. A chat
+-- chunk refuses a different role, a function chunk a different name and a tool
+-- chunk a different call identifier; a tool chunk also merges its artifact
+-- with 'mergeObj' and reports an error when either side reports one. Adding a
+-- chunk of another type is a 'Base.MessageError', following the Python
+-- @BaseMessageChunk.__add__@ and its overrides.
+addMessageChunk :: MessageChunk -> [MessageChunk] -> Either Base.MessageError MessageChunk
+addMessageChunk first others = foldlM addChunkPair first others
+
+-- | Add one later chunk into the running chunk.
+addChunkPair :: MessageChunk -> MessageChunk -> Either Base.MessageError MessageChunk
+addChunkPair (HumanChunk left) (HumanChunk right) =
+  (HumanChunk . HumanModule.HumanMessageChunk)
+    <$> mergeHumanChunk
+      (HumanModule.humanChunkMessage left)
+      (HumanModule.humanChunkMessage right)
+addChunkPair (SystemChunk left) (SystemChunk right) =
+  (SystemChunk . SystemModule.SystemMessageChunk)
+    <$> mergeSystemChunk
+      (SystemModule.systemChunkMessage left)
+      (SystemModule.systemChunkMessage right)
+addChunkPair (ChatChunk (Chat.ChatMessageChunk left)) (ChatChunk (Chat.ChatMessageChunk right)) =
+  (ChatChunk . Chat.ChatMessageChunk) <$> mergeChatChunk left right
+addChunkPair (FunctionChunk (Function.FunctionMessageChunk left)) (FunctionChunk (Function.FunctionMessageChunk right)) =
+  (FunctionChunk . Function.FunctionMessageChunk) <$> mergeFunctionChunk left right
+addChunkPair (ToolChunk (ToolModule.ToolMessageChunk left)) (ToolChunk (ToolModule.ToolMessageChunk right)) =
+  (ToolChunk . ToolModule.ToolMessageChunk) <$> mergeToolChunk left right
+addChunkPair (AIChunk _) (AIChunk _) =
+  Left
+    ( Base.MessageError
+        "addMessageChunk: AI message chunks are merged by addAIMessageChunks"
+    )
+addChunkPair left right =
+  Left
+    ( Base.MessageError
+        ( "Cannot add message chunks of different types: "
+            <> chunkTypeName left
+            <> " and "
+            <> chunkTypeName right
+        )
+    )
+
+-- | Merge two human chunks into the first one.
+mergeHumanChunk ::
+  HumanModule.HumanMessage ->
+  HumanModule.HumanMessage ->
+  Either Base.MessageError HumanModule.HumanMessage
+mergeHumanChunk (HumanModule.HumanMessage left) (HumanModule.HumanMessage right) =
+  HumanModule.HumanMessage <$> mergeChunkBase left right
+
+-- | Merge two system chunks into the first one.
+mergeSystemChunk ::
+  SystemModule.SystemMessage ->
+  SystemModule.SystemMessage ->
+  Either Base.MessageError SystemModule.SystemMessage
+mergeSystemChunk (SystemModule.SystemMessage left) (SystemModule.SystemMessage right) =
+  SystemModule.SystemMessage <$> mergeChunkBase left right
+
+-- | Merge two chat chunks into the first one, refusing two different roles.
+mergeChatChunk ::
+  Chat.ChatMessage ->
+  Chat.ChatMessage ->
+  Either Base.MessageError Chat.ChatMessage
+mergeChatChunk left right
+  | Chat.chatMessageRole left /= Chat.chatMessageRole right =
+      Left
+        ( Base.MessageError
+            "Cannot concatenate ChatMessageChunks with different roles."
+        )
+  | otherwise = do
+      base <- mergeChunkBase (Chat.chatMessageBase left) (Chat.chatMessageBase right)
+      pure
+        Chat.ChatMessage
+          { Chat.chatMessageBase = base
+          , Chat.chatMessageRole = Chat.chatMessageRole left
+          }
+
+-- | Merge two function chunks into the first one, refusing two different names.
+mergeFunctionChunk ::
+  Function.FunctionMessage ->
+  Function.FunctionMessage ->
+  Either Base.MessageError Function.FunctionMessage
+mergeFunctionChunk left right
+  | Function.functionMessageName left /= Function.functionMessageName right =
+      Left
+        ( Base.MessageError
+            "Cannot concatenate FunctionMessageChunks with different names."
+        )
+  | otherwise = do
+      base <- mergeChunkBase (Function.functionMessageBase left) (Function.functionMessageBase right)
+      pure
+        Function.FunctionMessage
+          { Function.functionMessageBase =
+              base {Base.messageName = Just (Function.functionMessageName left)}
+          , Function.functionMessageName = Function.functionMessageName left
+          }
+
+-- | Merge two tool chunks into the first one.
+--
+-- Two different call identifiers are refused, the artifact is merged with
+-- 'mergeObj', and either side reporting an error keeps the merged status an
+-- error.
+mergeToolChunk ::
+  ToolModule.ToolMessage ->
+  ToolModule.ToolMessage ->
+  Either Base.MessageError ToolModule.ToolMessage
+mergeToolChunk left right
+  | ToolModule.toolMessageCallId left /= ToolModule.toolMessageCallId right =
+      Left
+        ( Base.MessageError
+            "Cannot concatenate ToolMessageChunks with different tool call identifiers."
+        )
+  | otherwise = do
+      base <- mergeChunkBase (ToolModule.toolMessageBase left) (ToolModule.toolMessageBase right)
+      artifact <-
+        mergeArtifact
+          (ToolModule.toolMessageArtifact left)
+          (ToolModule.toolMessageArtifact right)
+      pure
+        left
+          { ToolModule.toolMessageBase = base
+          , ToolModule.toolMessageArtifact = artifact
+          , ToolModule.toolMessageStatus =
+              max
+                (ToolModule.toolMessageStatus left)
+                (ToolModule.toolMessageStatus right)
+          }
+
+-- | Merge the common fields of two chunks, keeping the first identifier and
+-- name.
+mergeChunkBase ::
+  Base.BaseMessage ->
+  Base.BaseMessage ->
+  Either Base.MessageError Base.BaseMessage
+mergeChunkBase left right = do
+  content <- Base.mergeContent (Base.messageContent left) [Base.messageContent right]
+  additionalKwargs <-
+    mergeChunkMap
+      (Base.messageAdditionalKwargs left)
+      (Base.messageAdditionalKwargs right)
+  responseMetadata <-
+    mergeChunkMap
+      (Base.messageResponseMetadata left)
+      (Base.messageResponseMetadata right)
+  pure
+    Base.BaseMessage
+      { Base.messageContent = content
+      , Base.messageAdditionalKwargs = additionalKwargs
+      , Base.messageResponseMetadata = responseMetadata
+      , Base.messageName = Base.messageName left
+      , Base.messageId = Base.messageId left
+      }
+
+-- | Merge two provider-data maps with the dictionary rules.
+mergeChunkMap ::
+  Map Text Value ->
+  Map Text Value ->
+  Either Base.MessageError (Map Text Value)
+mergeChunkMap left right =
+  case mergeDicts left [right] of
+    Left err -> Left (mergeChunkError err)
+    Right merged -> Right merged
+
+-- | Merge the optional artifacts of two tool chunks.
+mergeArtifact ::
+  Maybe Value ->
+  Maybe Value ->
+  Either Base.MessageError (Maybe Value)
+mergeArtifact Nothing right = Right right
+mergeArtifact left Nothing = Right left
+mergeArtifact (Just left) (Just right) =
+  Just <$> case mergeObj left right of
+    Left err -> Left (mergeChunkError err)
+    Right merged -> Right merged
+
+-- | Recover a message error from a refused merge.
+mergeChunkError :: MergeError -> Base.MessageError
+mergeChunkError (MergeTypeError text) = Base.MessageError text
+mergeChunkError (MergeValueError text) = Base.MessageError text
+
+-- | The Python type name of a chunk constructor.
+chunkTypeName :: MessageChunk -> Text
+chunkTypeName (HumanChunk _) = HumanModule.humanMessageChunkType
+chunkTypeName (SystemChunk _) = SystemModule.systemMessageChunkType
+chunkTypeName (AIChunk _) = AI.aiMessageChunkType
+chunkTypeName (ToolChunk _) = ToolModule.toolMessageChunkType
+chunkTypeName (ChatChunk _) = Chat.chatMessageChunkType
+chunkTypeName (FunctionChunk _) = Function.functionMessageChunkType

@@ -8,6 +8,7 @@ import LangChain.Core.Messages.Base
   , Content (..)
   , messageText
   )
+import qualified LangChain.Core.Messages.Base as Base
 import LangChain.Core.Messages.Content
   ( ContentBlock (..)
   , TextContentBlock (..)
@@ -40,6 +41,7 @@ import LangChain.Core.Messages.Tool
   , toolMessageToJson
   , toolMessageType
   )
+import LangChain.Core.Messages.Types (MessageChunk (..), addMessageChunk)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 spec :: Spec
@@ -329,6 +331,67 @@ spec = describe "LangChain.Core.Messages.Tool" $ do
               ]
       toolMessageChunkToJson message `shouldBe` expected
       toolMessageChunkFromJson expected `shouldBe` Right message
+
+  describe "chunk addition" $ do
+    it "wins error over success on the same call identifier" $ do
+      let first =
+            toolChunkFor (TextContent "ok") "call_1" Nothing MessageSuccess
+          other =
+            toolChunkFor (TextContent "") "call_1" Nothing MessageError
+          expected =
+            toolChunkFor (TextContent "ok") "call_1" Nothing MessageError
+      addMessageChunk first [other] `shouldBe` Right expected
+
+    it "merges the artifact and refuses two different call identifiers" $ do
+      let first =
+            toolChunkFor
+              (TextContent "")
+              "call_1"
+              (Just (object ["a" .= (1 :: Int)]))
+              MessageSuccess
+          other =
+            toolChunkFor
+              (TextContent "")
+              "call_1"
+              (Just (object ["b" .= (2 :: Int)]))
+              MessageSuccess
+          expected =
+            toolChunkFor
+              (TextContent "")
+              "call_1"
+              (Just (object ["a" .= (1 :: Int), "b" .= (2 :: Int)]))
+              MessageSuccess
+          different =
+            toolChunkFor (TextContent "") "call_2" Nothing MessageSuccess
+      addMessageChunk first [other] `shouldBe` Right expected
+      addMessageChunk first [different]
+        `shouldBe` Left
+          ( Base.MessageError
+              "Cannot concatenate ToolMessageChunks with different tool call identifiers."
+          )
+
+    it "merges a list of tool chunks into one" $ do
+      let first = toolChunkFor (TextContent "a") "call_1" Nothing MessageSuccess
+          others =
+            [ toolChunkFor (TextContent "b") "call_1" Nothing MessageSuccess
+            , toolChunkFor (TextContent "c") "call_1" Nothing MessageSuccess
+            ]
+          expected =
+            toolChunkFor (TextContent "abc") "call_1" Nothing MessageSuccess
+      addMessageChunk first others `shouldBe` Right expected
+
+-- | Build a tool message chunk with the common fields the tests use.
+toolChunkFor :: Content -> Text -> Maybe Value -> MessageStatus -> MessageChunk
+toolChunkFor content callId artifact status =
+  ToolChunk
+    ( ToolMessageChunk
+        ToolMessage
+          { toolMessageBase = baseMessage content Nothing Nothing
+          , toolMessageCallId = callId
+          , toolMessageArtifact = artifact
+          , toolMessageStatus = status
+          }
+    )
 
 -- | Build a tool message with the common fields the tests use.
 baseMessage :: Content -> Maybe Text -> Maybe Text -> BaseMessage

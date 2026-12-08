@@ -5,6 +5,7 @@ import Data.Either (isLeft)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import LangChain.Core.Messages.Base (BaseMessage (..), Content (..))
+import LangChain.Core.Messages.Base (MessageError (..))
 import LangChain.Core.Messages.Chat
   ( ChatMessage (..)
   , ChatMessageChunk (..)
@@ -16,6 +17,7 @@ import LangChain.Core.Messages.Chat
   , chatMessageToJson
   , chatMessageType
   )
+import LangChain.Core.Messages.Types (MessageChunk (..), addMessageChunk)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 
 spec :: Spec
@@ -93,6 +95,32 @@ spec = describe "LangChain.Core.Messages.Chat" $ do
               ]
       chatMessageChunkToJson message `shouldBe` expected
       chatMessageChunkFromJson expected `shouldBe` Right message
+
+  describe "chunk addition" $ do
+    it "refuses judge plus user with ChatRoleMismatch" $ do
+      let first =
+            ChatChunk
+              (ChatMessageChunk (ChatMessage (baseMessage "I am" Nothing Nothing) "judge"))
+          other =
+            ChatChunk
+              (ChatMessageChunk (ChatMessage (baseMessage " indeed." Nothing Nothing) "user"))
+      addMessageChunk first [other]
+        `shouldBe` Left
+          (MessageError "Cannot concatenate ChatMessageChunks with different roles.")
+
+    it "merges two chat chunks with the same role" $ do
+      let first =
+            ChatChunk
+              (ChatMessageChunk (ChatMessage (baseMessage "I am" Nothing Nothing) "judge"))
+          other =
+            ChatChunk
+              (ChatMessageChunk (ChatMessage (baseMessage " indeed." Nothing Nothing) "judge"))
+          expected =
+            ChatChunk
+              ( ChatMessageChunk
+                  (ChatMessage (baseMessage "I am indeed." Nothing Nothing) "judge")
+              )
+      addMessageChunk first [other] `shouldBe` Right expected
 
 -- | Build a chat message with the common fields the tests use.
 baseMessage :: Text -> Maybe Text -> Maybe Text -> BaseMessage

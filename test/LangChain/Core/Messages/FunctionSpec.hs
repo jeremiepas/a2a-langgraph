@@ -4,7 +4,7 @@ import Data.Aeson (object, (.=))
 import Data.Either (isLeft)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
-import LangChain.Core.Messages.Base (BaseMessage (..), Content (..))
+import LangChain.Core.Messages.Base (BaseMessage (..), Content (..), MessageError (..))
 import LangChain.Core.Messages.Function
   ( FunctionMessage (..)
   , FunctionMessageChunk (..)
@@ -16,6 +16,7 @@ import LangChain.Core.Messages.Function
   , functionMessageToJson
   , functionMessageType
   )
+import LangChain.Core.Messages.Types (MessageChunk (..), addMessageChunk)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 
 spec :: Spec
@@ -92,6 +93,40 @@ spec = describe "LangChain.Core.Messages.Function" $ do
               ]
       functionMessageChunkToJson message `shouldBe` expected
       functionMessageChunkFromJson expected `shouldBe` Right message
+
+  describe "chunk addition" $ do
+    it "refuses two different function names" $ do
+      let first =
+            FunctionChunk
+              ( FunctionMessageChunk
+                  (FunctionMessage (baseMessage "4" (Just "lookup") Nothing) "lookup")
+              )
+          other =
+            FunctionChunk
+              ( FunctionMessageChunk
+                  (FunctionMessage (baseMessage "2" (Just "search") Nothing) "search")
+              )
+      addMessageChunk first [other]
+        `shouldBe` Left
+          (MessageError "Cannot concatenate FunctionMessageChunks with different names.")
+
+    it "merges two function chunks with the same name" $ do
+      let first =
+            FunctionChunk
+              ( FunctionMessageChunk
+                  (FunctionMessage (baseMessage "4" (Just "lookup") Nothing) "lookup")
+              )
+          other =
+            FunctionChunk
+              ( FunctionMessageChunk
+                  (FunctionMessage (baseMessage "2" (Just "lookup") Nothing) "lookup")
+              )
+          expected =
+            FunctionChunk
+              ( FunctionMessageChunk
+                  (FunctionMessage (baseMessage "42" (Just "lookup") Nothing) "lookup")
+              )
+      addMessageChunk first [other] `shouldBe` Right expected
 
 -- | Build a function message with the common fields the tests use.
 baseMessage :: Text -> Maybe Text -> Maybe Text -> BaseMessage
