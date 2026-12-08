@@ -16,6 +16,7 @@ import LangChain.Core.Messages.AI
   , aiMessageFromJson
   , aiMessageToJson
   , aiMessageType
+  , addAIMessageChunks
   , newAIMessage
   , newAIMessageChunk
   , usageMetadataFromJson
@@ -31,6 +32,7 @@ import LangChain.Core.Messages.Content
   )
 import LangChain.Core.Messages.Tool
   ( ToolCall (..)
+  , ToolCallChunk
   , invalidToolCall
   , toolCall
   , toolCallChunk
@@ -189,6 +191,91 @@ spec = describe "LangChain.Core.Messages.AI" $ do
               Nothing
       messageChunkToMessage (AIChunk chunk) `shouldBe` MessageAI expected
 
+  describe "AI chunk addition" $ do
+    it "sums 4/6/10 with input audio 1, cache read 1, output audio 1 and reasoning 2" $ do
+      let first = aiChunkFor Nothing (TextContent "") Nothing Nothing
+          second =
+            aiChunkFor
+              Nothing
+              (TextContent "")
+              (Just (usageMetadata 2 3 5 Map.empty Map.empty))
+              Nothing
+          third =
+            aiChunkFor
+              Nothing
+              (TextContent "")
+              ( Just
+                  ( usageMetadata
+                      2
+                      3
+                      5
+                      (Map.fromList [("audio" :: Text, 1), ("cache_read", 1)])
+                      (Map.fromList [("audio" :: Text, 1), ("reasoning", 2)])
+                  )
+              )
+              Nothing
+          expected =
+            usageMetadata
+              4
+              6
+              10
+              (Map.fromList [("audio" :: Text, 1), ("cache_read", 1)])
+              (Map.fromList [("audio" :: Text, 1), ("reasoning", 2)])
+      fmap (aiUsageMetadata . aiChunkMessage) (addAIMessageChunks first [second, third])
+        `shouldBe` Right (Just expected)
+
+    it "lets msg_1 beat lc_abc" $ do
+      let first = aiChunkFor (Just "lc_abc") (TextContent "") Nothing Nothing
+          other = aiChunkFor (Just "msg_1") (TextContent "") Nothing Nothing
+      fmap
+        (messageId . aiMessageBase . aiChunkMessage)
+        (addAIMessageChunks first [other])
+        `shouldBe` Right (Just "msg_1")
+
+    it "joins the two argument fragments at index 0 into {a:1}" $ do
+      let first =
+            aiChunkWithChunks
+              [ toolCallChunk
+                  Nothing
+                  (Just "foo")
+                  (Just "{\"a\":")
+                  (Just 0)
+              ]
+          other =
+            aiChunkWithChunks
+              [toolCallChunk Nothing Nothing (Just "1}") (Just 0)]
+          expected =
+            [ toolCallChunk
+                Nothing
+                (Just "foo")
+                (Just "{\"a\":1}")
+                (Just 0)
+            ]
+      fmap aiChunkToolCallChunks (addAIMessageChunks first [other])
+        `shouldBe` Right expected
+
+    it "keeps a chunk without a matching index separate" $ do
+      let first =
+            aiChunkWithChunks
+              [toolCallChunk Nothing (Just "tool1") (Just "{}") Nothing]
+          other =
+            aiChunkWithChunks
+              [toolCallChunk Nothing (Just "tool2") (Just "{}") Nothing]
+          expected =
+            [ toolCallChunk Nothing (Just "tool1") (Just "{}") Nothing
+            , toolCallChunk Nothing (Just "tool2") (Just "{}") Nothing
+            ]
+      fmap aiChunkToolCallChunks (addAIMessageChunks first [other])
+        `shouldBe` Right expected
+
+    it "keeps chunk_position last when any input has it" $ do
+      let first = aiChunkFor Nothing (TextContent "") Nothing Nothing
+          lastChunk = aiChunkFor Nothing (TextContent "") Nothing (Just ChunkLast)
+      fmap aiChunkPosition (addAIMessageChunks first [lastChunk])
+        `shouldBe` Right (Just ChunkLast)
+      fmap aiChunkPosition (addAIMessageChunks first [first])
+        `shouldBe` Right Nothing
+
   describe "JSON" $ do
     it "writes and reads back an AI message with a tool call and usage" $ do
       let usage =
@@ -323,6 +410,32 @@ baseMessage content =
     , messageName = Nothing
     , messageId = Nothing
     }
+
+-- | Build an AI chunk from its identifier, content, usage and position.
+aiChunkFor ::
+  Maybe Text ->
+  Content ->
+  Maybe UsageMetadata ->
+  Maybe ChunkPosition ->
+  AIMessageChunk
+aiChunkFor identifier content usage position =
+  newAIMessageChunk
+    ( newAIMessage
+        ((baseMessage content) {messageId = identifier})
+        []
+        []
+        usage
+    )
+    []
+    position
+
+-- | Build an AI chunk that carries the given tool-call fragments.
+aiChunkWithChunks :: [ToolCallChunk] -> AIMessageChunk
+aiChunkWithChunks chunks =
+  newAIMessageChunk
+    (newAIMessage (baseMessage (TextContent "")) [] [] Nothing)
+    chunks
+    Nothing
 
 -- | Build usage metadata from the three counts and the two detail maps.
 usageMetadata ::

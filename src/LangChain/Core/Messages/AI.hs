@@ -25,6 +25,7 @@ module LangChain.Core.Messages.AI
   , aiMessageChunkType
   , newAIMessage
   , newAIMessageChunk
+  , addAIMessageChunks
   , aiMessageToJson
   , aiMessageFromJson
   , aiMessageChunkToJson
@@ -49,12 +50,20 @@ import LangChain.Core.Messages.Base
   ( BaseMessage (..)
   , Content (..)
   , MessageError (..)
+  , lcAutoPrefix
+  , lcIdPrefix
+  , mergeContent
   , messageFromJson
   , messageToObject
   )
 import LangChain.Core.Messages.Content
   ( ContentBlock (..)
   , NonStandardContentBlock (..)
+  )
+import LangChain.Core.Messages.Merge
+  ( MergeError (..)
+  , mergeDicts
+  , mergeLists
   )
 import LangChain.Core.Messages.Tool
   ( InvalidToolCall (..)
@@ -215,6 +224,134 @@ newAIMessageChunk message chunks position =
             , aiChunkToolCallChunks = chunks
             , aiChunkPosition = position
             }
+
+-- | Add AI message chunks into the first one.
+--
+-- The content, the additional data and the response metadata merge as for any
+-- chunk. The tool-call fragments merge with the list rules, so two fragments
+-- with the same index join and a fragment without a matching index stays
+-- separate; the constructor then parses the merged fragments into tool calls.
+-- The usage metadata is the recursive sum of every chunk that has one. The
+-- identifier is chosen by preference: a provider-assigned identifier that
+-- starts with neither 'lcAutoPrefix' nor 'lcIdPrefix' wins immediately, then an
+-- @lc_run-@ identifier, then any other identifier, and an absent identifier
+-- loses to a present one. The chunk position is 'ChunkLast' when any chunk
+-- carries it, following the Python @add_ai_message_chunks@.
+addAIMessageChunks ::
+  AIMessageChunk ->
+  [AIMessageChunk] ->
+  Either MessageError AIMessageChunk
+addAIMessageChunks first others = do
+  content <- mergeContent (messageContent leftBase) (map chunkContent allChunks)
+  additionalKwargs <-
+    mergeChunkMaps
+      (messageAdditionalKwargs leftBase)
+      (map (messageAdditionalKwargs . chunkBase) allChunks)
+  responseMetadata <-
+    mergeChunkMaps
+      (messageResponseMetadata leftBase)
+      (map (messageResponseMetadata . chunkBase) allChunks)
+  toolCallChunks <- mergeChunkToolCalls (map aiChunkToolCallChunks allChunks)
+  let message =
+        AIMessage
+          { aiMessageBase =
+              BaseMessage
+                { messageContent = content
+                , messageAdditionalKwargs = additionalKwargs
+                , messageResponseMetadata = responseMetadata
+                , messageName = Nothing
+                , messageId = chooseChunkId (map chunkId allChunks)
+                }
+          , aiToolCalls = []
+          , aiInvalidToolCalls = []
+          , aiUsageMetadata = sumChunkUsages (map chunkUsage allChunks)
+          }
+  pure (newAIMessageChunk message toolCallChunks (chunkPosition allChunks))
+  where
+    allChunks = first : others
+    leftBase = aiMessageBase (aiChunkMessage first)
+    chunkBase = aiMessageBase . aiChunkMessage
+    chunkContent = messageContent . chunkBase
+    chunkId = messageId . chunkBase
+    chunkUsage = aiUsageMetadata . aiChunkMessage
+
+-- | Merge the tool-call fragments of every chunk with the list rules.
+--
+-- The fragments are written as their Python JSON objects and merged with
+-- 'mergeLists', so fragments sharing an index join and every other fragment is
+-- appended. The merged objects are read back as tool-call chunks.
+mergeChunkToolCalls :: [[ToolCallChunk]] -> Either MessageError [ToolCallChunk]
+mergeChunkToolCalls [] = Right []
+mergeChunkToolCalls (firstChunks : restChunks) =
+  case
+    mergeLists
+      (Just (map toolCallChunkToJson firstChunks))
+      (map (Just . map toolCallChunkToJson) restChunks)
+  of
+    Left err -> Left (mergeChunkError err)
+    Right Nothing -> Right []
+    Right (Just values) -> traverse toolCallChunkFromJson values
+
+-- | Sum every usage metadata a chunk carries.
+--
+-- When no chunk carries usage metadata the sum is absent; otherwise the present
+-- usages are added recursively from a zero usage, which keeps a detail key only
+-- one side holds.
+sumChunkUsages :: [Maybe UsageMetadata] -> Maybe UsageMetadata
+sumChunkUsages usages
+  | null present = Nothing
+  | otherwise = Just (foldl addNext zeroUsage usages)
+  where
+    present = [usage | Just usage <- usages]
+    addNext accumulated next = addUsage (Just accumulated) next
+
+-- | Choose the identifier of the merged chunk by the three-rank rule.
+--
+-- A non-empty provider-assigned identifier that starts with neither
+-- 'lcAutoPrefix' nor 'lcIdPrefix' wins immediately. Otherwise an @lc_run-@
+-- identifier outranks any other identifier and an absent identifier loses to a
+-- present one, so the first identifier of the best rank is kept.
+chooseChunkId :: [Maybe Text] -> Maybe Text
+chooseChunkId = go (-1) Nothing
+  where
+    go :: Int -> Maybe Text -> [Maybe Text] -> Maybe Text
+    go _ best [] = best
+    go bestRank best (candidate : rest) =
+      case candidate of
+        Just identifier
+          | Text.null identifier -> go bestRank best rest
+          | not (Text.isPrefixOf lcIdPrefix identifier)
+          , not (Text.isPrefixOf lcAutoPrefix identifier) ->
+              Just identifier
+          | otherwise ->
+              let rank
+                    | Text.isPrefixOf lcIdPrefix identifier = 1
+                    | otherwise = 0
+               in if rank > bestRank
+                    then go rank (Just identifier) rest
+                    else go bestRank best rest
+        Nothing -> go bestRank best rest
+
+-- | The position of the merged chunk, @last@ when any chunk carries it.
+chunkPosition :: [AIMessageChunk] -> Maybe ChunkPosition
+chunkPosition chunks
+  | any ((== Just ChunkLast) . aiChunkPosition) chunks = Just ChunkLast
+  | otherwise = Nothing
+
+-- | Merge two provider-data maps with the dictionary rules.
+mergeChunkMaps ::
+  Map Text Value ->
+  [Map Text Value] ->
+  Either MessageError (Map Text Value)
+mergeChunkMaps left rights =
+  case mergeDicts left rights of
+    Left err -> Left (mergeChunkError err)
+    Right merged -> Right merged
+
+-- | Recover a message error from a refused merge.
+mergeChunkError :: MergeError -> MessageError
+mergeChunkError (MergeTypeError text) = MessageError text
+mergeChunkError (MergeValueError text) = MessageError text
 
 -- | Write usage metadata in the Python JSON form.
 --
