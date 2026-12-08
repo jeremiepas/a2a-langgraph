@@ -6,6 +6,7 @@ import LangChain.Core.Tools.RenderSpec qualified as ToolsRenderSpec
 import LangChain.Core.Tools.SimpleSpec qualified as ToolsSimpleSpec
 import LangChain.Core.Tools.StructuredSpec qualified as ToolsStructuredSpec
 import LangChain.Core.ToolsSpec qualified as ToolsSpec
+import LangChain.Core.Utils.FunctionCallingSpec qualified as FunctionCallingSpec
 import LangChain.Core.Utils.JsonSchemaSpec qualified as JsonSchemaSpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
@@ -63,6 +64,7 @@ main = hspec $ do
   ToolsSimpleSpec.spec
   ToolsStructuredSpec.spec
   ToolsSpec.spec
+  FunctionCallingSpec.spec
   JsonSchemaSpec.spec
   MemoryCacheSpec.spec
   SqliteCacheSpec.spec

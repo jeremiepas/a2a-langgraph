@@ -1,0 +1,233 @@
+module LangChain.Core.Utils.FunctionCallingSpec (spec) where
+
+import Data.Aeson (Value (..), object, (.=))
+import Data.Text (Text)
+import LangChain.Core.Tools.Base
+  ( ArgsSchema (..)
+  , BaseTool (..)
+  , ResponseFormat (..)
+  , ToolErrorHandler (..)
+  , ValidationErrorHandler (..)
+  )
+import LangChain.Core.Tools.Simple (SimpleTool (..), simpleTool)
+import LangChain.Core.Utils.FunctionCalling
+  ( ConversionError
+  , FunctionDescription (..)
+  , ToolDefinition (..)
+  , convertToOpenAIFunction
+  , removeTitles
+  )
+import Test.Hspec (Spec, describe, it, shouldBe)
+
+-- | The callable of a tool whose call is never exercised by a conversion test.
+unusedRun :: Value -> IO Value
+unusedRun = pure
+
+-- | A tool with the given name, description and argument schema.
+toolWithSchema :: Text -> Text -> Value -> BaseTool
+toolWithSchema name description schema =
+  BaseTool
+    { baseToolName = name
+    , baseToolDescription = description
+    , baseToolArgsSchema = ArgsJson schema
+    , baseToolReturnDirect = False
+    , baseToolResponseFormat = Content
+    , baseToolExtras = Nothing
+    , baseToolHandleToolError = ToolErrorRaise
+    , baseToolHandleValidationError = ValidationErrorRaise
+    , baseToolRun = \_ arguments -> unusedRun arguments
+    }
+
+-- | The argument schema of Python's @dummy_structured_tool_args_schema_dict@.
+dummyArgumentsSchema :: Value
+dummyArgumentsSchema =
+  object
+    [ "type" .= ("object" :: Text)
+    , "properties"
+        .= object
+          [ "arg1"
+              .= object
+                [ "type" .= ("integer" :: Text)
+                , "description" .= ("foo" :: Text)
+                ]
+          , "arg2"
+              .= object
+                [ "type" .= ("string" :: Text)
+                , "enum" .= (["bar", "baz"] :: [Text])
+                , "description" .= ("one of 'bar', 'baz'" :: Text)
+                ]
+          ]
+    , "required" .= (["arg1", "arg2"] :: [Text])
+    ]
+
+-- | The @dummy_function@ tool of the conversion scenario.
+dummyTool :: BaseTool
+dummyTool =
+  toolWithSchema "dummy_function" "Dummy function." dummyArgumentsSchema
+
+-- | The expected OpenAI function of 'dummyTool'.
+expectedDummyFunction :: FunctionDescription
+expectedDummyFunction =
+  FunctionDescription
+    { functionName = "dummy_function"
+    , functionDescription = Just "Dummy function."
+    , functionParameters = dummyArgumentsSchema
+    , functionStrict = Nothing
+    }
+
+-- | A schema whose reference, definitions, titles and top-level metadata must be
+-- reduced before it becomes the parameters.
+referencedSchema :: Value
+referencedSchema =
+  object
+    [ "title" .= ("dummy_function" :: Text)
+    , "description" .= ("Dummy function." :: Text)
+    , "type" .= ("object" :: Text)
+    , "properties"
+        .= object
+          [ "arg1"
+              .= object
+                [ "$ref" .= ("#/$defs/integer" :: Text)
+                , "description" .= ("foo" :: Text)
+                ]
+          , "title"
+              .= object
+                [ "title" .= ("A property called title" :: Text)
+                , "type" .= ("string" :: Text)
+                ]
+          ]
+    , "required" .= (["arg1", "title"] :: [Text])
+    , "$defs"
+        .= object
+          [ "integer"
+              .= object
+                [ "title" .= ("Integer" :: Text)
+                , "type" .= ("integer" :: Text)
+                ]
+          ]
+    , "definitions" .= object []
+    ]
+
+-- | The parameters of 'referencedSchema' after dereferencing and metadata
+-- removal: the reference is inlined, the definitions are gone, the titles are
+-- removed and a property named @title@ survives.
+expectedReferencedParameters :: Value
+expectedReferencedParameters =
+  object
+    [ "type" .= ("object" :: Text)
+    , "properties"
+        .= object
+          [ "arg1"
+              .= object
+                [ "type" .= ("integer" :: Text)
+                , "description" .= ("foo" :: Text)
+                ]
+          , "title"
+              .= object
+                [ "type" .= ("string" :: Text)
+                ]
+          ]
+    , "required" .= (["arg1", "title"] :: [Text])
+    ]
+
+-- | The tests of the OpenAI function conversion.
+spec :: Spec
+spec = describe "LangChain.Core.Utils.FunctionCalling" $ do
+  describe "convertToOpenAIFunction" $ do
+    it "converts dummy_function to the expected name, description and parameters" $ do
+      convertToOpenAIFunction (DefinitionTool dummyTool) Nothing
+        `shouldBe` (Right expectedDummyFunction :: Either ConversionError FunctionDescription)
+
+    it "inlines references, drops definitions and titles and keeps a title property" $ do
+      let expected =
+            FunctionDescription
+              { functionName = "dummy_function"
+              , functionDescription = Just "Dummy function."
+              , functionParameters = expectedReferencedParameters
+              , functionStrict = Nothing
+              }
+      convertToOpenAIFunction (DefinitionSchema referencedSchema) Nothing
+        `shouldBe` (Right expected :: Either ConversionError FunctionDescription)
+
+    it "adds strict true and additionalProperties false to empty_tool" $ do
+      let emptyTool =
+            BaseTool
+              { baseToolName = "empty_tool"
+              , baseToolDescription = "No args."
+              , baseToolArgsSchema = ArgsDeclared Nothing Nothing []
+              , baseToolReturnDirect = False
+              , baseToolResponseFormat = Content
+              , baseToolExtras = Nothing
+              , baseToolHandleToolError = ToolErrorRaise
+              , baseToolHandleValidationError = ValidationErrorRaise
+              , baseToolRun = \_ arguments -> unusedRun arguments
+              }
+          expected =
+            FunctionDescription
+              { functionName = "empty_tool"
+              , functionDescription = Just "No args."
+              , functionParameters =
+                  object
+                    [ "type" .= ("object" :: Text)
+                    , "properties" .= object []
+                    , "additionalProperties" .= False
+                    ]
+              , functionStrict = Just True
+              }
+      convertToOpenAIFunction (DefinitionTool emptyTool) (Just True)
+        `shouldBe` (Right expected :: Either ConversionError FunctionDescription)
+
+    it "converts a simple dummy_function to the required string parameter __arg1" $ do
+      let simple =
+            simpleTool "dummy_function" "test description" (\_ -> pure Null)
+          expected =
+            FunctionDescription
+              { functionName = "dummy_function"
+              , functionDescription = Just "test description"
+              , functionParameters =
+                  object
+                    [ "properties"
+                        .= object
+                          [ "__arg1"
+                              .= object
+                                [ "title" .= ("__arg1" :: Text)
+                                , "type" .= ("string" :: Text)
+                                ]
+                          ]
+                    , "required" .= (["__arg1"] :: [Text])
+                    , "type" .= ("object" :: Text)
+                    ]
+              , functionStrict = Nothing
+              }
+      convertToOpenAIFunction (DefinitionTool (simpleBase simple)) Nothing
+        `shouldBe` (Right expected :: Either ConversionError FunctionDescription)
+
+  describe "removeTitles" $ do
+    it "removes titles but keeps a property named title" $ do
+      removeTitles
+        ( object
+            [ "title" .= ("Schema" :: Text)
+            , "properties"
+                .= object
+                  [ "title"
+                      .= object
+                        [ "title" .= ("Property title" :: Text)
+                        , "type" .= ("string" :: Text)
+                        ]
+                  , "other"
+                      .= object
+                        [ "title" .= ("Other" :: Text)
+                        , "type" .= ("integer" :: Text)
+                        ]
+                  ]
+            ]
+        )
+        `shouldBe` object
+          [ "properties"
+              .= object
+                [ "title"
+                    .= object ["type" .= ("string" :: Text)]
+                , "other"
+                    .= object ["type" .= ("integer" :: Text)]
+                ]
+          ]
