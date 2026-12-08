@@ -9,16 +9,22 @@ import LangChain.Core.Callbacks.Agents
   , AgentActionMessageLog (..)
   , AgentFinish (..)
   , AgentStep (..)
+  , actionToMessages
   , agentAction
   , agentActionMessageLog
+  , agentActionMessageLogWithTool
   , agentFinish
   , agentStep
+  , finishToMessages
+  , observationToMessages
   )
 import LangChain.Core.Load.Serializable (LCSerializable (..), lcNamespace)
 import LangChain.Core.Messages
   ( Content (..)
   , Message (..)
   , aiMessage
+  , functionMessage
+  , humanMessage
   )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -57,6 +63,45 @@ spec = describe "LangChain.Core.Callbacks.Agents" $ do
           finish = agentFinish values "finished"
       finishReturnValues finish `shouldBe` values
       finishLog finish `shouldBe` "finished"
+
+  describe "message conversions" $ do
+    it "converts a plain AgentAction to one AI message holding its log" $ do
+      let action =
+            agentAction
+              "search"
+              (object ["q" .= ("x" :: String)])
+              "I should search"
+      actionToMessages action
+        `shouldBe` [AI (aiMessage (TextContent "I should search"))]
+
+    it "returns exactly the messages of an AgentActionMessageLog" $ do
+      let messages = [AI (aiMessage (TextContent "thinking"))]
+          actionLogRecord = agentActionMessageLog messages
+      actionToMessages actionLogRecord `shouldBe` messages
+
+    it "renders a non-text observation as JSON in one human message" $ do
+      let action =
+            agentAction
+              "search"
+              (object ["q" .= ("x" :: String)])
+              "I should search"
+          step = agentStep action (object ["a" .= (1 :: Int)])
+      observationToMessages (stepAction step) (stepObservation step)
+        `shouldBe` [Human (humanMessage (TextContent "{\"a\": 1}"))]
+
+    it "renders the observation of a message-log action as a function message named after the tool" $ do
+      let messages = [AI (aiMessage (TextContent "thinking"))]
+          actionLogRecord = agentActionMessageLogWithTool "search" messages
+      observationToMessages actionLogRecord (String "found")
+        `shouldBe` [Function (functionMessage "search" (TextContent "found"))]
+
+    it "converts an AgentFinish to one AI message holding its log" $ do
+      let finish =
+            agentFinish
+              (Map.fromList [("output", String "done")])
+              "finished"
+      finishToMessages finish
+        `shouldBe` [AI (aiMessage (TextContent "finished"))]
 
   describe "LCSerializable" $ do
     it "declares LC serializable, type AgentAction and namespace langchain/schema/agent" $ do

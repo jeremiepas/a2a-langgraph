@@ -26,6 +26,8 @@ module LangChain.Core.Messages
   , aiMessage
   , AIMessageChunk (..)
   , aiMessageChunk
+  , FunctionMessage (..)
+  , functionMessage
   , ToolCallChunk (..)
   , ChunkPosition (..)
   , Message (..)
@@ -141,6 +143,26 @@ data AIMessage = AIMessage
 aiMessage :: Content -> AIMessage
 aiMessage content = AIMessage (emptyBaseMessage content)
 
+-- | A message that carries the result of an executed function.
+--
+-- A function message adds the required name of the executed function to the
+-- common message fields, following the Python @FunctionMessage@.
+data FunctionMessage = FunctionMessage
+  { functionMessageBase :: !BaseMessage
+  -- ^ The common message fields.
+  , functionMessageName :: !Text
+  -- ^ The name of the function that was executed.
+  }
+  deriving stock (Eq, Show)
+
+-- | Build a function message from its function name and its content.
+functionMessage :: Text -> Content -> FunctionMessage
+functionMessage name content =
+  FunctionMessage
+    { functionMessageBase = emptyBaseMessage content
+    , functionMessageName = name
+    }
+
 -- | A tool call carried in pieces by an assistant message chunk.
 data ToolCallChunk = ToolCallChunk
   { toolCallChunkId :: !(Maybe Text)
@@ -195,6 +217,8 @@ data Message
   -- ^ A human message.
   | System !SystemMessage
   -- ^ A system message.
+  | Function !FunctionMessage
+  -- ^ A function message.
   deriving stock (Eq, Show)
 
 -- | A message chunk of any type.
@@ -369,6 +393,7 @@ messageBase :: Message -> BaseMessage
 messageBase (AI message) = aiMessageBase message
 messageBase (Human message) = humanMessageBase message
 messageBase (System message) = systemMessageBase message
+messageBase (Function message) = functionMessageBase message
 
 -- | Read the content of a message.
 messageContent :: Message -> Content
@@ -443,6 +468,7 @@ messagePrefix :: BufferOptions -> Message -> Text
 messagePrefix options (Human _) = bufferHumanPrefix options
 messagePrefix options (System _) = bufferSystemPrefix options
 messagePrefix options (AI _) = bufferAiPrefix options
+messagePrefix options (Function _) = bufferFunctionPrefix options
 
 -- | Escape the three XML text characters.
 escapeXml :: Text -> Text

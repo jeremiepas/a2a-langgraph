@@ -107,6 +107,7 @@ import LangChain.Core.Messages
   , BaseMessage (..)
   , ChunkPosition (..)
   , Content (..)
+  , FunctionMessage (..)
   , HumanMessage (..)
   , HumanMessageChunk (..)
   , Message (..)
@@ -1444,6 +1445,15 @@ messageFromValue (Object object) = do
     "ai" -> Just (AI (AIMessage base))
     "human" -> Just (Human (HumanMessage base))
     "system" -> Just (System (SystemMessage base))
+    "function" ->
+      Just
+        ( Function
+            ( FunctionMessage
+                { functionMessageBase = base
+                , functionMessageName = maybe "" id (lookupString "name" object)
+                }
+            )
+        )
     _ -> Nothing
 messageFromValue _ = Nothing
 
@@ -1459,6 +1469,7 @@ messageTypeName :: Message -> Text
 messageTypeName (AI _) = "ai"
 messageTypeName (Human _) = "human"
 messageTypeName (System _) = "system"
+messageTypeName (Function _) = "function"
 
 -- | Run one chat model call over one or more message lists.
 --
@@ -1561,6 +1572,8 @@ mapMessageBase apply (Human message) =
   Human (message {humanMessageBase = apply (humanMessageBase message)})
 mapMessageBase apply (System message) =
   System (message {systemMessageBase = apply (systemMessageBase message)})
+mapMessageBase apply (Function message) =
+  Function (message {functionMessageBase = apply (functionMessageBase message)})
 
 -- | The invocation parameters of a call.
 --
@@ -1712,6 +1725,12 @@ formatMessage message = case message of
     Human (human {humanMessageBase = formatBaseMessage (humanMessageBase human)})
   System system ->
     System (system {systemMessageBase = formatBaseMessage (systemMessageBase system)})
+  Function function ->
+    Function
+      ( function
+          { functionMessageBase = formatBaseMessage (functionMessageBase function)
+          }
+      )
 
 -- | Format the common fields of one message for tracing.
 formatBaseMessage :: BaseMessage -> BaseMessage
