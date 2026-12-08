@@ -155,6 +155,7 @@ test-suite spec
                    , LangChain.Core.Callbacks.LicenseSpec
                    , LangChain.Core.Callbacks.ManagerSpec
                    , LangChain.Core.Callbacks.RetrySpec
+                   , LangChain.Core.Callbacks.RootListenersSpec
                    , LangChain.Core.CachesSpec
                   , LangChain.Core.Embeddings.FakeSpec
                   , LangChain.Core.Embeddings.LicenseSpec
