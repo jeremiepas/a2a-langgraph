@@ -77,6 +77,9 @@ library
                   , LangGraph.Checkpoint.Serde.EventHooks
                   , LangGraph.Checkpoint.Serde.JsonPlus
                   , LangGraph.Checkpoint.Serde.Types
+                  , LangGraph.Checkpoint.Sqlite
+                  , LangGraph.Checkpoint.Sqlite.Delta
+                  , LangGraph.Checkpoint.Sqlite.Utils
                   , LangGraph.Store.Base
                   , LangGraph.Store.Base.Embed
                   , LangGraph.Store.Filter
@@ -162,6 +165,12 @@ test-suite spec
                   , LangGraph.Checkpoint.IdSpec
                   , LangGraph.Checkpoint.MemorySpec
                   , LangGraph.Checkpoint.PutWritesSpec
+                  , LangGraph.Checkpoint.Sqlite.ConcurrencySpec
+                  , LangGraph.Checkpoint.Sqlite.ConformanceSpec
+                  , LangGraph.Checkpoint.Sqlite.DeltaSpec
+                  , LangGraph.Checkpoint.Sqlite.ListSpec
+                  , LangGraph.Checkpoint.Sqlite.OperationsSpec
+                  , LangGraph.Checkpoint.Sqlite.SchemaSpec
                   , LangGraph.Checkpoint.Serde.AllowlistSpec
                   , LangGraph.Checkpoint.Serde.EncryptedSpec
                   , LangGraph.Checkpoint.Serde.EventHooksSpec
@@ -209,6 +218,8 @@ test-suite spec
                   , containers >=0.6 && <0.8
                   , Decimal >=0.5 && <0.6
                   , directory >=1.3 && <1.4
+                  , direct-sqlite >=2.3 && <2.4
+                  , filepath >=1.4 && <1.6
                   , hspec >=2.10 && <3
                   , http-client >=0.7 && <0.8
                   , http-types >=0.12 && <0.13

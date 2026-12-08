@@ -102,6 +102,49 @@ namespaces, its pending writes and its parent link; listing with filters, cursor
 deleting a thread or a run; copying a thread; pruning with `keep_latest` or `delete`; and replaying
 the channel history up to a checkpoint.
 
+## Using the SQLite checkpoint saver
+
+Run the checkpoint conformance suite against the SQLite Saver:
+
+```haskell
+{-# LANGUAGE OverloadedStrings #-}
+
+import Data.Text (Text)
+import LangGraph.Checkpoint.Base (CheckpointSaver, checkpointSerdeConfig)
+import LangGraph.Checkpoint.Conformance (conformanceSpec)
+import LangGraph.Checkpoint.Conformance.Capabilities
+  ( Capability
+      ( CapDeleteThread
+      , CapDeltaChannelHistory
+      , CapGetTuple
+      , CapList
+      , CapPut
+      , CapPutWrites
+      )
+  )
+import LangGraph.Checkpoint.Conformance.Initializer (checkpointerTest, declaring)
+import LangGraph.Checkpoint.Sqlite (newSqliteSaver, sqliteCheckpointSaver)
+import Test.Hspec (hspec)
+
+main :: IO ()
+main = hspec $ conformanceSpec $
+  declaring
+    [ CapPut
+    , CapPutWrites
+    , CapGetTuple
+    , CapList
+    , CapDeleteThread
+    , CapDeltaChannelHistory
+    ]
+    (checkpointerTest "SqliteSaver" newSaver)
+  where
+    newSaver :: IO (CheckpointSaver Text)
+    newSaver =
+      sqliteCheckpointSaver <$> newSqliteSaver checkpointSerdeConfig "checkpoints.db"
+```
+
+`newSqliteSaver` creates a saver backed by a SQLite file. The `SqliteSaver` module also exports `newSqliteSaverFromConnection` and `withSqliteSaver`, which can be used when an existing connection is already available.  The SQLite saver implements all standard checkpoint capabilities – `put`, `put_writes`, `get_tuple`, `list`, `delete_thread`, and `delta_channel_history`.  Operations that finish on a write commit the transaction before returning.  Unsupported operations such as `delete_for_runs`, `copy_thread` and `prune` will return a `SaverUnsupported` error.
+
 ### Run the suite
 
 `conformanceSpec` turns a registration into an hspec `Spec`. Each declared capability that is not

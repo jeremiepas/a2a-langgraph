@@ -40,6 +40,12 @@ import LangGraph.Checkpoint.DeltaHistorySpec qualified as DeltaHistorySpec
 import LangGraph.Checkpoint.IdSpec qualified as IdSpec
 import LangGraph.Checkpoint.MemorySpec qualified as MemorySpec
 import LangGraph.Checkpoint.PutWritesSpec qualified as PutWritesSpec
+import LangGraph.Checkpoint.Sqlite.ConcurrencySpec qualified as SqliteConcurrencySpec
+import LangGraph.Checkpoint.Sqlite.ConformanceSpec qualified as SqliteConformanceSpec
+import LangGraph.Checkpoint.Sqlite.DeltaSpec qualified as SqliteDeltaSpec
+import LangGraph.Checkpoint.Sqlite.ListSpec qualified as SqliteListSpec
+import LangGraph.Checkpoint.Sqlite.OperationsSpec qualified as SqliteOperationsSpec
+import LangGraph.Checkpoint.Sqlite.SchemaSpec qualified as SchemaSpec
 import LangGraph.Checkpoint.Serde.AllowlistSpec qualified as AllowlistSpec
 import LangGraph.Checkpoint.Serde.EncryptedSpec qualified as EncryptedSpec
 import LangGraph.Checkpoint.Serde.EventHooksSpec qualified as EventHooksSpec
@@ -105,6 +111,12 @@ main = hspec $ do
   IdSpec.spec
   MemorySpec.spec
   PutWritesSpec.spec
+  SqliteConcurrencySpec.spec
+  SqliteConformanceSpec.spec
+  SqliteDeltaSpec.spec
+  SqliteListSpec.spec
+  SqliteOperationsSpec.spec
+  SchemaSpec.spec
   AllowlistSpec.spec
   EncryptedSpec.spec
   EventHooksSpec.spec
