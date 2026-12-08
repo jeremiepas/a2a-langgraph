@@ -1,7 +1,8 @@
 module LangChain.Core.Callbacks.FakeModelsSpec (spec) where
 
-import Control.Exception (evaluate, try)
+import Control.Exception (SomeException, displayException, evaluate, try)
 import Control.Monad (forM)
+import Data.List (isInfixOf)
 import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import GHC.Clock (getMonotonicTime)
@@ -11,10 +12,12 @@ import LangChain.Core.Callbacks.FakeModels
   , FakeMessagesListModelOptions (..)
   , defaultFakeListModelOptions
   , defaultFakeMessagesListModelOptions
+  , fakeChatModel
   , newFakeListModel
   , newFakeListModelWith
   , newFakeMessagesListModel
   , newFakeMessagesListModelWith
+  , parrotFakeChatModel
   )
 import LangChain.Core.LanguageModels.ChatModels
   ( ChatModel (..)
@@ -31,6 +34,7 @@ import LangChain.Core.Messages
   , Message (..)
   , MessageChunk (..)
   , aiMessage
+  , humanMessage
   , messageContent
   , messageText
   )
@@ -115,6 +119,37 @@ spec = describe "LangChain.Core.Callbacks.FakeModels" $ do
           [ModelText "first", ModelText "second", ModelText "third"]
           defaultCallOptions
       map messageText messages `shouldBe` ["a", "b", "c"]
+
+  describe "FakeChatModel" $ do
+    it "always answers fake response and names itself fake-chat-model" $ do
+      message <- invokeChatModel fakeChatModel (ModelText "hello") defaultCallOptions
+      messageText message `shouldBe` "fake response"
+      chatModelType fakeChatModel `shouldBe` "fake-chat-model"
+
+  describe "ParrotFakeChatModel" $ do
+    it "returns the last message two from a parrot model" $ do
+      message <-
+        invokeChatModel
+          parrotFakeChatModel
+          ( ModelMessages
+              [ Human (humanMessage (TextContent "one"))
+              , Human (humanMessage (TextContent "two"))
+              ]
+          )
+          defaultCallOptions
+      messageText message `shouldBe` "two"
+
+    it "fails when the message list is empty" $ do
+      outcome <-
+        try (invokeChatModel parrotFakeChatModel (ModelMessages []) defaultCallOptions) ::
+          IO (Either SomeException Message)
+      case outcome of
+        Left failure ->
+          "messages list cannot be empty"
+            `isInfixOf` displayException failure
+            `shouldBe` True
+        Right _ ->
+          expectationFailure "expected an empty message list to fail"
 
 -- | Read the provider chunks of a fake list model stream.
 fakeListStreamChunks :: ChatModel -> IO [ChatGenerationChunk]
