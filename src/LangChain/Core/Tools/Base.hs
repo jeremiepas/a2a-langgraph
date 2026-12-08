@@ -530,14 +530,24 @@ finalizeValue tool run value =
         case toolRunCallId run of
           Nothing -> ToolResultValue content
           Just callId ->
-            ToolResultMessage
-              ToolMessage
-                { toolMessageCallId = callId
-                , toolMessageName = baseToolName tool
-                , toolMessageContent = normalizeContent content
-                , toolMessageArtifact = artifact
-                , toolMessageStatus = MessageSuccess
-                }
+            callToolMessage tool callId content artifact MessageSuccess
+
+-- | Build the tool message of a run invoked with a tool call.
+--
+-- The identifier and name come from the run, the content is normalized into
+-- message content and the caller supplies the optional artifact and the
+-- status: a successful run passes 'MessageSuccess' and a handled tool error
+-- passes 'MessageError'.
+callToolMessage :: BaseTool -> Text -> Value -> Maybe Value -> MessageStatus -> ToolResult
+callToolMessage tool callId content artifact status =
+  ToolResultMessage
+    ToolMessage
+      { toolMessageCallId = callId
+      , toolMessageName = baseToolName tool
+      , toolMessageContent = normalizeContent content
+      , toolMessageArtifact = artifact
+      , toolMessageStatus = status
+      }
 
 -- | Apply the tool error policy to an exception raised by a run.
 --
@@ -597,14 +607,7 @@ handledErrorResult tool run content =
   case toolRunCallId run of
     Nothing -> ToolResultValue content
     Just callId ->
-      ToolResultMessage
-        ToolMessage
-          { toolMessageCallId = callId
-          , toolMessageName = baseToolName tool
-          , toolMessageContent = normalizeContent content
-          , toolMessageArtifact = Nothing
-          , toolMessageStatus = MessageError
-          }
+      callToolMessage tool callId content Nothing MessageError
 
 -- | Split the value a call produced according to the response format.
 --

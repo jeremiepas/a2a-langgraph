@@ -380,20 +380,28 @@ spec = describe "LangChain.Core.Tools.Base" $ do
       result `shouldBe` ToolResultValue handledBlocks
 
     it "returns an error ToolMessage with the handler block and call id call_1" $ do
-      result <-
-        invokeTool
-          (exceptionTool (ToolErrorHandler (\_ -> pure handledBlocks)) raising)
-          (ToolInputCall call)
-          run
-      result
-        `shouldBe` ToolResultMessage
-          ToolMessage
-            { toolMessageCallId = "call_1"
-            , toolMessageName = "exception"
-            , toolMessageContent = handledBlocks
-            , toolMessageArtifact = Nothing
-            , toolMessageStatus = MessageError
-            }
+      -- The content-block list the task names, decoded from its JSON form.
+      let handled =
+            eitherDecodeStrict'
+              "[{\"type\": \"text\", \"text\": \"handled error\"}]"
+      case handled of
+        Left message ->
+          expectationFailure ("invalid handled blocks: " <> message)
+        Right blocks -> do
+          result <-
+            invokeTool
+              (exceptionTool (ToolErrorHandler (\_ -> pure blocks)) raising)
+              (ToolInputCall call)
+              run
+          result
+            `shouldBe` ToolResultMessage
+              ToolMessage
+                { toolMessageCallId = "call_1"
+                , toolMessageName = "exception"
+                , toolMessageContent = blocks
+                , toolMessageArtifact = Nothing
+                , toolMessageStatus = MessageError
+                }
 
     it "stringifies an invalid handler block sequence" $ do
       let invalid = toJSON [object ["text" .= ("foo" :: Text)]]
