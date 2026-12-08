@@ -26,6 +26,7 @@ module LangChain.Core.Tools.Base
   , BaseTool (..)
   , toolArgs
   , toolCallSchema
+  , argsSchema
   ) where
 
 import Control.Exception (Exception, displayException)
@@ -222,7 +223,7 @@ toolArgs :: BaseTool -> Value
 toolArgs tool =
   case baseToolArgsSchema tool of
     ArgsJson value -> schemaProperties value
-    ArgsDeclared _ _ args -> declaredProperties True args
+    ArgsDeclared _ _ args -> declaredProperties args
 
 -- | The schema a model sees.
 --
@@ -235,7 +236,7 @@ toolCallSchema tool =
   case baseToolArgsSchema tool of
     ArgsJson value -> value
     ArgsDeclared title description args ->
-      declaredSchema
+      argsSchema
         title
         (Just (fromMaybe (baseToolDescription tool) description))
         (filter isModelVisible args)
@@ -251,14 +252,17 @@ isCallbackArg :: Text -> Bool
 isCallbackArg name = name == "run_manager" || name == "callbacks"
 
 -- | The @properties@ object of a declared argument list.
-declaredProperties :: Bool -> [ArgSpec] -> Value
-declaredProperties includeInjected args =
+--
+-- The callback arguments @run_manager@ and @callbacks@ never appear. An
+-- injected argument is listed like any other; callers hide it with
+-- 'toolCallSchema'.
+declaredProperties :: [ArgSpec] -> Value
+declaredProperties args =
   Object
     ( KeyMap.fromList
         [ (fromText (argSpecName arg), argSpecSchema arg)
         | arg <- args
         , not (isCallbackArg (argSpecName arg))
-        , includeInjected || argSpecInjected arg == Nothing
         ]
     )
 
@@ -290,12 +294,18 @@ argTitle =
         Just (first, rest) -> Text.cons (toUpper first) rest
 
 -- | The JSON object schema of a declared argument list.
-declaredSchema :: Maybe Text -> Maybe Text -> [ArgSpec] -> Value
-declaredSchema title description args =
+--
+-- The schema carries a @title@ and a @description@ when they are given, a
+-- @type@ of @object@, a @properties@ object with one entry per declared
+-- argument and a @required@ list with the names of the required arguments. The
+-- callback arguments @run_manager@ and @callbacks@ are left out of both the
+-- properties and the required list.
+argsSchema :: Maybe Text -> Maybe Text -> [ArgSpec] -> Value
+argsSchema title description args =
   Object
     ( KeyMap.fromList
         ( [ ("type", String "object")
-          , ("properties", declaredProperties False args)
+          , ("properties", declaredProperties args)
           ]
             <> requiredEntry
             <> maybe [] (\value -> [("title", String value)]) title
@@ -304,7 +314,7 @@ declaredSchema title description args =
     )
   where
     requiredEntry =
-      case [argSpecName arg | arg <- args, argSpecRequired arg] of
+      case [argSpecName arg | arg <- args, argSpecRequired arg, not (isCallbackArg (argSpecName arg))] of
         [] -> []
         names -> [("required", toJSON names)]
 

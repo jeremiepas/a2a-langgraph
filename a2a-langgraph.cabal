@@ -111,6 +111,7 @@ test-suite spec
   hs-source-dirs:   test
   main-is:          Spec.hs
   other-modules:    LangChain.Core.Tools.BaseSpec
+                  , LangChain.Core.Tools.StructuredSpec
                   , LangChain.Core.ToolsSpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
