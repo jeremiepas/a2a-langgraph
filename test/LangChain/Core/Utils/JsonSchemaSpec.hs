@@ -2,7 +2,10 @@ module LangChain.Core.Utils.JsonSchemaSpec (spec) where
 
 import Data.Aeson (Value, object, (.=))
 import Data.Text (Text)
-import LangChain.Core.Utils.JsonSchema (dereferenceRefs)
+import LangChain.Core.Utils.JsonSchema
+  ( JsonSchemaError (..)
+  , dereferenceRefs
+  )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | The schema of the single-reference scenario.
@@ -235,6 +238,54 @@ nestedReferenceExpectedDeep =
           ]
     ]
 
+-- | The schema of the missing-definition scenario.
+--
+-- The @value@ property refers to a definition that the @$defs@ section does not
+-- contain.
+missingReferenceSchema :: Value
+missingReferenceSchema =
+  object
+    [ "type" .= ("object" :: Text)
+    , "properties"
+        .= object
+          [ "value"
+              .= object
+                [ "$ref" .= ("#/$defs/missing" :: Text)
+                ]
+          ]
+    , "$defs"
+        .= object
+          [ "name"
+              .= object
+                [ "type" .= ("string" :: Text)
+                ]
+          ]
+    ]
+
+-- | The schema of the non-fragment scenario.
+--
+-- The @value@ property refers to @$defs\/name@, a path that does not start with
+-- @#@ and is therefore not a URI fragment.
+notFragmentReferenceSchema :: Value
+notFragmentReferenceSchema =
+  object
+    [ "type" .= ("object" :: Text)
+    , "properties"
+        .= object
+          [ "value"
+              .= object
+                [ "$ref" .= ("$defs/name" :: Text)
+                ]
+          ]
+    , "$defs"
+        .= object
+          [ "name"
+              .= object
+                [ "type" .= ("string" :: Text)
+                ]
+          ]
+    ]
+
 -- | The tests of JSON schema reference resolution.
 spec :: Spec
 spec = describe "LangChain.Core.Utils.JsonSchema" $ do
@@ -251,3 +302,9 @@ spec = describe "LangChain.Core.Utils.JsonSchema" $ do
     it "walks every key and fully inlines the schema when the skip list is Just []" $ do
       dereferenceRefs nestedReferenceSchema (Just [])
         `shouldBe` Right nestedReferenceExpectedDeep
+    it "returns ReferenceMissing for a missing definition" $ do
+      dereferenceRefs missingReferenceSchema Nothing
+        `shouldBe` Left (ReferenceMissing "#/$defs/missing")
+    it "returns ReferenceNotFragment for a path that does not start with #" $ do
+      dereferenceRefs notFragmentReferenceSchema Nothing
+        `shouldBe` Left (ReferenceNotFragment "$defs/name")
