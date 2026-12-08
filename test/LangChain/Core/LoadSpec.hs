@@ -1086,6 +1086,24 @@ spec = describe "LangChain.Core.Load" $ do
             , "output_parsers"
             ]
       filter (`elem` segments) forbidden `shouldBe` []
+    it "refuses langchain.prompts.prompt.PromptTemplate even with the core registry" $ do
+      let identifier = ["langchain", "prompts", "prompt", "PromptTemplate"] :: [Text]
+          payload =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id" .= identifier
+              , "kwargs" .= object ["template" .= ("Hello {name}" :: Text)]
+              ]
+      resolveId allMappings identifier `shouldBe` identifier
+      filter
+        (\(old, current) -> old == identifier || current == identifier)
+        (concatMap idMapRows [serializableMapping, ogSerializableMapping, oldCoreNamespacesMapping, jsSerializableMapping])
+        `shouldBe` []
+      case load corePolicy payload of
+        Left (LCIdentifierNotAllowed refused) -> refused `shouldBe` identifier
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+        Right _ -> expectationFailure "expected the core registry to refuse the prompt template"
     it "maps langchain_core.messages.RemoveMessage to modifier.RemoveMessage and builds id msg-1" $ do
       let registry = registryFromTypes [RegistryEntry (Proxy :: Proxy RemoveMessage)]
           policy = defaultPolicy registry
