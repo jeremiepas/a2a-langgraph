@@ -1,0 +1,223 @@
+module LangChain.Core.Tools.BaseSpec (spec) where
+
+import Data.Aeson (object, (.=))
+import Data.Text (Text)
+import LangChain.Core.Tools.Base
+  ( ArgSpec (..)
+  , ArgsSchema (..)
+  , BaseTool (..)
+  , InjectedArg (..)
+  , ResponseFormat (..)
+  , ToolErrorHandler (..)
+  , ToolRun (..)
+  , ValidationErrorHandler (..)
+  , toolArgs
+  , toolCallSchema
+  )
+import Test.Hspec (Spec, describe, it, shouldBe)
+
+-- | An argument declaration without a description.
+arg :: Text -> Text -> Bool -> ArgSpec
+arg name jsonType required =
+  ArgSpec
+    { argSpecName = name
+    , argSpecType = jsonType
+    , argSpecRequired = required
+    , argSpecDescription = Nothing
+    , argSpecInjected = Nothing
+    }
+
+-- | An argument declaration with a description.
+describedArg :: Text -> Text -> Bool -> Text -> ArgSpec
+describedArg name jsonType required description =
+  (arg name jsonType required)
+    { argSpecDescription = Just description
+    }
+
+-- | An injected argument declaration.
+injectedArg :: Text -> Text -> InjectedArg -> ArgSpec
+injectedArg name jsonType injected =
+  (arg name jsonType True)
+    { argSpecInjected = Just injected
+    }
+
+-- | The tool of the structured scenarios, in either response format.
+structuredTool :: ResponseFormat -> BaseTool
+structuredTool format =
+  BaseTool
+    { baseToolName = "foo"
+    , baseToolDescription = "Docstring thing."
+    , baseToolArgsSchema =
+        ArgsDeclared
+          { argsDeclaredTitle = Nothing
+          , argsDeclaredDescription = Nothing
+          , argsDeclaredArgs = [arg "bar" "integer" True, arg "baz" "string" True]
+          }
+    , baseToolReturnDirect = False
+    , baseToolResponseFormat = format
+    , baseToolExtras = Nothing
+    , baseToolHandleToolError = ToolErrorRaise
+    , baseToolHandleValidationError = ValidationErrorRaise
+    , baseToolRun = \_ arguments -> pure arguments
+    }
+
+-- | The tests of the tool contract.
+spec :: Spec
+spec = describe "LangChain.Core.Tools.Base" $ do
+  describe "BaseTool" $ do
+    it "constructs one tool of each response format" $ do
+      baseToolResponseFormat (structuredTool Content)
+        `shouldBe` Content
+      baseToolResponseFormat (structuredTool ContentAndArtifact)
+        `shouldBe` ContentAndArtifact
+
+    it "keeps the name, description and declared arguments" $ do
+      let tool = structuredTool Content
+      baseToolName tool `shouldBe` "foo"
+      baseToolDescription tool `shouldBe` "Docstring thing."
+      toolArgs tool
+        `shouldBe` object
+          [ "bar"
+              .= object
+                [ "title" .= ("Bar" :: Text)
+                , "type" .= ("integer" :: Text)
+                ]
+          , "baz"
+              .= object
+                [ "title" .= ("Baz" :: Text)
+                , "type" .= ("string" :: Text)
+                ]
+          ]
+
+    it "requires both declared arguments in the tool-call schema" $ do
+      toolCallSchema (structuredTool Content)
+        `shouldBe` object
+          [ "type" .= ("object" :: Text)
+          , "properties"
+              .= object
+                [ "bar"
+                    .= object
+                      [ "title" .= ("Bar" :: Text)
+                      , "type" .= ("integer" :: Text)
+                      ]
+                , "baz"
+                    .= object
+                      [ "title" .= ("Baz" :: Text)
+                      , "type" .= ("string" :: Text)
+                      ]
+                ]
+          , "required" .= (["bar", "baz"] :: [Text])
+          , "description" .= ("Docstring thing." :: Text)
+          ]
+
+  describe "declared schema" $ do
+    it "renders the titles, descriptions and required names" $ do
+      let tool =
+            (structuredTool Content)
+              { baseToolArgsSchema =
+                  ArgsDeclared
+                    { argsDeclaredTitle = Just "Foo"
+                    , argsDeclaredDescription = Just "A foo tool."
+                    , argsDeclaredArgs =
+                        [ describedArg "bar" "integer" True "the bar value"
+                        , describedArg "baz" "string" True "the baz value"
+                        ]
+                    }
+              }
+      toolCallSchema tool
+        `shouldBe` object
+          [ "type" .= ("object" :: Text)
+          , "properties"
+              .= object
+                [ "bar"
+                    .= object
+                      [ "title" .= ("Bar" :: Text)
+                      , "type" .= ("integer" :: Text)
+                      , "description" .= ("the bar value" :: Text)
+                      ]
+                , "baz"
+                    .= object
+                      [ "title" .= ("Baz" :: Text)
+                      , "type" .= ("string" :: Text)
+                      , "description" .= ("the baz value" :: Text)
+                      ]
+                ]
+          , "required" .= (["bar", "baz"] :: [Text])
+          , "title" .= ("Foo" :: Text)
+          , "description" .= ("A foo tool." :: Text)
+          ]
+
+    it "keeps run_manager and callbacks out of the schema" $ do
+      let tool =
+            (structuredTool Content)
+              { baseToolArgsSchema =
+                  ArgsDeclared
+                    { argsDeclaredTitle = Nothing
+                    , argsDeclaredDescription = Nothing
+                    , argsDeclaredArgs =
+                        [ arg "some_arg" "string" True
+                        , arg "run_manager" "object" False
+                        , arg "callbacks" "object" False
+                        ]
+                    }
+              }
+      toolArgs tool
+        `shouldBe` object
+          [ "some_arg"
+              .= object
+                [ "title" .= ("Some Arg" :: Text)
+                , "type" .= ("string" :: Text)
+                ]
+          ]
+      toolCallSchema tool
+        `shouldBe` object
+          [ "type" .= ("object" :: Text)
+          , "properties"
+              .= object
+                [ "some_arg"
+                    .= object
+                      [ "title" .= ("Some Arg" :: Text)
+                      , "type" .= ("string" :: Text)
+                      ]
+                ]
+          , "required" .= (["some_arg"] :: [Text])
+          , "description" .= ("Docstring thing." :: Text)
+          ]
+
+    it "leaves the injected tool-call identifier out of the model schema" $ do
+      let tool =
+            (structuredTool Content)
+              { baseToolArgsSchema =
+                  ArgsDeclared
+                    { argsDeclaredTitle = Nothing
+                    , argsDeclaredDescription = Nothing
+                    , argsDeclaredArgs =
+                        [ arg "x" "integer" True
+                        , injectedArg "tool_call_id" "string" InjectedToolCallId
+                        ]
+                    }
+              }
+      toolCallSchema tool
+        `shouldBe` object
+          [ "type" .= ("object" :: Text)
+          , "properties"
+              .= object
+                [ "x"
+                    .= object
+                      [ "title" .= ("X" :: Text)
+                      , "type" .= ("integer" :: Text)
+                      ]
+                ]
+          , "required" .= (["x"] :: [Text])
+          , "description" .= ("Docstring thing." :: Text)
+          ]
+
+  describe "ToolRun" $ do
+    it "carries the call identifier and the injected argument values" $ do
+      let context =
+            ToolRun
+              { toolRunCallId = Just "call_1"
+              , toolRunInjectedArgs = mempty
+              }
+      toolRunCallId context `shouldBe` Just "call_1"
+      toolRunInjectedArgs context `shouldBe` mempty

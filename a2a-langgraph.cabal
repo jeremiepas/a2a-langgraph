@@ -36,7 +36,8 @@ common shared
 library
   import:           shared
   hs-source-dirs:   src
-  exposed-modules:  LangGraph
+  exposed-modules:  LangChain.Core.Tools.Base
+                  , LangGraph
                   , LangGraph.Cache.Base
                   , LangGraph.Cache.Memory
                   , LangGraph.Cache.Sqlite
@@ -108,7 +109,8 @@ test-suite spec
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Spec.hs
-  other-modules:    LangGraph.Cache.MemoryCacheSpec
+  other-modules:    LangChain.Core.Tools.BaseSpec
+                  , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
                   , LangGraph.Checkpoint.BaseSpec
                   , LangGraph.Checkpoint.DeltaFixtures
