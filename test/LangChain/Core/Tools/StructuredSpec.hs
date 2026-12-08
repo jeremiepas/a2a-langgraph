@@ -5,17 +5,20 @@ import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Text (Text)
 import LangChain.Core.Tools.Base
   ( ArgSpec (..)
-  , ArgsSchema (..)
   , BaseTool (..)
-  , ResponseFormat (..)
-  , ToolErrorHandler (..)
   , ToolFailure (..)
   , ToolInput (..)
   , ToolResult (..)
   , ToolRun (..)
-  , ValidationErrorHandler (..)
   , argsSchema
   , invokeTool
+  , toolArgs
+  , toolCallSchema
+  )
+import LangChain.Core.Tools.Structured
+  ( StructuredTool (..)
+  , structuredTool
+  , structuredToolFromFunction
   )
 import Test.Hspec (Spec, describe, it, shouldBe, shouldThrow)
 
@@ -30,28 +33,30 @@ describedArg name jsonType required description =
     , argSpecInjected = Nothing
     }
 
--- | The @add@ tool of the argument-validation scenarios.
-addTool :: BaseTool
-addTool =
-  BaseTool
-    { baseToolName = "add"
-    , baseToolDescription = "Adds a and b."
-    , baseToolArgsSchema =
-        ArgsDeclared
-          { argsDeclaredTitle = Just "add"
-          , argsDeclaredDescription = Just "Adds a and b."
-          , argsDeclaredArgs =
-              [ describedArg "a" "integer" True "the first addend"
-              , describedArg "b" "integer" True "the second addend"
-              ]
-          }
-    , baseToolReturnDirect = False
-    , baseToolResponseFormat = Content
-    , baseToolExtras = Nothing
-    , baseToolHandleToolError = ToolErrorRaise
-    , baseToolHandleValidationError = ValidationErrorRaise
-    , baseToolRun = \_ arguments -> pure (addArguments arguments)
+-- | An argument declaration without a description.
+requiredArg :: Text -> Text -> ArgSpec
+requiredArg name jsonType =
+  ArgSpec
+    { argSpecName = name
+    , argSpecType = jsonType
+    , argSpecRequired = True
+    , argSpecDescription = Nothing
+    , argSpecInjected = Nothing
     }
+
+-- | The @add@ tool of the argument-validation scenarios.
+--
+-- It is built through 'structuredTool' with an explicit two-argument schema,
+-- so the scenarios exercise the constructor as well as the invocation.
+addTool :: StructuredTool
+addTool =
+  structuredTool
+    "add"
+    (Just "Adds a and b.")
+    [ describedArg "a" "integer" True "the first addend"
+    , describedArg "b" "integer" True "the second addend"
+    ]
+    (\arguments -> pure (addArguments arguments))
   where
     addArguments (Object fields) =
       case (KeyMap.lookup "a" fields, KeyMap.lookup "b" fields) of
@@ -63,6 +68,17 @@ addTool =
         _ -> Null
     addArguments _ = Null
 
+-- | A tool whose declared schema has one required and one optional argument.
+searchTool :: StructuredTool
+searchTool =
+  structuredToolFromFunction
+    "search"
+    (Just "Searches with optional filters.")
+    [ describedArg "query" "string" True "the query"
+    , describedArg "limit" "integer" False "the maximum number of results"
+    ]
+    pure
+
 -- | Whether a failure is an argument-validation failure.
 isValidationFailure :: ToolFailure -> Bool
 isValidationFailure = \case
@@ -72,6 +88,95 @@ isValidationFailure = \case
 -- | The tests of a structured tool.
 spec :: Spec
 spec = describe "LangChain.Core.Tools.Structured" $ do
+  describe "structuredTool construction" $ do
+    it "builds foo with description Docstring thing. and required bar and baz" $ do
+      let tool =
+            structuredToolFromFunction
+              "foo"
+              (Just "Docstring thing.")
+              [requiredArg "bar" "integer", requiredArg "baz" "string"]
+              (\_ -> pure Null)
+          base = structuredBase tool
+      baseToolName base `shouldBe` "foo"
+      baseToolDescription base `shouldBe` "Docstring thing."
+      toolArgs base
+        `shouldBe` object
+          [ "bar"
+              .= object
+                [ "title" .= ("Bar" :: Text)
+                , "type" .= ("integer" :: Text)
+                ]
+          , "baz"
+              .= object
+                [ "title" .= ("Baz" :: Text)
+                , "type" .= ("string" :: Text)
+                ]
+          ]
+      toolCallSchema base
+        `shouldBe` object
+          [ "type" .= ("object" :: Text)
+          , "properties"
+              .= object
+                [ "bar"
+                    .= object
+                      [ "title" .= ("Bar" :: Text)
+                      , "type" .= ("integer" :: Text)
+                      ]
+                , "baz"
+                    .= object
+                      [ "title" .= ("Baz" :: Text)
+                      , "type" .= ("string" :: Text)
+                      ]
+                ]
+          , "required" .= (["bar", "baz"] :: [Text])
+          , "title" .= ("foo" :: Text)
+          , "description" .= ("Docstring thing." :: Text)
+          ]
+
+    it "keeps an optional argument out of the required list" $ do
+      let base = structuredBase searchTool
+      toolArgs base
+        `shouldBe` object
+          [ "query"
+              .= object
+                [ "title" .= ("Query" :: Text)
+                , "type" .= ("string" :: Text)
+                , "description" .= ("the query" :: Text)
+                ]
+          , "limit"
+              .= object
+                [ "title" .= ("Limit" :: Text)
+                , "type" .= ("integer" :: Text)
+                , "description" .= ("the maximum number of results" :: Text)
+                ]
+          ]
+      toolCallSchema base
+        `shouldBe` object
+          [ "type" .= ("object" :: Text)
+          , "properties"
+              .= object
+                [ "query"
+                    .= object
+                      [ "title" .= ("Query" :: Text)
+                      , "type" .= ("string" :: Text)
+                      , "description" .= ("the query" :: Text)
+                      ]
+                , "limit"
+                    .= object
+                      [ "title" .= ("Limit" :: Text)
+                      , "type" .= ("integer" :: Text)
+                      , "description" .= ("the maximum number of results" :: Text)
+                      ]
+                ]
+          , "required" .= (["query"] :: [Text])
+          , "title" .= ("search" :: Text)
+          , "description" .= ("Searches with optional filters." :: Text)
+          ]
+
+    it "stores the callable in structuredFunc" $ do
+      result <- structuredFunc searchTool (object ["query" .= ("haskell" :: Text)])
+      result `shouldBe` object ["query" .= ("haskell" :: Text)]
+
   describe "invokeTool argument validation" $ do
     let run =
           ToolRun
@@ -82,14 +187,19 @@ spec = describe "LangChain.Core.Tools.Structured" $ do
     it "returns 3 for the add tool with {\"a\": 1, \"b\": 2}" $ do
       result <-
         invokeTool
-          addTool
+          (structuredBase addTool)
           (ToolInputArgs (object ["a" .= (1 :: Int), "b" .= (2 :: Int)]))
           run
       result `shouldBe` ToolResultValue (toJSON (3 :: Int))
 
+    it "runs the optional schema with the required argument alone" $ do
+      let arguments = object ["query" .= ("haskell" :: Text)]
+      result <- invokeTool (structuredBase searchTool) (ToolInputArgs arguments) run
+      result `shouldBe` ToolResultValue arguments
+
     it "raises a validation error when an argument has the wrong type" $ do
       invokeTool
-        addTool
+        (structuredBase addTool)
         (ToolInputArgs (object ["a" .= ("one" :: Text), "b" .= (2 :: Int)]))
         run
         `shouldThrow` isValidationFailure
