@@ -47,6 +47,55 @@ singleReferenceExpected =
           ]
     ]
 
+-- | The schema of the mixed-reference scenario.
+mixedReferenceSchema :: Value
+mixedReferenceSchema =
+  object
+    [ "type" .= ("object" :: Text)
+    , "properties"
+        .= object
+          [ "data"
+              .= object
+                [ "$ref" .= ("#/$defs/BaseType" :: Text)
+                , "description" .= ("Additional description" :: Text)
+                , "example" .= ("some example" :: Text)
+                ]
+          ]
+    , "$defs"
+        .= object
+          [ "BaseType"
+              .= object
+                [ "type" .= ("string" :: Text)
+                , "minLength" .= (1 :: Int)
+                ]
+          ]
+    ]
+
+-- | The schema the mixed reference merges to, the extra keys winning.
+mixedReferenceExpected :: Value
+mixedReferenceExpected =
+  object
+    [ "type" .= ("object" :: Text)
+    , "properties"
+        .= object
+          [ "data"
+              .= object
+                [ "type" .= ("string" :: Text)
+                , "minLength" .= (1 :: Int)
+                , "description" .= ("Additional description" :: Text)
+                , "example" .= ("some example" :: Text)
+                ]
+          ]
+    , "$defs"
+        .= object
+          [ "BaseType"
+              .= object
+                [ "type" .= ("string" :: Text)
+                , "minLength" .= (1 :: Int)
+                ]
+          ]
+    ]
+
 -- | The tests of JSON schema reference resolution.
 spec :: Spec
 spec = describe "LangChain.Core.Utils.JsonSchema" $ do
@@ -54,3 +103,6 @@ spec = describe "LangChain.Core.Utils.JsonSchema" $ do
     it "inlines #/$defs/name and leaves the $defs section unchanged" $ do
       dereferenceRefs singleReferenceSchema Nothing
         `shouldBe` Right singleReferenceExpected
+    it "merges BaseType with description and example, the extra keys winning" $ do
+      dereferenceRefs mixedReferenceSchema Nothing
+        `shouldBe` Right mixedReferenceExpected

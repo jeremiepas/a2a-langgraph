@@ -10,7 +10,9 @@
 --
 -- The default mode leaves the @$defs@ section in place and resolves the
 -- references outside it. An explicit skip list walks every key instead, so the
--- caller can fully inline a self-contained schema.
+-- caller can fully inline a self-contained schema. A mixed reference, which
+-- carries extra keys beside @$ref@, is merged with its target, the extra keys
+-- winning.
 module LangChain.Core.Utils.JsonSchema
   ( JsonSchemaError (..)
   , dereferenceRefs
@@ -41,7 +43,9 @@ data JsonSchemaError
 -- | Inline the @$ref@ values of a JSON schema.
 --
 -- A pure reference, an object whose only meaningful key is @$ref@, is replaced
--- by a copy of its target. The second argument selects the recursion mode:
+-- by a copy of its target. A mixed reference, which also carries other keys, is
+-- replaced by the target merged with those keys, the other keys winning. The
+-- second argument selects the recursion mode:
 --
 -- * 'Nothing' uses the default mode. The @$defs@ section is left in place and
 --   only the references outside it are resolved.
@@ -59,18 +63,50 @@ dereferenceRefs schema skipKeys =
 -- | Resolve the references of a value recursively.
 --
 -- An object that carries a @$ref@ string is replaced by the resolved target of
--- that reference. Any other object is walked key by key, except for the keys
--- of the skip list, whose value is kept as it is. An array is walked element by
--- element and a primitive value is returned unchanged.
+-- that reference, merged with any other keys the object carries. Any other
+-- object is walked key by key, except for the keys of the skip list, whose
+-- value is kept as it is. An array is walked element by element and a primitive
+-- value is returned unchanged.
 resolveValue :: Value -> [Text] -> Value -> Either JsonSchemaError Value
 resolveValue fullSchema skipKeys value =
   case value of
     Object object ->
       case KeyMap.lookup "$ref" object of
-        Just (String refPath) -> resolveReference fullSchema skipKeys refPath
+        Just (String refPath) ->
+          resolveMixedReference fullSchema skipKeys object refPath
         _ -> Object <$> traverseObject fullSchema skipKeys object
     Array values -> Array <$> traverse (resolveValue fullSchema skipKeys) values
     _ -> Right value
+
+-- | Resolve a reference that may be accompanied by extra keys.
+--
+-- A pure reference has no key besides @$ref@ and is replaced by its resolved
+-- target. A mixed reference carries extra keys: its resolved target provides
+-- the base keys and the resolved extra keys are merged over them, so the extra
+-- keys win. When the target is not an object, only the extra keys remain.
+resolveMixedReference
+  :: Value
+  -> [Text]
+  -> KeyMap.KeyMap Value
+  -> Text
+  -> Either JsonSchemaError Value
+resolveMixedReference fullSchema skipKeys object refPath = do
+  target <- resolveReference fullSchema skipKeys refPath
+  if KeyMap.null extraProperties
+    then Right target
+    else do
+      processed <- traverseObject fullSchema skipKeys extraProperties
+      Right (mergeReference target processed)
+  where
+    extraProperties = KeyMap.delete "$ref" object
+
+-- | Merge a resolved reference target with the extra keys of a mixed
+-- reference, the extra keys winning.
+mergeReference :: Value -> KeyMap.KeyMap Value -> Value
+mergeReference target extraProperties =
+  Object $ case target of
+    Object object -> KeyMap.union extraProperties object
+    _ -> extraProperties
 
 -- | Resolve a reference by inlining the target it names.
 resolveReference :: Value -> [Text] -> Text -> Either JsonSchemaError Value
