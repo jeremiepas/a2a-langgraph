@@ -1,3 +1,7 @@
+-- Copyright (c) 2024 LangChain, Inc.
+-- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
+-- Licensed under the MIT License; see LICENSE.
+--
 -- | The fake chat models for tests, exposed as public test support.
 --
 -- This module ports @libs/core/langchain_core/language_models/fake_chat_models.py@
