@@ -226,6 +226,10 @@ chunkText chunk =
         TextContent text -> text
         BlockContent _ -> ""
     HumanChunk _ -> ""
+    SystemChunk _ -> ""
+    ToolChunk _ -> ""
+    ChatChunk _ -> ""
+    FunctionChunk _ -> ""
 
 -- | The chunk position of one streamed chat generation chunk.
 chunkPosition :: ChatGenerationChunk -> Maybe ChunkPosition
@@ -233,6 +237,10 @@ chunkPosition chunk =
   case chatGenerationChunkMessage chunk of
     AIChunk assistant -> aiChunkPosition assistant
     HumanChunk _ -> Nothing
+    SystemChunk _ -> Nothing
+    ToolChunk _ -> Nothing
+    ChatChunk _ -> Nothing
+    FunctionChunk _ -> Nothing
 
 -- | The text content of one streamed message chunk.
 messageChunkText :: MessageChunk -> Text
@@ -241,8 +249,16 @@ messageChunkText (AIChunk assistant) =
     TextContent text -> text
     BlockContent _ -> ""
 messageChunkText (HumanChunk _) = ""
+messageChunkText (SystemChunk _) = ""
+messageChunkText (ToolChunk _) = ""
+messageChunkText (ChatChunk _) = ""
+messageChunkText (FunctionChunk _) = ""
 
 -- | The chunk position of one streamed message chunk.
 messageChunkPosition :: MessageChunk -> Maybe ChunkPosition
 messageChunkPosition (AIChunk assistant) = aiChunkPosition assistant
 messageChunkPosition (HumanChunk _) = Nothing
+messageChunkPosition (SystemChunk _) = Nothing
+messageChunkPosition (ToolChunk _) = Nothing
+messageChunkPosition (ChatChunk _) = Nothing
+messageChunkPosition (FunctionChunk _) = Nothing
