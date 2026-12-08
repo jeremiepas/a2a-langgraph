@@ -2,16 +2,14 @@ module LangChain.Core.Callbacks.FakeModelsSpec (spec) where
 
 import Control.Exception (SomeException, displayException, evaluate, try)
 import Control.Monad (forM)
-import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf)
 import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import GHC.Clock (getMonotonicTime)
 import LangChain.Core.Callbacks.Base
   ( CallbackEvent (..)
-  , CallbackHandler (..)
   , CallbackSpec (..)
-  , defaultHandlerIgnore
   )
 import LangChain.Core.Callbacks.Config
   ( RunnableConfig (..)
@@ -31,6 +29,7 @@ import LangChain.Core.Callbacks.FakeModels
   , newFakeMessagesListModelWith
   , parrotFakeChatModel
   )
+import LangChain.Core.Callbacks.TestSupport (recordingHandler)
 import LangChain.Core.LanguageModels.ChatModels
   ( CallOptions (..)
   , ChatModel (..)
@@ -241,13 +240,3 @@ messageChunkText (HumanChunk _) = ""
 messageChunkPosition :: MessageChunk -> Maybe ChunkPosition
 messageChunkPosition (AIChunk assistant) = aiChunkPosition assistant
 messageChunkPosition (HumanChunk _) = Nothing
-
--- | A handler that records every event it receives.
-recordingHandler :: IORef [CallbackEvent] -> CallbackHandler
-recordingHandler eventsRef =
-  CallbackHandler
-    { handlerName = "recording"
-    , handlerIgnore = defaultHandlerIgnore
-    , handlerRaiseError = False
-    , handlerOn = \event -> modifyIORef' eventsRef (event :)
-    }

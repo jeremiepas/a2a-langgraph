@@ -1,7 +1,7 @@
 module LangChain.Core.Callbacks.ConfigSpec (spec) where
 
 import Data.Aeson (Value (String), object, toJSON, (.=))
-import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
@@ -13,7 +13,6 @@ import LangChain.Core.Callbacks.Base
   , CallbackSpec (..)
   , EventMeta (..)
   , RunId (..)
-  , defaultHandlerIgnore
   , emptyManager
   , noopHandler
   )
@@ -33,6 +32,7 @@ import LangChain.Core.Callbacks.Config
   , mergeConfigs
   , patchConfig
   )
+import LangChain.Core.Callbacks.TestSupport (recordingHandler)
 import Test.Hspec
   ( Spec
   , describe
@@ -610,14 +610,4 @@ emptyPatch =
     , patchMaxConcurrency = Nothing
     , patchRunName = Nothing
     , patchConfigurable = Map.empty
-    }
-
--- | A handler that appends every event it receives to a reference.
-recordingHandler :: IORef [CallbackEvent] -> CallbackHandler
-recordingHandler eventsRef =
-  CallbackHandler
-    { handlerName = "recorder"
-    , handlerIgnore = defaultHandlerIgnore
-    , handlerRaiseError = False
-    , handlerOn = \event -> modifyIORef' eventsRef (event :)
     }

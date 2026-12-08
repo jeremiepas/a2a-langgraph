@@ -26,6 +26,11 @@ import LangChain.Core.Callbacks.Base
   , removeTags
   , setHandlers
   )
+import LangChain.Core.Callbacks.TestSupport
+  ( sampleEventMeta
+  , scenarioParentRunId
+  , scenarioRunId
+  )
 import LangChain.Core.Messages
   ( Content (..)
   , Message (..)
@@ -100,7 +105,7 @@ spec = describe "LangChain.Core.Callbacks.Base" $ do
       let handler = noopHandler "noop"
           event =
             EvChainStart
-              sampleMeta
+              sampleEventMeta
               (object ["id" .= (["chain"] :: [String])])
               Null
       handlerOn handler event `shouldReturn` ()
@@ -109,7 +114,7 @@ spec = describe "LangChain.Core.Callbacks.Base" $ do
       let handler = noopHandler "noop"
           event =
             EvChatModelStart
-              sampleMeta
+              sampleEventMeta
               (object ["id" .= (["chat_model"] :: [String])])
               [[Human (humanMessage (TextContent "hello"))]]
               [["Human: hello"]]
@@ -131,7 +136,7 @@ spec = describe "LangChain.Core.Callbacks.Base" $ do
     it "carries the batch, run identifier, tags and metadata of a chat model start" $ do
       let meta =
             EventMeta
-              { eventRunId = sampleRunId
+              { eventRunId = scenarioRunId
               , eventParentRunId = Nothing
               , eventTags = ["alpha"]
               , eventMetadata = Map.fromList [("user_id", String "U1")]
@@ -147,7 +152,7 @@ spec = describe "LangChain.Core.Callbacks.Base" $ do
               1
       case event of
         EvChatModelStart meta' _ batches _ _ _ _ -> do
-          eventRunId meta' `shouldBe` sampleRunId
+          eventRunId meta' `shouldBe` scenarioRunId
           eventParentRunId meta' `shouldBe` Nothing
           eventTags meta' `shouldBe` ["alpha"]
           Map.lookup "user_id" (eventMetadata meta') `shouldBe` Just (String "U1")
@@ -155,10 +160,10 @@ spec = describe "LangChain.Core.Callbacks.Base" $ do
         _ -> expectationFailure "expected a chat model start"
 
     it "carries the tool output and the run identifier without a start-only field" $ do
-      let event = EvToolEnd sampleMeta (object ["result" .= (2 :: Int)])
+      let event = EvToolEnd sampleEventMeta (object ["result" .= (2 :: Int)])
       case event of
         EvToolEnd meta output -> do
-          eventRunId meta `shouldBe` sampleRunId
+          eventRunId meta `shouldBe` scenarioRunId
           output `shouldBe` object ["result" .= (2 :: Int)]
         _ -> expectationFailure "expected a tool end"
 
@@ -304,24 +309,6 @@ spec = describe "LangChain.Core.Callbacks.Base" $ do
       map handlerName (managerHandlers original) `shouldBe` ["h1"]
       map handlerName (managerHandlers copied) `shouldBe` ["h1", "h2"]
 
--- | The identifier every sample event names.
-sampleRunId :: RunId
-sampleRunId = RunId "00000000-0000-0000-0000-000000000007"
-
--- | The parent identifier every sample event names.
-sampleParentRunId :: RunId
-sampleParentRunId = RunId "00000000-0000-0000-0000-000000000001"
-
--- | The metadata every sample event carries.
-sampleMeta :: EventMeta
-sampleMeta =
-  EventMeta
-    { eventRunId = sampleRunId
-    , eventParentRunId = Just sampleParentRunId
-    , eventTags = ["alpha"]
-    , eventMetadata = Map.fromList [("user_id", String "U1")]
-    }
-
 -- | The failure every sample error event carries.
 sampleFailure :: SomeException
 sampleFailure = toException (userError "boom")
@@ -329,10 +316,10 @@ sampleFailure = toException (userError "boom")
 -- | One sample event of every constructor, with a name for the test report.
 sampleEvents :: [(String, CallbackEvent)]
 sampleEvents =
-  [ ("EvLlmStart", EvLlmStart sampleMeta (object ["id" .= (["model"] :: [String])]) ["prompt"])
+  [ ("EvLlmStart", EvLlmStart sampleEventMeta (object ["id" .= (["model"] :: [String])]) ["prompt"])
   , ( "EvChatModelStart"
     , EvChatModelStart
-        sampleMeta
+        sampleEventMeta
         (object ["id" .= (["chat_model"] :: [String])])
         [[Human (humanMessage (TextContent "hello"))]]
         [["Human: hello"]]
@@ -341,34 +328,34 @@ sampleEvents =
         1
     )
   , ( "EvLlmNewToken"
-    , EvLlmNewToken sampleMeta "tok" (Just (AIChunk (aiMessageChunk (TextContent "tok"))))
+    , EvLlmNewToken sampleEventMeta "tok" (Just (AIChunk (aiMessageChunk (TextContent "tok"))))
     )
-  , ("EvLlmEnd", EvLlmEnd sampleMeta (LlmResponse [] Nothing Null))
-  , ("EvLlmError", EvLlmError sampleMeta sampleFailure Nothing)
-  , ("EvChainStart", EvChainStart sampleMeta (object ["id" .= (["chain"] :: [String])]) Null)
-  , ("EvChainEnd", EvChainEnd sampleMeta (object ["result" .= (1 :: Int)]))
-  , ("EvChainError", EvChainError sampleMeta sampleFailure)
-  , ("EvToolStart", EvToolStart sampleMeta (object ["id" .= (["tool"] :: [String])]) "input" Nothing)
-  , ("EvToolEnd", EvToolEnd sampleMeta (object ["result" .= (2 :: Int)]))
-  , ("EvToolError", EvToolError sampleMeta sampleFailure)
+  , ("EvLlmEnd", EvLlmEnd sampleEventMeta (LlmResponse [] Nothing Null))
+  , ("EvLlmError", EvLlmError sampleEventMeta sampleFailure Nothing)
+  , ("EvChainStart", EvChainStart sampleEventMeta (object ["id" .= (["chain"] :: [String])]) Null)
+  , ("EvChainEnd", EvChainEnd sampleEventMeta (object ["result" .= (1 :: Int)]))
+  , ("EvChainError", EvChainError sampleEventMeta sampleFailure)
+  , ("EvToolStart", EvToolStart sampleEventMeta (object ["id" .= (["tool"] :: [String])]) "input" Nothing)
+  , ("EvToolEnd", EvToolEnd sampleEventMeta (object ["result" .= (2 :: Int)]))
+  , ("EvToolError", EvToolError sampleEventMeta sampleFailure)
   , ( "EvRetrieverStart"
-    , EvRetrieverStart sampleMeta (object ["id" .= (["retriever"] :: [String])]) "query"
+    , EvRetrieverStart sampleEventMeta (object ["id" .= (["retriever"] :: [String])]) "query"
     )
-  , ("EvRetrieverEnd", EvRetrieverEnd sampleMeta [])
-  , ("EvRetrieverError", EvRetrieverError sampleMeta sampleFailure)
+  , ("EvRetrieverEnd", EvRetrieverEnd sampleEventMeta [])
+  , ("EvRetrieverError", EvRetrieverError sampleEventMeta sampleFailure)
   , ( "EvRetry"
     , EvRetry
-        sampleMeta
+        sampleEventMeta
         RetryState
           { retryAttempt = 2
           , retryLastFailure = Just sampleFailure
           , retryDelaySeconds = 1.5
           }
     )
-  , ("EvText", EvText sampleMeta "text")
-  , ("EvAgentAction", EvAgentAction sampleMeta (object ["tool" .= ("search" :: String)]))
-  , ("EvAgentFinish", EvAgentFinish sampleMeta (object ["output" .= ("done" :: String)]))
-  , ("EvCustom", EvCustom sampleMeta "event1" (object ["x" .= (1 :: Int)]))
+  , ("EvText", EvText sampleEventMeta "text")
+  , ("EvAgentAction", EvAgentAction sampleEventMeta (object ["tool" .= ("search" :: String)]))
+  , ("EvAgentFinish", EvAgentFinish sampleEventMeta (object ["output" .= ("done" :: String)]))
+  , ("EvCustom", EvCustom sampleEventMeta "event1" (object ["x" .= (1 :: Int)]))
   ]
 
 -- | The event metadata of every callback event.
@@ -398,8 +385,8 @@ eventMetaOf = \case
 keepsIdentifiers :: (String, CallbackEvent) -> IO ()
 keepsIdentifiers (_, event) = do
   let meta = eventMetaOf event
-  eventRunId meta `shouldBe` sampleRunId
-  eventParentRunId meta `shouldBe` Just sampleParentRunId
+  eventRunId meta `shouldBe` scenarioRunId
+  eventParentRunId meta `shouldBe` Just scenarioParentRunId
 
 -- | Whether a default ignore record opts out of no event category.
 ignoresNothing :: HandlerIgnore -> Bool

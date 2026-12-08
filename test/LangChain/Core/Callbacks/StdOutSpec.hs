@@ -1,21 +1,15 @@
 module LangChain.Core.Callbacks.StdOutSpec (spec) where
 
-import Control.Exception (finally)
 import Data.Aeson (Value (..), object, (.=))
-import qualified Data.ByteString as ByteString
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
-import qualified Data.Text.Encoding as TextEncoding
-import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import LangChain.Core.Callbacks.Base
   ( CallbackEvent (..)
   , CallbackHandler (..)
   , EventMeta (..)
-  , RunId (..)
   )
 import LangChain.Core.Callbacks.StdOut (stdOutHandler)
-import System.Directory (getTemporaryDirectory, removeFile)
-import System.IO (hClose, hFlush, openBinaryTempFile, stdout)
+import LangChain.Core.Callbacks.TestSupport (captureStdout, emptyEventMeta)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | The tests of the standard-output handler: a chain start and a chain end
@@ -31,8 +25,8 @@ spec = describe "LangChain.Core.Callbacks.StdOut" $ do
       (_, output) <- captureStdout $ do
         let handler = stdOutHandler Nothing
         handlerOn handler
-          (EvChainStart sampleMeta (object ["name" .= ("My chain" :: Text)]) (object []))
-        handlerOn handler (EvChainEnd sampleMeta (object []))
+          (EvChainStart emptyEventMeta (object ["name" .= ("My chain" :: Text)]) (object []))
+        handlerOn handler (EvChainEnd emptyEventMeta (object []))
       output
         `shouldBe` ( "\n\n\ESC[1m> Entering new My chain chain...\ESC[0m\n"
                        <> "\n\ESC[1m> Finished chain.\ESC[0m\n"
@@ -42,7 +36,7 @@ spec = describe "LangChain.Core.Callbacks.StdOut" $ do
       (_, output) <- captureStdout $
         handlerOn
           (stdOutHandler Nothing)
-          (EvChainStart sampleMeta Null (object []))
+          (EvChainStart emptyEventMeta Null (object []))
       output
         `shouldBe` ("\n\n\ESC[1m> Entering new <unknown> chain...\ESC[0m\n" :: Text)
 
@@ -50,9 +44,9 @@ spec = describe "LangChain.Core.Callbacks.StdOut" $ do
       (_, output) <- captureStdout $ do
         let handler = stdOutHandler Nothing
         handlerOn handler
-          (EvChainStart sampleMeta (object ["name" .= ("Serialized" :: Text)]) Null)
+          (EvChainStart emptyEventMeta (object ["name" .= ("Serialized" :: Text)]) Null)
         handlerOn handler
-          (EvChainStart sampleMeta (object ["id" .= (["package", "Last"] :: [Text])]) Null)
+          (EvChainStart emptyEventMeta (object ["id" .= (["package", "Last"] :: [Text])]) Null)
       output
         `shouldBe` ( "\n\n\ESC[1m> Entering new Serialized chain...\ESC[0m\n"
                        <> "\n\n\ESC[1m> Entering new Last chain...\ESC[0m\n"
@@ -63,7 +57,7 @@ spec = describe "LangChain.Core.Callbacks.StdOut" $ do
         handlerOn
           (stdOutHandler Nothing)
           ( EvToolEnd
-              sampleMeta
+              emptyEventMeta
                 { eventMetadata =
                     Map.fromList
                       [ ("observation_prefix", String "Observation: ")
@@ -79,7 +73,7 @@ spec = describe "LangChain.Core.Callbacks.StdOut" $ do
         handlerOn
           (stdOutHandler Nothing)
           ( EvToolEnd
-              sampleMeta
+              emptyEventMeta
               ( object
                   [ "output" .= ("2" :: Text)
                   , "observation_prefix" .= ("Observation: " :: Text)
@@ -93,45 +87,19 @@ spec = describe "LangChain.Core.Callbacks.StdOut" $ do
       (_, output) <- captureStdout $ do
         let handler = stdOutHandler Nothing
         handlerOn handler
-          (EvAgentAction sampleMeta (object ["log" .= ("I should search" :: Text)]))
+          (EvAgentAction emptyEventMeta (object ["log" .= ("I should search" :: Text)]))
         handlerOn handler
-          (EvAgentFinish sampleMeta (object ["log" .= ("Final answer" :: Text)]))
+          (EvAgentFinish emptyEventMeta (object ["log" .= ("Final answer" :: Text)]))
       output `shouldBe` ("I should searchFinal answer\n" :: Text)
 
     it "prints a text event with the default colour" $ do
       (_, output) <- captureStdout $
-        handlerOn (stdOutHandler Nothing) (EvText sampleMeta "hello")
+        handlerOn (stdOutHandler Nothing) (EvText emptyEventMeta "hello")
       output `shouldBe` ("hello" :: Text)
 
     it "wraps the text in the colour given to the handler" $ do
       (_, output) <- captureStdout $
-        handlerOn (stdOutHandler (Just "blue")) (EvText sampleMeta "hello")
+        handlerOn (stdOutHandler (Just "blue")) (EvText emptyEventMeta "hello")
       output `shouldBe` ("\ESC[36;1m\ESC[1;3mhello\ESC[0m" :: Text)
 
--- | The metadata of a sample run with the scenario identifier and no tags or
--- metadata.
-sampleMeta :: EventMeta
-sampleMeta =
-  EventMeta
-    { eventRunId = RunId "00000000-0000-0000-0000-000000000007"
-    , eventParentRunId = Nothing
-    , eventTags = []
-    , eventMetadata = Map.empty
-    }
 
--- | Run an action with standard output redirected to a temporary file, and
--- answer the action result together with the captured text.
-captureStdout :: IO a -> IO (a, Text)
-captureStdout action = do
-  temporaryDirectory <- getTemporaryDirectory
-  (path, handle) <- openBinaryTempFile temporaryDirectory "stdout-spec"
-  previous <- hDuplicate stdout
-  hDuplicateTo handle stdout
-  result <- action `finally` do
-    hFlush stdout
-    hDuplicateTo previous stdout
-    hClose previous
-    hClose handle
-  bytes <- ByteString.readFile path
-  removeFile path
-  pure (result, TextEncoding.decodeUtf8 bytes)

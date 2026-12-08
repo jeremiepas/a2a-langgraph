@@ -3,12 +3,8 @@ module LangChain.Core.Callbacks.RetrySpec (spec) where
 import Control.Exception (Exception, SomeException, fromException, throwIO, try)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (isJust)
-import qualified Data.Map.Strict as Map
 import Data.Text (Text)
-import LangChain.Core.Callbacks.Base
-  ( CallbackManager (managerTags)
-  , RunId (..)
-  )
+import LangChain.Core.Callbacks.Base (CallbackManager (managerTags))
 import LangChain.Core.Callbacks.Manager
   ( RunManager (..)
   , childManager
@@ -24,6 +20,7 @@ import LangChain.Core.Callbacks.Retry
   , retryDelayFor
   , retryDelayForWithDraw
   )
+import LangChain.Core.Callbacks.TestSupport (sampleRunManager)
 import Test.Hspec
   ( Spec
   , describe
@@ -125,7 +122,7 @@ spec = describe "LangChain.Core.Callbacks.Retry" $ do
 
     it "puts retry:attempt:2 on the second attempt and keeps the first attempt's tags" $ do
       tagsRef <- newIORef []
-      let run = sampleRun
+      let run = sampleRunManager
             { runManagerTags = ["alpha"]
             , runManagerInheritableTags = ["alpha"]
             }
@@ -220,18 +217,3 @@ instance Exception RefusedFailure
 acceptsAcceptedFailure :: SomeException -> Bool
 acceptsAcceptedFailure failure =
   isJust (fromException failure :: Maybe AcceptedFailure)
-
--- | A run manager with the given tags and no other value.
-sampleRun :: RunManager
-sampleRun =
-  RunManager
-    { runManagerId = RunId "00000000-0000-0000-0000-000000000007"
-    , runManagerParentId = Nothing
-    , runManagerHandlers = []
-    , runManagerInheritableHandlers = []
-    , runManagerTags = []
-    , runManagerInheritableTags = []
-    , runManagerMetadata = Map.empty
-    , runManagerInheritableMetadata = Map.empty
-    , runManagerLog = \_ -> pure ()
-    }

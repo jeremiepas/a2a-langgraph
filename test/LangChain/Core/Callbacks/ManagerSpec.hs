@@ -50,6 +50,10 @@ import LangChain.Core.Callbacks.Manager
   , toolError
   , withChainGroup
   )
+import LangChain.Core.Callbacks.TestSupport
+  ( recordingHandler
+  , runManagerWithHandlers
+  )
 import LangChain.Core.Messages
   ( Content (..)
   , Message (..)
@@ -441,7 +445,7 @@ spec = describe "LangChain.Core.Callbacks.Manager" $ do
     it "does not deliver a chain end to a handler that ignores chains" $ do
       eventsRef <- newIORef []
       let run =
-            sampleRun
+            runManagerWithHandlers
               [ (recordingHandler eventsRef)
                   { handlerIgnore = defaultHandlerIgnore {ignoreChain = True}
                   }
@@ -453,7 +457,7 @@ spec = describe "LangChain.Core.Callbacks.Manager" $ do
     it "dispatches every run event to the handlers of the run" $ do
       eventsRef <- newIORef []
       let failure = toException (userError "boom") :: SomeException
-          run = sampleRun [recordingHandler eventsRef]
+          run = runManagerWithHandlers [recordingHandler eventsRef]
       llmNewToken run "tok" Nothing
       llmEnd run (LlmResponse [] Nothing Null)
       llmError run failure Nothing
@@ -484,21 +488,6 @@ spec = describe "LangChain.Core.Callbacks.Manager" $ do
                    , "retry"
                    ]
 
--- | A run manager of one sample run with the given handlers.
-sampleRun :: [CallbackHandler] -> RunManager
-sampleRun handlers =
-  RunManager
-    { runManagerId = RunId "00000000-0000-0000-0000-000000000007"
-    , runManagerParentId = Nothing
-    , runManagerHandlers = handlers
-    , runManagerInheritableHandlers = []
-    , runManagerTags = []
-    , runManagerInheritableTags = []
-    , runManagerMetadata = Map.empty
-    , runManagerInheritableMetadata = Map.empty
-    , runManagerLog = \_ -> pure ()
-    }
-
 -- | A short name for the constructor of a callback event.
 eventTag :: CallbackEvent -> String
 eventTag = \case
@@ -521,16 +510,6 @@ eventTag = \case
   EvAgentAction {} -> "agentAction"
   EvAgentFinish {} -> "agentFinish"
   EvCustom {} -> "custom"
-
--- | A handler that appends every event it receives to a reference.
-recordingHandler :: IORef [CallbackEvent] -> CallbackHandler
-recordingHandler eventsRef =
-  CallbackHandler
-    { handlerName = "recorder"
-    , handlerIgnore = defaultHandlerIgnore
-    , handlerRaiseError = False
-    , handlerOn = \event -> modifyIORef' eventsRef (event :)
-    }
 
 -- | A handler that does not implement the chat model start and records every
 -- other event it receives.

@@ -13,13 +13,13 @@ import LangChain.Core.Callbacks.Base
   , CallbackEvent (..)
   , CallbackHandler (..)
   , EventMeta (..)
-  , RunId (..)
   )
 import LangChain.Core.Callbacks.File
   ( FileCallbackHandler (..)
   , fileHandler
   , withFileHandler
   )
+import LangChain.Core.Callbacks.TestSupport (emptyEventMeta)
 import System.IO (IOMode (AppendMode))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
@@ -62,7 +62,7 @@ spec = describe "LangChain.Core.Callbacks.File" $ do
         handler <- fileHandler path AppendMode Nothing
         fileHandlerClose handler
         fileHandlerClosed handler `shouldReturn` True
-        handlerOn (fileCallback handler) (EvText sampleMeta "after close")
+        handlerOn (fileCallback handler) (EvText emptyEventMeta "after close")
           `shouldThrow` (== FileNotOpen)
 
   describe "withFileHandler" $ do
@@ -72,7 +72,7 @@ spec = describe "LangChain.Core.Callbacks.File" $ do
         captured <- newIORef Nothing
         withFileHandler path AppendMode Nothing $ \handler -> do
           writeIORef captured (Just handler)
-          handlerOn (fileCallback handler) (EvText sampleMeta "hello")
+          handlerOn (fileCallback handler) (EvText emptyEventMeta "hello")
         closed <- closedHandler captured
         closed `shouldBe` True
 
@@ -91,21 +91,10 @@ spec = describe "LangChain.Core.Callbacks.File" $ do
         closed <- closedHandler captured
         closed `shouldBe` True
 
--- | The metadata of a sample run with the scenario identifier and no tags or
--- metadata.
-sampleMeta :: EventMeta
-sampleMeta =
-  EventMeta
-    { eventRunId = RunId "00000000-0000-0000-0000-000000000007"
-    , eventParentRunId = Nothing
-    , eventTags = []
-    , eventMetadata = Map.empty
-    }
-
 -- | The metadata of a sample run whose chain name is @My chain@.
 namedMeta :: EventMeta
 namedMeta =
-  sampleMeta
+  emptyEventMeta
     { eventMetadata = Map.fromList [("name", String "My chain")]
     }
 

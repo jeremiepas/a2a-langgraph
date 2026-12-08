@@ -13,6 +13,7 @@ import LangChain.Core.Callbacks.RootListeners
   , Tracer (..)
   , rootListenersTracer
   )
+import LangChain.Core.Callbacks.TestSupport (sampleListenerRun)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | The tests of the root listeners: the start listener is called once, for
@@ -32,8 +33,8 @@ spec = describe "LangChain.Core.Callbacks.RootListeners" $ do
               { rcRunId = Just rootId
               , rcTags = ["alpha"]
               }
-          rootRun = sampleRun rootId Nothing
-          childRun = sampleRun childId (Just rootId)
+          rootRun = sampleListenerRun rootId Nothing
+          childRun = sampleListenerRun childId (Just rootId)
           listeners =
             RootListeners
               { listenersOnStart = recordingListener startCallsRef
@@ -50,7 +51,7 @@ spec = describe "LangChain.Core.Callbacks.RootListeners" $ do
       endCallsRef <- newIORef []
       let rootId = RunId "00000000-0000-0000-0000-000000000007"
           config = defaultRunnableConfig {rcRunId = Just rootId}
-          rootRun = sampleRun rootId Nothing
+          rootRun = sampleListenerRun rootId Nothing
           endedRoot = rootRun {runOutputs = Just (object ["result" .= (2 :: Int)])}
           listeners =
             RootListeners
@@ -69,7 +70,7 @@ spec = describe "LangChain.Core.Callbacks.RootListeners" $ do
       errorCallsRef <- newIORef []
       let rootId = RunId "00000000-0000-0000-0000-000000000007"
           config = defaultRunnableConfig {rcRunId = Just rootId}
-          rootRun = sampleRun rootId Nothing
+          rootRun = sampleListenerRun rootId Nothing
           failedRoot = rootRun {runError = Just "boom"}
           listeners =
             RootListeners
@@ -91,9 +92,9 @@ spec = describe "LangChain.Core.Callbacks.RootListeners" $ do
       let rootId = RunId "00000000-0000-0000-0000-000000000007"
           childId = RunId "00000000-0000-0000-0000-000000000008"
           config = defaultRunnableConfig {rcRunId = Just rootId}
-          rootRun = sampleRun rootId Nothing
+          rootRun = sampleListenerRun rootId Nothing
           endedRoot = rootRun {runOutputs = Just (object ["result" .= (2 :: Int)])}
-          childRun = sampleRun childId (Just rootId)
+          childRun = sampleListenerRun childId (Just rootId)
           failedChild = childRun {runError = Just "child boom"}
           endedChild = childRun {runOutputs = Just (object ["ok" .= True])}
           listeners =
@@ -124,14 +125,3 @@ recordingListener callsRef =
     ( \run callConfig ->
         modifyIORef' callsRef ((run, callConfig) :)
     )
-
--- | A run with the given identifier and parent and no failure or output.
-sampleRun :: RunId -> Maybe RunId -> Run
-sampleRun identifier parent =
-  Run
-    { runId = identifier
-    , runParentId = parent
-    , runError = Nothing
-    , runOutputs = Nothing
-    , runChildRuns = []
-    }
