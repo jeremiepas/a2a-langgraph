@@ -1,7 +1,7 @@
 module LangChain.Core.Callbacks.RetrySpec (spec) where
 
 import Control.Exception (Exception, SomeException, fromException, throwIO, try)
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (isJust)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -17,6 +17,7 @@ import LangChain.Core.Callbacks.Retry
   ( RetrySettings (..)
   , defaultRetrySettings
   , retryAttemptTag
+  , retryBatch
   , retryCall
   )
 import Test.Hspec
@@ -25,12 +26,14 @@ import Test.Hspec
   , it
   , shouldBe
   , shouldReturn
+  , shouldSatisfy
   )
 
 -- | The tests of the retry of a call: the accepted and refused failures of
 -- @test_retrying@ and @test_retrying_with_predicate@, the default of three
--- attempts with a predicate that accepts every failure, and the attempt tag
--- from the second attempt on.
+-- attempts with a predicate that accepts every failure, the attempt tag from
+-- the second attempt on, and the batch retry that keeps only the failed inputs
+-- and the result order.
 spec :: Spec
 spec = describe "LangChain.Core.Callbacks.Retry" $ do
   describe "retryCall" $ do
@@ -112,6 +115,66 @@ spec = describe "LangChain.Core.Callbacks.Retry" $ do
       retryCall settings action
       attempts <- reverse <$> readIORef tagsRef
       attempts `shouldBe` [["alpha"], ["alpha", "retry:attempt:2"]]
+
+  describe "retryBatch" $ do
+    it "retries only input 1 of the batch [1, 2, 0] and preserves the result order" $ do
+      oneCount <- newIORef (0 :: Int)
+      twoCount <- newIORef (0 :: Int)
+      zeroCount <- newIORef (0 :: Int)
+      let settings =
+            defaultRetrySettings
+              { retryOnFailure = acceptsAcceptedFailure
+              , retryMaxAttempts = 2
+              , retryWaitExponential = False
+              }
+          actions =
+            [ do
+                modifyIORef' oneCount (+ 1)
+                throwIO (AcceptedFailure "x is 1")
+            , do
+                modifyIORef' twoCount (+ 1)
+                throwIO (RefusedFailure "x is 2")
+            , do
+                modifyIORef' zeroCount (+ 1)
+                pure (0 :: Int)
+            ]
+      outcomes <- retryBatch settings actions
+      readIORef oneCount `shouldReturn` 2
+      readIORef twoCount `shouldReturn` 1
+      readIORef zeroCount `shouldReturn` 1
+      outcomes `shouldSatisfy` \case
+        [Left oneFailure, Left twoFailure, Right zero] ->
+          (fromException oneFailure :: Maybe AcceptedFailure)
+            == Just (AcceptedFailure "x is 1")
+            && (fromException twoFailure :: Maybe RefusedFailure)
+              == Just (RefusedFailure "x is 2")
+            && zero == 0
+        _ -> False
+
+    it "reproduces test_retry_batch_preserves_order with [0, 1, 2]" $ do
+      firstFail <- newIORef (True :: Bool)
+      countRef <- newIORef (0 :: Int)
+      let settings =
+            defaultRetrySettings
+              { retryOnFailure = acceptsAcceptedFailure
+              , retryMaxAttempts = 2
+              , retryWaitExponential = False
+              }
+          action :: Int -> IO Int
+          action input = do
+            modifyIORef' countRef (+ 1)
+            shouldFail <- readIORef firstFail
+            if input == 1 && shouldFail
+              then do
+                writeIORef firstFail False
+                throwIO (AcceptedFailure "fail once")
+              else pure input
+      outcomes <- retryBatch settings (map action [0, 1, 2])
+      readIORef countRef `shouldReturn` 4
+      outcomes `shouldSatisfy` \case
+        [Right zero, Right one, Right two] ->
+          zero == 0 && one == 1 && two == 2
+        _ -> False
 
 -- | A retryable failure, the @ValueError@ of @test_retrying@.
 newtype AcceptedFailure = AcceptedFailure Text

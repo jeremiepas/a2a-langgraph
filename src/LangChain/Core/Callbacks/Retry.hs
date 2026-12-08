@@ -17,6 +17,8 @@
 -- refuses; then the last failure reaches the caller. The action receives the
 -- attempt number, counted from one, so it can patch its configuration with the
 -- child manager of the attempt and the tag 'retryAttemptTag' names for it.
+-- 'retryBatch' retries only the inputs that failed, keeps the outputs of the
+-- inputs that already succeeded and rebuilds the result in input order.
 --
 -- Streaming and transformation are not retried here: a retried stream would
 -- replay tokens already delivered.
@@ -28,10 +30,12 @@ module LangChain.Core.Callbacks.Retry
   , retryDelayFor
   , retryAttemptTag
   , retryCall
+  , retryBatch
   ) where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (SomeException, throwIO, try)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -145,6 +149,74 @@ retryCall settings action = go 1
               threadDelay (max 0 (round (delay * 1.0e6)))
               go (attempt + 1)
           | otherwise -> throwIO failure
+
+    moreAttempts attempt =
+      let maximum' = retryMaxAttempts settings
+       in maximum' <= 0 || attempt < maximum'
+
+-- | Retry a batch of calls, retrying only the inputs that failed.
+--
+-- Every action runs once. An action that succeeds keeps its result and is not
+-- run again; an action whose failure the settings accept is retried after
+-- 'retryDelayFor' until it succeeds or the maximum number of attempts is
+-- reached. A failure the settings refuse is not retried, and when the attempts
+-- are exhausted the last failure of each remaining input is put in its
+-- position. The results are rebuilt in input order, so a retry keeps the
+-- outputs of the inputs that already succeeded in their own place. A maximum of
+-- zero means no limit.
+retryBatch :: RetrySettings -> [IO a] -> IO [Either SomeException a]
+retryBatch settings actions = do
+  results <- go 1 (zip [(0 :: Int) ..] actions) Map.empty
+  pure (Map.elems results)
+  where
+    go _ [] results = pure results
+    go attempt pending results = do
+      outcomes <-
+        traverse
+          ( \(index, action) -> do
+              outcome <- try action
+              pure (index, action, outcome)
+          )
+          pending
+      let resolved =
+            [ (index, outcome)
+            | (index, _action, outcome) <- outcomes
+            , successfulOrRefused outcome
+            ]
+          retryable =
+            [ (index, action)
+            | (index, action, Left failure) <- outcomes
+            , retryOnFailure settings failure
+            ]
+          failures =
+            [ (index, failure)
+            | (index, _action, Left failure) <- outcomes
+            , retryOnFailure settings failure
+            ]
+          results' =
+            foldr
+              (\(index, outcome) acc -> Map.insert index outcome acc)
+              results
+              resolved
+      if null retryable
+        then pure results'
+        else
+          if moreAttempts attempt
+            then do
+              delay <- retryDelayFor settings attempt
+              threadDelay (max 0 (round (delay * 1.0e6)))
+              go (attempt + 1) retryable results'
+            else
+              pure
+                ( foldr
+                    (\(index, failure) acc -> Map.insert index (Left failure) acc)
+                    results'
+                    failures
+                )
+
+    successfulOrRefused outcome = case outcome of
+      Right _ -> True
+      Left failure -> not (retryOnFailure settings failure)
 
     moreAttempts attempt =
       let maximum' = retryMaxAttempts settings
