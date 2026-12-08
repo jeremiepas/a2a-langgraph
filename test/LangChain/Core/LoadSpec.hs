@@ -27,6 +27,7 @@ import LangChain.Core.Load.Load
   , coreRegistry
   , defaultPolicy
   , emptyRegistry
+  , load
   , loadData
   , messagesPolicy
   , messagesRegistry
@@ -353,6 +354,69 @@ instance LCSerializable MixedList where
             )
           ]
       )
+
+-- | A message-like serializable type with the old message identifier. It is
+-- used to prove that the message set admits a constructor and that a
+-- @not_implemented@ argument is refused or ignored before the message is built.
+data AIMessage = AIMessage
+  { aiMessageContent :: !Text
+  , aiMessageExtra :: !(Maybe Text)
+  }
+  deriving stock (Eq, Show)
+
+instance LCSerializable AIMessage where
+  lcId _ = ["langchain", "schema", "messages", "AIMessage"]
+  lcIsSerializable _ = True
+  lcToKwargs value =
+    objectFields
+      [ LCField
+          { lcFieldName = "content"
+          , lcFieldRequired = True
+          , lcFieldDefault = Nothing
+          , lcFieldValue = LCPlain (String (aiMessageContent value))
+          }
+      , LCField
+          { lcFieldName = "extra"
+          , lcFieldRequired = False
+          , lcFieldDefault = Just Null
+          , lcFieldValue =
+              maybe (LCPlain Null) (LCPlain . String) (aiMessageExtra value)
+          }
+      ]
+  lcFromKwargs kwargs = do
+    content <- expectText "content" kwargs
+    extra <- case Map.lookup "extra" kwargs of
+      Nothing -> Right Nothing
+      Just LoadedNull -> Right Nothing
+      Just (LoadedString text) -> Right (Just text)
+      Just _ -> Left (LCInvalidShape "extra")
+    Right (AIMessage content extra)
+
+-- | The test registry that stands in for the @messages@ set: it admits the
+-- message type and refuses every other identifier.
+testMessagesRegistry :: Registry
+testMessagesRegistry =
+  registryFromTypes [RegistryEntry (Proxy :: Proxy AIMessage)]
+
+-- | The policy that allows the test message type.
+testMessagesPolicy :: LoadPolicy
+testMessagesPolicy = defaultPolicy testMessagesRegistry
+
+-- | A type whose identifier is the bare root @["langchain"]@, used to prove
+-- that the root is not a valid namespace even when a registry declares it.
+data RootIdentifier
+
+instance LCSerializable RootIdentifier where
+  lcId _ = ["langchain"]
+  lcIsSerializable _ = True
+
+-- | A type whose first identifier segment is outside the default namespaces,
+-- used to prove the namespace check of the reader.
+data ForeignIdentifier
+
+instance LCSerializable ForeignIdentifier where
+  lcId _ = ["tests", "load", "ForeignIdentifier"]
+  lcIsSerializable _ = True
 
 -- | The JSON value of a loaded value, when it holds no serializable object.
 loadedToValue :: Loaded -> Maybe Value
@@ -739,12 +803,74 @@ spec = describe "LangChain.Core.Load" $ do
             Right loaded ->
               (fromLoaded loaded :: Either LoadError Point) `shouldBe` Right (Point 1 2)
             Left err -> expectationFailure ("unexpected decode error: " <> show err)
-    it "refuses Foo with LCIdentifierNotAllowed naming tests.load.Foo when the registry is empty" $
+    it "refuses Foo with LCIdentifierNotAllowed naming tests.load.Foo when the registry is empty" $ do
       case registryLookup emptyRegistry ["tests", "load", "Foo"] of
         Left (LCIdentifierNotAllowed ident) ->
           ident `shouldBe` ["tests", "load", "Foo"]
         Left err -> expectationFailure ("unexpected error: " <> show err)
         Right _ -> expectationFailure "expected the empty registry to refuse the identifier"
+      case load (defaultPolicy emptyRegistry) (dumpd (ConstructorFoo 1 "hello")) of
+        Left (LCIdentifierNotAllowed ident) ->
+          ident `shouldBe` ["tests", "load", "Foo"]
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+        Right _ -> expectationFailure "expected the empty registry to refuse the loaded object"
+    it "builds AIMessage content hello from langchain.schema.messages.AIMessage under the messages registry" $ do
+      let payload =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id"
+                  .= (["langchain", "schema", "messages", "AIMessage"] :: [Text])
+              , "kwargs" .= object ["content" .= ("hello" :: Text)]
+              ]
+      case load testMessagesPolicy payload of
+        Right loaded ->
+          (fromLoaded loaded :: Either LoadError AIMessage)
+            `shouldBe` Right (AIMessage "hello" Nothing)
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+    it "refuses langchain.chat_models.openai.ChatOpenAI under the messages registry" $ do
+      let identifier = ["langchain", "chat_models", "openai", "ChatOpenAI"]
+          payload =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id" .= (identifier :: [Text])
+              , "kwargs" .= object ["model" .= ("gpt-4" :: Text)]
+              ]
+      case load testMessagesPolicy payload of
+        Left (LCIdentifierNotAllowed refused) -> refused `shouldBe` identifier
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+        Right _ -> expectationFailure "expected the messages registry to refuse the chat model"
+    it "refuses the root identifier langchain and an identifier whose first segment is not in the allowed namespaces" $ do
+      let rootPayload =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id" .= (["langchain"] :: [Text])
+              , "kwargs" .= object []
+              ]
+          foreignPayload =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id" .= (["tests", "load", "ForeignIdentifier"] :: [Text])
+              , "kwargs" .= object []
+              ]
+          rootPolicy =
+            defaultPolicy
+              (registryFromTypes [RegistryEntry (Proxy :: Proxy RootIdentifier)])
+          foreignPolicy =
+            defaultPolicy
+              (registryFromTypes [RegistryEntry (Proxy :: Proxy ForeignIdentifier)])
+      case load rootPolicy rootPayload of
+        Left (LCInvalidNamespace ident) -> ident `shouldBe` ["langchain"]
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+        Right _ -> expectationFailure "expected the root identifier to be refused"
+      case load foreignPolicy foreignPayload of
+        Left (LCInvalidNamespace ident) ->
+          ident `shouldBe` ["tests", "load", "ForeignIdentifier"]
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+        Right _ -> expectationFailure "expected the foreign namespace to be refused"
     it "refuses Point with LCIdentifierNotAllowed when the registry omits Point" $ do
       let registry = registryFromTypes [RegistryEntry (Proxy :: Proxy ConstructorFoo)]
       case registryLookup registry ["my", "app", "Point"] of
@@ -843,7 +969,58 @@ spec = describe "LangChain.Core.Load" $ do
                 _ -> expectationFailure "expected the additional_kwargs object"
             _ -> expectationFailure "expected the constructor arguments"
         _ -> expectationFailure "expected a constructor object"
-  describe "A not implemented object fails unless ignored" $ pure ()
+    it "resolves the OPENAI_API_KEY marker to sk-test from the secret map" $ do
+      let policy =
+            withSecrets
+              (Map.fromList [("OPENAI_API_KEY", "sk-test")])
+              (defaultPolicy emptyRegistry)
+      case load policy (secretMarker "OPENAI_API_KEY") of
+        Right (LoadedString value) -> value `shouldBe` "sk-test"
+        Right _ -> expectationFailure "expected the secret to load as text"
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+    it "returns null for OPENAI_API_KEY from an empty map even when the environment holds it" $ do
+      case load (defaultPolicy emptyRegistry) (secretMarker "OPENAI_API_KEY") of
+        Right LoadedNull -> pure ()
+        Right _ -> expectationFailure "expected a missing secret to load as null"
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+  describe "A not implemented object fails unless ignored" $ do
+    let notImplemented =
+          object
+            [ "lc" .= (1 :: Int)
+            , "type" .= ("not_implemented" :: Text)
+            , "id" .= (["tests", "load", "Opaque"] :: [Text])
+            , "repr" .= ("Opaque(42)" :: Text)
+            ]
+        payload =
+          object
+            [ "lc" .= (1 :: Int)
+            , "type" .= ("constructor" :: Text)
+            , "id"
+                .= (["langchain", "schema", "messages", "AIMessage"] :: [Text])
+            , "kwargs"
+                .= object
+                  [ "content" .= ("hello" :: Text)
+                  , "extra" .= notImplemented
+                  ]
+            ]
+    it "refuses a not_implemented field with an error naming its identifier" $ do
+      case load testMessagesPolicy payload of
+        Left (LCNotImplemented refused repr) -> do
+          refused `shouldBe` ["tests", "load", "Opaque"]
+          repr `shouldBe` Just "Opaque(42)"
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+        Right _ -> expectationFailure "expected the not implemented field to be refused"
+    it "turns the same field into null and builds the message with the ignore option" $ do
+      case load (withIgnoreUnserializableFields True testMessagesPolicy) payload of
+        Right loaded ->
+          (fromLoaded loaded :: Either LoadError AIMessage)
+            `shouldBe` Right (AIMessage "hello" Nothing)
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
+    it "turns a root not_implemented object into null when ignored" $ do
+      case load (withIgnoreUnserializableFields True (defaultPolicy emptyRegistry)) notImplemented of
+        Right LoadedNull -> pure ()
+        Right _ -> expectationFailure "expected the ignored object to load as null"
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
   describe "Nesting is limited to 200 levels" $ pure ()
   describe "Constructor arguments are validated before construction" $ pure ()
   describe "A Haskell type declares how it is written and read" $ do

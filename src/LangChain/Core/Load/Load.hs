@@ -23,6 +23,7 @@ module LangChain.Core.Load.Load
   , withMaxDepth
   , withIgnoreUnserializableFields
   , withValidator
+  , load
   , loadData
   ) where
 
@@ -41,7 +42,7 @@ import LangChain.Core.Load.Serializable
   , LoadError (..)
   , Loaded (..)
   )
-import LangChain.Core.Load.Validation (unescapeValue)
+import LangChain.Core.Load.Validation (lcEscapedKey, unescapeValue)
 
 -- | The allowed list the reader builds from: the identifiers a caller permits
 -- and, for each, the decoder that constructs its value.
@@ -209,6 +210,134 @@ registryEntryId (RegistryEntry proxy) = lcId proxy
 registryEntryDecoder :: RegistryEntry -> Map.Map Text Loaded -> Either LoadError Loaded
 registryEntryDecoder (RegistryEntry (_ :: Proxy a)) kwargs =
   LoadedSerializable <$> (lcFromKwargs kwargs :: Either LoadError a)
+
+-- | Read a JSON value into a 'Loaded' tree, building only the serializable
+-- objects the policy's registry declares.
+--
+-- The walk is depth-first: the children of an ordinary dictionary and the
+-- elements of a list are loaded before the dictionary itself is revived, so a
+-- constructor's @kwargs@ arrive already loaded. An escaped user dictionary is
+-- unwrapped first and its contents are returned as plain data, never as an
+-- object, even when its identifier is allowed.
+--
+-- At a dictionary the three @lc=1@ kinds are handled in turn: a @secret@ marker
+-- resolves its id from the policy's secret map (a miss is @null@), a
+-- @not_implemented@ object is refused unless the policy ignores unserializable
+-- fields (then it is @null@), and a @constructor@ is built only when its
+-- identifier is in the registry and its first segment is an allowed namespace.
+-- Any other dictionary is returned as a 'LoadedObject'.
+load :: LoadPolicy -> Value -> Either LoadError Loaded
+load policy = go
+  where
+    go = \case
+      Null -> Right LoadedNull
+      Bool value -> Right (LoadedBool value)
+      Number value -> Right (LoadedNumber value)
+      String value -> Right (LoadedString value)
+      Array values -> LoadedArray <$> traverse go (toList values)
+      Object object
+        | isEscapedObject object ->
+            Right (plainToLoaded (unescapeValue (Object object)))
+        | otherwise -> do
+            pairs <-
+              traverse
+                (\(key, nested) -> (Key.toText key,) <$> go nested)
+                (KeyMap.toList object)
+            reviveObject policy (Map.fromList pairs)
+
+-- | Revive a dictionary whose children have already been loaded, applying the
+-- three @lc=1@ kinds and otherwise returning plain data.
+reviveObject :: LoadPolicy -> Map.Map Text Loaded -> Either LoadError Loaded
+reviveObject policy fields
+  | isLcOne lc
+  , isKind "secret" typ
+  , Just identifierValue <- Map.lookup "id" fields = do
+      identifier <- decodeIdentifier identifierValue
+      case identifier of
+        [key] -> Right (maybe LoadedNull LoadedString (Map.lookup key (loadSecrets policy)))
+        _ -> Left (LCInvalidShape "id")
+  | isLcOne lc
+  , isKind "not_implemented" typ
+  , Just identifierValue <- Map.lookup "id" fields = do
+      identifier <- decodeIdentifier identifierValue
+      if loadIgnoreUnserializableFields policy
+        then Right LoadedNull
+        else Left (LCNotImplemented identifier (loadedRepr fields))
+  | isLcOne lc
+  , isKind "constructor" typ
+  , Just identifierValue <- Map.lookup "id" fields = do
+      identifier <- decodeIdentifier identifierValue
+      loadConstructor policy identifier fields
+  | otherwise = Right (LoadedObject fields)
+  where
+    lc = Map.lookup "lc" fields
+    typ = Map.lookup "type" fields
+
+-- | Build a constructor after the allowlist and namespace checks.
+--
+-- The identifier must be in the registry before anything else; an identifier
+-- that is not declared is refused with 'LCIdentifierNotAllowed' and is never
+-- built. The first identifier segment must then be an allowed namespace, and
+-- the bare root @["langchain"]@ is refused. The registry's decoder receives the
+-- already-loaded constructor arguments.
+loadConstructor
+  :: LoadPolicy
+  -> LCId
+  -> Map.Map Text Loaded
+  -> Either LoadError Loaded
+loadConstructor policy identifier fields = do
+  decoder <- registryLookup (loadRegistry policy) identifier
+  checkNamespace policy identifier
+  kwargs <- case Map.lookup "kwargs" fields of
+    Nothing -> Right Map.empty
+    Just (LoadedObject values) -> Right values
+    Just _ -> Left (LCInvalidShape "kwargs")
+  decoder kwargs
+
+-- | Refuse an identifier whose first segment is not an allowed namespace, and
+-- the bare root identifier @["langchain"]@.
+checkNamespace :: LoadPolicy -> LCId -> Either LoadError ()
+checkNamespace policy identifier = case identifier of
+  [] -> Left (LCInvalidNamespace identifier)
+  first : _
+    | first `Set.notMember` loadNamespaces policy ->
+        Left (LCInvalidNamespace identifier)
+  _
+    | identifier == ["langchain"] -> Left (LCInvalidNamespace identifier)
+    | otherwise -> Right ()
+
+-- | Whether the @lc@ marker is the number one.
+isLcOne :: Maybe Loaded -> Bool
+isLcOne (Just (LoadedNumber value)) = value == 1
+isLcOne _ = False
+
+-- | Whether the @type@ marker equals the expected kind.
+isKind :: Text -> Maybe Loaded -> Bool
+isKind expected (Just (LoadedString actual)) = actual == expected
+isKind _ _ = False
+
+-- | Read an identifier from its loaded list of text segments.
+decodeIdentifier :: Loaded -> Either LoadError LCId
+decodeIdentifier = \case
+  LoadedArray values -> traverse decodeSegment values
+  _ -> Left (LCInvalidShape "id")
+  where
+    decodeSegment = \case
+      LoadedString segment -> Right segment
+      _ -> Left (LCInvalidShape "id")
+
+-- | The best-effort representation a @not_implemented@ object carries.
+loadedRepr :: Map.Map Text Loaded -> Maybe Text
+loadedRepr fields = case Map.lookup "repr" fields of
+  Just (LoadedString text) -> Just text
+  _ -> Nothing
+
+-- | Whether an object is an escaped user dictionary: its only key is
+-- 'lcEscapedKey'. Such an object is unwrapped as data and never revived.
+isEscapedObject :: KeyMap.KeyMap Value -> Bool
+isEscapedObject object =
+  KeyMap.size object == 1
+    && KeyMap.member (Key.fromText lcEscapedKey) object
 
 -- | Read a JSON value as plain data, unwrapping the escaped user dictionaries
 -- the writer produced.
