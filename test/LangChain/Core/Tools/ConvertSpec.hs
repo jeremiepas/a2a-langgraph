@@ -181,6 +181,11 @@ spec = describe "LangChain.Core.Tools.Convert" $ do
       let options =
             (defaultToolOptions "structured_tool_input")
               { optionDescription = Just "Return the arguments directly."
+              , optionArgs =
+                  [ ArgSpec "arg1" "integer" True Nothing Nothing
+                  , ArgSpec "arg2" "number" True Nothing Nothing
+                  , ArgSpec "opt_arg" "object" False Nothing Nothing
+                  ]
               , optionInferSchema = False
               }
           base = toolWith options identityRun
@@ -199,6 +204,7 @@ spec = describe "LangChain.Core.Tools.Convert" $ do
         (try (runTool base arguments run) :: IO (Either ToolFailure ToolResult))
       case outcome of
         Left (ToolFailureException (ToolException (Just message))) -> do
+          message `shouldSatisfy` Text.isInfixOf "Too many arguments"
           message `shouldSatisfy` Text.isInfixOf "structured_tool_input"
           message `shouldSatisfy` Text.isInfixOf "arg1"
         Left failure ->
@@ -214,7 +220,32 @@ spec = describe "LangChain.Core.Tools.Convert" $ do
       let options =
             (defaultToolOptions "structured_tool")
               { optionDescription = Just "Docstring thing."
+              , optionArgs =
+                  [ ArgSpec "arg1" "integer" True Nothing Nothing
+                  , ArgSpec "arg2" "boolean" True Nothing Nothing
+                  , ArgSpec "arg3" "object" True Nothing Nothing
+                  ]
               , optionSchema = Just (ArgsJson explicitSchema)
+              }
+          base = toolWith options identityRun
+          explicitProperties =
+            object
+              [ "arg1" .= object ["type" .= ("integer" :: Text)]
+              , "arg2" .= object ["type" .= ("boolean" :: Text)]
+              , "arg3" .= object ["type" .= ("object" :: Text)]
+              ]
+      baseToolArgsSchema base `shouldBe` ArgsJson explicitSchema
+      toolArgs base `shouldBe` explicitProperties
+
+    it "keeps the explicit schema even when schema inference is disabled" $ do
+      let options =
+            (defaultToolOptions "structured_tool")
+              { optionDescription = Just "Docstring thing."
+              , optionArgs =
+                  [ ArgSpec "inferred" "string" True Nothing Nothing
+                  ]
+              , optionSchema = Just (ArgsJson explicitSchema)
+              , optionInferSchema = False
               }
           base = toolWith options identityRun
       baseToolArgsSchema base `shouldBe` ArgsJson explicitSchema
