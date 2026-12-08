@@ -3,6 +3,7 @@ module LangChain.Core.Tools.StructuredSpec (spec) where
 import Data.Aeson (Result (..), Value (..), fromJSON, object, toJSON, (.=))
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Text (Text)
+import LangChain.Core.Callbacks (defaultStartOptions)
 import LangChain.Core.Tools.Base
   ( ArgSpec (..)
   , ArgsSchema (..)
@@ -188,6 +189,8 @@ spec = describe "LangChain.Core.Tools.Structured" $ do
           ToolRun
             { toolRunCallId = Nothing
             , toolRunInjectedArgs = mempty
+            , toolRunManager = Nothing
+            , toolRunStart = defaultStartOptions
             }
 
     it "returns 3 for the add tool with {\"a\": 1, \"b\": 2}" $ do

@@ -13,6 +13,10 @@
 -- tool-call schema, which leaves out every injected argument, while the tool
 -- itself still knows the injected argument's name and type. The callback
 -- arguments @run_manager@ and @callbacks@ never reach either schema.
+--
+-- A run reports to the callback manager of its 'ToolRun', when it carries one:
+-- the start event comes before the arguments are checked and the end or error
+-- event comes after the call.
 module LangChain.Core.Tools.Base
   ( ArgSpec (..)
   , ArgsSchema (..)
@@ -59,6 +63,14 @@ import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (decodeUtf8)
+import LangChain.Core.Callbacks
+  ( CallbackManager
+  , RunManager
+  , StartOptions
+  , onToolStart
+  , toolEnd
+  , toolError
+  )
 
 -- | The declaration of one argument and its JSON schema.
 --
@@ -195,16 +207,21 @@ data ValidationErrorHandler
 -- | The run-time context supplied to a tool call.
 --
 -- The context carries the identifier of the full tool call, when the tool was
--- invoked with one, and the values of the injected arguments the caller owns.
--- A tool declared with 'InjectedToolCallId' reads the identifier from here;
--- every other injected argument is read from 'toolRunInjectedArgs'.
+-- invoked with one, the values of the injected arguments the caller owns and
+-- the optional callback manager the run reports to. A tool declared with
+-- 'InjectedToolCallId' reads the identifier from here; every other injected
+-- argument is read from 'toolRunInjectedArgs'. The callback manager receives
+-- the start event before the call and the end or error event after it.
 data ToolRun = ToolRun
   { toolRunCallId :: !(Maybe Text)
   -- ^ The identifier of the tool call, when the tool was invoked with one.
   , toolRunInjectedArgs :: !(Map Text Value)
   -- ^ The values of the injected arguments the caller supplies.
+  , toolRunManager :: !(Maybe CallbackManager)
+  -- ^ The callback manager of the run, when the caller supplied one.
+  , toolRunStart :: !StartOptions
+  -- ^ The options of the run start the callback manager receives.
   }
-  deriving stock (Eq, Show)
 
 -- | A model tool call.
 --
@@ -592,8 +609,23 @@ injectToolArgs tool run arguments =
 -- A text is the single input of a simple tool, so it is passed to the call as
 -- it is. A tool exception the call raises is still subject to the tool error
 -- policy of 'runTool'; the value of a successful call is returned unchanged.
+-- The callback manager of the run receives a start event before the call and a
+-- success or error event after it.
 runToolText :: BaseTool -> Value -> ToolRun -> IO ToolResult
 runToolText tool value run = do
+  started <- startToolRun tool run value
+  outcome <- try (runToolTextCore tool value run)
+  case outcome of
+    Left exception -> do
+      reportToolError started exception
+      throwIO exception
+    Right result -> do
+      reportToolEnd started result
+      pure result
+
+-- | Run a tool over a text without the callback events.
+runToolTextCore :: BaseTool -> Value -> ToolRun -> IO ToolResult
+runToolTextCore tool value run = do
   outcome <- try (baseToolRun tool run value)
   case outcome of
     Left exception -> applyToolError tool run exception
@@ -620,9 +652,27 @@ runToolText tool value run = do
 -- 'baseToolHandleValidationError'. Every exception that is neither a tool
 -- exception nor a validation failure propagates unchanged, whatever either
 -- policy says.
+--
+-- The callback manager of the run receives a start event before the arguments
+-- are checked and the end event when the run produced a result, including a
+-- handled failure. An exception that aborts the run is reported through the
+-- error event before it propagates.
 runTool :: BaseTool -> Value -> ToolRun -> IO ToolResult
 runTool tool arguments run = do
   let resolved = injectToolArgs tool run arguments
+  started <- startToolRun tool run resolved
+  outcome <- try (runToolCore tool resolved run)
+  case outcome of
+    Left exception -> do
+      reportToolError started exception
+      throwIO exception
+    Right result -> do
+      reportToolEnd started result
+      pure result
+
+-- | Run a tool over its resolved arguments without the callback events.
+runToolCore :: BaseTool -> Value -> ToolRun -> IO ToolResult
+runToolCore tool resolved run = do
   parsed <- try (parseArguments tool resolved)
   case parsed of
     Left exception -> applyRunError tool run exception
@@ -631,6 +681,62 @@ runTool tool arguments run = do
       case outcome of
         Left exception -> applyToolError tool run exception
         Right value -> finalizeValue tool run value
+
+-- | Report the start of a run to its callback manager.
+--
+-- A run without a callback manager reports nothing. The start event carries the
+-- serialized tool, the input string and the argument object; the returned run
+-- manager receives the end or error event after the call.
+startToolRun :: BaseTool -> ToolRun -> Value -> IO (Maybe RunManager)
+startToolRun tool run input =
+  case toolRunManager run of
+    Nothing -> pure Nothing
+    Just manager -> do
+      runManager <-
+        onToolStart
+          manager
+          (toolRunStart run)
+          ( Object
+              ( KeyMap.fromList
+                  [ ("name", String (baseToolName tool))
+                  , ("description", String (baseToolDescription tool))
+                  ]
+              )
+          )
+          (toolInputText input)
+          (Just input)
+      pure (Just runManager)
+
+-- | Report the successful end of a run to its callback manager.
+--
+-- A run without a run manager reports nothing. The content of the result is the
+-- value the handler receives.
+reportToolEnd :: Maybe RunManager -> ToolResult -> IO ()
+reportToolEnd Nothing _ = pure ()
+reportToolEnd (Just manager) result =
+  toolEnd manager (toolResultContent result)
+
+-- | Report the failure of a run to its callback manager.
+--
+-- A run without a run manager reports nothing; the caller re-raises the
+-- exception after this report.
+reportToolError :: Maybe RunManager -> SomeException -> IO ()
+reportToolError Nothing _ = pure ()
+reportToolError (Just manager) exception = toolError manager exception
+
+-- | The value a result contributes to the end event.
+toolResultContent :: ToolResult -> Value
+toolResultContent = \case
+  ToolResultValue value -> value
+  ToolResultMessage message -> toolMessageContent message
+
+-- | The input text of a start event.
+--
+-- A text input is used as it is; every other input is rendered as its JSON
+-- text, as the Python @str@ of a tool input does.
+toolInputText :: Value -> Text
+toolInputText (String text) = text
+toolInputText value = jsonText value
 
 -- | Check the arguments of a run before the call.
 --

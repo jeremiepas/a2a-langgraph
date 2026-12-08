@@ -9,12 +9,25 @@ import Data.Aeson
   , (.=)
   )
 import qualified Data.Aeson.KeyMap as KeyMap
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.IORef
+  ( IORef
+  , modifyIORef'
+  , newIORef
+  , readIORef
+  , writeIORef
+  )
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (encodeUtf8)
+import LangChain.Core.Callbacks
+  ( CallbackEvent (..)
+  , CallbackHandler (..)
+  , CallbackManager (..)
+  , emptyManager
+  , defaultStartOptions
+  )
 import LangChain.Core.Tools.Base
   ( ArgSpec (..)
   , ArgsSchema (..)
@@ -277,6 +290,8 @@ spec = describe "LangChain.Core.Tools.Base" $ do
           ToolRun
             { toolRunCallId = Nothing
             , toolRunInjectedArgs = mempty
+            , toolRunManager = Nothing
+            , toolRunStart = defaultStartOptions
             }
         arguments =
           object
@@ -315,6 +330,8 @@ spec = describe "LangChain.Core.Tools.Base" $ do
           ToolRun
             { toolRunCallId = Nothing
             , toolRunInjectedArgs = mempty
+            , toolRunManager = Nothing
+            , toolRunStart = defaultStartOptions
             }
         arguments = object ["x" .= (0 :: Int)]
         call =
@@ -386,6 +403,8 @@ spec = describe "LangChain.Core.Tools.Base" $ do
           ToolRun
             { toolRunCallId = Nothing
             , toolRunInjectedArgs = injected
+            , toolRunManager = Nothing
+            , toolRunStart = defaultStartOptions
             }
         modelArguments =
           object
@@ -431,6 +450,8 @@ spec = describe "LangChain.Core.Tools.Base" $ do
           ToolRun
             { toolRunCallId = Nothing
             , toolRunInjectedArgs = mempty
+            , toolRunManager = Nothing
+            , toolRunStart = defaultStartOptions
             }
         arguments =
           object
@@ -471,6 +492,8 @@ spec = describe "LangChain.Core.Tools.Base" $ do
           ToolRun
             { toolRunCallId = Nothing
             , toolRunInjectedArgs = mempty
+            , toolRunManager = Nothing
+            , toolRunStart = defaultStartOptions
             }
         call =
           ToolCall
@@ -522,11 +545,70 @@ spec = describe "LangChain.Core.Tools.Base" $ do
         ToolResultValue content ->
           expectationFailure ("expected a tool message, got " <> show content)
 
+  describe "callbacks" $ do
+    let arguments =
+          object
+            [ "bar" .= (1 :: Int)
+            , "baz" .= ("value" :: Text)
+            ]
+        recordingHandler recording =
+          CallbackHandler
+            { handlerName = "recording"
+            , handlerOn = \event -> modifyIORef' recording (event :)
+            }
+        countWhen predicate = length . filter predicate
+        isStart = \case
+          EvToolStart {} -> True
+          _ -> False
+        isEnd = \case
+          EvToolEnd {} -> True
+          _ -> False
+        isError = \case
+          EvToolError {} -> True
+          _ -> False
+        managedRun recording =
+          ToolRun
+            { toolRunCallId = Nothing
+            , toolRunInjectedArgs = mempty
+            , toolRunManager =
+                Just (emptyManager {managerHandlers = [recordingHandler recording]})
+            , toolRunStart = defaultStartOptions
+            }
+
+    it "sees one start and one end per run" $ do
+      recording <- newIORef []
+      let run = managedRun recording
+      first <- invokeTool (structuredTool Content) (ToolInputArgs arguments) run
+      first `shouldBe` ToolResultValue arguments
+      second <- invokeTool (structuredTool Content) (ToolInputArgs arguments) run
+      second `shouldBe` ToolResultValue arguments
+      events <- reverse <$> readIORef recording
+      countWhen isStart events `shouldBe` 2
+      countWhen isEnd events `shouldBe` 2
+      countWhen isError events `shouldBe` 0
+
+    it "reports an error instead of an end when the run aborts" $ do
+      recording <- newIORef []
+      let run = managedRun recording
+          raised = ToolException (Just "boom")
+          raising =
+            (structuredTool Content)
+              { baseToolRun = \_ _ -> throwIO raised
+              }
+      runTool raising arguments run
+        `shouldThrow` (== ToolFailureException raised)
+      events <- reverse <$> readIORef recording
+      countWhen isStart events `shouldBe` 1
+      countWhen isEnd events `shouldBe` 0
+      countWhen isError events `shouldBe` 1
+
   describe "tool error policy" $ do
     let run =
           ToolRun
             { toolRunCallId = Nothing
             , toolRunInjectedArgs = mempty
+            , toolRunManager = Nothing
+            , toolRunStart = defaultStartOptions
             }
         arguments = object ["x" .= (1 :: Int)]
         raised = ToolException (Just "boom")
@@ -637,6 +719,8 @@ spec = describe "LangChain.Core.Tools.Base" $ do
           ToolRun
             { toolRunCallId = Nothing
             , toolRunInjectedArgs = mempty
+            , toolRunManager = Nothing
+            , toolRunStart = defaultStartOptions
             }
         arguments = object []
         withValidation handler =
@@ -854,14 +938,20 @@ spec = describe "LangChain.Core.Tools.Base" $ do
           ]
 
   describe "ToolRun" $ do
-    it "carries the call identifier and the injected argument values" $ do
+    it "carries the call identifier, the injected values and the callback context" $ do
       let context =
             ToolRun
               { toolRunCallId = Just "call_1"
               , toolRunInjectedArgs = mempty
+              , toolRunManager = Nothing
+              , toolRunStart = defaultStartOptions
               }
       toolRunCallId context `shouldBe` Just "call_1"
       toolRunInjectedArgs context `shouldBe` mempty
+      case toolRunManager context of
+        Nothing -> pure ()
+        Just _ -> expectationFailure "expected no callback manager"
+      toolRunStart context `shouldBe` defaultStartOptions
 
   describe "ToolException and ToolFailure" $ do
     it "constructs a tool exception and reads its message" $ do

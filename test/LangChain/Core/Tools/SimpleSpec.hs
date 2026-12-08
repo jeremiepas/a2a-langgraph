@@ -4,6 +4,7 @@ import Control.Exception (evaluate, try)
 import Data.Aeson (Value (..), object, (.=))
 import Data.Text (Text)
 import qualified Data.Text as Text
+import LangChain.Core.Callbacks (defaultStartOptions)
 import LangChain.Core.Tools.Base
   ( BaseTool (..)
   , ToolException (..)
@@ -54,6 +55,8 @@ runContext =
   ToolRun
     { toolRunCallId = Nothing
     , toolRunInjectedArgs = mempty
+    , toolRunManager = Nothing
+    , toolRunStart = defaultStartOptions
     }
 
 -- | The tests of a simple tool.

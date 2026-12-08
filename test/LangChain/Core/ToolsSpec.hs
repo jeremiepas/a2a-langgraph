@@ -8,6 +8,7 @@ module LangChain.Core.ToolsSpec (spec) where
 
 import Data.Aeson (Value (..), object, (.=))
 import Data.Text (Text)
+import LangChain.Core.Callbacks (defaultStartOptions)
 import LangChain.Core.Tools
   ( ArgSpec (..)
   , ArgsSchema (..)
@@ -22,7 +23,7 @@ import LangChain.Core.Tools
   , toolArgs
   , toolCallSchema
   )
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
 
 -- | An argument declaration that exercises every 'ArgSpec' field.
 arg :: ArgSpec
@@ -168,9 +169,15 @@ spec = describe "LangChain.Core.Tools" $ do
             ToolRun
               { toolRunCallId = Just "call_1"
               , toolRunInjectedArgs = mempty
+              , toolRunManager = Nothing
+              , toolRunStart = defaultStartOptions
               }
       toolRunCallId context `shouldBe` Just "call_1"
       toolRunInjectedArgs context `shouldBe` mempty
+      case toolRunManager context of
+        Nothing -> pure ()
+        Just _ -> expectationFailure "expected no callback manager"
+      toolRunStart context `shouldBe` defaultStartOptions
       baseToolName tool `shouldBe` "foo"
       baseToolDescription tool `shouldBe` "Docstring thing."
       baseToolReturnDirect tool `shouldBe` False

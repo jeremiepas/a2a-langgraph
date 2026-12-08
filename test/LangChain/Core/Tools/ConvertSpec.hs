@@ -4,6 +4,7 @@ import Control.Exception (evaluate, try)
 import Data.Aeson (Value (..), object, (.=))
 import Data.Text (Text)
 import qualified Data.Text as Text
+import LangChain.Core.Callbacks (defaultStartOptions)
 import LangChain.Core.Tools.Base
   ( ArgSpec (..)
   , ArgsSchema (..)
@@ -199,6 +200,8 @@ spec = describe "LangChain.Core.Tools.Convert" $ do
             ToolRun
               { toolRunCallId = Nothing
               , toolRunInjectedArgs = mempty
+              , toolRunManager = Nothing
+              , toolRunStart = defaultStartOptions
               }
       outcome <-
         (try (runTool base arguments run) :: IO (Either ToolFailure ToolResult))
