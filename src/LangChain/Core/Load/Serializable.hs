@@ -17,9 +17,11 @@ module LangChain.Core.Load.Serializable
   , lcNamespace
   , objectFields
   , toSerialized
+  , serializedToValue
   ) where
 
-import Data.Aeson (Value (..), toJSON)
+import Data.Aeson (Value (..), object, toJSON, (.=))
+import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -277,3 +279,50 @@ toSerialized value
         { serializedId = lcId (Proxy @a)
         , serializedRepr = lcRepr value
         }
+
+-- | Write a serialized value as its @lc=1@ JSON envelope.
+--
+-- A constructor carries its identifier and constructor arguments; a secret
+-- carries only its identifier; an object that does not opt in carries its
+-- identifier and the type's best-effort representation, or @null@ when the
+-- type gives none.
+serializedToValue :: Serialized -> Value
+serializedToValue serialized = case serialized of
+  SerializedConstructor identifier kwargs ->
+    object
+      [ "lc" .= (1 :: Int)
+      , "type" .= ("constructor" :: Text)
+      , "id" .= identifier
+      , "kwargs" .= lcValueObject kwargs
+      ]
+  SerializedSecret identifier ->
+    object
+      [ "lc" .= (1 :: Int)
+      , "type" .= ("secret" :: Text)
+      , "id" .= identifier
+      ]
+  SerializedNotImplemented identifier reprText ->
+    object
+      [ "lc" .= (1 :: Int)
+      , "type" .= ("not_implemented" :: Text)
+      , "id" .= identifier
+      , "repr" .= reprText
+      ]
+
+-- | Write constructor arguments as a JSON object.
+lcValueObject :: LCFields -> Value
+lcValueObject (LCFields values) =
+  Object
+    ( KeyMap.fromList
+        [ (Key.fromText key, lcValueToValue value)
+        | (key, value) <- Map.toList values
+        ]
+    )
+
+-- | Write one constructor-argument value as JSON.
+lcValueToValue :: LCValue -> Value
+lcValueToValue = \case
+  LCPlain value -> value
+  LCNested (SomeSerializable nested) -> serializedToValue (toSerialized nested)
+  LCList values -> toJSON (map lcValueToValue values)
+  LCMap values -> lcValueObject (LCFields values)

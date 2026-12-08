@@ -8,6 +8,7 @@ import Data.List (isInfixOf)
 import Data.Map.Strict qualified as Map
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
+import qualified Data.Text as Text
 import LangChain.Core.Load.Serializable
   ( LCField (..)
   , LCFields (..)
@@ -16,6 +17,7 @@ import LangChain.Core.Load.Serializable
   , Serialized (..)
   , lcNamespace
   , objectFields
+  , serializedToValue
   , toSerialized
   )
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
@@ -25,6 +27,33 @@ data OptOut = OptOut
 
 instance LCSerializable OptOut where
   lcId _ = ["tests", "load", "OptOut"]
+
+-- | The caller type of the opt-out scenario: two fields and the default
+-- serialization opt-out. The representation names the type and its fields.
+data Foo = Foo
+  { fooBar :: !Int
+  , fooBaz :: !Text
+  }
+
+instance LCSerializable Foo where
+  lcId _ = ["tests", "load", "Foo"]
+  lcRepr value =
+    Just
+      ( "Foo(bar="
+          <> Text.pack (show (fooBar value))
+          <> ", baz='"
+          <> fooBaz value
+          <> "')"
+      )
+
+-- | An opaque value that is not JSON data and does not opt in, holding a
+-- single integer. Its representation names its class.
+newtype Opaque = Opaque Int
+
+instance LCSerializable Opaque where
+  lcId _ = ["tests", "load", "Opaque"]
+  lcRepr (Opaque value) =
+    Just ("Opaque(" <> Text.pack (show value) <> ")")
 
 -- | A type that opts into serialization and declares an explicit identifier.
 data Explicit = Explicit
@@ -224,12 +253,45 @@ spec = describe "LangChain.Core.Load" $ do
           "SUPER_SECRET" `isInfixOf` LBS.unpack written `shouldBe` False
         _ -> expectationFailure "expected the constructor form"
   describe "A value that does not opt in is written as not implemented" $ do
-    it "writes a null repr when the type gives none and keeps the identifier when only lcId is implemented" $
+    it "writes Foo as not_implemented with identifier tests.load.Foo and a repr naming bar 1 and baz hello" $ do
+      case toSerialized (Foo 1 "hello") of
+        SerializedNotImplemented ident repr -> do
+          ident `shouldBe` ["tests", "load", "Foo"]
+          repr `shouldBe` Just "Foo(bar=1, baz='hello')"
+        _ -> expectationFailure "expected the not_implemented form"
+      serializedToValue (toSerialized (Foo 1 "hello"))
+        `shouldBe` object
+          [ "lc" .= (1 :: Int)
+          , "type" .= ("not_implemented" :: Text)
+          , "id" .= (["tests", "load", "Foo"] :: [Text])
+          , "repr" .= Just ("Foo(bar=1, baz='hello')" :: Text)
+          ]
+    it "writes an opaque object holding 42 as not_implemented with a repr naming its class" $ do
+      case toSerialized (Opaque 42) of
+        SerializedNotImplemented ident repr -> do
+          ident `shouldBe` ["tests", "load", "Opaque"]
+          repr `shouldBe` Just "Opaque(42)"
+        _ -> expectationFailure "expected the not_implemented form"
+      serializedToValue (toSerialized (Opaque 42))
+        `shouldBe` object
+          [ "lc" .= (1 :: Int)
+          , "type" .= ("not_implemented" :: Text)
+          , "id" .= (["tests", "load", "Opaque"] :: [Text])
+          , "repr" .= Just ("Opaque(42)" :: Text)
+          ]
+    it "writes a null repr when the type gives none and keeps the identifier when only lcId is implemented" $ do
       case toSerialized OptOut of
         SerializedNotImplemented ident repr -> do
           ident `shouldBe` ["tests", "load", "OptOut"]
           repr `shouldBe` Nothing
         _ -> expectationFailure "expected the not_implemented form"
+      serializedToValue (toSerialized OptOut)
+        `shouldBe` object
+          [ "lc" .= (1 :: Int)
+          , "type" .= ("not_implemented" :: Text)
+          , "id" .= (["tests", "load", "OptOut"] :: [Text])
+          , "repr" .= (Nothing :: Maybe Text)
+          ]
   describe "User dictionaries that look like the object format are escaped" $ pure ()
   describe "Only declared identifiers are built" $ pure ()
   describe "Old identifiers are translated to current ones" $ pure ()
