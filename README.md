@@ -935,11 +935,11 @@ interpret stays a non-standard block, so an unknown provider block survives a ro
 lives in the modules under `LangChain.Core.Messages.Content`:
 
 - `LangChain.Core.Messages.Content`: the block sum and its text and non-standard arms, the
-  text-block factory, the data-block predicate, and the JSON form.
+  text-block factory, the data-block predicate, and the JSON form the readers and writers use.
 - `LangChain.Core.Messages.Content.Translate`: the translator interface that maps a block to and
   from a provider's JSON form.
 - `LangChain.Core.Messages.Content.Registry`: the translator registry that holds one translator per
-  provider.
+  provider, keyed by the provider's name.
 - `LangChain.Core.Messages.Content.Normalize`: the normalisation of a message's content blocks.
 - `LangChain.Core.Messages.Content.OpenAI`: the OpenAI translator.
 - `LangChain.Core.Messages.Content.Anthropic`: the Anthropic translator.
@@ -983,6 +983,45 @@ form. Its blocks are an image block and a tool-call block: the text block carrie
 annotations and the metadata, the image block carries an image URL and its optional `detail` level,
 and the tool-call block carries the tool name, the JSON argument object, the `id` and the `type`
 marker.
+
+### The Anthropic translator
+
+`LangChain.Core.Messages.Content.Anthropic` maps the library's blocks to the Anthropic message
+content form. Its blocks are a thinking block and a tool-use block: the text block carries the text,
+the annotations and the metadata, the thinking block carries the thinking text with the `thinking`
+marker, and the tool-use block carries the tool name, the JSON argument object, the `id` and the
+`type` marker.
+
+### The Bedrock translator
+
+`LangChain.Core.Messages.Content.Bedrock` maps the library's blocks to the Bedrock message content
+form. Its blocks are a text block and a thinking block: the text block carries the text, the
+annotations and the metadata, and the thinking block carries the thinking text with the Bedrock
+thinking marker.
+
+### The Bedrock Converse translator
+
+`LangChain.Core.Messages.Content.BedrockConverse` maps the library's blocks to the Bedrock Converse
+message content form. It handles the same arms the Bedrock translator uses, rewritten for the
+Converse request shape, which nests the thinking and tool-use blocks under their own objects.
+
+### The Google GenAI translator
+
+`LangChain.Core.Messages.Content.GoogleGenAI` maps the library's blocks to the Google GenAI message
+content form. Its blocks are a thinking block and a tool-calling block: the text block carries the
+text, the annotations and the metadata, the thinking block carries the thinking text, and the
+tool-calling block carries the tool declarations the model is asked to call.
+
+### The Google Vertex AI translator
+
+`LangChain.Core.Messages.Content.GoogleVertexAI` maps the library's blocks to the Google Vertex AI
+message content form. It handles the same arms the Google GenAI translator does, rewritten for the
+Vertex AI request shape.
+
+### The Groq translator
+
+`LangChain.Core.Messages.Content.Groq` maps the library's blocks to the Groq message content form.
+It handles the same arms the Anthropic translator does, rewritten for the Groq request shape.
 
 ### The LangChain v0 translator
 

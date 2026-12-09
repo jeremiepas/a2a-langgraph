@@ -7,9 +7,11 @@
 -- The message layer stores content as a text or an ordered list of blocks. This
 -- module supplies the block sum, the text and non-standard records, and the
 -- list-level readers and writers that 'LangChain.Core.Messages.Base' wraps. The
--- provider translators of the content-blocks change extend the sum with the
--- multimodal and tool-call arms; the text and non-standard arms are the ones the
--- message layer needs first.
+-- content-blocks change adds the multimodal and tool-call arms the providers use;
+-- the text and non-standard arms are the ones the message layer needs first. The
+-- provider translators extend the sum with the arms they understand and map each
+-- block to the JSON its API expects, and the translator registry holds one
+-- translator per provider, keyed by its name.
 module LangChain.Core.Messages.Content
   ( ContentBlock (..)
   , TextContentBlock (..)
@@ -122,9 +124,12 @@ data BlockIndex
 
 -- | Read a JSON value as a content block.
 --
--- A bare string becomes a text block. An object whose @type@ is @text@ and
--- whose @text@ is a string becomes a text block; every other value stays a
--- non-standard block, so an unknown provider block survives a round trip.
+-- A bare string becomes a text block. An object whose @type@ is @text@ and whose
+-- @text@ is a string becomes a text block; every other value stays a non-standard
+-- block, so an unknown provider block survives a round trip. A text block reads its
+-- annotations from an @annotations@ array and its optional identifier, index and
+-- provider extras; a non-standard block keeps the whole value and its optional
+-- identifier and index.
 contentBlockFromValue :: Value -> ContentBlock
 contentBlockFromValue value@(Object objectValue)
   | lookupText "type" objectValue == Just "text"
@@ -151,6 +156,11 @@ contentBlockFromValue value =
   NonStandardBlock (NonStandardContentBlock value Nothing Nothing)
 
 -- | Write a content block in its Python JSON form.
+--
+-- A text block is written as an object with @type@ @text@ and its @text@; its
+-- optional annotations, identifier, index and provider extras are added. A
+-- non-standard block is written as its value with the optional identifier and index
+-- added, so an unknown block survives a round trip.
 contentBlockToValue :: ContentBlock -> Value
 contentBlockToValue (TextBlock block) =
   object
@@ -170,7 +180,8 @@ contentBlockToValue (NonStandardBlock block) =
 
 -- | Read a JSON array as an ordered list of content blocks.
 --
--- A non-array value is read as the empty list, following the Python reader.
+-- A non-array value is read as the empty list, following the Python reader. Each
+-- element is read with 'contentBlockFromValue'.
 blocksFromValue :: Value -> [ContentBlock]
 blocksFromValue (Array values) = map contentBlockFromValue (toList values)
 blocksFromValue _ = []
