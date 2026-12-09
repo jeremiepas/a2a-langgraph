@@ -204,12 +204,12 @@ observationText value = renderJson value
 
 -- | Render a JSON value with a space after every comma and colon.
 renderJson :: Value -> Text
-renderJson (Object object) =
+renderJson (Object fields) =
   "{"
     <> Text.intercalate
       ", "
       [ renderJson (String (Key.toText key)) <> ": " <> renderJson value
-      | (key, value) <- KeyMap.toList object
+      | (key, value) <- KeyMap.toList fields
       ]
     <> "}"
 renderJson (Array values) =

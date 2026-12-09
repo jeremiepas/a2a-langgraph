@@ -97,13 +97,13 @@ chatGenerationTextFor message =
 -- A legacy block is a JSON object with a @text@ member and no @type@ member, or
 -- a @type@ member that is @null@.
 isLegacyBlock :: Value -> Bool
-isLegacyBlock (Object object) =
-  KeyMap.member "text" object && not (hasType object)
+isLegacyBlock (Object fields) =
+  KeyMap.member "text" fields && not (hasType fields)
 isLegacyBlock _ = False
 
 -- | Whether a JSON object has a non-null @type@ member.
 hasType :: KeyMap.KeyMap Value -> Bool
-hasType object = case KeyMap.lookup "type" object of
+hasType fields = case KeyMap.lookup "type" fields of
   Nothing -> False
   Just Null -> False
   Just _ -> True
@@ -115,21 +115,21 @@ legacyContentText = Text.concat . map legacyBlockText
 -- | The text one block contributes in the legacy branch.
 legacyBlockText :: Value -> Text
 legacyBlockText (String text) = text
-legacyBlockText (Object object)
-  | isLegacyBlock (Object object) = textMember object
-  | lookupString "type" object == Just "text" = textMember object
+legacyBlockText (Object fields)
+  | isLegacyBlock (Object fields) = textMember fields
+  | lookupString "type" fields == Just "text" = textMember fields
   | otherwise = ""
 legacyBlockText _ = ""
 
 -- | The @text@ member of a JSON object, or the empty text.
 textMember :: KeyMap.KeyMap Value -> Text
-textMember object = case KeyMap.lookup "text" object of
+textMember fields = case KeyMap.lookup "text" fields of
   Just (String text) -> text
   _ -> ""
 
 -- | Look a string member up in a JSON object.
 lookupString :: Key -> KeyMap.KeyMap Value -> Maybe Text
-lookupString key object = case KeyMap.lookup key object of
+lookupString key fields = case KeyMap.lookup key fields of
   Just (String value) -> Just value
   _ -> Nothing
 
