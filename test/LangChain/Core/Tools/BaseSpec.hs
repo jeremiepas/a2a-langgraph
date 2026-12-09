@@ -27,6 +27,7 @@ import LangChain.Core.Callbacks
   , CallbackManager (..)
   , emptyManager
   , defaultStartOptions
+  , defaultHandlerIgnore
   )
 import LangChain.Core.Tools.Base
   ( ArgSpec (..)
@@ -677,6 +678,8 @@ spec = describe "LangChain.Core.Tools.Base" $ do
         recordingHandler recording =
           CallbackHandler
             { handlerName = "recording"
+            , handlerIgnore = defaultHandlerIgnore
+            , handlerRaiseError = False
             , handlerOn = \event -> modifyIORef' recording (event :)
             }
         countWhen predicate = length . filter predicate
