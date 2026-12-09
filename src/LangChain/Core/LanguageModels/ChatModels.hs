@@ -1795,12 +1795,12 @@ formatContent content = case content of
 formatBlock :: Value -> Value
 formatBlock block@(Object object)
   | lookupString "type" object == Just "image"
-  , isDataBlock object
+  , isDataContentBlock block
   , not (KeyMap.member "file_id" object)
   , lookupString "source_type" object /= Just "id" =
       Object (convertImageBlock object)
   | lookupString "type" object == Just "file"
-  , isDataBlock object
+  , isDataContentBlock block
   , KeyMap.member "base64" object =
       Object (convertFileBlock object)
   | KeyMap.size object == 1
@@ -1816,23 +1816,6 @@ formatBlock block@(Object object)
         _ -> block
   | otherwise = block
 formatBlock block = block
-
--- | Whether a content block carries data.
-isDataBlock :: KeyMap.KeyMap Value -> Bool
-isDataBlock object =
-  (typeIsData && hasDataMember) || sourceTypeHasData
-  where
-    typeIsData =
-      lookupString "type" object
-        `elem` map Just ["image", "file", "audio", "video", "text"]
-    hasDataMember =
-      any (`KeyMap.member` object) ["url", "base64", "file_id", "text"]
-    sourceTypeHasData =
-      case lookupString "source_type" object of
-        Just "url" -> KeyMap.member "url" object
-        Just "base64" -> KeyMap.member "data" object
-        Just "id" -> KeyMap.member "id" object
-        _ -> False
 
 -- | Convert an image data block to the OpenAI form.
 convertImageBlock :: KeyMap.KeyMap Value -> KeyMap.KeyMap Value

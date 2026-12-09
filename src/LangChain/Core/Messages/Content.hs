@@ -34,6 +34,22 @@ module LangChain.Core.Messages.Content
   , Citation (..)
   , NonStandardAnnotation (..)
   , BlockIndex (..)
+  , ContentError (..)
+  , CreateOptions (..)
+  , defaultCreateOptions
+  , contentAutoId
+  , createTextBlock
+  , createReasoningBlock
+  , createToolCallBlock
+  , createCitation
+  , createNonStandardBlock
+  , createImageBlock
+  , createAudioBlock
+  , createVideoBlock
+  , createFileBlock
+  , createPlainTextBlock
+  , isDataContentBlock
+  , isDataBlock
   , contentBlockFromValue
   , contentBlockToValue
   , blocksFromValue
@@ -48,8 +64,11 @@ import Data.Aeson.Types (Pair, Result (..))
 import Data.Foldable (toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
+import qualified Data.Text as Text
+import qualified Data.UUID as UUID
+import qualified Data.UUID.V4 as UUID
 import qualified Data.Vector as Vector
 
 -- | One block of a message content.
@@ -1115,3 +1134,361 @@ lookupExtras objectValue =
         | (key, value) <- KeyMap.toList extras
         ]
     _ -> Map.empty
+
+-- | Why a factory refused to build a block.
+--
+-- 'ContentMissingSource' and 'ContentMissingMimeType' come from the factories of
+-- the data blocks; 'ContentUnsupportedBlock' and 'ContentFileUrlUnsupported'
+-- come from the reverse conversions, which refuse a block kind the request
+-- format cannot carry.
+data ContentError
+  = ContentMissingSource !Text
+  -- ^ None of @url@, @base64@ and @file_id@ named a source.
+  | ContentMissingMimeType !Text
+  -- ^ Base64 data was given without a MIME type.
+  | ContentUnsupportedBlock !Text
+  -- ^ The request format cannot carry the block kind.
+  | ContentFileUrlUnsupported !Text
+  -- ^ The request format cannot carry a file given by URL.
+  deriving stock (Eq, Show)
+
+-- | The text the factories answer when a block names no source.
+missingSourceMessage :: Text
+missingSourceMessage = "Must provide one of: url, base64, or file_id"
+
+-- | The text the factories answer when base64 data carries no MIME type.
+missingMimeTypeMessage :: Text
+missingMimeTypeMessage = "mime_type is required when using base64 data"
+
+-- | The options the factories share: an identifier, a position and extra fields.
+--
+-- A factory whose block carries no identifier generates one with
+-- 'contentAutoId'. The extra fields whose value is JSON @null@ are dropped, as
+-- the Python keyword arguments keep only the fields that name a value.
+data CreateOptions = CreateOptions
+  { createOptionId :: !(Maybe Text)
+  -- ^ The identifier of the block; the factory generates one when absent.
+  , createOptionIndex :: !(Maybe BlockIndex)
+  -- ^ The optional position of the block in a streamed list.
+  , createOptionExtras :: !(Map Text Value)
+  -- ^ The extra fields carried alongside the block.
+  }
+
+-- | The options a factory fills in itself.
+defaultCreateOptions :: CreateOptions
+defaultCreateOptions = CreateOptions Nothing Nothing Map.empty
+
+-- | The extra fields of the options, without the fields whose value is null.
+createOptionsExtras :: CreateOptions -> Map Text Value
+createOptionsExtras options =
+  Map.filter (not . isNullValue) (createOptionExtras options)
+
+-- | Whether a JSON value is @null@.
+isNullValue :: Value -> Bool
+isNullValue Null = True
+isNullValue _ = False
+
+-- | The first error of the checks, when a factory is refused.
+firstError :: [Maybe ContentError] -> Maybe ContentError
+firstError checks =
+  case [Just err | Just err <- checks] of
+    Just err : _ -> Just err
+    _ -> Nothing
+
+-- | The prefix of a block identifier that LangChain generated automatically.
+--
+-- The message layer defines the same constant for the message identifiers; the
+-- factories of this module cannot import it because 'LangChain.Core.Messages.Base'
+-- reads the blocks of this module.
+contentAutoPrefix :: Text
+contentAutoPrefix = "lc_"
+
+-- | Return an identifier, generating a version 4 UUID when absent.
+--
+-- A present identifier is returned unchanged, so the generation is observable
+-- only in the blocks whose caller gives no identifier. A generated identifier
+-- is 'contentAutoPrefix' followed by a version 4 UUID, matching the Python
+-- @ensure_id@.
+contentAutoId :: Maybe Text -> IO Text
+contentAutoId (Just identifier) = pure identifier
+contentAutoId Nothing = (contentAutoPrefix <>) . UUID.toText <$> UUID.nextRandom
+
+-- | Build a text block from its text, its options and its annotations.
+--
+-- The factory generates an identifier when the options name none and keeps the
+-- extra fields whose value is not null.
+createTextBlock :: Text -> CreateOptions -> Maybe [Annotation] -> IO (Either ContentError ContentBlock)
+createTextBlock text options annotations = do
+  identifier <- contentAutoId (createOptionId options)
+  pure . Right . TextBlock $
+    TextContentBlock
+      { textBlockText = text
+      , textBlockAnnotations = fromMaybe [] annotations
+      , textBlockId = Just identifier
+      , textBlockIndex = createOptionIndex options
+      , textBlockExtras = createOptionsExtras options
+      }
+
+-- | Build a reasoning block from its reasoning text, which defaults to empty.
+createReasoningBlock :: Maybe Text -> CreateOptions -> IO (Either ContentError ContentBlock)
+createReasoningBlock reasoning options = do
+  identifier <- contentAutoId (createOptionId options)
+  pure . Right . ReasoningBlock $
+    ReasoningContentBlock
+      { reasoningBlockReasoning = Just (fromMaybe "" reasoning)
+      , reasoningBlockId = Just identifier
+      , reasoningBlockIndex = createOptionIndex options
+      , reasoningBlockExtras = createOptionsExtras options
+      , reasoningBlockUnknownFields = Map.empty
+      }
+
+-- | Build a tool-call block from its name, its arguments and its options.
+--
+-- The factory generates an identifier when the options name none, as the Python
+-- @create_tool_call@ does for a call without one.
+createToolCallBlock :: Text -> Value -> CreateOptions -> IO (Either ContentError ContentBlock)
+createToolCallBlock name args options = do
+  identifier <- contentAutoId (createOptionId options)
+  pure . Right . ToolCallBlock $
+    ToolCallContentBlock
+      { toolCallBlockId = Just identifier
+      , toolCallBlockName = name
+      , toolCallBlockArgs = args
+      , toolCallBlockIndex = createOptionIndex options
+      , toolCallBlockExtras = createOptionsExtras options
+      , toolCallBlockUnknownFields = Map.empty
+      }
+
+-- | Build a citation from its source fields and its options.
+--
+-- The factory generates an identifier when the options name none. The start and
+-- end indices are offsets of the response text, not of the source document.
+createCitation ::
+  CreateOptions ->
+  Maybe Text ->
+  Maybe Text ->
+  Maybe Int ->
+  Maybe Int ->
+  Maybe Text ->
+  IO (Either ContentError Annotation)
+createCitation options url title startIndex endIndex citedText = do
+  identifier <- contentAutoId (createOptionId options)
+  pure . Right . CitationAnnotation $
+    Citation
+      { citationId = Just identifier
+      , citationUrl = url
+      , citationTitle = title
+      , citationStartIndex = startIndex
+      , citationEndIndex = endIndex
+      , citationCitedText = citedText
+      , citationExtras = createOptionsExtras options
+      }
+
+-- | Build a non-standard block from its value object, its identifier and index.
+--
+-- The factory generates an identifier when the options name none. The block
+-- carries no extras: provider-specific data belongs in the value.
+createNonStandardBlock :: Value -> CreateOptions -> IO (Either ContentError ContentBlock)
+createNonStandardBlock value options = do
+  identifier <- contentAutoId (createOptionId options)
+  pure . Right . NonStandardBlock $
+    NonStandardContentBlock
+      { nonStandardBlockTyped = True
+      , nonStandardBlockValue = value
+      , nonStandardBlockId = Just identifier
+      , nonStandardBlockIndex = createOptionIndex options
+      }
+
+-- | Check the source the data factories share.
+--
+-- A block with none of @url@, @base64@ and @file_id@ is refused.
+sourceCheck :: Maybe Text -> Maybe Text -> Maybe Text -> Maybe ContentError
+sourceCheck url base64 fileId
+  | hasSource url base64 fileId = Nothing
+  | otherwise = Just (ContentMissingSource missingSourceMessage)
+
+-- | Check the MIME type the audio, the video and the file factories require.
+mimeCheck :: Maybe Text -> Maybe Text -> Maybe ContentError
+mimeCheck base64 mimeType
+  | isJust base64, isNoText mimeType = Just (ContentMissingMimeType missingMimeTypeMessage)
+  | otherwise = Nothing
+  where
+    isNoText Nothing = True
+    isNoText (Just text) = Text.null text
+
+-- | Whether at least one source field names data.
+hasSource :: Maybe Text -> Maybe Text -> Maybe Text -> Bool
+hasSource url base64 fileId =
+  isJust url || isJust base64 || isJust fileId
+
+-- | Build an image block.
+--
+-- The factory refuses a block with no source and, unlike the factories of the
+-- other data kinds, accepts base64 data without a MIME type.
+createImageBlock ::
+  Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> CreateOptions -> IO (Either ContentError ContentBlock)
+createImageBlock url base64 fileId mimeType options =
+  case sourceCheck url base64 fileId of
+    Just err -> pure (Left err)
+    Nothing -> do
+      (identifier, extras) <- autoParts options
+      pure . Right . ImageBlock $
+        ImageContentBlock
+          { imageBlockFileId = fileId
+          , imageBlockMimeType = mimeType
+          , imageBlockUrl = url
+          , imageBlockBase64 = base64
+          , imageBlockId = Just identifier
+          , imageBlockIndex = createOptionIndex options
+          , imageBlockExtras = extras
+          , imageBlockUnknownFields = Map.empty
+          }
+
+-- | Build an audio block, which refuses base64 data without a MIME type.
+createAudioBlock ::
+  Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> CreateOptions -> IO (Either ContentError ContentBlock)
+createAudioBlock url base64 fileId mimeType options =
+  dataFactory audioWrap url base64 fileId mimeType options
+
+-- | Build a video block, which refuses base64 data without a MIME type.
+createVideoBlock ::
+  Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> CreateOptions -> IO (Either ContentError ContentBlock)
+createVideoBlock url base64 fileId mimeType options =
+  dataFactory videoWrap url base64 fileId mimeType options
+
+-- | Build a file block, which refuses base64 data without a MIME type.
+createFileBlock ::
+  Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> CreateOptions -> IO (Either ContentError ContentBlock)
+createFileBlock url base64 fileId mimeType options =
+  dataFactory fileWrap url base64 fileId mimeType options
+
+-- | Build a data block of the given kind after the shared checks.
+dataFactory ::
+  (DataFields -> Maybe Text -> Maybe BlockIndex -> Map Text Value -> ContentBlock) ->
+  Maybe Text ->
+  Maybe Text ->
+  Maybe Text ->
+  Maybe Text ->
+  CreateOptions ->
+  IO (Either ContentError ContentBlock)
+dataFactory wrap url base64 fileId mimeType options =
+  case firstError [sourceCheck url base64 fileId, mimeCheck base64 mimeType] of
+    Just err -> pure (Left err)
+    Nothing -> do
+      (identifier, extras) <- autoParts options
+      let fields =
+            DataFields
+              { dataFieldFileId = fileId
+              , dataFieldMimeType = mimeType
+              , dataFieldUrl = url
+              , dataFieldBase64 = base64
+              }
+      pure . Right $ wrap fields (Just identifier) (createOptionIndex options) extras
+
+-- | Build an audio block from its checked fields.
+audioWrap :: DataFields -> Maybe Text -> Maybe BlockIndex -> Map Text Value -> ContentBlock
+audioWrap fields identifier index extras =
+  AudioBlock
+    AudioContentBlock
+      { audioBlockFileId = dataFieldFileId fields
+      , audioBlockMimeType = dataFieldMimeType fields
+      , audioBlockUrl = dataFieldUrl fields
+      , audioBlockBase64 = dataFieldBase64 fields
+      , audioBlockId = identifier
+      , audioBlockIndex = index
+      , audioBlockExtras = extras
+      , audioBlockUnknownFields = Map.empty
+      }
+
+-- | Build a video block from its checked fields.
+videoWrap :: DataFields -> Maybe Text -> Maybe BlockIndex -> Map Text Value -> ContentBlock
+videoWrap fields identifier index extras =
+  VideoBlock
+    VideoContentBlock
+      { videoBlockFileId = dataFieldFileId fields
+      , videoBlockMimeType = dataFieldMimeType fields
+      , videoBlockUrl = dataFieldUrl fields
+      , videoBlockBase64 = dataFieldBase64 fields
+      , videoBlockId = identifier
+      , videoBlockIndex = index
+      , videoBlockExtras = extras
+      , videoBlockUnknownFields = Map.empty
+      }
+
+-- | Build a file block from its checked fields.
+fileWrap :: DataFields -> Maybe Text -> Maybe BlockIndex -> Map Text Value -> ContentBlock
+fileWrap fields identifier index extras =
+  FileBlock
+    FileContentBlock
+      { fileBlockFileId = dataFieldFileId fields
+      , fileBlockMimeType = dataFieldMimeType fields
+      , fileBlockUrl = dataFieldUrl fields
+      , fileBlockBase64 = dataFieldBase64 fields
+      , fileBlockId = identifier
+      , fileBlockIndex = index
+      , fileBlockExtras = extras
+      , fileBlockUnknownFields = Map.empty
+      }
+
+-- | Build the generated identifier and the extra fields of the options.
+autoParts :: CreateOptions -> IO (Text, Map Text Value)
+autoParts options = do
+  identifier <- contentAutoId (createOptionId options)
+  pure (identifier, createOptionsExtras options)
+
+-- | Build a plain-text document block.
+--
+-- The MIME type is always @text\\/plain@ and no source is required, as the
+-- Python @create_plaintext_block@ performs no source check.
+createPlainTextBlock ::
+  Maybe Text -> Maybe Text -> Maybe Text -> CreateOptions -> IO (Either ContentError ContentBlock)
+createPlainTextBlock text title context options = do
+  identifier <- contentAutoId (createOptionId options)
+  pure . Right . TextPlainBlock $
+    PlainTextContentBlock
+      { plainTextBlockText = text
+      , plainTextBlockTitle = title
+      , plainTextBlockContext = context
+      , plainTextBlockFileId = Nothing
+      , plainTextBlockUrl = Nothing
+      , plainTextBlockBase64 = Nothing
+      , plainTextBlockId = Just identifier
+      , plainTextBlockIndex = createOptionIndex options
+      , plainTextBlockExtras = createOptionsExtras options
+      , plainTextBlockUnknownFields = Map.empty
+      }
+
+-- | The type literals of the multimodal data blocks of either version.
+dataContentBlockTypes :: [Text]
+dataContentBlockTypes = ["image", "video", "audio", "text-plain", "file"]
+
+-- | Whether a JSON block carries multimodal data.
+--
+-- The predicate accepts the five data kinds when one of their source fields is
+-- present, and the legacy blocks whose @source_type@ names a source that is
+-- also present, so an old-style image by URL or by base64 answer yes too.
+isDataContentBlock :: Value -> Bool
+isDataContentBlock (Object objectValue)
+  | Just kind <- lookupText "type" objectValue
+  , kind `elem` dataContentBlockTypes
+  , any (`KeyMap.member` objectValue) ["url", "base64", "file_id", "text"] =
+      True
+  | Just kind <- lookupText "type" objectValue
+  , kind `elem` dataContentBlockTypes
+  , Just (String sourceType) <- KeyMap.lookup "source_type" objectValue =
+      (sourceType == "url" && KeyMap.member "url" objectValue)
+        || (sourceType == "base64" && KeyMap.member "data" objectValue)
+        || (sourceType == "id" && KeyMap.member "id" objectValue)
+        || (sourceType == "text" && KeyMap.member "url" objectValue)
+  | otherwise = False
+isDataContentBlock _ = False
+
+-- | Whether a block is one of the multimodal data arms.
+isDataBlock :: ContentBlock -> Bool
+isDataBlock (ImageBlock _) = True
+isDataBlock (AudioBlock _) = True
+isDataBlock (VideoBlock _) = True
+isDataBlock (FileBlock _) = True
+isDataBlock (TextPlainBlock _) = True
+isDataBlock _ = False
+

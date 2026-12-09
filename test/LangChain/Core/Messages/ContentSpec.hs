@@ -1,11 +1,15 @@
 module LangChain.Core.Messages.ContentSpec (spec) where
 
+import Control.Monad (void)
 import Data.Aeson (Value (..), object, (.=))
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KeyMap
+import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
 import LangChain.Core.Messages.Content
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy)
 
 -- | The JSON object of one block of each of the fifteen kinds.
 blockObjects :: [(Text, Value)]
@@ -123,13 +127,73 @@ blockObjects =
     )
   ]
 
--- | Round-trip every block kind through the reader and the writer.
+-- | Round-trip a JSON block through the reader and the writer.
 roundTrips :: Value -> Value
 roundTrips = contentBlockToValue . contentBlockFromValue
 
--- | One value of every arm of the block sum.
+-- | One arm built from each JSON kind of the known kinds.
 blocks :: [ContentBlock]
 blocks = map (contentBlockFromValue . snd) blockObjects
+
+-- | The field a block writes, keyed by its name.
+blockFields :: ContentBlock -> Map Text Value
+blockFields block =
+  case contentBlockToValue block of
+    Object fields ->
+      Map.fromList
+        [ (Key.toText key, value)
+        | (key, value) <- KeyMap.toList fields
+        ]
+    _ -> Map.empty
+
+-- | The field a block writes for the given name.
+blockField :: ContentBlock -> Text -> Maybe Value
+blockField block key = Map.lookup key (blockFields block)
+
+-- | Whether a text is @lc_@ followed by a version 4 UUID.
+isAutoId :: Text -> Bool
+isAutoId identifier =
+  Text.isPrefixOf "lc_" identifier
+    && Text.length identifier == 39
+    && Text.all (`elem` ("0123456789abcdef-" :: String)) (Text.drop 4 identifier)
+    && Text.index identifier 17 == '4'
+    && Text.index identifier 22 `elem` ("89ab" :: String)
+
+-- | Read the text of a JSON string value.
+stringOf :: Value -> Text
+stringOf (String text) = text
+stringOf _ = ""
+
+-- | The citation the factory tests build.
+citation :: Annotation
+citation =
+  CitationAnnotation
+    Citation
+      { citationId = Nothing
+      , citationUrl = Nothing
+      , citationTitle = Nothing
+      , citationStartIndex = Nothing
+      , citationEndIndex = Nothing
+      , citationCitedText = Just "The weather is sunny."
+      , citationExtras = Map.empty
+      }
+
+-- | Assert that the result carries the expected error.
+assertError :: ContentError -> Either ContentError a -> IO ()
+assertError expected result = case result of
+  Left err -> err `shouldBe` expected
+  Right _ -> expectationFailure "expected an error"
+
+-- | The generated identifier the block writes, failing the example otherwise.
+--
+-- A failed example is an error, because the caller wants the identifier value.
+generatedId :: ContentBlock -> IO Text
+generatedId block =
+  case blockField block "id" of
+    Just value
+      | isAutoId (stringOf value) -> pure (stringOf value)
+      | otherwise -> error ("expected an lc_ UUID4 identifier: " <> show value)
+    _ -> error "expected an lc_ UUID4 identifier"
 
 spec :: Spec
 spec = describe "LangChain.Core.Messages.Content" $ do
@@ -237,3 +301,178 @@ spec = describe "LangChain.Core.Messages.Content" $ do
   describe "a non-standard block" $
     it "round-trips its payload and carries no extras" $
       roundTrips (snd (last blockObjects)) `shouldBe` snd (last blockObjects)
+
+  describe "the factories" $ do
+    it "generates an lc_ UUID4 identifier for a text block built without one" $ do
+      result <- createTextBlock "Hello" defaultCreateOptions Nothing
+      case result of
+        Right (TextBlock block) ->
+          case textBlockId block of
+            Just identifier -> identifier `shouldSatisfy` isAutoId
+            _ -> expectationFailure "expected a generated identifier"
+        _ -> expectationFailure "expected a text block"
+
+    it "keeps the identifier a caller supplies" $ do
+      result <-
+        createTextBlock "Hello" defaultCreateOptions {createOptionId = Just "call_1"} Nothing
+      result
+        `shouldBe` Right (TextBlock (TextContentBlock "Hello" [] (Just "call_1") Nothing Map.empty))
+
+    it "keeps the extras that are not null and drops the null ones" $ do
+      result <-
+        createTextBlock
+          "Hello"
+          defaultCreateOptions
+            { createOptionExtras = Map.fromList [("signature", String "abc"), ("cache", Null)] }
+          Nothing
+      case result of
+        Right (TextBlock block) ->
+          textBlockExtras block `shouldBe` Map.fromList [("signature", String "abc")]
+        _ -> expectationFailure "expected a text block"
+
+    it "writes a reasoning block without text as an empty reasoning and a generated identifier" $ do
+      result <- createReasoningBlock Nothing defaultCreateOptions
+      case result of
+        Right block@(ReasoningBlock _) -> do
+          identifier <- generatedId block
+          blockFields block
+            `shouldBe` Map.fromList
+              [ ("type", String "reasoning")
+              , ("reasoning", String "")
+              , ("id", String identifier)
+              ]
+        _ -> error "expected a reasoning block"
+
+    it "generates an identifier for a tool call without one" $ do
+      result <-
+        createToolCallBlock
+          "get_weather"
+          (object ["location" .= ("San Francisco" :: Text)])
+          defaultCreateOptions
+      case result of
+        Right block@(ToolCallBlock _) -> void (generatedId block)
+        _ -> error "expected a tool call block"
+
+    it "builds a non-standard block with a generated identifier and no extras" $ do
+      result <- createNonStandardBlock (object []) defaultCreateOptions
+      case result of
+        Right block@(NonStandardBlock _) -> do
+          blockField block "extras" `shouldBe` Nothing
+          void (generatedId block)
+        _ -> error "expected a non-standard block"
+
+    it "builds an image by URL without a base64 or a mime type" $ do
+      result <-
+        createImageBlock (Just "https://example.com/image.png") Nothing Nothing Nothing defaultCreateOptions
+      case result of
+        Right (ImageBlock block) -> do
+          imageBlockUrl block `shouldBe` Just "https://example.com/image.png"
+          imageBlockBase64 block `shouldBe` Nothing
+          imageBlockMimeType block `shouldBe` Nothing
+        _ -> expectationFailure "expected an image block"
+
+    it "builds an image by file identifier" $ do
+      result <- createImageBlock Nothing Nothing (Just "file-abc123") Nothing defaultCreateOptions
+      case result of
+        Right (ImageBlock block) ->
+          imageBlockFileId block `shouldBe` Just "file-abc123"
+        _ -> expectationFailure "expected an image block"
+
+    it "accepts an image of base64 without a mime type" $ do
+      result <- createImageBlock Nothing (Just "aGk=") Nothing Nothing defaultCreateOptions
+      case result of
+        Right (ImageBlock block) -> imageBlockBase64 block `shouldBe` Just "aGk="
+        _ -> expectationFailure "expected an image block"
+
+    it "refuses an image with no url, base64 or file_id" $
+      createImageBlock Nothing Nothing Nothing Nothing defaultCreateOptions
+        >>= assertError (ContentMissingSource "Must provide one of: url, base64, or file_id")
+
+    it "accepts an audio of base64 with its mime type" $ do
+      result <-
+        createAudioBlock Nothing (Just "<base64 string>") Nothing (Just "audio/wav") defaultCreateOptions
+      case result of
+        Right (AudioBlock block) -> do
+          audioBlockBase64 block `shouldBe` Just "<base64 string>"
+          audioBlockMimeType block `shouldBe` Just "audio/wav"
+          audioBlockUrl block `shouldBe` Nothing
+        _ -> expectationFailure "expected an audio block"
+
+    it "refuses an audio of base64 without a mime type" $
+      createAudioBlock Nothing (Just "<base64 string>") Nothing Nothing defaultCreateOptions
+        >>= assertError (ContentMissingMimeType "mime_type is required when using base64 data")
+
+    it "refuses a video of base64 without a mime type" $
+      createVideoBlock Nothing (Just "<base64 video>") Nothing Nothing defaultCreateOptions
+        >>= assertError (ContentMissingMimeType "mime_type is required when using base64 data")
+
+    it "builds a video by file identifier" $ do
+      result <- createVideoBlock Nothing Nothing (Just "vid_123") Nothing defaultCreateOptions
+      case result of
+        Right (VideoBlock block) -> videoBlockFileId block `shouldBe` Just "vid_123"
+        _ -> expectationFailure "expected a video block"
+
+    it "refuses a file with no source" $
+      createFileBlock Nothing Nothing Nothing Nothing defaultCreateOptions
+        >>= assertError (ContentMissingSource "Must provide one of: url, base64, or file_id")
+
+    it "refuses a file of base64 without a mime type" $
+      createFileBlock Nothing (Just "<base64 pdf>") Nothing Nothing defaultCreateOptions
+        >>= assertError (ContentMissingMimeType "mime_type is required when using base64 data")
+
+    it "writes a plain-text document with its title and a generated identifier" $ do
+      result <- createPlainTextBlock (Just "doc_text_1") (Just "doc_name_1") Nothing defaultCreateOptions
+      case result of
+        Right block@(TextPlainBlock _) -> do
+          blockField block "mime_type" `shouldBe` Just (String "text/plain")
+          blockField block "title" `shouldBe` Just (String "doc_name_1")
+          void (generatedId block)
+        _ -> error "expected a plain-text block"
+
+    it "builds a citation with a generated identifier" $ do
+      result <-
+        createCitation
+          defaultCreateOptions
+          (Just "https://example.com")
+          (Just "Example Site")
+          (Just 0)
+          (Just 13)
+          (Just "Test response")
+      case result of
+        Right (CitationAnnotation record) -> do
+          citationUrl record `shouldBe` Just "https://example.com"
+          citationStartIndex record `shouldBe` Just 0
+          case citationId record of
+            Just identifier -> identifier `shouldSatisfy` isAutoId
+            _ -> expectationFailure "expected a generated identifier"
+        _ -> expectationFailure "expected a citation annotation"
+
+  describe "the data-block predicates" $ do
+    it "answers yes for the five data kinds with a source field" $ do
+      isDataContentBlock (object ["type" .= ("video" :: Text), "file_id" .= ("vid_123" :: Text)])
+        `shouldBe` True
+      isDataContentBlock
+        (object ["type" .= ("text-plain" :: Text), "text" .= ("document content" :: Text)])
+        `shouldBe` True
+
+    it "answers no for a text block and for an image with no source" $ do
+      isDataContentBlock (object ["type" .= ("text" :: Text), "text" .= ("foo" :: Text)]) `shouldBe` False
+      isDataContentBlock (object ["type" .= ("image" :: Text)]) `shouldBe` False
+
+  describe "the typed data arm" $
+    it "is a data block where a text arm is not" $ do
+      isDataBlock
+        ( ImageBlock
+            ImageContentBlock
+              { imageBlockFileId = Nothing
+              , imageBlockMimeType = Nothing
+              , imageBlockUrl = Just "https://x"
+              , imageBlockBase64 = Nothing
+              , imageBlockId = Nothing
+              , imageBlockIndex = Nothing
+              , imageBlockExtras = Map.empty
+              , imageBlockUnknownFields = Map.empty
+              }
+        )
+        `shouldBe` True
+      isDataBlock (TextBlock (TextContentBlock "foo" [] Nothing Nothing Map.empty)) `shouldBe` False

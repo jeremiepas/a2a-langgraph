@@ -96,6 +96,7 @@ import LangChain.Core.Messages.Content
   , NonStandardContentBlock (..)
   , TextContentBlock (..)
   , blocksToValue
+  , contentBlockToValue
   )
 import qualified LangChain.Core.Messages.Function as Function
 import qualified LangChain.Core.Messages.Human as Human
@@ -336,7 +337,7 @@ toolCallBlockId (NonStandardBlock block) =
             Just (String callId) -> Just callId
             _ -> Nothing
     _ -> Nothing
-toolCallBlockId (TextBlock _) = Nothing
+toolCallBlockId _ = Nothing
 
 -- | Insert the reasoning text of the additional data at the front.
 --
@@ -353,7 +354,8 @@ addReasoningBlock additional blocks
 isReasoningBlock :: ContentBlock -> Bool
 isReasoningBlock (NonStandardBlock block) =
   blockValueType (nonStandardBlockValue block) == Just "reasoning"
-isReasoningBlock (TextBlock _) = False
+isReasoningBlock (ReasoningBlock _) = True
+isReasoningBlock _ = False
 
 -- | Read the type of a non-standard block value.
 blockValueType :: Value -> Maybe Text
@@ -685,6 +687,7 @@ xmlContentParts (BlockContent blocks) = concatMap blockParts blocks
       | otherwise = [escapeXml (textBlockText block)]
     blockParts (NonStandardBlock block) =
       maybe [] pure (formatContentBlockXml (nonStandardBlockValue block))
+    blockParts _ = []
 
 -- | Format one non-standard content block as XML.
 --
@@ -1620,7 +1623,7 @@ dropToolUseBlocks _ content = content
 keepContentBlock :: [Text] -> ContentBlock -> Bool
 keepContentBlock excluded (NonStandardBlock block) =
   not (isExcludedToolUseBlock excluded block)
-keepContentBlock _ (TextBlock _) = True
+keepContentBlock _ _ = True
 
 -- | Whether a non-standard block is an excluded provider @tool_use@ block.
 isExcludedToolUseBlock :: [Text] -> NonStandardContentBlock -> Bool
@@ -2435,12 +2438,12 @@ openAIContentValue format content =
 -- | Whether a content block is a text block.
 isTextBlock :: ContentBlock -> Bool
 isTextBlock (TextBlock _) = True
-isTextBlock (NonStandardBlock _) = False
+isTextBlock _ = False
 
 -- | Read the text of a text block.
 textBlockContent :: ContentBlock -> Text
 textBlockContent (TextBlock block) = textBlockText block
-textBlockContent (NonStandardBlock _) = ""
+textBlockContent _ = ""
 
 -- | The options of 'countTokensApproximately'.
 --
@@ -2639,6 +2642,8 @@ contentCharacterCount perImage (BlockContent blocks) =
   where
     step (chars, images) (TextBlock block) =
       (chars + Text.length (textBlockText block), images)
+    step (chars, images) (ImageBlock _) =
+      (chars, images + perImage)
     step (chars, images) (NonStandardBlock block) =
       case nonStandardBlockValue block of
         Object fields ->
@@ -2648,6 +2653,8 @@ contentCharacterCount perImage (BlockContent blocks) =
             "text" -> (chars + textFieldLength fields, images)
             _ -> (chars + blockValueLength block, images)
         _ -> (chars + blockValueLength block, images)
+    step (chars, images) block =
+      (chars + Text.length (pythonJson (contentBlockToValue block)), images)
 
     textFieldLength fields =
       case KeyMap.lookup "text" fields of
