@@ -91,6 +91,12 @@ import LangChain.Core.Messages.Base
   , normalizeMessages
   )
 import qualified LangChain.Core.Messages.Chat as Chat
+import LangChain.Core.Messages.Content.Registry
+import LangChain.Core.Messages.Content.Translate
+  ( MessageView (..)
+  , Translator (..)
+  , extractReasoningFromAdditionalKwargs
+  )
 import LangChain.Core.Messages.Content
   ( ContentBlock (..)
   , NonStandardContentBlock (..)
@@ -174,32 +180,6 @@ instance FromJSON MessageLike where
 toMessages :: [MessageLike] -> Either MessageError [Message]
 toMessages = traverse convertToMessage
 
--- | The view of a message that a provider content-block translator reads.
---
--- The view carries the content and the keyword maps as their Python JSON
--- forms, the tool calls as their Python dictionaries, and the chunk flag and
--- position. It is the boundary the content-blocks change's translators read,
--- so a translator never has to import the message records.
-data MessageView = MessageView
-  { viewContent :: !Value
-  -- ^ The content as a JSON string or array.
-  , viewToolCalls :: ![Value]
-  -- ^ The valid tool calls as Python dictionaries.
-  , viewToolCallChunks :: ![Value]
-  -- ^ The tool-call fragments as Python dictionaries.
-  , viewInvalidToolCalls :: ![Value]
-  -- ^ The invalid tool calls as Python dictionaries.
-  , viewAdditionalKwargs :: !(Map Text Value)
-  -- ^ The provider-specific additional data.
-  , viewResponseMetadata :: !(Map Text Value)
-  -- ^ The response metadata.
-  , viewChunkPosition :: !(Maybe AI.ChunkPosition)
-  -- ^ The position of the chunk in the stream, when it is a chunk.
-  , viewIsChunk :: !Bool
-  -- ^ Whether the view came from a chunk.
-  }
-  deriving stock (Eq, Show)
-
 -- | Build the translator view of a message.
 --
 -- The content is encoded as its Python JSON value, the tool calls and invalid
@@ -219,30 +199,6 @@ toMessageView message =
     , viewChunkPosition = Nothing
     , viewIsChunk = False
     }
-
--- | A provider content-block translator.
---
--- The function returns 'Nothing' when the translator declines the message, so
--- the caller falls back to its own best-effort parse.
-newtype Translator = Translator
-  { translateMessage :: MessageView -> Maybe [ContentBlock]
-  -- ^ Translate a whole message.
-  }
-
--- | The registered provider translators, keyed by model provider name.
-newtype TranslatorRegistry = TranslatorRegistry (Map Text Translator)
-
--- | The registry of provider translators.
---
--- The content-blocks change supplies the provider translators; until then the
--- registry is empty, and every provider lookup falls back to the best-effort
--- parse of 'contentBlocks'.
-defaultRegistry :: TranslatorRegistry
-defaultRegistry = TranslatorRegistry Map.empty
-
--- | Look up the translator named by a model provider.
-lookupTranslator :: Text -> TranslatorRegistry -> Maybe Translator
-lookupTranslator provider (TranslatorRegistry registry) = Map.lookup provider registry
 
 -- | Return the typed content blocks of a message.
 --
@@ -376,17 +332,6 @@ reasoningContentBlock reasoning =
       , nonStandardBlockId = Nothing
       , nonStandardBlockIndex = Nothing
       }
-
--- | Extract the reasoning text kept in the additional data.
---
--- The Python message layer reads @additional_kwargs["reasoning_content"]@, a
--- string that providers such as Ollama, DeepSeek, XAI and Groq set. A missing
--- key or a value that is not text gives 'Nothing'.
-extractReasoningFromAdditionalKwargs :: Map Text Value -> Maybe Text
-extractReasoningFromAdditionalKwargs additional =
-  case Map.lookup "reasoning_content" additional of
-    Just (String reasoning) -> Just reasoning
-    _ -> Nothing
 
 -- | Build a plain text block.
 plainTextBlock :: Text -> ContentBlock

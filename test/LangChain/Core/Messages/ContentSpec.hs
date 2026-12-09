@@ -1,7 +1,7 @@
 module LangChain.Core.Messages.ContentSpec (spec) where
 
 import Control.Monad (void)
-import Data.Aeson (Value (..), object, (.=))
+import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Map.Strict (Map)
@@ -9,6 +9,16 @@ import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
 import LangChain.Core.Messages.Content
+import LangChain.Core.Messages.Content.Translate
+  ( ChunkPosition (..)
+  , MessageView (..)
+  , Translator (..)
+  , extractReasoningFromAdditionalKwargs
+  , nonStandardBlock
+  , populateExtras
+  , toolCallId
+  , viewContentBlocks
+  )
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy)
 
 -- | The JSON object of one block of each of the fifteen kinds.
@@ -195,8 +205,112 @@ generatedId block =
       | otherwise -> error ("expected an lc_ UUID4 identifier: " <> show value)
     _ -> error "expected an lc_ UUID4 identifier"
 
+-- | The whole-message view of a content value, with no tool calls.
+toWholeView :: Value -> MessageView
+toWholeView content =
+  MessageView
+    { viewContent = content
+    , viewToolCalls = []
+    , viewToolCallChunks = []
+    , viewInvalidToolCalls = []
+    , viewAdditionalKwargs = Map.empty
+    , viewResponseMetadata = Map.empty
+    , viewChunkPosition = Nothing
+    , viewIsChunk = False
+    }
+
+-- | The chunk view that closes a stream.
+toChunkView :: MessageView
+toChunkView =
+  (toWholeView (String "hi"))
+    { viewChunkPosition = Just ChunkPositionLast
+    , viewIsChunk = True
+    }
+
 spec :: Spec
 spec = describe "LangChain.Core.Messages.Content" $ do
+  describe "the translator foundation" $ do
+    it "distinguishes Just [] from Nothing for a whole message" $ do
+      let view =
+            MessageView
+              { viewContent = String "hi"
+              , viewToolCalls = []
+              , viewToolCallChunks = []
+              , viewInvalidToolCalls = []
+              , viewAdditionalKwargs = Map.empty
+              , viewResponseMetadata = Map.empty
+              , viewChunkPosition = Nothing
+              , viewIsChunk = False
+              }
+          emptyAnswer = Translator (\_ -> Just []) (\_ -> Just [])
+          declined = Translator (\_ -> Nothing) (\_ -> Nothing)
+      translateMessage emptyAnswer view `shouldBe` Just []
+      translateMessage declined view `shouldBe` Nothing
+
+    it "gives a whole-message view no chunk position" $ do
+      let view = toWholeView (String "hi")
+      viewChunkPosition view `shouldBe` Nothing
+      viewIsChunk view `shouldBe` False
+      viewChunkPosition toChunkView `shouldBe` Just ChunkPositionLast
+
+    it "reads a tool call without an identifier as None" $
+      toolCallId (object ["name" .= ("foo" :: Text), "args" .= object []])
+        `shouldBe` Nothing
+
+    it "keeps a null entry in the populated extras" $
+      populateExtras ["type", "known"]
+        ( object
+            [ "type" .= ("text" :: Text)
+            , "known" .= ("kept-known" :: Text)
+            , "signature" .= ("abc" :: Text)
+            , "cache" .= Null
+            ]
+        )
+        `shouldBe` Map.fromList [("signature", String "abc"), ("cache", Null)]
+
+    it "extracts the reasoning string from the additional data" $ do
+      extractReasoningFromAdditionalKwargs
+        (Map.fromList [("reasoning_content", String "thinking")])
+        `shouldBe` Just "thinking"
+      extractReasoningFromAdditionalKwargs Map.empty `shouldBe` Nothing
+
+    it "keeps translating the same view twice to the same blocks" $ do
+      let original =
+            object
+              [ "type" .= ("something_else" :: Text)
+              , "foo" .= ("bar" :: Text)
+              , "index" .= (3 :: Int)
+              ]
+          view = toWholeView (toJSON [original])
+          wrapper =
+            Translator
+              (\v -> Just (map nonStandardBlock (viewContentBlocks v)))
+              (\v -> Just (map nonStandardBlock (viewContentBlocks v)))
+          firstRun = translateMessage wrapper view
+      translateMessage wrapper view `shouldBe` firstRun
+      viewContent view `shouldBe` toJSON [original]
+      case firstRun of
+        Just [NonStandardBlock wrapped] -> do
+          nonStandardBlockTyped wrapped `shouldBe` True
+          nonStandardBlockIndex wrapped `shouldBe` Just (BlockIndexInt 3)
+          nonStandardBlockValue wrapped `shouldBe` original
+        other -> expectationFailure ("expected one wrapped block, got " <> show other)
+
+    it "lifts an index onto the wrapper without mutating the source" $ do
+      let original =
+            object
+              [ "type" .= ("unknown_kind" :: Text)
+              , "id" .= ("blk_7" :: Text)
+              , "index" .= ("pos_2" :: Text)
+              ]
+          wrapped = nonStandardBlock original
+      case wrapped of
+        NonStandardBlock record -> do
+          nonStandardBlockValue record `shouldBe` original
+          nonStandardBlockId record `shouldBe` Just "blk_7"
+          nonStandardBlockIndex record `shouldBe` Just (BlockIndexText "pos_2")
+        other -> expectationFailure ("expected a wrapper, got " <> show other)
+
   describe "the block sum" $ do
     it "holds one arm per kind of the fifteen known kinds" $
       length blocks `shouldBe` 15
