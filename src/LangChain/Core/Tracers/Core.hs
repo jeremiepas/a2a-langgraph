@@ -37,6 +37,10 @@ module LangChain.Core.Tracers.Core
   , erroredChainRun
   , erroredToolRun
   , erroredRetrievalRun
+  , onLlmError
+  , onChainError
+  , onToolError
+  , onRetrieverError
   , llmRunWithTokenEvent
   , llmRunWithRetryEvent
   ) where
@@ -47,6 +51,7 @@ import Control.Exception
   , displayException
   , throwIO
   )
+import Control.Monad (void)
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
@@ -475,6 +480,9 @@ erroredToolRun core identifier failure = do
   pure failed
 
 -- | Fail a retriever run with the rendered exception.
+--
+-- The error text is 'displayException', the end time is set and an @error@
+-- event is appended after the @start@ event. The outputs stay absent.
 erroredRetrievalRun :: TracerCore -> RunId -> SomeException -> IO Run
 erroredRetrievalRun core identifier failure = do
   run <- getRun core identifier (Just (Set.singleton RunTypeRetriever))
@@ -487,6 +495,28 @@ erroredRetrievalRun core identifier failure = do
           }
   storeRun core failed
   pure failed
+
+-- | Fail a run with the rendered exception.
+--
+-- Every error event renders its failure as 'displayException', sets the run's
+-- end time, appends an @error@ event after the @start@ event and hands the
+-- updated run back to persist once. The LLM, tool and retriever variants keep
+-- their expected run types, and the chain variant replaces its inputs when the
+-- error carries them.
+onLlmError :: TracerCore -> RunId -> SomeException -> IO ()
+onLlmError core identifier failure = void (erroredLlmRun core identifier failure)
+
+-- | Handle a chain error event.
+onChainError :: TracerCore -> RunId -> Maybe Value -> SomeException -> IO ()
+onChainError core identifier inputs failure = void (erroredChainRun core identifier inputs failure)
+
+-- | Handle a tool error event.
+onToolError :: TracerCore -> RunId -> SomeException -> IO ()
+onToolError core identifier failure = void (erroredToolRun core identifier failure)
+
+-- | Handle a retriever error event.
+onRetrieverError :: TracerCore -> RunId -> SomeException -> IO ()
+onRetrieverError core identifier failure = void (erroredRetrievalRun core identifier failure)
 
 -- | Append a @new_token@ event to an LLM or chat model run.
 --
