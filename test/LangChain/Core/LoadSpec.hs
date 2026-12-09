@@ -77,15 +77,36 @@ import LangChain.Core.Load.Validation
   , needsEscaping
   , unescapeValue
   )
-import LangChain.Core.Agents (agentAction)
+import LangChain.Core.Agents
+  ( AgentAction
+  , AgentActionMessageLog
+  , AgentFinish
+  , agentAction
+  )
 import LangChain.Core.Messages
   ( AIMessage
+  , AIMessageChunk
+  , BaseMessage
+  , ChatMessage
+  , ChatMessageChunk
   , Content (..)
+  , FunctionMessage
+  , FunctionMessageChunk
+  , HumanMessage
+  , HumanMessageChunk
   , RemoveMessage
+  , SystemMessage
+  , SystemMessageChunk
+  , ToolMessage
+  , ToolMessageChunk
   , aiMessage
   , newRemoveMessage
   )
-import LangChain.Core.Outputs.Generation (Generation (..))
+import LangChain.Core.Outputs.ChatGeneration
+  ( ChatGeneration
+  , ChatGenerationChunk
+  )
+import LangChain.Core.Outputs.Generation (Generation (..), GenerationChunk)
 import LangChain.Core.Runnables.Passthrough (RunnablePick (..))
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
 
@@ -559,6 +580,49 @@ runnableIdentifiers =
 portedIdentifiers :: [LCId]
 portedIdentifiers =
   modernMessageIdentifiers <> coreOnlyIdentifiers <> runnableIdentifiers
+
+-- | The identifiers the ported types declare in their 'LCSerializable'
+-- instances. Reading each from its instance, rather than copying the mapping
+-- table, means a wrong declaration makes the mapping check fail.
+declaredPortedIdentifiers :: [LCId]
+declaredPortedIdentifiers =
+  [ lcId (Proxy :: Proxy AIMessage)
+  , lcId (Proxy :: Proxy AIMessageChunk)
+  , lcId (Proxy :: Proxy BaseMessage)
+  , lcId (Proxy :: Proxy ChatMessage)
+  , lcId (Proxy :: Proxy ChatMessageChunk)
+  , lcId (Proxy :: Proxy FunctionMessage)
+  , lcId (Proxy :: Proxy FunctionMessageChunk)
+  , lcId (Proxy :: Proxy HumanMessage)
+  , lcId (Proxy :: Proxy HumanMessageChunk)
+  , lcId (Proxy :: Proxy RemoveMessage)
+  , lcId (Proxy :: Proxy SystemMessage)
+  , lcId (Proxy :: Proxy SystemMessageChunk)
+  , lcId (Proxy :: Proxy ToolMessage)
+  , lcId (Proxy :: Proxy ToolMessageChunk)
+  , lcId (Proxy :: Proxy Generation)
+  , lcId (Proxy :: Proxy GenerationChunk)
+  , lcId (Proxy :: Proxy ChatGeneration)
+  , lcId (Proxy :: Proxy ChatGenerationChunk)
+  , lcId (Proxy :: Proxy AgentAction)
+  , lcId (Proxy :: Proxy AgentActionMessageLog)
+  , lcId (Proxy :: Proxy AgentFinish)
+  , lcId (Proxy :: Proxy RunnablePick)
+  ]
+
+-- | The current identifier of every row of the four mapping tables.
+mappingCurrentIdentifiers :: Set.Set LCId
+mappingCurrentIdentifiers =
+  Set.fromList
+    [ current
+    | table <-
+        [ serializableMapping
+        , ogSerializableMapping
+        , oldCoreNamespacesMapping
+        , jsSerializableMapping
+        ]
+    , (_, current) <- idMapRows table
+    ]
 
 -- | The tests of the serializable declaration, the writer, the escaping rules,
 -- the allowlisted reader, the mapping tables and the validation rules.
@@ -1184,6 +1248,23 @@ spec = describe "LangChain.Core.Load" $ do
             , "output_parsers"
             ]
       filter (`elem` segments) forbidden `shouldBe` []
+    it "makes every ported type's declared identifier equal its current row in the mapping table" $ do
+      let matchesCurrent identifier =
+            Set.member identifier mappingCurrentIdentifiers
+      Set.fromList declaredPortedIdentifiers
+        `shouldBe` Set.fromList portedIdentifiers
+      mapM_
+        (\identifier -> matchesCurrent identifier `shouldBe` True)
+        declaredPortedIdentifiers
+      mapM_
+        (\identifier -> resolveId allMappings identifier `shouldBe` identifier)
+        declaredPortedIdentifiers
+      let original = lcId (Proxy :: Proxy AIMessage)
+          altered = init original <> ["AIMessageAltered"]
+      original `shouldBe` ["langchain_core", "messages", "ai", "AIMessage"]
+      altered `shouldBe` ["langchain_core", "messages", "ai", "AIMessageAltered"]
+      matchesCurrent original `shouldBe` True
+      matchesCurrent altered `shouldBe` False
     it "refuses langchain.prompts.prompt.PromptTemplate even with the core registry" $ do
       let identifier = ["langchain", "prompts", "prompt", "PromptTemplate"] :: [Text]
           payload =
