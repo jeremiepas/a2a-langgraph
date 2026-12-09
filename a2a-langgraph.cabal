@@ -242,7 +242,8 @@ test-suite spec
                   , LangChain.Core.Tools.RenderSpec
                   , LangChain.Core.Tools.SimpleSpec
                   , LangChain.Core.Tools.StructuredSpec
-                  , LangChain.Core.ToolsSpec
+                  , LangChain.Core.TracersSpec
+                    , LangChain.Core.ToolsSpec
                   , LangChain.Core.Utils.FunctionCallingSpec
                   , LangChain.Core.Utils.JsonSchemaSpec
                   , LangGraph.Cache.MemoryCacheSpec

@@ -1828,29 +1828,27 @@ error, the chain start, the chain end, the tool start and the tool end — but i
 it stores them as run records, collects the runs of a call, prints them, scores an evaluation and
 adapts a tracer to a callback manager. It lives in ten modules under `LangChain.Core.Tracers`:
 
-- `LangChain.Core.Tracers.Schemas`: the run records, the run types and the event payloads a tracer
-  stores. A run record carries the run identifier and its event metadata, the start and the end of
-  the run and the output of the run.
-- `LangChain.Core.Tracers.Base`: the tracer interface, the run start and the run end of a tracer. A
-  tracer starts a run with its identifier and metadata, ends it with its output, and records the error
-  of a run that fails.
-- `LangChain.Core.Tracers.Core`: the tracers that record the runs of a call, keyed by their
-  configuration. A tracer starts and ends each run of a call, and a run of a call is a run of its
-  parent.
-- `LangChain.Core.Tracers.Stdout`: the console tracer that prints the runs of a call to standard
-  output. A chain start prints a bold line and a chain end prints `> Finished chain.`, and the tracer
-  prints the start and the end of each run of a call.
-- `LangChain.Core.Tracers.RunCollector`: the handler that collects the runs of a call in the order
-  they start and end, so an evaluation can score the runs of an input.
-- `LangChain.Core.Tracers.Context`: the functions that enter a tracing context, that run a body within
-  it and that leave it. A run inside the context is recorded, and a run outside the context is not.
-- `LangChain.Core.Tracers.Evaluation`: the tracers that record the runs of one evaluation input. The
-  tracer of an input collects the runs of the input and its calls, so the evaluation can score them.
-- `LangChain.Core.Tracers.LangChain`: the tracers that adapt a tracer to a callback manager, so a call
-  that supplies its callbacks with a manager also supplies them with its tracer.
-- `LangChain.Core.Tracers.Callbacks`: the shared tracer support the other tracers build on, the run
-  collection and the run start and end of a run.
 - `LangChain.Core.Tracers`: the umbrella that re-exports the public names of the layer.
+- `LangChain.Core.Tracers.Schemas`: the data model of the layer. The run schema records the run
+  identifier, the child run identifier, the tags and metadata of a run, and the tracer context
+  carries the run identifiers and the tags and metadata that a tracer needs to report its events.
+- `LangChain.Core.Tracers.Context`: the tracer context. It carries the run identifiers and the tags
+  and metadata that a tracer needs to report its events.
+- `LangChain.Core.Tracers.Base`: the tracer interface and its base implementation. A tracer declares
+  the events it reports, and the base tracer opens and closes runs through the core, creating and
+  completing runs, and reports token and retry events.
+- `LangChain.Core.Tracers.RunCollector`: the run-collector tracer. It collects the runs of a graph
+  into a list, keyed by their run identifier.
+- `LangChain.Core.Tracers.StdOut`: the standard output tracer. It prints the name of each run and
+  the child runs of an agent to standard output.
+- `LangChain.Core.Tracers.Usage`: the token and cost usage tracer. It accumulates the input and
+  output tokens and the input and output costs of the runs it observes.
+- `LangChain.Core.Tracers.Exporter`: the export tracer. It serializes the runs it observes into a
+  stream of JSON values.
+- `LangChain.Core.Tracers.Evaluation`: the evaluation tracer. It evaluates the runs it observes
+  against a set of assertions.
+- `LangChain.Core.Tracers.OpenTelemetry`: the OpenTelemetry tracer. It reports the runs it observes
+  as OpenTelemetry spans.
 
 ## Build and test
 
