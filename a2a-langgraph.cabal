@@ -37,6 +37,16 @@ library
   import:           shared
   hs-source-dirs:   src
   exposed-modules:  LangChain.Core.Agents
+                   , LangChain.Core.Tracers
+                   , LangChain.Core.Tracers.Base
+                   , LangChain.Core.Tracers.Context
+                   , LangChain.Core.Tracers.Exporter
+                   , LangChain.Core.Tracers.Evaluation
+                   , LangChain.Core.Tracers.OpenTelemetry
+                   , LangChain.Core.Tracers.RunCollector
+                   , LangChain.Core.Tracers.Schemas
+                   , LangChain.Core.Tracers.StdOut
+                   , LangChain.Core.Tracers.Usage
                   , LangChain.Core.Caches
                   , LangChain.Core.Callbacks
                   , LangChain.Core.Callbacks.Agents
@@ -151,6 +161,7 @@ library
                   , LangGraph.Checkpoint.Conformance.Spec.Prune
                   , LangGraph.Checkpoint.Conformance.Validate
   build-depends:    base >=4.19 && <5
+                  , aeson-pretty >=0.8 && <0.9
                   , aeson >=2.2 && <2.4
                   , async >=2.2 && <2.3
                   , base64-bytestring >=1.2 && <1.3
