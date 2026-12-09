@@ -305,6 +305,37 @@ spec = describe "LangChain.Core.Tracers" $ do
       runTraceId ended `shouldBe` RunId "chain"
       Map.member (RunId "chain") <$> coreRunMap core `shouldReturn` False
       Map.member (RunId "chain") <$> coreOrderMap core `shouldReturn` True
+    it "persists only the root chain after its LLM children end" $ do
+      core <- newTracerCore
+      _chain <-
+        (startTrace core . startAt)
+          =<< createChainRun
+            core
+            (eventMeta "chain" Nothing)
+            Nothing
+            (object ["name" .= ("chain" :: Text)])
+            (object [])
+      child1 <-
+        (startTrace core . startAt)
+          =<< createLlmRun
+            core
+            (eventMeta "llm" (Just (RunId "chain")))
+            (object ["id" .= (["llm"] :: [Text])])
+            []
+      child2 <-
+        (startTrace core . startAt)
+          =<< createLlmRun
+            core
+            (eventMeta "llm" (Just (RunId "chain")))
+            (object ["id" .= (["llm"] :: [Text])])
+            []
+      _ <- endTrace core child1
+      _ <- endTrace core child2
+      completed <- completeChainRun core (RunId "chain") (object []) Nothing
+      runId completed `shouldBe` RunId "chain"
+      Map.member (RunId "chain") <$> coreRunMap core `shouldReturn` True
+      Map.member (runId child1) <$> coreRunMap core `shouldReturn` False
+      Map.member (runId child2) <$> coreRunMap core `shouldReturn` False
 
   describe "A failed run" $ do
     it "records boom on an LLM run with start then error, an end time and no outputs" $ do

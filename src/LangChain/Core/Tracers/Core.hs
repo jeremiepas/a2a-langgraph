@@ -263,7 +263,8 @@ refreshChildren runs = Map.map (refreshRun Set.empty) runs
 -- | Remove a run from the run map and release its external parent.
 --
 -- The order map is kept, so the completed tree keeps its trace identifiers. An
--- externally injected parent is removed once its last live child ends.
+-- externally injected parent is released from both maps when its last counted
+-- live child ends.
 endTrace :: TracerCore -> Run -> IO Run
 endTrace core run = do
   runs <- readIORef (coreRuns core)
@@ -277,9 +278,7 @@ endTrace core run = do
             Just count
               | count <= 1 ->
                   (Map.delete parentId external, Map.delete parentId withoutRun)
-              | otherwise ->
-                  (Map.insert parentId (count - 1) external, withoutRun)
-            Nothing -> (external, withoutRun)
+            _ -> (external, withoutRun)
         Nothing -> (external, withoutRun)
   writeIORef (coreRuns core) withoutParent
   writeIORef (coreExternal core) external'
