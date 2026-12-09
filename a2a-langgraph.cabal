@@ -74,6 +74,17 @@ library
                   , LangChain.Core.Messages.Base
                   , LangChain.Core.Messages.Chat
                   , LangChain.Core.Messages.Content
+                  , LangChain.Core.Messages.Content.Anthropic
+                  , LangChain.Core.Messages.Content.Bedrock
+                  , LangChain.Core.Messages.Content.BedrockConverse
+                  , LangChain.Core.Messages.Content.GoogleGenAI
+                  , LangChain.Core.Messages.Content.GoogleVertexAI
+                  , LangChain.Core.Messages.Content.Groq
+                  , LangChain.Core.Messages.Content.LangChainV0
+                  , LangChain.Core.Messages.Content.Normalize
+                  , LangChain.Core.Messages.Content.OpenAI
+                  , LangChain.Core.Messages.Content.Registry
+                  , LangChain.Core.Messages.Content.Translate
                   , LangChain.Core.Messages.Function
                   , LangChain.Core.Messages.Human
                   , LangChain.Core.Messages.Merge

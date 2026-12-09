@@ -1,0 +1,11 @@
+-- Copyright (c) 2024 LangChain, Inc.
+-- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
+-- Licensed under the MIT License; see LICENSE.
+--
+-- | The foundation shared by the provider content-block translators.
+--
+-- This module holds the view of a message that a translator reads, the
+-- position a chunk occupies in a stream, and the translator type itself. The
+-- provider modules build on it so a translation is a pure function of the
+-- view and never changes the source content.
+module LangChain.Core.Messages.Content.Translate () where
