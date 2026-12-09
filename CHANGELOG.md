@@ -20,3 +20,5 @@ breaks, `C` when something is added and `D` for a fix.
 - Add the LangChain JSON serialization layer (`LangChain.Core.Load.*`).
 - Add the tool framework: the tool and argument-schema types, the two response formats, the tool-error and validation-error policies, the construction, invocation, rendering and conversion helpers, the prompt rendering and the JSON-schema resolver (`LangChain.Core.Tools.*` and `LangChain.Core.Utils.*`).
 - Add the standard content-block layer of `langchain-core` 1.8.6: the block types, the provider translators and the translator registry (`LangChain.Core.Messages.Content.*`).
+- Add the Haskell test modules for the content blocks (a2a-langgraph-core-content-blocks).
+
