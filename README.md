@@ -935,7 +935,8 @@ interpret stays a non-standard block, so an unknown provider block survives a ro
 lives in the modules under `LangChain.Core.Messages.Content`:
 
 - `LangChain.Core.Messages.Content`: the block sum and its text and non-standard arms, the
-  text-block factory, the data-block predicate, and the JSON form the readers and writers use.
+  text-block, citation and annotation records, the block index, and the JSON form the
+  readers and writers use.
 - `LangChain.Core.Messages.Content.Translate`: the translator interface that maps a block to and
   from a provider's JSON form.
 - `LangChain.Core.Messages.Content.Registry`: the translator registry that holds one translator per
@@ -953,19 +954,29 @@ lives in the modules under `LangChain.Core.Messages.Content`:
 ### The block sum and its arms
 
 The `ContentBlock` sum in `LangChain.Core.Messages.Content` has the text and the non-standard arms
-the message layer needs. The change extends it with the multimodal and tool-call arms the providers
-use: an image block, an image URL block, a thinking or reasoning block, and a tool-call block. Each
-arm is a record with the fields its provider's JSON needs, and the JSON reader and writer recognise
-the arms by their `type` marker, so a block the layer does not understand stays non-standard.
+the message layer needs. A block the message layer does not interpret stays a non-standard block, so
+an unknown provider block survives a round trip. The provider translators recognise the arms of a
+message by the `type` marker a block's JSON carries: an image block, an image URL block, a thinking
+or reasoning block, and a tool-call block. Each translator reads and writes the fields its provider's
+JSON needs from and to a non-standard block.
 
 ### Block factories and the data-block predicate
 
-`createTextBlock` builds a text block from a text and its optional annotations, identifier and index,
-and its JSON writer marks it with `type` `text`. `reasoning` builds a reasoning block for a provider
-that separates thinking from the answer: it holds the thinking text with the same text, identifier
-and index rules as the text block, and its JSON writer marks it with the provider's reasoning `type`.
-`isDataBlock` reports whether a block is the non-standard block the message layer keeps as data, so a
-caller can tell a known block from one the layer does not understand.
+A text block is built from its text and its optional annotations, identifier and index by the `TextBlock`
+constructor and the `TextContentBlock` fields, and its JSON writer `contentBlockToValue` marks it with
+`type` `text`. A block is read back with `contentBlockFromValue`, which keeps a bare string or a
+`text` object as a text block and every other value as a non-standard block. The list-level readers
+and writers `blocksFromValue` and `blocksToValue` read and write a content list the same way.
+
+A reasoning block is built by `reasoningContentBlock` in `LangChain.Core.Messages.Utils`: it holds
+the thinking text and marks it with `type` `reasoning`. The message layer adds it to the fallback
+parse from `additional_kwargs["reasoning_content"]` when the content does not already carry a
+reasoning block.
+
+`isDataBlock` reports whether a block's JSON object carries data, so a caller can tell a known data
+block from one the layer keeps as data. It is defined in `LangChain.Core.LanguageModels.ChatModels`
+over a block's JSON fields, not over a `ContentBlock`, and it is used when the layer formats blocks
+for tracing.
 
 ### The translator interface and the registry
 
@@ -1032,7 +1043,7 @@ the reasoning block, so a message without the provider arms still converts.
 ### Normalising content blocks
 
 `LangChain.Core.Messages.Content.Normalize` normalises a message's content blocks. It reads the
-content as its JSON value and rewrites the legacy data blocks into the typed blocks, so a message
+content as its JSON value and rewrites the legacy data blocks into standard blocks, so a message
 read from the old format converts to the new one.
 
 ## Embeddings and vector stores

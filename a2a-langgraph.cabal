@@ -226,6 +226,7 @@ test-suite spec
                   , LangChain.Core.Messages.ChatSpec
                   , LangChain.Core.Messages.FunctionSpec
                   , LangChain.Core.Messages.HumanSpec
+                  , LangChain.Core.Messages.LicenseSpec
                   , LangChain.Core.Messages.MergeSpec
                   , LangChain.Core.Messages.ModifierSpec
                   , LangChain.Core.Messages.NotificationSpec

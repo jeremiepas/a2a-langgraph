@@ -32,6 +32,7 @@ import LangChain.Core.Messages.BaseSpec qualified as MessagesBaseSpec
 import LangChain.Core.Messages.ChatSpec qualified as MessagesChatSpec
 import LangChain.Core.Messages.FunctionSpec qualified as MessagesFunctionSpec
 import LangChain.Core.Messages.HumanSpec qualified as MessagesHumanSpec
+import LangChain.Core.Messages.LicenseSpec qualified as MessagesLicenseSpec
 import LangChain.Core.Messages.MergeSpec qualified as MessagesMergeSpec
 import LangChain.Core.Messages.ModifierSpec qualified as MessagesModifierSpec
 import LangChain.Core.Messages.NotificationSpec qualified as MessagesNotificationSpec
@@ -139,6 +140,7 @@ main = hspec $ do
   MessagesChatSpec.spec
   MessagesFunctionSpec.spec
   MessagesHumanSpec.spec
+  MessagesLicenseSpec.spec
   MessagesMergeSpec.spec
   MessagesModifierSpec.spec
   MessagesNotificationSpec.spec
