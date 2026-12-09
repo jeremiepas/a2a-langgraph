@@ -5,16 +5,30 @@
 -- | The content blocks of a message and their JSON form.
 --
 -- The message layer stores content as a text or an ordered list of blocks. This
--- module supplies the block sum, the text and non-standard records, and the
--- list-level readers and writers that 'LangChain.Core.Messages.Base' wraps. The
--- content-blocks change adds the multimodal and tool-call arms the providers use;
--- the text and non-standard arms are the ones the message layer needs first. The
--- provider translators extend the sum with the arms they understand and map each
--- block to the JSON its API expects, and the translator registry holds one
--- translator per provider, keyed by its name.
+-- module supplies the block sum, the per-kind records of the fifteen block kinds
+-- the Python layer knows, and the readers and writers that
+-- 'LangChain.Core.Messages.Base' wraps. A JSON object whose @type@ is not one of
+-- the known kinds is kept as a non-standard block so it survives a round trip,
+-- and the provider translators extend the standard blocks with the arms they use.
+-- Every arm keeps the flat fields it does not interpret, as a Python block dict
+-- does, so a round trip preserves the legacy and provider spellings.
 module LangChain.Core.Messages.Content
   ( ContentBlock (..)
   , TextContentBlock (..)
+  , ReasoningContentBlock (..)
+  , RefusalContentBlock (..)
+  , ToolCallContentBlock (..)
+  , ToolCallChunkContentBlock (..)
+  , InvalidToolCallContentBlock (..)
+  , ServerToolCallContentBlock (..)
+  , ServerToolCallChunkContentBlock (..)
+  , ServerToolResultContentBlock (..)
+  , ServerToolStatus (..)
+  , ImageContentBlock (..)
+  , AudioContentBlock (..)
+  , VideoContentBlock (..)
+  , FileContentBlock (..)
+  , PlainTextContentBlock (..)
   , NonStandardContentBlock (..)
   , Annotation (..)
   , Citation (..)
@@ -34,40 +48,337 @@ import Data.Aeson.Types (Pair, Result (..))
 import Data.Foldable (toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Vector as Vector
 
 -- | One block of a message content.
 --
--- A block is a text block or a provider block that the message layer does not
--- interpret. The content-blocks change adds the multimodal and tool-call arms;
--- an unknown object stays a non-standard block so it survives a round trip.
+-- A block is a text block, one of the per-kind blocks of the Python layer, or a
+-- non-standard block that the message layer keeps as data. The provider
+-- translators read a 'ContentBlock' and map it to the JSON their API expects.
 data ContentBlock
   = TextBlock !TextContentBlock
   -- ^ A text block.
+  | ReasoningBlock !ReasoningContentBlock
+  -- ^ A block holding the reasoning the model produced before its answer.
+  | RefusalBlock !RefusalContentBlock
+  -- ^ A block holding an explicit refusal reported by the provider.
+  | ToolCallBlock !ToolCallContentBlock
+  -- ^ A model's request to call a tool.
+  | ToolCallChunkBlock !ToolCallChunkContentBlock
+  -- ^ A streamed fragment of a tool call.
+  | InvalidToolCallBlock !InvalidToolCallContentBlock
+  -- ^ A tool call that could not be parsed.
+  | ServerToolCallBlock !ServerToolCallContentBlock
+  -- ^ A tool call the provider runs itself.
+  | ServerToolCallChunkBlock !ServerToolCallChunkContentBlock
+  -- ^ A streamed fragment of a server-side tool call.
+  | ServerToolResultBlock !ServerToolResultContentBlock
+  -- ^ The result of a server-side tool call.
+  | ImageBlock !ImageContentBlock
+  -- ^ An image block.
+  | AudioBlock !AudioContentBlock
+  -- ^ An audio block.
+  | FileBlock !FileContentBlock
+  -- ^ A file block that is not an image, an audio or a plain text.
+  | TextPlainBlock !PlainTextContentBlock
+  -- ^ A plain-text document block.
+  | VideoBlock !VideoContentBlock
+  -- ^ A video block.
   | NonStandardBlock !NonStandardContentBlock
-  -- ^ A block the message layer keeps as data.
+  -- ^ A block the message layer does not interpret.
   deriving stock (Eq, Show)
 
--- | The text of a text block and its optional metadata.
+-- | A text output of a message.
 data TextContentBlock = TextContentBlock
   { textBlockText :: !Text
   -- ^ The text of the block.
   , textBlockAnnotations :: ![Annotation]
-  -- ^ The citations and non-standard annotations of the block.
+  -- ^ The citations and other annotations attached to the text.
   , textBlockId :: !(Maybe Text)
   -- ^ The optional identifier of the block.
   , textBlockIndex :: !(Maybe BlockIndex)
   -- ^ The optional position of the block in a streamed list.
   , textBlockExtras :: !(Map Text Value)
-  -- ^ Provider-specific data carried alongside the text.
+  -- ^ The extra fields carried alongside the text.
   }
   deriving stock (Eq, Show)
 
--- | A block whose type the message layer does not recognise.
+-- | The reasoning a model produced before its answer.
+data ReasoningContentBlock = ReasoningContentBlock
+  { reasoningBlockReasoning :: !(Maybe Text)
+  -- ^ The reasoning text; a provider may redact it and keep it in the extras.
+  , reasoningBlockId :: !(Maybe Text)
+  -- ^ The optional identifier of the block.
+  , reasoningBlockIndex :: !(Maybe BlockIndex)
+  -- ^ The optional position of the block in a streamed list.
+  , reasoningBlockExtras :: !(Map Text Value)
+  -- ^ The extra fields, for example a redaction marker.
+  , reasoningBlockUnknownFields :: !(Map Text Value)
+  -- ^ The flat fields the arm does not interpret, kept for a round trip.
+  }
+  deriving stock (Eq, Show)
+
+-- | An explicit refusal reported by the provider.
+data RefusalContentBlock = RefusalContentBlock
+  { refusalBlockRefusal :: !Text
+  -- ^ The refusal text, which may be empty.
+  , refusalBlockId :: !(Maybe Text)
+  -- ^ The optional identifier of the block.
+  , refusalBlockIndex :: !(Maybe BlockIndex)
+  -- ^ The optional position of the block in a streamed list.
+  , refusalBlockExtras :: !(Map Text Value)
+  -- ^ The extra fields, for example a refusal category.
+  , refusalBlockUnknownFields :: !(Map Text Value)
+  -- ^ The flat fields the arm does not interpret, kept for a round trip.
+  }
+  deriving stock (Eq, Show)
+
+-- | The arguments of a tool call or a server-side tool call.
+--
+-- The arguments are written back as they were read, so an unusable argument
+-- text reaches the tool layer the way the Python layer keeps it.
+data ToolCallContentBlock = ToolCallContentBlock
+  { toolCallBlockId :: !(Maybe Text)
+  -- ^ The identifier that pairs the call with its result; it may be absent.
+  , toolCallBlockName :: !Text
+  -- ^ The name of the tool to call.
+  , toolCallBlockArgs :: !Value
+  -- ^ The arguments of the call, written back as they were read.
+  , toolCallBlockIndex :: !(Maybe BlockIndex)
+  -- ^ The optional position of the block in a streamed list.
+  , toolCallBlockExtras :: !(Map Text Value)
+  -- ^ The extra fields carried alongside the call.
+  , toolCallBlockUnknownFields :: !(Map Text Value)
+  -- ^ The flat fields the arm does not interpret, kept for a round trip.
+  }
+  deriving stock (Eq, Show)
+
+-- | A streamed fragment of a tool call.
+data ToolCallChunkContentBlock = ToolCallChunkContentBlock
+  { toolCallChunkBlockId :: !(Maybe Text)
+  -- ^ The identifier of the call the fragment belongs to; it may be absent.
+  , toolCallChunkBlockName :: !(Maybe Text)
+  -- ^ The name of the tool fragment; it may be absent.
+  , toolCallChunkBlockArgs :: !(Maybe Text)
+  -- ^ The fragment of the JSON arguments; it may be absent.
+  , toolCallChunkBlockIndex :: !(Maybe BlockIndex)
+  -- ^ The optional position of the block in a streamed list.
+  , toolCallChunkBlockExtras :: !(Map Text Value)
+  -- ^ The extra fields carried alongside the fragment.
+  , toolCallChunkBlockUnknownFields :: !(Map Text Value)
+  -- ^ The flat fields the arm does not interpret, kept for a round trip.
+  }
+  deriving stock (Eq, Show)
+
+-- | A tool call that could not be parsed.
+data InvalidToolCallContentBlock = InvalidToolCallContentBlock
+  { invalidToolCallBlockId :: !(Maybe Text)
+  -- ^ The identifier of the call; it may be absent.
+  , invalidToolCallBlockName :: !(Maybe Text)
+  -- ^ The name of the tool; it may be absent.
+  , invalidToolCallBlockArgs :: !(Maybe Text)
+  -- ^ The unusable argument text; it may be absent.
+  , invalidToolCallBlockError :: !(Maybe Text)
+  -- ^ The parse error text; it may be absent.
+  , invalidToolCallBlockIndex :: !(Maybe BlockIndex)
+  -- ^ The optional position of the block in a streamed list.
+  , invalidToolCallBlockExtras :: !(Map Text Value)
+  -- ^ The extra fields carried alongside the call.
+  , invalidToolCallBlockUnknownFields :: !(Map Text Value)
+  -- ^ The flat fields the arm does not interpret, kept for a round trip.
+  }
+  deriving stock (Eq, Show)
+
+-- | A tool call that the provider runs itself, for example a web search.
+data ServerToolCallContentBlock = ServerToolCallContentBlock
+  { serverToolCallBlockId :: !Text
+  -- ^ The identifier of the call.
+  , serverToolCallBlockName :: !Text
+  -- ^ The name of the tool the provider runs.
+  , serverToolCallBlockArgs :: !Value
+  -- ^ The arguments of the call, written back as they were read.
+  , serverToolCallBlockIndex :: !(Maybe BlockIndex)
+  -- ^ The optional position of the block in a streamed list.
+  , serverToolCallBlockExtras :: !(Map Text Value)
+  -- ^ The extra fields carried alongside the call.
+  , serverToolCallBlockUnknownFields :: !(Map Text Value)
+  -- ^ The flat fields the arm does not interpret, kept for a round trip.
+  }
+  deriving stock (Eq, Show)
+
+-- | A streamed fragment of a server-side tool call.
+data ServerToolCallChunkContentBlock = ServerToolCallChunkContentBlock
+  { serverToolCallChunkBlockId :: !(Maybe Text)
+  -- ^ The optional identifier of the call the fragment belongs to.
+  , serverToolCallChunkBlockName :: !(Maybe Text)
+  -- ^ The optional name of the tool fragment.
+  , serverToolCallChunkBlockArgs :: !(Maybe Text)
+  -- ^ The optional fragment of the JSON arguments.
+  , serverToolCallChunkBlockIndex :: !(Maybe BlockIndex)
+  -- ^ The optional position of the block in a streamed list.
+  , serverToolCallChunkBlockExtras :: !(Map Text Value)
+  -- ^ The extra fields carried alongside the fragment.
+  , serverToolCallChunkBlockUnknownFields :: !(Map Text Value)
+  -- ^ The flat fields the arm does not interpret, kept for a round trip.
+  }
+  deriving stock (Eq, Show)
+
+-- | How a server-side tool call ended.
+data ServerToolStatus
+  = ServerToolStatusSuccess
+  -- ^ The tool ran to completion.
+  | ServerToolStatusError
+  -- ^ The tool failed.
+  deriving stock (Eq, Ord, Show)
+
+-- | The result of a server-side tool call.
+data ServerToolResultContentBlock = ServerToolResultContentBlock
+  { serverToolResultBlockId :: !(Maybe Text)
+  -- ^ The optional identifier of the result.
+  , serverToolResultBlockToolCallId :: !Text
+  -- ^ The identifier of the call the result belongs to.
+  , serverToolResultBlockStatus :: !ServerToolStatus
+  -- ^ Whether the call succeeded or failed.
+  , serverToolResultBlockOutput :: !(Maybe Value)
+  -- ^ The JSON output of the call.
+  , serverToolResultBlockIndex :: !(Maybe BlockIndex)
+  -- ^ The optional position of the block in a streamed list.
+  , serverToolResultBlockExtras :: !(Map Text Value)
+  -- ^ The extra fields carried alongside the result.
+  , serverToolResultBlockUnknownFields :: !(Map Text Value)
+  -- ^ The flat fields the arm does not interpret, kept for a round trip.
+  }
+  deriving stock (Eq, Show)
+
+-- | An image of a message.
+data ImageContentBlock = ImageContentBlock
+  { imageBlockFileId :: !(Maybe Text)
+  -- ^ The reference to the image in an external file storage.
+  , imageBlockMimeType :: !(Maybe Text)
+  -- ^ The MIME type of the image.
+  , imageBlockUrl :: !(Maybe Text)
+  -- ^ The URL of the image.
+  , imageBlockBase64 :: !(Maybe Text)
+  -- ^ The image data as a base64 string.
+  , imageBlockId :: !(Maybe Text)
+  -- ^ The optional identifier of the block.
+  , imageBlockIndex :: !(Maybe BlockIndex)
+  -- ^ The optional position of the block in a streamed list.
+  , imageBlockExtras :: !(Map Text Value)
+  -- ^ The extra fields carried alongside the image.
+  , imageBlockUnknownFields :: !(Map Text Value)
+  -- ^ The flat fields the arm does not interpret, for example the legacy
+  -- @source_type@ and @data@ spellings, kept for a round trip.
+  }
+  deriving stock (Eq, Show)
+
+-- | An audio of a message.
+data AudioContentBlock = AudioContentBlock
+  { audioBlockFileId :: !(Maybe Text)
+  -- ^ The reference to the audio in an external file storage.
+  , audioBlockMimeType :: !(Maybe Text)
+  -- ^ The MIME type of the audio.
+  , audioBlockUrl :: !(Maybe Text)
+  -- ^ The URL of the audio.
+  , audioBlockBase64 :: !(Maybe Text)
+  -- ^ The audio data as a base64 string.
+  , audioBlockId :: !(Maybe Text)
+  -- ^ The optional identifier of the block.
+  , audioBlockIndex :: !(Maybe BlockIndex)
+  -- ^ The optional position of the block in a streamed list.
+  , audioBlockExtras :: !(Map Text Value)
+  -- ^ The extra fields carried alongside the audio.
+  , audioBlockUnknownFields :: !(Map Text Value)
+  -- ^ The flat fields the arm does not interpret, for example the legacy
+  -- @source_type@ and @data@ spellings, kept for a round trip.
+  }
+  deriving stock (Eq, Show)
+
+-- | A video of a message.
+data VideoContentBlock = VideoContentBlock
+  { videoBlockFileId :: !(Maybe Text)
+  -- ^ The reference to the video in an external file storage.
+  , videoBlockMimeType :: !(Maybe Text)
+  -- ^ The MIME type of the video.
+  , videoBlockUrl :: !(Maybe Text)
+  -- ^ The URL of the video.
+  , videoBlockBase64 :: !(Maybe Text)
+  -- ^ The video data as a base64 string.
+  , videoBlockId :: !(Maybe Text)
+  -- ^ The optional identifier of the block.
+  , videoBlockIndex :: !(Maybe BlockIndex)
+  -- ^ The optional position of the block in a streamed list.
+  , videoBlockExtras :: !(Map Text Value)
+  -- ^ The extra fields carried alongside the video.
+  , videoBlockUnknownFields :: !(Map Text Value)
+  -- ^ The flat fields the arm does not interpret, for example the legacy
+  -- @source_type@ and @data@ spellings, kept for a round trip.
+  }
+  deriving stock (Eq, Show)
+
+-- | A file that is not an image, an audio or a plain text.
+data FileContentBlock = FileContentBlock
+  { fileBlockFileId :: !(Maybe Text)
+  -- ^ The reference to the file in an external file storage.
+  , fileBlockMimeType :: !(Maybe Text)
+  -- ^ The MIME type of the file.
+  , fileBlockUrl :: !(Maybe Text)
+  -- ^ The URL of the file.
+  , fileBlockBase64 :: !(Maybe Text)
+  -- ^ The file data as a base64 string.
+  , fileBlockId :: !(Maybe Text)
+  -- ^ The optional identifier of the block.
+  , fileBlockIndex :: !(Maybe BlockIndex)
+  -- ^ The optional position of the block in a streamed list.
+  , fileBlockExtras :: !(Map Text Value)
+  -- ^ The extra fields carried alongside the file.
+  , fileBlockUnknownFields :: !(Map Text Value)
+  -- ^ The flat fields the arm does not interpret, for example the legacy
+  -- @source_type@ and @data@ spellings, kept for a round trip.
+  }
+  deriving stock (Eq, Show)
+
+-- | A plain-text document, for example a text or a markdown file.
+data PlainTextContentBlock = PlainTextContentBlock
+  { plainTextBlockText :: !(Maybe Text)
+  -- ^ The text of the document; it is optional when the data is base64.
+  , plainTextBlockTitle :: !(Maybe Text)
+  -- ^ The title of the document.
+  , plainTextBlockContext :: !(Maybe Text)
+  -- ^ Context about the document, for example a summary.
+  , plainTextBlockFileId :: !(Maybe Text)
+  -- ^ The reference to the document in an external file storage.
+  , plainTextBlockUrl :: !(Maybe Text)
+  -- ^ The URL of the document.
+  , plainTextBlockBase64 :: !(Maybe Text)
+  -- ^ The document data as a base64 string.
+  , plainTextBlockId :: !(Maybe Text)
+  -- ^ The optional identifier of the block.
+  , plainTextBlockIndex :: !(Maybe BlockIndex)
+  -- ^ The optional position of the block in a streamed list.
+  , plainTextBlockExtras :: !(Map Text Value)
+  -- ^ The extra fields carried alongside the document.
+  , plainTextBlockUnknownFields :: !(Map Text Value)
+  -- ^ The flat fields the arm does not interpret, for example the legacy
+  -- @source_type@ spellings, kept for a round trip.
+  }
+  deriving stock (Eq, Show)
+
+-- | Content the message layer does not interpret.
+--
+-- The flag 'nonStandardBlockTyped' tells the two forms apart: a typed
+-- @non_standard@ block whose @value@ object is the payload, and an unknown
+-- provider object whose whole JSON is the value, so both survive a round trip.
+-- Provider-specific data belongs in 'nonStandardBlockValue', not in a separate
+-- extra field.
 data NonStandardContentBlock = NonStandardContentBlock
-  { nonStandardBlockValue :: !Value
-  -- ^ The whole JSON value of the block.
+  { nonStandardBlockTyped :: !Bool
+  -- ^ Whether the block carries the typed @non_standard@ form rather than an
+  -- unknown provider object.
+  , nonStandardBlockValue :: !Value
+  -- ^ The provider data; the whole JSON object for an unknown kind.
   , nonStandardBlockId :: !(Maybe Text)
   -- ^ The optional identifier of the block.
   , nonStandardBlockIndex :: !(Maybe BlockIndex)
@@ -80,7 +391,7 @@ data Annotation
   = CitationAnnotation !Citation
   -- ^ A citation of source material.
   | NonStandardAnnotation !NonStandardAnnotation
-  -- ^ An annotation the message layer keeps as data.
+  -- ^ An annotation the message layer does not interpret.
   deriving stock (Eq, Show)
 
 -- | A citation of source material in a text block.
@@ -88,26 +399,26 @@ data Citation = Citation
   { citationId :: !(Maybe Text)
   -- ^ The optional identifier of the citation.
   , citationUrl :: !(Maybe Text)
-  -- ^ The optional URL of the source.
+  -- ^ The URL of the source.
   , citationTitle :: !(Maybe Text)
-  -- ^ The optional title of the source.
+  -- ^ The title of the source.
   , citationStartIndex :: !(Maybe Int)
-  -- ^ The optional start offset of the cited text.
+  -- ^ The start offset of the cited text in the response.
   , citationEndIndex :: !(Maybe Int)
-  -- ^ The optional end offset of the cited text.
+  -- ^ The end offset of the cited text in the response.
   , citationCitedText :: !(Maybe Text)
-  -- ^ The optional text the citation names.
+  -- ^ The text the citation names.
   , citationExtras :: !(Map Text Value)
-  -- ^ Provider-specific data carried alongside the citation.
+  -- ^ The extra fields carried alongside the citation.
   }
   deriving stock (Eq, Show)
 
--- | An annotation whose type the message layer does not recognise.
+-- | An annotation the message layer does not interpret.
 data NonStandardAnnotation = NonStandardAnnotationData
   { nonStandardAnnotationId :: !(Maybe Text)
   -- ^ The optional identifier of the annotation.
   , nonStandardAnnotationValue :: !Value
-  -- ^ The whole JSON value of the annotation.
+  -- ^ The whole JSON object of the annotation.
   }
   deriving stock (Eq, Show)
 
@@ -124,16 +435,24 @@ data BlockIndex
 
 -- | Read a JSON value as a content block.
 --
--- A bare string becomes a text block. An object whose @type@ is @text@ and whose
--- @text@ is a string becomes a text block; every other value stays a non-standard
--- block, so an unknown provider block survives a round trip. A text block reads its
--- annotations from an @annotations@ array and its optional identifier, index and
--- provider extras; a non-standard block keeps the whole value and its optional
--- identifier and index.
+-- A bare string becomes a text block. An object whose @type@ names one of the
+-- known kinds becomes the block of that kind; every other object and every other
+-- value becomes a non-standard block, so an unknown provider block survives a
+-- round trip.
 contentBlockFromValue :: Value -> ContentBlock
-contentBlockFromValue value@(Object objectValue)
-  | lookupText "type" objectValue == Just "text"
-  , Just (String text) <- KeyMap.lookup "text" objectValue =
+contentBlockFromValue value@(Object objectValue) =
+  case lookupText "type" objectValue of
+    Just kind -> readKnownBlock kind objectValue value
+    Nothing -> passthrough value objectValue
+contentBlockFromValue (String text) =
+  TextBlock (TextContentBlock text [] Nothing Nothing Map.empty)
+contentBlockFromValue value =
+  passthrough value KeyMap.empty
+
+-- | Read one of the known block kinds.
+readKnownBlock :: Text -> KeyMap.KeyMap Value -> Value -> ContentBlock
+readKnownBlock kind objectValue value
+  | kind == "text", Just (String text) <- KeyMap.lookup "text" objectValue =
       TextBlock
         TextContentBlock
           { textBlockText = text
@@ -143,24 +462,243 @@ contentBlockFromValue value@(Object objectValue)
           , textBlockIndex = lookupIndex objectValue
           , textBlockExtras = lookupExtras objectValue
           }
-  | otherwise =
+  | kind == "reasoning" =
+      ReasoningBlock
+        ReasoningContentBlock
+          { reasoningBlockReasoning = lookupText "reasoning" objectValue
+          , reasoningBlockId = lookupText "id" objectValue
+          , reasoningBlockIndex = lookupIndex objectValue
+          , reasoningBlockExtras = lookupExtras objectValue
+          , reasoningBlockUnknownFields =
+              blockUnknownFields ["type", "id", "index", "extras", "reasoning"] objectValue
+          }
+  | kind == "refusal" =
+      RefusalBlock
+        RefusalContentBlock
+          { refusalBlockRefusal = maybe "" id (lookupText "refusal" objectValue)
+          , refusalBlockId = lookupText "id" objectValue
+          , refusalBlockIndex = lookupIndex objectValue
+          , refusalBlockExtras = lookupExtras objectValue
+          , refusalBlockUnknownFields =
+              blockUnknownFields ["type", "id", "index", "extras", "refusal"] objectValue
+          }
+  | kind == "tool_call" =
+      ToolCallBlock
+        ToolCallContentBlock
+          { toolCallBlockId = lookupText "id" objectValue
+          , toolCallBlockName = maybe "" id (lookupText "name" objectValue)
+          , toolCallBlockArgs = fromMaybe emptyObject (lookupMember "args" objectValue)
+          , toolCallBlockIndex = lookupIndex objectValue
+          , toolCallBlockExtras = lookupExtras objectValue
+          , toolCallBlockUnknownFields =
+              blockUnknownFields ["type", "id", "name", "args", "index", "extras"] objectValue
+          }
+  | kind == "tool_call_chunk" =
+      ToolCallChunkBlock
+        ToolCallChunkContentBlock
+          { toolCallChunkBlockId = lookupText "id" objectValue
+          , toolCallChunkBlockName = lookupText "name" objectValue
+          , toolCallChunkBlockArgs = lookupText "args" objectValue
+          , toolCallChunkBlockIndex = lookupIndex objectValue
+          , toolCallChunkBlockExtras = lookupExtras objectValue
+          , toolCallChunkBlockUnknownFields =
+              blockUnknownFields ["type", "id", "name", "args", "index", "extras"] objectValue
+          }
+  | kind == "invalid_tool_call" =
+      InvalidToolCallBlock
+        InvalidToolCallContentBlock
+          { invalidToolCallBlockId = lookupText "id" objectValue
+          , invalidToolCallBlockName = lookupText "name" objectValue
+          , invalidToolCallBlockArgs = lookupText "args" objectValue
+          , invalidToolCallBlockError = lookupText "error" objectValue
+          , invalidToolCallBlockIndex = lookupIndex objectValue
+          , invalidToolCallBlockExtras = lookupExtras objectValue
+          , invalidToolCallBlockUnknownFields =
+              blockUnknownFields
+                ["type", "id", "name", "args", "error", "index", "extras"]
+                objectValue
+          }
+  | kind == "server_tool_call" =
+      ServerToolCallBlock
+        ServerToolCallContentBlock
+          { serverToolCallBlockId = maybe "" id (lookupText "id" objectValue)
+          , serverToolCallBlockName = maybe "" id (lookupText "name" objectValue)
+          , serverToolCallBlockArgs = fromMaybe emptyObject (lookupMember "args" objectValue)
+          , serverToolCallBlockIndex = lookupIndex objectValue
+          , serverToolCallBlockExtras = lookupExtras objectValue
+          , serverToolCallBlockUnknownFields =
+              blockUnknownFields ["type", "id", "name", "args", "index", "extras"] objectValue
+          }
+  | kind == "server_tool_call_chunk" =
+      ServerToolCallChunkBlock
+        ServerToolCallChunkContentBlock
+          { serverToolCallChunkBlockId = lookupText "id" objectValue
+          , serverToolCallChunkBlockName = lookupText "name" objectValue
+          , serverToolCallChunkBlockArgs = lookupText "args" objectValue
+          , serverToolCallChunkBlockIndex = lookupIndex objectValue
+          , serverToolCallChunkBlockExtras = lookupExtras objectValue
+          , serverToolCallChunkBlockUnknownFields =
+              blockUnknownFields ["type", "id", "name", "args", "index", "extras"] objectValue
+          }
+  | kind == "server_tool_result" =
+      ServerToolResultBlock
+        ServerToolResultContentBlock
+          { serverToolResultBlockId = lookupText "id" objectValue
+          , serverToolResultBlockToolCallId =
+              maybe "" id (lookupText "tool_call_id" objectValue)
+          , serverToolResultBlockStatus = serverToolStatusFromValue objectValue
+          , serverToolResultBlockOutput = lookupMember "output" objectValue
+          , serverToolResultBlockIndex = lookupIndex objectValue
+          , serverToolResultBlockExtras = lookupExtras objectValue
+          , serverToolResultBlockUnknownFields =
+              blockUnknownFields
+                ["type", "id", "tool_call_id", "status", "output", "index", "extras"]
+                objectValue
+          }
+  | kind == "image" || kind == "audio" || kind == "video" || kind == "file" =
+      readDataBlock kind objectValue
+  | kind == "text-plain" =
+      TextPlainBlock
+        PlainTextContentBlock
+          { plainTextBlockText = lookupText "text" objectValue
+          , plainTextBlockTitle = lookupText "title" objectValue
+          , plainTextBlockContext = lookupText "context" objectValue
+          , plainTextBlockFileId = lookupText "file_id" objectValue
+          , plainTextBlockUrl = lookupText "url" objectValue
+          , plainTextBlockBase64 = lookupText "base64" objectValue
+          , plainTextBlockId = lookupText "id" objectValue
+          , plainTextBlockIndex = lookupIndex objectValue
+          , plainTextBlockExtras = lookupExtras objectValue
+          , plainTextBlockUnknownFields =
+              blockUnknownFields
+                ["type", "id", "index", "extras", "text", "title", "context", "mime_type", "file_id", "url", "base64"]
+                objectValue
+          }
+  | kind == "non_standard" =
       NonStandardBlock
         NonStandardContentBlock
-          { nonStandardBlockValue = value
+          { nonStandardBlockTyped = True
+          , nonStandardBlockValue = lookupObjectValue "value" objectValue
           , nonStandardBlockId = lookupText "id" objectValue
           , nonStandardBlockIndex = lookupIndex objectValue
           }
-contentBlockFromValue (String text) =
-  TextBlock (TextContentBlock text [] Nothing Nothing Map.empty)
-contentBlockFromValue value =
-  NonStandardBlock (NonStandardContentBlock value Nothing Nothing)
+  | otherwise = passthrough value objectValue
+
+-- | Read a data block of an image, an audio, a video or a file.
+readDataBlock :: Text -> KeyMap.KeyMap Value -> ContentBlock
+readDataBlock kind objectValue =
+  let fields = dataFields objectValue
+      identifier = lookupText "id" objectValue
+      index = lookupIndex objectValue
+      extras = lookupExtras objectValue
+      unknowns =
+        blockUnknownFields
+          ["type", "id", "index", "extras", "file_id", "mime_type", "url", "base64"]
+          objectValue
+   in case kind of
+        "image" ->
+          ImageBlock
+            ImageContentBlock
+              { imageBlockFileId = dataFieldFileId fields
+              , imageBlockMimeType = dataFieldMimeType fields
+              , imageBlockUrl = dataFieldUrl fields
+              , imageBlockBase64 = dataFieldBase64 fields
+              , imageBlockId = identifier
+              , imageBlockIndex = index
+              , imageBlockExtras = extras
+              , imageBlockUnknownFields = unknowns
+              }
+        "audio" ->
+          AudioBlock
+            AudioContentBlock
+              { audioBlockFileId = dataFieldFileId fields
+              , audioBlockMimeType = dataFieldMimeType fields
+              , audioBlockUrl = dataFieldUrl fields
+              , audioBlockBase64 = dataFieldBase64 fields
+              , audioBlockId = identifier
+              , audioBlockIndex = index
+              , audioBlockExtras = extras
+              , audioBlockUnknownFields = unknowns
+              }
+        "video" ->
+          VideoBlock
+            VideoContentBlock
+              { videoBlockFileId = dataFieldFileId fields
+              , videoBlockMimeType = dataFieldMimeType fields
+              , videoBlockUrl = dataFieldUrl fields
+              , videoBlockBase64 = dataFieldBase64 fields
+              , videoBlockId = identifier
+              , videoBlockIndex = index
+              , videoBlockExtras = extras
+              , videoBlockUnknownFields = unknowns
+              }
+        _ ->
+          FileBlock
+            FileContentBlock
+              { fileBlockFileId = dataFieldFileId fields
+              , fileBlockMimeType = dataFieldMimeType fields
+              , fileBlockUrl = dataFieldUrl fields
+              , fileBlockBase64 = dataFieldBase64 fields
+              , fileBlockId = identifier
+              , fileBlockIndex = index
+              , fileBlockExtras = extras
+              , fileBlockUnknownFields = unknowns
+              }
+
+-- | The source fields that an image, an audio, a video and a file share.
+data DataFields = DataFields
+  { dataFieldFileId :: !(Maybe Text)
+  -- ^ The reference to the data in an external file storage.
+  , dataFieldMimeType :: !(Maybe Text)
+  -- ^ The MIME type of the data.
+  , dataFieldUrl :: !(Maybe Text)
+  -- ^ The URL of the data.
+  , dataFieldBase64 :: !(Maybe Text)
+  -- ^ The data as a base64 string.
+  }
+
+-- | Read the shared source fields of a data block.
+dataFields :: KeyMap.KeyMap Value -> DataFields
+dataFields objectValue =
+  DataFields
+    { dataFieldFileId = lookupText "file_id" objectValue
+    , dataFieldMimeType = lookupText "mime_type" objectValue
+    , dataFieldUrl = lookupText "url" objectValue
+    , dataFieldBase64 = lookupText "base64" objectValue
+    }
+
+-- | Keep a value the message layer does not interpret as a non-standard block.
+--
+-- For an object, the identifier and the index of the object are also read, so a
+-- round trip writes them back where they were found.
+passthrough :: Value -> KeyMap.KeyMap Value -> ContentBlock
+passthrough value objectValue =
+  NonStandardBlock
+    NonStandardContentBlock
+      { nonStandardBlockTyped = False
+      , nonStandardBlockValue = value
+      , nonStandardBlockId = lookupText "id" objectValue
+      , nonStandardBlockIndex = lookupIndex objectValue
+      }
+
+-- | Read the status of a server tool result.
+serverToolStatusFromValue :: KeyMap.KeyMap Value -> ServerToolStatus
+serverToolStatusFromValue objectValue =
+  case lookupText "status" objectValue of
+    Just "error" -> ServerToolStatusError
+    _ -> ServerToolStatusSuccess
+
+-- | Write a server tool status as its Python JSON text.
+serverToolStatusToValue :: ServerToolStatus -> Text
+serverToolStatusToValue ServerToolStatusSuccess = "success"
+serverToolStatusToValue ServerToolStatusError = "error"
 
 -- | Write a content block in its Python JSON form.
 --
--- A text block is written as an object with @type@ @text@ and its @text@; its
--- optional annotations, identifier, index and provider extras are added. A
--- non-standard block is written as its value with the optional identifier and index
--- added, so an unknown block survives a round trip.
+-- A block writes its @type@, the fields its kind requires, the optional fields
+-- that are present, the shared identifier, index and extras, and the flat fields
+-- it does not interpret. A non-standard block without the typed form is written
+-- back as the value it held.
 contentBlockToValue :: ContentBlock -> Value
 contentBlockToValue (TextBlock block) =
   object
@@ -168,15 +706,236 @@ contentBlockToValue (TextBlock block) =
       , "text" .= textBlockText block
       ]
         <> optionalAnnotations (textBlockAnnotations block)
-        <> optionalText "id" (textBlockId block)
-        <> optionalIndex (textBlockIndex block)
-        <> optionalExtras (textBlockExtras block)
+        <> blockMetadata (textBlockId block) (textBlockIndex block) (textBlockExtras block)
     )
-contentBlockToValue (NonStandardBlock block) =
-  withMetadata
-    (nonStandardBlockValue block)
-    (nonStandardBlockId block)
-    (nonStandardBlockIndex block)
+contentBlockToValue (ReasoningBlock block) =
+  object
+    ( ["type" .= ("reasoning" :: Text)]
+        <> optionalText "reasoning" (reasoningBlockReasoning block)
+        <> blockMetadata (reasoningBlockId block) (reasoningBlockIndex block) (reasoningBlockExtras block)
+        <> unknownFieldPairs (reasoningBlockUnknownFields block)
+    )
+contentBlockToValue (RefusalBlock block) =
+  object
+    ( [ "type" .= ("refusal" :: Text)
+      , "refusal" .= refusalBlockRefusal block
+      ]
+        <> blockMetadata (refusalBlockId block) (refusalBlockIndex block) (refusalBlockExtras block)
+        <> unknownFieldPairs (refusalBlockUnknownFields block)
+    )
+contentBlockToValue (ToolCallBlock block) =
+  object
+    ( [ "type" .= ("tool_call" :: Text)
+      , "id" .= toolCallBlockId block
+      , "name" .= toolCallBlockName block
+      , "args" .= toolCallBlockArgs block
+      ]
+        <> blockMetadata Nothing (toolCallBlockIndex block) (toolCallBlockExtras block)
+        <> unknownFieldPairs (toolCallBlockUnknownFields block)
+    )
+contentBlockToValue (ToolCallChunkBlock block) =
+  object
+    ( [ "type" .= ("tool_call_chunk" :: Text)
+      , "id" .= toolCallChunkBlockId block
+      , "name" .= toolCallChunkBlockName block
+      , "args" .= toolCallChunkBlockArgs block
+      ]
+        <> blockMetadata Nothing (toolCallChunkBlockIndex block) (toolCallChunkBlockExtras block)
+        <> unknownFieldPairs (toolCallChunkBlockUnknownFields block)
+    )
+contentBlockToValue (InvalidToolCallBlock block) =
+  object
+    ( [ "type" .= ("invalid_tool_call" :: Text)
+      , "id" .= invalidToolCallBlockId block
+      , "name" .= invalidToolCallBlockName block
+      , "args" .= invalidToolCallBlockArgs block
+      , "error" .= invalidToolCallBlockError block
+      ]
+        <> blockMetadata Nothing (invalidToolCallBlockIndex block) (invalidToolCallBlockExtras block)
+        <> unknownFieldPairs (invalidToolCallBlockUnknownFields block)
+    )
+contentBlockToValue (ServerToolCallBlock block) =
+  object
+    ( [ "type" .= ("server_tool_call" :: Text)
+      , "id" .= serverToolCallBlockId block
+      , "name" .= serverToolCallBlockName block
+      , "args" .= serverToolCallBlockArgs block
+      ]
+        <> blockMetadata Nothing (serverToolCallBlockIndex block) (serverToolCallBlockExtras block)
+        <> unknownFieldPairs (serverToolCallBlockUnknownFields block)
+    )
+contentBlockToValue (ServerToolCallChunkBlock block) =
+  object
+    ( ["type" .= ("server_tool_call_chunk" :: Text)]
+        <> optionalText "id" (serverToolCallChunkBlockId block)
+        <> optionalText "name" (serverToolCallChunkBlockName block)
+        <> optionalText "args" (serverToolCallChunkBlockArgs block)
+        <> blockMetadata Nothing (serverToolCallChunkBlockIndex block) (serverToolCallChunkBlockExtras block)
+        <> unknownFieldPairs (serverToolCallChunkBlockUnknownFields block)
+    )
+contentBlockToValue (ServerToolResultBlock block) =
+  object
+    ( [ "type" .= ("server_tool_result" :: Text)
+      , "tool_call_id" .= serverToolResultBlockToolCallId block
+      , "status" .= serverToolStatusToValue (serverToolResultBlockStatus block)
+      ]
+        <> optionalText "id" (serverToolResultBlockId block)
+        <> optionalValue "output" (serverToolResultBlockOutput block)
+        <> blockMetadata Nothing (serverToolResultBlockIndex block) (serverToolResultBlockExtras block)
+        <> unknownFieldPairs (serverToolResultBlockUnknownFields block)
+    )
+contentBlockToValue (ImageBlock block) =
+  dataBlockToValue
+    "image"
+    (dataFieldsOfImage block)
+    (imageBlockId block)
+    (imageBlockIndex block)
+    (imageBlockExtras block)
+    (imageBlockUnknownFields block)
+contentBlockToValue (AudioBlock block) =
+  dataBlockToValue
+    "audio"
+    (dataFieldsOfAudio block)
+    (audioBlockId block)
+    (audioBlockIndex block)
+    (audioBlockExtras block)
+    (audioBlockUnknownFields block)
+contentBlockToValue (VideoBlock block) =
+  dataBlockToValue
+    "video"
+    (dataFieldsOfVideo block)
+    (videoBlockId block)
+    (videoBlockIndex block)
+    (videoBlockExtras block)
+    (videoBlockUnknownFields block)
+contentBlockToValue (FileBlock block) =
+  dataBlockToValue
+    "file"
+    (dataFieldsOfFile block)
+    (fileBlockId block)
+    (fileBlockIndex block)
+    (fileBlockExtras block)
+    (fileBlockUnknownFields block)
+contentBlockToValue (TextPlainBlock block) =
+  object
+    ( [ "type" .= ("text-plain" :: Text)
+      , "mime_type" .= ("text/plain" :: Text)
+      ]
+        <> optionalText "text" (plainTextBlockText block)
+        <> optionalText "title" (plainTextBlockTitle block)
+        <> optionalText "context" (plainTextBlockContext block)
+        <> optionalText "file_id" (plainTextBlockFileId block)
+        <> optionalText "url" (plainTextBlockUrl block)
+        <> optionalText "base64" (plainTextBlockBase64 block)
+        <> blockMetadata (plainTextBlockId block) (plainTextBlockIndex block) (plainTextBlockExtras block)
+        <> unknownFieldPairs (plainTextBlockUnknownFields block)
+    )
+contentBlockToValue (NonStandardBlock block)
+  | nonStandardBlockTyped block =
+      object
+        ( [ "type" .= ("non_standard" :: Text)
+          , "value" .= nonStandardBlockValue block
+          ]
+            <> optionalText "id" (nonStandardBlockId block)
+            <> optionalIndex (nonStandardBlockIndex block)
+        )
+  | otherwise =
+      withMetadata
+        (nonStandardBlockValue block)
+        (nonStandardBlockId block)
+        (nonStandardBlockIndex block)
+
+-- | Collect the source fields of an image.
+dataFieldsOfImage :: ImageContentBlock -> DataFields
+dataFieldsOfImage block =
+  DataFields
+    { dataFieldFileId = imageBlockFileId block
+    , dataFieldMimeType = imageBlockMimeType block
+    , dataFieldUrl = imageBlockUrl block
+    , dataFieldBase64 = imageBlockBase64 block
+    }
+
+-- | Collect the source fields of an audio.
+dataFieldsOfAudio :: AudioContentBlock -> DataFields
+dataFieldsOfAudio block =
+  DataFields
+    { dataFieldFileId = audioBlockFileId block
+    , dataFieldMimeType = audioBlockMimeType block
+    , dataFieldUrl = audioBlockUrl block
+    , dataFieldBase64 = audioBlockBase64 block
+    }
+
+-- | Collect the source fields of a video.
+dataFieldsOfVideo :: VideoContentBlock -> DataFields
+dataFieldsOfVideo block =
+  DataFields
+    { dataFieldFileId = videoBlockFileId block
+    , dataFieldMimeType = videoBlockMimeType block
+    , dataFieldUrl = videoBlockUrl block
+    , dataFieldBase64 = videoBlockBase64 block
+    }
+
+-- | Collect the source fields of a file.
+dataFieldsOfFile :: FileContentBlock -> DataFields
+dataFieldsOfFile block =
+  DataFields
+    { dataFieldFileId = fileBlockFileId block
+    , dataFieldMimeType = fileBlockMimeType block
+    , dataFieldUrl = fileBlockUrl block
+    , dataFieldBase64 = fileBlockBase64 block
+    }
+
+-- | Write a data block from its kind, its source fields and its shared parts.
+dataBlockToValue ::
+  Text ->
+  DataFields ->
+  Maybe Text ->
+  Maybe BlockIndex ->
+  Map Text Value ->
+  Map Text Value ->
+  Value
+dataBlockToValue kind fields identifier index extras unknowns =
+  object
+    ( ["type" .= kind]
+        <> optionalText "file_id" (dataFieldFileId fields)
+        <> optionalText "mime_type" (dataFieldMimeType fields)
+        <> optionalText "url" (dataFieldUrl fields)
+        <> optionalText "base64" (dataFieldBase64 fields)
+        <> blockMetadata identifier index extras
+        <> unknownFieldPairs unknowns
+    )
+
+-- | Write the shared optional parts of a block that are present.
+blockMetadata :: Maybe Text -> Maybe BlockIndex -> Map Text Value -> [Pair]
+blockMetadata identifier index extras =
+  optionalText "id" identifier
+    <> optionalIndex index
+    <> optionalExtras extras
+
+-- | Write the flat fields an arm does not interpret.
+unknownFieldPairs :: Map Text Value -> [Pair]
+unknownFieldPairs fields
+  | Map.null fields = []
+  | otherwise =
+      [ Key.fromText key .= value
+      | (key, value) <- Map.toList fields
+      ]
+
+-- | Read the flat fields of an object the arm does not interpret.
+blockUnknownFields :: [Text] -> KeyMap.KeyMap Value -> Map Text Value
+blockUnknownFields known objectValue =
+  Map.filterWithKey
+    (\key _ -> not (key `elem` known))
+    (objectEntries objectValue)
+
+-- | The members of a JSON object keyed by their text names.
+objectEntries :: KeyMap.KeyMap Value -> Map Text Value
+objectEntries objectValue =
+  Map.fromList [(Key.toText key, value) | (key, value) <- KeyMap.toList objectValue]
+
+-- | Read a member of a JSON object.
+lookupMember :: Key -> KeyMap.KeyMap Value -> Maybe Value
+lookupMember = KeyMap.lookup
 
 -- | Read a JSON array as an ordered list of content blocks.
 --
@@ -207,12 +966,18 @@ annotationFromValue value@(Object objectValue)
           , citationStartIndex = lookupInt "start_index" objectValue
           , citationEndIndex = lookupInt "end_index" objectValue
           , citationCitedText = lookupText "cited_text" objectValue
-          , citationExtras = Map.empty
+          , citationExtras = lookupExtras objectValue
+          }
+  | lookupText "type" objectValue == Just "non_standard_annotation" =
+      NonStandardAnnotation
+        NonStandardAnnotationData
+          { nonStandardAnnotationId = lookupText "id" objectValue
+          , nonStandardAnnotationValue = lookupObjectValue "value" objectValue
           }
   | otherwise =
       NonStandardAnnotation
         NonStandardAnnotationData
-          { nonStandardAnnotationId = lookupText "id" objectValue
+          { nonStandardAnnotationId = Nothing
           , nonStandardAnnotationValue = value
           }
 annotationFromValue value =
@@ -237,41 +1002,50 @@ annotationToValue (CitationAnnotation citation) =
         <> optionalExtras (citationExtras citation)
     )
 annotationToValue (NonStandardAnnotation annotation) =
-  nonStandardAnnotationValue annotation
+  object
+    ( ["type" .= ("non_standard_annotation" :: Text)]
+        <> optionalText "id" (nonStandardAnnotationId annotation)
+        <> ["value" .= nonStandardAnnotationValue annotation]
+    )
 
--- | Write the optional annotations of a text block.
+-- | Add the optional annotations of a text block, skipping an empty list.
 optionalAnnotations :: [Annotation] -> [Pair]
 optionalAnnotations [] = []
 optionalAnnotations annotations =
   ["annotations" .= map annotationToValue annotations]
 
--- | Write an optional text field.
+-- | Write an optional text field, skipping it when the text is absent.
 optionalText :: Key -> Maybe Text -> [Pair]
 optionalText _ Nothing = []
 optionalText key (Just text) = [key .= text]
 
--- | Write an optional integer field.
+-- | Write an optional integer field, skipping it when the integer is absent.
 optionalInt :: Key -> Maybe Int -> [Pair]
 optionalInt _ Nothing = []
 optionalInt key (Just value) = [key .= value]
 
--- | Write the optional index of a block.
+-- | Write an optional JSON field, skipping it when the value is absent.
+optionalValue :: Key -> Maybe Value -> [Pair]
+optionalValue _ Nothing = []
+optionalValue key (Just value) = [key .= value]
+
+-- | Write the optional position of a block.
 optionalIndex :: Maybe BlockIndex -> [Pair]
 optionalIndex Nothing = []
 optionalIndex (Just index) = ["index" .= blockIndexToValue index]
 
--- | Write the optional provider extras of a block.
+-- | Write the optional extraneous fields of a block.
 optionalExtras :: Map Text Value -> [Pair]
 optionalExtras extras
   | Map.null extras = []
   | otherwise = ["extras" .= extrasValue extras]
 
--- | Write a map of provider extras as a JSON object.
+-- | Write a map of extra fields as a JSON object.
 extrasValue :: Map Text Value -> Value
 extrasValue extras =
   Object (KeyMap.fromList [(Key.fromText key, value) | (key, value) <- Map.toList extras])
 
--- | Add the identifier and index of a non-standard block to an object value.
+-- | Add the identifier and the position of an unknown provider object back to it.
 withMetadata :: Value -> Maybe Text -> Maybe BlockIndex -> Value
 withMetadata (Object objectValue) identifier index =
   Object (withIndex (withIdentifier objectValue))
@@ -302,14 +1076,22 @@ lookupInt key objectValue =
         Error _ -> Nothing
     Nothing -> Nothing
 
--- | Read the index field of a JSON object.
+-- | Read an object field of a JSON object, answering the empty object when absent.
+lookupObjectValue :: Key -> KeyMap.KeyMap Value -> Value
+lookupObjectValue key objectValue = fromMaybe (Object KeyMap.empty) (lookupMember key objectValue)
+
+-- | The empty JSON object.
+emptyObject :: Value
+emptyObject = Object KeyMap.empty
+
+-- | Read the position field of a JSON object.
 lookupIndex :: KeyMap.KeyMap Value -> Maybe BlockIndex
 lookupIndex objectValue =
   case KeyMap.lookup "index" objectValue of
     Just value -> blockIndexFromValue value
     Nothing -> Nothing
 
--- | Read a block index from a JSON value.
+-- | Read a block position from a JSON value.
 blockIndexFromValue :: Value -> Maybe BlockIndex
 blockIndexFromValue (String text) = Just (BlockIndexText text)
 blockIndexFromValue value@(Number _) =
@@ -318,12 +1100,12 @@ blockIndexFromValue value@(Number _) =
     Error _ -> Nothing
 blockIndexFromValue _ = Nothing
 
--- | Write a block index as a JSON value.
+-- | Write a block position as a JSON value.
 blockIndexToValue :: BlockIndex -> Value
 blockIndexToValue (BlockIndexInt value) = toJSON value
 blockIndexToValue (BlockIndexText text) = String text
 
--- | Read the provider extras of a JSON object.
+-- | Read the extra fields of a JSON object.
 lookupExtras :: KeyMap.KeyMap Value -> Map Text Value
 lookupExtras objectValue =
   case KeyMap.lookup "extras" objectValue of

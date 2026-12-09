@@ -30,6 +30,7 @@ import LangChain.Core.LoadSpec qualified as LoadSpec
 import LangChain.Core.Messages.AISpec qualified as MessagesAISpec
 import LangChain.Core.Messages.BaseSpec qualified as MessagesBaseSpec
 import LangChain.Core.Messages.ChatSpec qualified as MessagesChatSpec
+import LangChain.Core.Messages.ContentSpec qualified as MessagesContentSpec
 import LangChain.Core.Messages.FunctionSpec qualified as MessagesFunctionSpec
 import LangChain.Core.Messages.HumanSpec qualified as MessagesHumanSpec
 import LangChain.Core.Messages.LicenseSpec qualified as MessagesLicenseSpec
@@ -138,6 +139,7 @@ main = hspec $ do
   MessagesAISpec.spec
   MessagesBaseSpec.spec
   MessagesChatSpec.spec
+  MessagesContentSpec.spec
   MessagesFunctionSpec.spec
   MessagesHumanSpec.spec
   MessagesLicenseSpec.spec

@@ -110,7 +110,7 @@ messageText (BlockContent blocks) = Text.concat (map blockText blocks)
   where
     blockText :: ContentBlock -> Text
     blockText (TextBlock block) = textBlockText block
-    blockText (NonStandardBlock _) = ""
+    blockText _ = ""
 
 -- | Merge message contents, following the Python @merge_content@.
 --
@@ -156,9 +156,10 @@ appendTextToLast blocks rightText =
           ( TextBlock block {textBlockText = textBlockText block <> rightText}
               : earlier
           )
-      NonStandardBlock _
-        | Text.null rightText -> blocks
-        | otherwise -> blocks ++ [textContentBlock rightText]
+      _ ->
+        if Text.null rightText
+          then blocks
+          else blocks ++ [textContentBlock rightText]
 
 -- | Build a text block holding one text with no metadata.
 textContentBlock :: Text -> ContentBlock

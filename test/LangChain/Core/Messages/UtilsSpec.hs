@@ -425,7 +425,8 @@ spec = describe "LangChain.Core.Messages.Utils" $ do
           block =
             NonStandardBlock
               NonStandardContentBlock
-                { nonStandardBlockValue =
+                { nonStandardBlockTyped = False
+                , nonStandardBlockValue =
                     object
                       [ "type" .= ("text-plain" :: Text)
                       , "text" .= longText
@@ -926,7 +927,8 @@ spec = describe "LangChain.Core.Messages.Utils" $ do
           image =
             NonStandardBlock
               NonStandardContentBlock
-                { nonStandardBlockValue =
+                { nonStandardBlockTyped = False
+                , nonStandardBlockValue =
                     object
                       [ "type" .= ("image" :: Text)
                       , "url" .= hugeUrl
@@ -1049,7 +1051,8 @@ toolUseBlock :: Text -> ContentBlock
 toolUseBlock callId =
   NonStandardBlock
     NonStandardContentBlock
-      { nonStandardBlockValue =
+      { nonStandardBlockTyped = False
+      , nonStandardBlockValue =
           object
             [ "type" .= ("tool_use" :: Text)
             , "id" .= callId

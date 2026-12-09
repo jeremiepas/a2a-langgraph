@@ -320,7 +320,8 @@ addToolCallBlocks message blocks = blocks <> map toolCallBlock newCalls
     toolCallBlock call =
       NonStandardBlock
         NonStandardContentBlock
-          { nonStandardBlockValue = Tool.toolCallToJson call
+          { nonStandardBlockTyped = False
+          , nonStandardBlockValue = Tool.toolCallToJson call
           , nonStandardBlockId = Tool.toolCallId call
           , nonStandardBlockIndex = Nothing
           }
@@ -364,7 +365,8 @@ reasoningContentBlock :: Text -> ContentBlock
 reasoningContentBlock reasoning =
   NonStandardBlock
     NonStandardContentBlock
-      { nonStandardBlockValue =
+      { nonStandardBlockTyped = False
+      , nonStandardBlockValue =
           object
             [ "type" .= ("reasoning" :: Text)
             , "reasoning" .= reasoning
