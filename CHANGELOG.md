@@ -18,3 +18,4 @@ breaks, `C` when something is added and `D` for a fix.
 - Add the embedding model interface, the fake embedding models and the in-memory vector store.
 - Add the callback layer, the run configuration, the retry of a call and the fake chat models of `langchain-core` 1.8.6.
 - Add the LangChain JSON serialization layer (`LangChain.Core.Load.*`).
+- Add the tool framework: the tool and argument-schema types, the two response formats, the tool-error and validation-error policies, the construction, invocation, rendering and conversion helpers, the prompt rendering and the JSON-schema resolver (`LangChain.Core.Tools.*` and `LangChain.Core.Utils.*`).

@@ -42,6 +42,15 @@ import LangChain.Core.Messages.UsageSpec qualified as MessagesUsageSpec
 import LangChain.Core.Messages.UtilsSpec qualified as MessagesUtilsSpec
 import LangChain.Core.OutputsSpec qualified as OutputsSpec
 import LangChain.Core.RateLimitersSpec qualified as RateLimitersSpec
+import LangChain.Core.Tools.BaseSpec qualified as ToolsBaseSpec
+import LangChain.Core.Tools.ConvertSpec qualified as ToolsConvertSpec
+import LangChain.Core.Tools.LicenseSpec qualified as ToolsLicenseSpec
+import LangChain.Core.Tools.RenderSpec qualified as ToolsRenderSpec
+import LangChain.Core.Tools.SimpleSpec qualified as ToolsSimpleSpec
+import LangChain.Core.Tools.StructuredSpec qualified as ToolsStructuredSpec
+import LangChain.Core.ToolsSpec qualified as ToolsSpec
+import LangChain.Core.Utils.FunctionCallingSpec qualified as FunctionCallingSpec
+import LangChain.Core.Utils.JsonSchemaSpec qualified as JsonSchemaSpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
 import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
@@ -140,6 +149,15 @@ main = hspec $ do
   MessagesUtilsSpec.spec
   OutputsSpec.spec
   RateLimitersSpec.spec
+  ToolsBaseSpec.spec
+  ToolsConvertSpec.spec
+  ToolsLicenseSpec.spec
+  ToolsRenderSpec.spec
+  ToolsSimpleSpec.spec
+  ToolsStructuredSpec.spec
+  ToolsSpec.spec
+  FunctionCallingSpec.spec
+  JsonSchemaSpec.spec
   MemoryCacheSpec.spec
   SqliteCacheSpec.spec
   BaseSpec.spec
