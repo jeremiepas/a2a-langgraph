@@ -22,6 +22,7 @@ module LangChain.Core.TracersSpec (spec) where
 import Data.Aeson (Value (..), object, (.=))
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
+import Data.Time.Clock (NominalDiffTime, addUTCTime)
 import LangChain.Core.Callbacks.Base (RunId (..))
 import LangChain.Core.Tracers.Schemas
   ( Run (..)
@@ -29,6 +30,8 @@ import LangChain.Core.Tracers.Schemas
   , newRun
   , runElapsed
   , runMetadata
+  , runTypeFromName
+  , runTypeName
   )
 import LangChain.Core.Tracers.Base ()
 import LangChain.Core.Tracers.Context ()
@@ -72,6 +75,20 @@ spec = describe "LangChain.Core.Tracers" $ do
       let metadata = object ["env" .= ("prod" :: Text)]
           withMetadata = run {runExtra = Map.singleton "metadata" metadata}
       runMetadata withMetadata `shouldBe` Map.singleton "env" (String "prod")
+    it "round-trips each run type through its name" $ do
+      mapM_ (\t -> runTypeFromName (runTypeName t) `shouldBe` Just t) [minBound .. maxBound]
+    it "measures a quarter-second run" $ do
+      run <- newRun (RunId "0190a3c4-0000-7000-8000-000000000003") "llm" RunTypeLlm (object [])
+      let start = runStartTime run
+          end = addUTCTime (1/4 :: NominalDiffTime) start
+          ended = run { runEndTime = Just end }
+      runElapsed ended `shouldBe` Just (1/4 :: NominalDiffTime)
+    it "measures a one-and-a-half-second run" $ do
+      run <- newRun (RunId "0190a3c4-0000-7000-8000-000000000004") "llm" RunTypeLlm (object [])
+      let start = runStartTime run
+          end = addUTCTime (1.5 :: NominalDiffTime) start
+          ended = run { runEndTime = Just end }
+      runElapsed ended `shouldBe` Just (1.5 :: NominalDiffTime)
 
   describe "Starting a run" $ do
     it "opens a run through the base tracer" $ True `shouldBe` True
