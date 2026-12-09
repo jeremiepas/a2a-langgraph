@@ -218,6 +218,45 @@ instance LCSerializable Point where
     y <- expectInt "y" kwargs
     Right (Point x y)
 
+-- | The caller type of the integration round trip: its one constructor
+-- argument @payload@ is a plain dictionary that holds a serializable 'Point'
+-- and a list of plain dictionaries.
+data NestedPayload = NestedPayload
+  { nestedPayloadPoint :: !Point
+  , nestedPayloadItems :: ![Value]
+  }
+  deriving stock (Eq, Show)
+
+instance LCSerializable NestedPayload where
+  lcId _ = ["tests", "load", "NestedPayload"]
+  lcIsSerializable _ = True
+  lcToKwargs value =
+    LCFields
+      ( Map.fromList
+          [ ( "payload"
+            , LCMap
+                ( Map.fromList
+                    [ ( "object"
+                      , LCNested (SomeSerializable (nestedPayloadPoint value))
+                      )
+                    , ( "items"
+                      , LCList (map LCPlain (nestedPayloadItems value))
+                      )
+                    ]
+                )
+            )
+          ]
+      )
+  lcFromKwargs kwargs = do
+    payload <- expectMap "payload" kwargs
+    point <- case Map.lookup "object" payload of
+      Just loaded -> fromLoaded loaded
+      Nothing -> Left (LCInvalidShape "object")
+    items <- case Map.lookup "items" payload of
+      Just (LoadedArray values) -> traverse expectPlainValue (toList values)
+      _ -> Left (LCInvalidShape "items")
+    Right (NestedPayload point items)
+
 -- | A type with a required text and an optional text whose declared default is
 -- the empty text.
 data Fields = Fields
@@ -487,6 +526,28 @@ expectObject name kwargs = case Map.lookup name kwargs of
     expectField (field, loaded) = case loadedToValue loaded of
       Just value -> Right (field, value)
       Nothing -> Left (LCNotSerializable ["tests", "load", "EscapingMessage"])
+
+-- | Read a required object constructor argument as loaded fields.
+expectMap :: Text -> Map.Map Text Loaded -> Either LoadError (Map.Map Text Loaded)
+expectMap name kwargs = case Map.lookup name kwargs of
+  Just (LoadedObject fields) -> Right fields
+  _ -> Left (LCInvalidShape name)
+
+-- | Read a loaded value as plain JSON data, refusing a nested serializable
+-- object.
+expectPlainValue :: Loaded -> Either LoadError Value
+expectPlainValue loaded = case loadedToValue loaded of
+  Just value -> Right value
+  Nothing -> Left (LCNotSerializable ["tests", "load", "NestedPayload"])
+
+-- | Whether a JSON value still carries the escape sentinel key anywhere.
+containsEscapedKey :: Value -> Bool
+containsEscapedKey = \case
+  Object fields ->
+    KeyMap.member (Key.fromText lcEscapedKey) fields
+      || any containsEscapedKey (map snd (KeyMap.toList fields))
+  Array values -> any containsEscapedKey (toList values)
+  _ -> False
 
 -- | The plain JSON value of a constructor argument, when it is not a nested
 -- serializable value.
@@ -1576,3 +1637,42 @@ spec = describe "LangChain.Core.Load" $ do
       case dumps defaultDumpsOptions (Point 1 2) of
         Left err -> expectationFailure ("unexpected dump error: " <> show err)
         Right text -> loadsAs policy text `shouldBe` refused
+  describe "A nested value round-trips through its registry" $ do
+    it "serializes a plain dictionary holding a serializable object and a list of plain dictionaries and reads it back without leaking an escape wrapper" $ do
+      let firstItem =
+            object
+              [ "name" .= ("first" :: Text)
+              , "value" .= (1 :: Int)
+              ]
+          secondItem =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("user-data" :: Text)
+              , "id" .= (["keep", "me"] :: [Text])
+              ]
+          nested = NestedPayload (Point 1 2) [firstItem, secondItem]
+          written = dumpd nested
+          registry =
+            registryFromTypes
+              [ RegistryEntry (Proxy :: Proxy NestedPayload)
+              , RegistryEntry (Proxy :: Proxy Point)
+              ]
+          policy =
+            (defaultPolicy registry)
+              { loadNamespaces = Set.fromList ["tests", "my"]
+              }
+      containsEscapedKey written `shouldBe` True
+      loadAs policy written `shouldBe` Right nested
+      case dumps defaultDumpsOptions nested of
+        Left err -> expectationFailure ("unexpected dump error: " <> show err)
+        Right text -> loadsAs policy text `shouldBe` Right nested
+      case load policy written of
+        Right loaded -> do
+          (fromLoaded loaded :: Either LoadError NestedPayload)
+            `shouldBe` Right nested
+          case (fromLoaded loaded :: Either LoadError NestedPayload) of
+            Right decoded ->
+              map containsEscapedKey (nestedPayloadItems decoded)
+                `shouldBe` [False, False]
+            Left err -> expectationFailure ("unexpected decode error: " <> show err)
+        Left err -> expectationFailure ("unexpected load error: " <> show err)
