@@ -17,11 +17,18 @@ module LangChain.Core.Outputs.Generation
   , mergeGenerationInfo
   ) where
 
-import Data.Aeson (Value (..))
+import Data.Aeson (Value (..), object, (.=))
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
-import LangChain.Core.Load.Serializable (LCSerializable (..))
+import LangChain.Core.Load.Serializable
+  ( LCSerializable (..)
+  , LoadError (..)
+  , lcFieldsFromEnvelope
+  , loadedObjectValue
+  )
 
 -- | A single text generation result.
 --
@@ -86,12 +93,81 @@ mergeValue left right = case (left, right) of
   (Number leftNumber, Number rightNumber) -> Number (leftNumber + rightNumber)
   _ -> right
 
+-- | Write a generation in its Python JSON form.
+--
+-- The text is always written, the @type@ literal is written because it is
+-- truthy, and @generation_info@ is written only when it is present, following
+-- @_is_field_useful@.
+generationToJson :: Generation -> Value
+generationToJson generation =
+  object
+    ( [ "text" .= generationText generation
+      , "type" .= ("Generation" :: Text)
+      ]
+        <> maybe [] (\info -> ["generation_info" .= info]) (generationInfo generation)
+    )
+
+-- | Read a generation from its Python JSON form.
+generationFromJson :: Value -> Either LoadError Generation
+generationFromJson (Object fields) = do
+  text <- requireText "text" fields
+  info <- objectInfo fields
+  Right (Generation text info)
+generationFromJson _ = Left (LCInvalidShape "Generation")
+
+-- | Write a generation chunk in its Python JSON form.
+generationChunkToJson :: GenerationChunk -> Value
+generationChunkToJson chunk =
+  object
+    ( [ "text" .= generationChunkText chunk
+      , "type" .= ("GenerationChunk" :: Text)
+      ]
+        <> maybe
+          []
+          (\info -> ["generation_info" .= info])
+          (generationChunkInfo chunk)
+    )
+
+-- | Read a generation chunk from its Python JSON form.
+generationChunkFromJson :: Value -> Either LoadError GenerationChunk
+generationChunkFromJson (Object fields) = do
+  text <- requireText "text" fields
+  info <- objectInfo fields
+  Right (GenerationChunk text info)
+generationChunkFromJson _ = Left (LCInvalidShape "GenerationChunk")
+
+-- | Read a required text member of a JSON object.
+requireText :: Text -> KeyMap.KeyMap Value -> Either LoadError Text
+requireText name fields = case KeyMap.lookup (Key.fromText name) fields of
+  Just (String text) -> Right text
+  _ -> Left (LCInvalidShape name)
+
+-- | Read the optional @generation_info@ map of a JSON object.
+objectInfo :: KeyMap.KeyMap Value -> Either LoadError (Maybe (Map Text Value))
+objectInfo fields = case KeyMap.lookup "generation_info" fields of
+  Nothing -> Right Nothing
+  Just Null -> Right Nothing
+  Just (Object values) ->
+    Right
+      ( Just
+          ( Map.fromList
+              [ (Key.toText key, value)
+              | (key, value) <- KeyMap.toList values
+              ]
+          )
+      )
+  Just _ -> Left (LCInvalidShape "generation_info")
+
 -- | The LangChain identifier of a plain generation.
 instance LCSerializable Generation where
-  lcId _ = ["langchain", "schema", "output", "Generation"]
+  lcId _ = ["langchain_core", "outputs", "generation", "Generation"]
   lcIsSerializable _ = True
+  lcToKwargs generation = lcFieldsFromEnvelope (generationToJson generation)
+  lcFromKwargs kwargs = generationFromJson (loadedObjectValue kwargs)
 
 -- | The LangChain identifier of a plain generation chunk.
 instance LCSerializable GenerationChunk where
-  lcId _ = ["langchain", "schema", "output", "GenerationChunk"]
+  lcId _ = ["langchain_core", "outputs", "generation", "GenerationChunk"]
   lcIsSerializable _ = True
+  lcToKwargs chunk = lcFieldsFromEnvelope (generationChunkToJson chunk)
+  lcFromKwargs kwargs = generationChunkFromJson (loadedObjectValue kwargs)

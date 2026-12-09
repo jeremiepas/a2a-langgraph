@@ -364,14 +364,15 @@ LangChain program reads back, and read such a document into a typed Haskell valu
 the two worlds safe: on read, only the identifiers the caller declared are ever built, and every
 secret comes from the caller rather than from the payload.
 
-The change is six modules. `LangChain.Core.Load` re-exports the common types so a caller can import
-one module; `LangChain.Core.Load.Serializable` holds the `LCSerializable` declaration a type
-implements and the writer `toSerialized`; `LangChain.Core.Load.Dump` holds the `Dumpable` class and
-`dumps` that render a value as JSON text; `LangChain.Core.Load.Load` holds the reader `loads` and
-`loadAs`, the `Loaded` value a typed read recovers, and the `LoadError` a refusal returns;
-`LangChain.Core.Load.Mapping` translates an old identifier to the current one before construction;
-and `LangChain.Core.Load.Validation` holds the registry of allowed identifiers, the load policy, and
-the escaping that keeps a user dictionary from being read as an object.
+The change is six modules. `LangChain.Core.Load` re-exports the public names of the other five so a
+caller can import one module; `LangChain.Core.Load.Serializable` holds the `LCSerializable`
+declaration a type implements and the writer `toSerialized`, together with the `Loaded` value a
+typed read recovers and the `LoadError` a refusal returns; `LangChain.Core.Load.Dump` holds the
+`Dumpable` class and `dumps` that render a value as JSON text; `LangChain.Core.Load.Load` holds the
+reader `loads` and `loadAs`, the `Registry` of allowed identifiers and the `LoadPolicy` that tunes a
+read; `LangChain.Core.Load.Mapping` translates an old identifier to the current one before
+construction; and `LangChain.Core.Load.Validation` holds the escaping that keeps a user dictionary
+from being read as an object and the Jinja2 template refusal.
 
 ### The wire format
 
@@ -410,7 +411,7 @@ wire format expects. A type that implements only `lcId` writes the `not_implemen
 opt-out is the default and opting in is explicit.
 
 A caller builds the identifiers a read may construct as a `Registry` from
-`LangChain.Core.Load.Validation`, either from the types it permits with `registryFromTypes`, or with
+`LangChain.Core.Load.Load`, either from the types it permits with `registryFromTypes`, or with
 the ready-made `messagesRegistry` for the modern message types or `coreRegistry` for the ported core
 types; an empty registry refuses every object.
 

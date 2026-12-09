@@ -10,6 +10,7 @@ module LangChain.Core.Load.Validation
   , needsEscaping
   , escapeValue
   , unescapeValue
+  , isEscapedWrapper
   , jinja2ErrorMessage
   , isBlockedTemplateFormat
   ) where
@@ -40,12 +41,16 @@ needsEscaping value =
 -- | Escape a JSON value, wrapping every plain dictionary that needs escaping as
 -- @{"__lc_escaped__": <original>}@.
 --
--- A wrapped dictionary is not recursed into, because its contents are user data
--- that must be returned unchanged on read. An ordinary dictionary and a list
--- recurse into their values, so a nested dictionary is escaped in turn.
+-- A dictionary that is already an escaped wrapper is returned unchanged, so the
+-- rule is idempotent and a second pass never double-escapes a wrapped
+-- dictionary. A wrapped dictionary is not recursed into, because its contents
+-- are user data that must be returned unchanged on read. An ordinary dictionary
+-- and a list recurse into their values, so a nested dictionary is escaped in
+-- turn.
 escapeValue :: Value -> Value
 escapeValue = \case
   Object value
+    | isEscapedWrapper value -> Object value
     | needsEscaping value ->
         object [Key.fromText lcEscapedKey .= Object value]
     | otherwise -> Object (fmap escapeValue value)
@@ -55,14 +60,16 @@ escapeValue = \case
 -- | Unescape a JSON value, unwrapping every escaped dictionary and returning its
 -- contents as plain data.
 --
--- The contents of an escaped dictionary are returned as-is and are not
--- recursed into, so a nested escape key stays part of the user's data. An
--- ordinary dictionary and a list recurse into their values to find any nested
--- escape markers.
+-- Only a dictionary that is an escaped wrapper (its only key is 'lcEscapedKey'
+-- and the wrapped value is an object) is unwrapped, so a bare dictionary whose
+-- only key happens to be 'lcEscapedKey' is read as data. The contents of an
+-- escaped dictionary are returned as-is and are not recursed into, so a nested
+-- escape key stays part of the user's data. An ordinary dictionary and a list
+-- recurse into their values to find any nested escape markers.
 unescapeValue :: Value -> Value
 unescapeValue = \case
   Object value
-    | isEscaped value ->
+    | isEscapedWrapper value ->
         maybe (Object value) id (KeyMap.lookup escapedKey value)
     | otherwise -> Object (fmap unescapeValue value)
   Array values -> Array (fmap unescapeValue values)
@@ -70,11 +77,19 @@ unescapeValue = \case
   where
     escapedKey = Key.fromText lcEscapedKey
 
--- | Whether a dictionary is an escaped user dictionary: its only key is
--- 'lcEscapedKey', mirroring @_is_escaped_dict@.
-isEscaped :: Object -> Bool
-isEscaped value =
-  KeyMap.size value == 1 && KeyMap.member (Key.fromText lcEscapedKey) value
+-- | Whether a dictionary is already an escaped wrapper: its only key is
+-- 'lcEscapedKey' and the wrapped value is an object.
+--
+-- Requiring the wrapped value to be an object distinguishes a dictionary the
+-- writer escaped from a bare user dictionary whose only key happens to be
+-- 'lcEscapedKey'. The bare form still needs escaping once (see
+-- 'needsEscaping'), but is not mistaken for an already escaped dictionary, so
+-- the escape rule is idempotent.
+isEscapedWrapper :: Object -> Bool
+isEscapedWrapper value =
+  case KeyMap.toList value of
+    [(key, Object _)] -> key == Key.fromText lcEscapedKey
+    _ -> False
 
 -- | The message the default validator returns when it refuses a Jinja2
 -- template, mirroring @_block_jinja2_templates@.

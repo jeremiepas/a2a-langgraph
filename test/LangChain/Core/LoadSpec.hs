@@ -108,6 +108,7 @@ import LangChain.Core.Outputs.ChatGeneration
   )
 import LangChain.Core.Outputs.Generation (Generation (..), GenerationChunk)
 import LangChain.Core.Runnables.Passthrough (RunnablePick (..))
+import qualified LangChain.Core.Load as LC
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
 
 -- | A type that leaves the default serialization opt-out in place.
@@ -955,6 +956,19 @@ spec = describe "LangChain.Core.Load" $ do
                 _ -> expectationFailure "expected the additional_kwargs object"
             _ -> expectationFailure "expected the constructor arguments"
         _ -> expectationFailure "expected a constructor object"
+    it "is idempotent and leaves a bare escape-key dictionary as data" $ do
+      let nested =
+            object
+              [ "lc" .= (1 :: Int)
+              , "type" .= ("constructor" :: Text)
+              , "id" .= (["x", "y"] :: [Text])
+              ]
+          once = escapeValue nested
+          bare = object [Key.fromText lcEscapedKey .= ("some_value" :: Text)]
+      escapeValue once `shouldBe` once
+      escapeValue (escapeValue bare) `shouldBe` escapeValue bare
+      unescapeValue bare `shouldBe` bare
+      unescapeValue once `shouldBe` nested
     it "escapes a fake secret marker by its lc key and never constructs the nested identifier" $ do
       let nested =
             object
@@ -1276,7 +1290,7 @@ spec = describe "LangChain.Core.Load" $ do
         Left err -> expectationFailure ("unexpected load error: " <> show err)
         Right _ -> expectationFailure "expected malformed text to be refused"
   describe "Old identifiers are translated to current ones" $ do
-    it "contains 39, 5, 38 and 15 rows in the four tables and no prompt, document or output-parser row" $ do
+    it "contains 36, 5, 35 and 15 rows in the four tables and no prompt, document or output-parser row" $ do
       map
         length
         [ idMapRows serializableMapping
@@ -1284,7 +1298,7 @@ spec = describe "LangChain.Core.Load" $ do
         , idMapRows oldCoreNamespacesMapping
         , idMapRows jsSerializableMapping
         ]
-        `shouldBe` [39, 5, 38, 15]
+        `shouldBe` [36, 5, 35, 15]
       let allRows =
             concatMap
               idMapRows
@@ -1676,3 +1690,51 @@ spec = describe "LangChain.Core.Load" $ do
                 `shouldBe` [False, False]
             Left err -> expectationFailure ("unexpected decode error: " <> show err)
         Left err -> expectationFailure ("unexpected load error: " <> show err)
+  describe "The umbrella module re-exports the public names" $ do
+    it "writes and reads through LangChain.Core.Load" $ do
+      let value = object ["a" .= (1 :: Int)]
+          policy =
+            (LC.defaultPolicy (LC.registryFromTypes [LC.RegistryEntry (Proxy :: Proxy Point)]))
+              { LC.loadNamespaces = Set.fromList ["my"]
+              }
+      LC.dumpd value `shouldBe` value
+      fmap loadedToValue (LC.load policy (LC.dumpd value))
+        `shouldBe` Right (Just value)
+      case LC.dumps LC.defaultDumpsOptions (Point 1 2) of
+        Left err -> expectationFailure ("unexpected dump error: " <> show err)
+        Right text -> LC.loadsAs policy text `shouldBe` Right (Point 1 2)
+      LC.serializedToValue (LC.toSerialized (Point 1 2))
+        `shouldBe` serializedToValue (toSerialized (Point 1 2))
+      (LC.fromLoaded (LoadedSerializable (Point 1 2)) :: Either LoadError Point)
+        `shouldBe` Right (Point 1 2)
+      loadedToValue (LC.loadData value)
+        `shouldBe` Just value
+      LC.defaultInitValidator ["my", "app", "Point"] Map.empty `shouldBe` Right ()
+      LC.resolveId LC.allMappings ["langchain_core", "messages", "ai", "AIMessage"]
+        `shouldBe` ["langchain_core", "messages", "ai", "AIMessage"]
+      LC.resolveId LC.serializableMapping ["langchain", "schema", "messages", "AIMessage"]
+        `shouldBe` ["langchain_core", "messages", "ai", "AIMessage"]
+      LC.resolveId LC.ogSerializableMapping ["langchain", "schema", "AIMessage"]
+        `shouldBe` ["langchain_core", "messages", "ai", "AIMessage"]
+      LC.resolveId LC.oldCoreNamespacesMapping ["langchain_core", "messages", "ai", "AIMessage"]
+        `shouldBe` ["langchain_core", "messages", "ai", "AIMessage"]
+      LC.resolveId LC.jsSerializableMapping ["langchain_core", "messages", "AIMessage"]
+        `shouldBe` ["langchain_core", "messages", "ai", "AIMessage"]
+      ["langchain", "schema", "messages", "AIMessage"]
+        `Set.member` LC.legacyIdsFor LC.allMappings ["langchain_core", "messages", "ai", "AIMessage"]
+        `shouldBe` True
+      let withRow =
+            LC.withMapping
+              ["tests", "load", "Old"]
+              ["tests", "load", "New"]
+              LC.allMappings
+      LC.resolveId withRow ["tests", "load", "Old"]
+        `shouldBe` ["tests", "load", "New"]
+      let forged = object ["lc" .= (1 :: Int)]
+      LC.unescapeValue (LC.escapeValue forged) `shouldBe` forged
+      escapeValue (escapeValue forged) `shouldBe` escapeValue forged
+      LC.needsEscaping (KeyMap.singleton (Key.fromText "lc") (Number 1))
+        `shouldBe` True
+      LC.isEscapedWrapper
+        (KeyMap.singleton (Key.fromText LC.lcEscapedKey) (Object KeyMap.empty))
+        `shouldBe` True

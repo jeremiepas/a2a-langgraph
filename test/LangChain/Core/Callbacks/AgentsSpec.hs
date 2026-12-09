@@ -110,13 +110,13 @@ spec = describe "LangChain.Core.Callbacks.Agents" $ do
         `shouldBe` [MessageAI (aiMessage (TextContent "finished"))]
 
   describe "LCSerializable" $ do
-    it "declares LC serializable, type AgentAction and namespace langchain/schema/agent" $ do
+    it "declares LC serializable, type AgentAction and namespace langchain_core/agents" $ do
       lcIsSerializable (Proxy :: Proxy AgentAction) `shouldBe` True
       lcNamespace (Proxy :: Proxy AgentAction) `shouldBe` agentNamespace
       lcId (Proxy :: Proxy AgentAction)
         `shouldBe` agentNamespace <> ["AgentAction"]
 
-    it "declares LC serializable, type AgentFinish and namespace langchain/schema/agent" $ do
+    it "declares LC serializable, type AgentFinish and namespace langchain_core/agents" $ do
       lcIsSerializable (Proxy :: Proxy AgentFinish) `shouldBe` True
       lcNamespace (Proxy :: Proxy AgentFinish) `shouldBe` agentNamespace
       lcId (Proxy :: Proxy AgentFinish)
@@ -134,4 +134,4 @@ spec = describe "LangChain.Core.Callbacks.Agents" $ do
 
 -- | The namespace shared by the agent records.
 agentNamespace :: [Text]
-agentNamespace = ["langchain", "schema", "agent"]
+agentNamespace = ["langchain_core", "agents"]

@@ -207,8 +207,11 @@ spec = do
         `shouldBe` result (Just [RunInfo (RunId "run-2")])
 
   describe "LangChain.Core.Outputs" $ do
-    it "re-exports the result types and registers the langchain schema output namespace" $ do
-      let outputNamespace = ["langchain", "schema", "output"] :: [Text]
+    it "re-exports the result types and registers the current serialization namespaces" $ do
+      let generationNamespace = ["langchain_core", "outputs", "generation"] :: [Text]
+          chatGenerationNamespace =
+            ["langchain_core", "outputs", "chat_generation"] :: [Text]
+          outputNamespace = ["langchain", "schema", "output"] :: [Text]
           generation = Outputs.Generation "hello" Nothing
           generationChunk = Outputs.GenerationChunk "hello" Nothing
           assistantMessage = assistant (TextContent "hello")
@@ -240,19 +243,19 @@ spec = do
       Outputs.runInfoRunId runInfo `shouldBe` RunId "run-1"
       seq typedValues (pure ())
       lcNamespace (Proxy :: Proxy Outputs.Generation)
-        `shouldBe` outputNamespace
+        `shouldBe` generationNamespace
       lcNamespace (Proxy :: Proxy Outputs.ChatGeneration)
-        `shouldBe` outputNamespace
+        `shouldBe` chatGenerationNamespace
       lcNamespace (Proxy :: Proxy Outputs.ChatGenerationChunk)
-        `shouldBe` outputNamespace
+        `shouldBe` chatGenerationNamespace
       lcNamespace (Proxy :: Proxy Outputs.LLMResult)
         `shouldBe` outputNamespace
       lcId (Proxy :: Proxy Outputs.Generation)
-        `shouldBe` outputNamespace <> ["Generation"]
+        `shouldBe` generationNamespace <> ["Generation"]
       lcId (Proxy :: Proxy Outputs.ChatGeneration)
-        `shouldBe` outputNamespace <> ["ChatGeneration"]
+        `shouldBe` chatGenerationNamespace <> ["ChatGeneration"]
       lcId (Proxy :: Proxy Outputs.ChatGenerationChunk)
-        `shouldBe` outputNamespace <> ["ChatGenerationChunk"]
+        `shouldBe` chatGenerationNamespace <> ["ChatGenerationChunk"]
       lcId (Proxy :: Proxy Outputs.LLMResult)
         `shouldBe` outputNamespace <> ["LLMResult"]
       lcIsSerializable (Proxy :: Proxy Outputs.Generation) `shouldBe` True

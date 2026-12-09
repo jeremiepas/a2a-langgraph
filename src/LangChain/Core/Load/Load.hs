@@ -31,7 +31,6 @@ module LangChain.Core.Load.Load
   , loadData
   ) where
 
-import Control.Applicative ((<|>))
 import Data.Aeson (Value (..), eitherDecode)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
@@ -59,8 +58,8 @@ import LangChain.Core.Load.Serializable
   )
 import LangChain.Core.Load.Validation
   ( isBlockedTemplateFormat
+  , isEscapedWrapper
   , jinja2ErrorMessage
-  , lcEscapedKey
   , unescapeValue
   )
 import LangChain.Core.Messages.AI (AIMessage, AIMessageChunk)
@@ -436,14 +435,14 @@ reviveObject policy fields
 --
 -- The payload identifier is first translated through the policy's mappings, so
 -- a JavaScript or old message identifier is built with its current identifier's
--- decoder. An identifier whose translated form (or the payload form itself) the
--- registry does not declare is refused with 'LCIdentifierNotAllowed' naming the
--- payload identifier and is never built. The first identifier segment must then
--- be an allowed namespace, and the bare root @["langchain"]@ is refused. The
--- validator receives the identifier exactly as it appears in the payload (the
--- mapping key, not the resolved identifier) and the already-loaded constructor
--- arguments, and runs before the registry's decoder; a validator that returns
--- an error prevents construction.
+-- decoder. An identifier whose translated form the registry does not declare is
+-- refused with 'LCIdentifierNotAllowed' naming the payload identifier and is
+-- never built. The first identifier segment must then be an allowed namespace,
+-- and the bare root @["langchain"]@ is refused. The validator receives the
+-- identifier exactly as it appears in the payload (the mapping key, not the
+-- resolved identifier) and the already-loaded constructor arguments, and runs
+-- before the registry's decoder; a validator that returns an error prevents
+-- construction.
 loadConstructor
   :: LoadPolicy
   -> LCId
@@ -452,7 +451,7 @@ loadConstructor
 loadConstructor policy identifier fields = do
   let decoders = registryDecoders (loadRegistry policy)
       resolved = resolveId (loadMappings policy) identifier
-  decoder <- case Map.lookup resolved decoders <|> Map.lookup identifier decoders of
+  decoder <- case Map.lookup resolved decoders of
     Just decoder -> Right decoder
     Nothing -> Left (LCIdentifierNotAllowed identifier)
   checkNamespace policy identifier
@@ -502,11 +501,10 @@ loadedRepr fields = case Map.lookup "repr" fields of
   _ -> Nothing
 
 -- | Whether an object is an escaped user dictionary: its only key is
--- 'lcEscapedKey'. Such an object is unwrapped as data and never revived.
+-- 'lcEscapedKey' and the wrapped value is an object. Such an object is unwrapped
+-- as data and never revived.
 isEscapedObject :: KeyMap.KeyMap Value -> Bool
-isEscapedObject object =
-  KeyMap.size object == 1
-    && KeyMap.member (Key.fromText lcEscapedKey) object
+isEscapedObject = isEscapedWrapper
 
 -- | Read a JSON value as plain data, unwrapping the escaped user dictionaries
 -- the writer produced.
