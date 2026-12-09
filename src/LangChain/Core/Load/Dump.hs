@@ -1,160 +1,213 @@
-{-# LANGUAGE UndecidableInstances #-}
 -- Copyright (c) 2024 LangChain, Inc.
--- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
+-- Adapted from LangChain <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
 --
--- | The JSON writer of the LangChain serialization format.
---
--- A serializable value is written as its @lc=1@ constructor with escaped user
--- data; a plain JSON value is written with the same escape rule. The text
--- writer offers compact and pretty forms.
+{-# LANGUAGE UndecidableInstances #-}
+
+-- | The writer: a serializable value or plain JSON data to a JSON value and to
+-- JSON text, with field selection, secret markers and dictionary escaping.
 module LangChain.Core.Load.Dump
   ( Dumpable (..)
   , DumpsOptions (..)
+  , defaultDumpsOptions
   , DumpError (..)
   , dumpd
   , dumps
   ) where
 
-import Data.Aeson (Value (..), toJSON)
-import qualified Data.Aeson as Aeson
-import Data.Aeson.Key qualified as Key
-import Data.Aeson.KeyMap qualified as KeyMap
-import Data.ByteString.Lazy qualified as LazyByteString
+import Data.Aeson (Value (..), encode, toJSON)
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KeyMap
+import qualified Data.ByteString.Lazy as ByteStringLazy
 import Data.Foldable (toList)
 import Data.List (sortOn)
 import Data.Map.Strict (Map)
-import Data.Map.Strict qualified as Map
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
-import Data.Text qualified as Text
-import Data.Text.Encoding qualified as Text.Encoding
-import LangChain.Core.Load.Serializable (LCSerializable, serializedToValue, toSerialized)
+import qualified Data.Text as Text
+import qualified Data.Text.Encoding as TextEncoding
+import LangChain.Core.Load.Serializable
+  ( LCSerializable
+  , serializedToValue
+  , toSerialized
+  )
 import LangChain.Core.Load.Validation (escapeValue)
 
--- | A value that can be turned into JSON by the writer.
+-- | A value the writer can turn into JSON.
+--
+-- A value that is not JSON data and does not opt into serialization is written
+-- by its 'LangChain.Core.Load.Serializable.LCSerializable' declaration as the
+-- @not_implemented@ form rather than by a caller's fallback.
 class Dumpable a where
-  -- | The JSON value a Haskell value becomes.
+  -- | Write a value as the JSON it contributes to its container.
   dumpValue :: a -> Value
 
--- | A serializable value is written as its constructor envelope.
+-- | Any serializable value writes its LangChain envelope.
 instance {-# OVERLAPPABLE #-} LCSerializable a => Dumpable a where
   dumpValue = serializedToValue . toSerialized
 
--- | A plain JSON value is escaped and written unchanged otherwise.
+-- | A JSON value is already JSON. Its plain dictionaries are escaped so that
+-- user data which looks like a LangChain object is never confused with one.
 instance Dumpable Value where
   dumpValue = escapeValue
 
--- | A list is written as a JSON array of its written elements.
+-- | A list writes a JSON array of its elements.
 instance Dumpable a => Dumpable [a] where
   dumpValue = toJSON . map dumpValue
 
--- | A text-keyed map is written as a JSON object of its written values.
+-- | A map writes a JSON object whose values are each written in turn.
 instance Dumpable a => Dumpable (Map Text a) where
-  dumpValue = toJSON . Map.map dumpValue
+  dumpValue =
+    Object
+      . KeyMap.fromList
+      . map (\(key, value) -> (Key.fromText key, dumpValue value))
+      . Map.toList
 
--- | An optional value is written as null or as its written value.
-instance Dumpable a => Dumpable (Maybe a) where
-  dumpValue = maybe Null dumpValue
-
--- | The unit value is written as null.
-instance Dumpable () where
-  dumpValue _ = Null
-
--- | Text is written as a JSON string.
-instance Dumpable Text where
-  dumpValue = toJSON
-
--- | An integer is written as a JSON number.
+-- | A JSON number from an 'Int'.
 instance Dumpable Int where
   dumpValue = toJSON
 
--- | An integer is written as a JSON number.
+-- | A JSON number from an 'Integer'.
 instance Dumpable Integer where
   dumpValue = toJSON
 
--- | A floating-point number is written as a JSON number.
+-- | A JSON number from a 'Double'.
 instance Dumpable Double where
   dumpValue = toJSON
 
--- | A boolean is written as a JSON boolean.
+-- | A JSON boolean.
 instance Dumpable Bool where
   dumpValue = toJSON
 
--- | The options of the JSON text writer.
+-- | A JSON string.
+instance Dumpable Text where
+  dumpValue = toJSON
+
+-- | The unit value is written as JSON null.
+instance Dumpable () where
+  dumpValue _ = Null
+
+-- | An optional value is written as null when absent and as its content
+-- otherwise.
+instance Dumpable a => Dumpable (Maybe a) where
+  dumpValue Nothing = Null
+  dumpValue (Just value) = dumpValue value
+
+-- | The formatting choices of the text writer.
 data DumpsOptions = DumpsOptions
-  { -- | Whether the text is pretty-printed over several lines.
+  { -- | Whether to pretty print the JSON text.
     dumpsPretty :: !Bool
-  , -- | The number of spaces of one indentation level when pretty-printing.
+  , -- | The number of spaces per nesting level when pretty printing.
     dumpsIndent :: !Int
-  , -- | Whether the keys of a JSON object are written in ascending order.
+  , -- | Whether to sort object keys in the written text.
     dumpsSortKeys :: !Bool
   }
   deriving stock (Eq, Show)
 
--- | A failure of the JSON text writer.
-newtype DumpError
-  = -- | The value could not be written as JSON, carrying the reason.
-    DumpNotJson Text
+-- | The default text options: compact output, and an indent of two spaces when
+-- pretty printing is enabled.
+defaultDumpsOptions :: DumpsOptions
+defaultDumpsOptions =
+  DumpsOptions
+    { dumpsPretty = False
+    , dumpsIndent = 2
+    , dumpsSortKeys = False
+    }
+
+-- | The reasons the text writer can refuse a value.
+data DumpError
+  = -- | The value could not be encoded as JSON text.
+    DumpNotJson !Text
   deriving stock (Eq, Show)
 
--- | The JSON value a Haskell value becomes, with no text written.
+-- | Write a value as JSON.
 dumpd :: Dumpable a => a -> Value
 dumpd = dumpValue
 
--- | Write a Haskell value as JSON text with the given options.
+-- | Write a value as JSON text with the given formatting choices.
+--
+-- The writer has no caller-supplied default encoder: a value that is neither
+-- JSON nor serializable takes the @not_implemented@ form of its type instead
+-- of a caller's fallback.
 dumps :: Dumpable a => DumpsOptions -> a -> Either DumpError Text
-dumps options value =
-  Right $
-    if dumpsPretty options
-      then renderValue (max 0 (dumpsIndent options)) (dumpsSortKeys options) 0 (dumpd value)
-      else encodeCompact (dumpd value)
+dumps options value = Right (renderValue options (dumpd value))
 
--- | Render a JSON value with one indentation level of @indent@ spaces.
-renderValue :: Int -> Bool -> Int -> Value -> Text
-renderValue indent sortKeys level value =
-  case value of
-    Object objectValue ->
-      let pairs =
-            if sortKeys
-              then sortOn fst (KeyMap.toList objectValue)
-              else KeyMap.toList objectValue
-       in if null pairs
-            then "{}"
-            else
-              "{\n"
-                <> Text.intercalate
-                  ",\n"
-                  [ spaces (level + indent)
-                      <> encodeCompact (String (Key.toText key))
-                      <> ": "
-                      <> renderValue indent sortKeys (level + indent) child
-                  | (key, child) <- pairs
-                  ]
-                <> "\n"
-                <> spaces level
-                <> "}"
-    Array arrayValue ->
-      let values = toList arrayValue
-       in if null values
-            then "[]"
-            else
-              "[\n"
-                <> Text.intercalate
-                  ",\n"
-                  [ spaces (level + indent)
-                      <> renderValue indent sortKeys (level + indent) child
-                  | child <- values
-                  ]
-                <> "\n"
-                <> spaces level
-                <> "]"
-    _ -> encodeCompact value
+-- | Render a JSON value with the given formatting choices.
+renderValue :: DumpsOptions -> Value -> Text
+renderValue options value
+  | dumpsPretty options = renderPretty options (max 0 (dumpsIndent options)) 0 value
+  | otherwise = renderCompact options value
 
--- | Encode a JSON value on one line.
-encodeCompact :: Value -> Text
-encodeCompact =
-  Text.Encoding.decodeUtf8 . LazyByteString.toStrict . Aeson.encode
+-- | Render a JSON value on one line.
+renderCompact :: DumpsOptions -> Value -> Text
+renderCompact options = \case
+  Null -> "null"
+  Bool True -> "true"
+  Bool False -> "false"
+  Number number -> jsonText (Number number)
+  String text -> jsonText (String text)
+  Array values ->
+    "["
+      <> Text.intercalate "," (map (renderCompact options) (toList values))
+      <> "]"
+  Object pairs ->
+    "{"
+      <> Text.intercalate
+           ","
+           [ jsonText (String (Key.toText key))
+               <> ":"
+               <> renderCompact options value
+           | (key, value) <- orderedPairs options pairs
+           ]
+      <> "}"
 
--- | A run of @count@ spaces.
-spaces :: Int -> Text
-spaces count = Text.replicate count " "
+-- | Render a JSON value with one element per line and the configured indent.
+renderPretty :: DumpsOptions -> Int -> Int -> Value -> Text
+renderPretty options indent level = \case
+  Array values
+    | null elements -> "[]"
+    | otherwise ->
+        "[\n"
+          <> Text.intercalate
+               ",\n"
+               [ padding indent (level + 1)
+                   <> renderPretty options indent (level + 1) value
+               | value <- elements
+               ]
+          <> "\n"
+          <> padding indent level
+          <> "]"
+    where
+      elements = toList values
+  Object pairs
+    | null fields -> "{}"
+    | otherwise ->
+        "{\n"
+          <> Text.intercalate
+               ",\n"
+               [ padding indent (level + 1)
+                   <> jsonText (String (Key.toText key))
+                   <> ": "
+                   <> renderPretty options indent (level + 1) value
+               | (key, value) <- fields
+               ]
+          <> "\n"
+          <> padding indent level
+          <> "}"
+    where
+      fields = orderedPairs options pairs
+  scalar -> renderCompact options scalar
+
+-- | The object fields in the order the writer emits them.
+orderedPairs :: DumpsOptions -> KeyMap.KeyMap Value -> [(Key.Key, Value)]
+orderedPairs options pairs
+  | dumpsSortKeys options = sortOn (Key.toText . fst) (KeyMap.toList pairs)
+  | otherwise = KeyMap.toList pairs
+
+-- | The compact JSON text of one complete JSON value, used for scalars.
+jsonText :: Value -> Text
+jsonText = TextEncoding.decodeUtf8 . ByteStringLazy.toStrict . encode
+
+-- | The indentation of one nesting level.
+padding :: Int -> Int -> Text
+padding indent level = Text.replicate (indent * level) " "

@@ -1,33 +1,26 @@
 -- Copyright (c) 2024 LangChain, Inc.
--- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
+-- Adapted from LangChain <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
 --
-{-# LANGUAGE GADTs #-}
--- | The serializable declaration, its value tree and the loaded value tree.
---
--- This module is the small part of the LangChain serialization format that a
--- ported type declares: its Python identifier, the constructor arguments it
--- writes, and the decoder that reads them back. The writer turns a
--- 'Serialized' value into the @lc=1@ JSON envelope; the reader builds a
--- 'Loaded' tree and asks the type to decode it.
+-- | The serializable declaration: the JSON envelope of a LangChain object and
+-- how a type states what it writes and how it is read back.
 module LangChain.Core.Load.Serializable
   ( LCId
   , LCValue (..)
   , LCFields (..)
+  , LCField (..)
   , SomeSerializable (..)
+  , Serialized (..)
   , Loaded (..)
   , LoadError (..)
   , LCSerializable (..)
-  , Serialized (..)
   , lcNamespace
+  , objectFields
   , toSerialized
-  , fromLoaded
   , serializedToValue
-  , loadedToValue
+  , fromLoaded
   , loadedObjectValue
-  , valueToLoaded
   , lcFieldsFromEnvelope
-  , lcFieldsFromValue
   ) where
 
 import Data.Aeson (Value (..), object, toJSON, (.=))
@@ -42,153 +35,276 @@ import qualified Data.Text as Text
 import Data.Typeable (Typeable, cast)
 import LangChain.Core.Load.Validation (escapeValue)
 
--- | The identifier of a serializable type, one text per namespace segment.
+-- | The identifier of a serialized object: the namespace segments followed by
+-- the type name, as the Python @lc_id@ returns it.
 type LCId = [Text]
 
--- | A constructor argument value in the serialization format.
+-- | A constructor-argument value.
 --
--- The writer keeps the distinction between plain JSON data (@'LCPlain'@),
--- another serializable object (@'LCNested'@), a list, a map and a secret
--- marker, so the escape rule can protect user data without protecting the
--- objects it just wrote.
+-- A plain JSON value is escaped recursively when it is written; a nested
+-- serializable value is written as its own constructor; a list and a map
+-- recurse into their elements.
 data LCValue
-  = LCPlain !Value
-  -- ^ Plain JSON data, escaped recursively by the writer.
-  | LCNested !SomeSerializable
-  -- ^ Another serializable object, written as its own constructor.
-  | LCList ![LCValue]
-  -- ^ A list of serialization values.
-  | LCMap !(Map Text LCValue)
-  -- ^ A map of serialization values.
-  | LCSecret !LCId
-  -- ^ A secret marker, replaced after the constructor arguments are built.
+  = -- | A plain JSON value, escaped recursively when written.
+    LCPlain !Value
+  | -- | Another serializable object.
+    LCNested !SomeSerializable
+  | -- | A list of constructor-argument values.
+    LCList ![LCValue]
+  | -- | A map of constructor-argument values.
+    LCMap !(Map Text LCValue)
 
--- | The constructor arguments of a serializable object.
+-- | The constructor arguments of a serialized object, keyed by argument name.
 newtype LCFields = LCFields
-  { lcFieldsMap :: Map Text LCValue
-  -- ^ The arguments keyed by their Python keyword name.
+  { -- | The constructor arguments the wrapper holds.
+    unLCFields :: Map Text LCValue
   }
 
--- | A serializable value of an unknown concrete type.
-data SomeSerializable where
-  SomeSerializable :: LCSerializable a => a -> SomeSerializable
+-- | One constructor argument the writer may include.
+data LCField = LCField
+  { -- | The constructor argument name.
+    lcFieldName :: !Text
+  , -- | Whether the field is required, and therefore always written.
+    lcFieldRequired :: !Bool
+  , -- | The declared default, compared with the value for an optional field.
+    lcFieldDefault :: !(Maybe Value)
+  , -- | The value written when the field is useful.
+    lcFieldValue :: !LCValue
+  }
 
--- | A revived value tree.
---
--- A plain node keeps user dictionaries as 'LoadedObject'; a serializable node
--- keeps the typed value behind the 'Typeable' constraint, so 'fromLoaded' can
--- recover it without forcing the whole payload into one type.
+-- | A serializable value whose concrete type is hidden behind the declaration.
+data SomeSerializable
+  = -- | Hide a serializable value behind its declaration.
+    forall a. LCSerializable a => SomeSerializable a
+
+-- | The JSON envelope a value writes, one constructor per kind of object.
+data Serialized
+  = -- | An object that opted into serialization.
+    SerializedConstructor
+      { -- | The identifier of the object.
+        serializedId :: !LCId
+      , -- | The constructor arguments of the object.
+        serializedKwargs :: !LCFields
+      }
+  | -- | A secret marker, which carries only the secret id.
+    SerializedSecret
+      { -- | The identifier that holds the secret id.
+        serializedId :: !LCId
+      }
+  | -- | An object that did not opt into serialization.
+    SerializedNotImplemented
+      { -- | The identifier of the object.
+        serializedId :: !LCId
+      , -- | The best-effort representation of the object, or 'Nothing'.
+        serializedRepr :: !(Maybe Text)
+      }
+
+-- | A value produced by the reader, with each serializable object kept at its
+-- declared type.
 data Loaded
-  = LoadedNull
-  -- ^ A JSON null.
-  | LoadedBool !Bool
-  -- ^ A JSON boolean.
-  | LoadedNumber !Scientific
-  -- ^ A JSON number.
-  | LoadedString !Text
-  -- ^ A JSON string.
-  | LoadedArray ![Loaded]
-  -- ^ A JSON array.
-  | LoadedObject !(Map Text Loaded)
-  -- ^ A plain JSON object.
-  | forall a. LCSerializable a => LoadedSerializable a
-  -- ^ A serializable object that the registry allowed.
+  = -- | A JSON null.
+    LoadedNull
+  | -- | A JSON boolean.
+    LoadedBool !Bool
+  | -- | A JSON number.
+    LoadedNumber !Scientific
+  | -- | A JSON string.
+    LoadedString !Text
+  | -- | A JSON array.
+    LoadedArray ![Loaded]
+  | -- | A JSON object that is not a serializable constructor.
+    LoadedObject !(Map Text Loaded)
+  | -- | A serializable object built from its declaration.
+    forall a. LCSerializable a => LoadedSerializable a
 
--- | A failure of the serialization reader or of a type decoder.
+-- | The reasons the reader and the declaration can refuse a value.
 data LoadError
-  = LCIdentifierNotAllowed !LCId
-  -- ^ The identifier is not in the registry.
-  | LCInvalidNamespace !LCId
-  -- ^ The identifier is outside the allowed namespaces.
-  | LCNotImplemented !LCId !(Maybe Text)
-  -- ^ The payload is a @not_implemented@ marker.
-  | LCNotSerializable !LCId
-  -- ^ The identifier does not belong to the expected type.
-  | LCTooDeep !Int
-  -- ^ The payload is deeper than the policy allows.
-  | LCInvalidShape !Text
-  -- ^ The payload has a shape the reader cannot use.
-  | LCValidationFailed !LCId !Text
-  -- ^ The pre-construction validator refused the arguments.
-  | LCJsonError !Text
-  -- ^ The text is not valid JSON.
+  = -- | The identifier is not in the caller's allowed list.
+    LCIdentifierNotAllowed !LCId
+  | -- | The identifier's first segment is not an allowed namespace.
+    LCInvalidNamespace !LCId
+  | -- | A @not_implemented@ object was met and could not be ignored.
+    LCNotImplemented !LCId !(Maybe Text)
+  | -- | The type does not implement the decoder for the requested value.
+    LCNotSerializable !LCId
+  | -- | The value is nested deeper than the configured limit.
+    LCTooDeep !Int
+  | -- | The JSON value does not have the shape the operation expects.
+    LCInvalidShape !Text
+  | -- | The caller's validator refused the constructor arguments.
+    LCValidationFailed !LCId !Text
+  | -- | The JSON text could not be parsed.
+    LCJsonError !Text
   deriving stock (Eq, Show)
 
--- | A type that declares how it appears in the LangChain JSON envelope.
+-- | The declaration by which a Haskell type takes part in LangChain
+-- serialization: its identifier, secret map, extra attributes, constructor
+-- arguments, decoder and best-effort representation.
+--
+-- The defaults make a type that opts out implement only 'lcId'; every other
+-- method is empty, and 'toSerialized' then writes the @not_implemented@ form.
 class Typeable a => LCSerializable a where
-  -- | The Python identifier of the type.
+  -- | The wire identifier of the type: its namespace followed by its name.
   lcId :: Proxy a -> LCId
-  -- | Whether the type is written as a constructor.
+
+  -- | Whether the type opts into serialization. Defaults to 'False'.
   lcIsSerializable :: Proxy a -> Bool
   lcIsSerializable _ = False
-  -- | The secret fields of the value, keyed by their argument path.
+
+  -- | The constructor argument names that hold secrets, mapped to secret ids.
   lcSecrets :: a -> Map Text Text
   lcSecrets _ = Map.empty
-  -- | Extra arguments merged after the declared fields.
+
+  -- | Extra attributes merged into the constructor arguments after the fields.
   lcAttributes :: a -> LCFields
   lcAttributes _ = LCFields Map.empty
+
   -- | The constructor arguments the type writes.
   lcToKwargs :: a -> LCFields
   lcToKwargs _ = LCFields Map.empty
-  -- | Read the constructor arguments back into a value.
+
+  -- | Build the type from constructor arguments. The default refuses them.
   lcFromKwargs :: Map Text Loaded -> Either LoadError a
-  lcFromKwargs _ = Left (LCInvalidShape "lcFromKwargs is not implemented")
-  -- | The best-effort representation of a non-serializable value.
+  lcFromKwargs _ = Left (LCNotSerializable (lcId (Proxy @a)))
+
+  -- | The best-effort representation written by the @not_implemented@ form.
   lcRepr :: a -> Maybe Text
   lcRepr _ = Nothing
 
--- | The namespace of a serializable type, its identifier without the type name.
+-- | The namespace of a type: its identifier without the final type name.
 lcNamespace :: LCSerializable a => Proxy a -> [Text]
-lcNamespace proxy =
-  case reverse (lcId proxy) of
-    [] -> []
-    _ : rest -> reverse rest
+lcNamespace = init . lcId
 
--- | A serialized object before it is turned into JSON.
-data Serialized
-  = SerializedConstructor !LCId !(Map Text LCValue)
-  -- ^ A constructor with its identifier and arguments.
-  | SerializedSecret !LCId
-  -- ^ A secret marker with the secret identifier.
-  | SerializedNotImplemented !LCId !(Maybe Text)
-  -- ^ A non-serializable value and its best-effort representation.
-
--- | Write a value in the serialized form.
+-- | Recover a value of the requested type from a loaded value.
 --
--- A type that opts out produces a @not_implemented@ object. A serializable
--- type produces a constructor whose arguments are its fields, its attributes
--- merged after them, and its secret fields replaced by secret markers.
+-- A 'LoadedSerializable' that holds the requested type is returned unchanged.
+-- Any other value, whether a serializable object of a different type or plain
+-- data, is refused with 'LCNotSerializable' naming the requested type. A
+-- target type that does not implement 'LCSerializable' is a type error at
+-- compile time.
+fromLoaded :: forall a. LCSerializable a => Loaded -> Either LoadError a
+fromLoaded = \case
+  LoadedSerializable value ->
+    maybe (Left notSerializable) Right (cast value)
+  _ -> Left notSerializable
+  where
+    notSerializable = LCNotSerializable (lcId (Proxy @a))
+
+-- | The constructor arguments of an object from its declared fields.
+--
+-- A required field is always written. An optional field is written only when
+-- its value is truthy or differs from its declared default, following
+-- @_is_field_useful@. A value that cannot be compared with JSON is treated as
+-- different, so it is written.
+objectFields :: [LCField] -> LCFields
+objectFields fields =
+  LCFields
+    ( Map.fromList
+        [ (lcFieldName field, lcFieldValue field)
+        | field <- fields
+        , isFieldUseful field
+        ]
+    )
+
+-- | Whether a field is written: required always, optional when truthy or not
+-- its declared default.
+isFieldUseful :: LCField -> Bool
+isFieldUseful field
+  | lcFieldRequired field = True
+  | lcValueTruthy (lcFieldValue field) = True
+  | otherwise =
+      maybe
+        (lcValueDiffersFrom Null (lcFieldValue field))
+        (\declared -> lcValueDiffersFrom declared (lcFieldValue field))
+        (lcFieldDefault field)
+
+-- | Python truthiness for a constructor-argument value.
+lcValueTruthy :: LCValue -> Bool
+lcValueTruthy = \case
+  LCPlain value -> valueTruthy value
+  LCNested _ -> True
+  LCList values -> not (null values)
+  LCMap values -> not (Map.null values)
+
+-- | Python truthiness for a JSON value.
+valueTruthy :: Value -> Bool
+valueTruthy = \case
+  Null -> False
+  Bool value -> value
+  Number value -> value /= 0
+  String value -> not (Text.null value)
+  Array values -> not (null values)
+  Object values -> not (KeyMap.null values)
+
+-- | Whether a constructor-argument value differs from a JSON default.
+lcValueDiffersFrom :: Value -> LCValue -> Bool
+lcValueDiffersFrom declared value =
+  case lcValueAsJson value of
+    Just json -> json /= declared
+    Nothing -> True
+
+-- | The JSON form of a constructor-argument value, when it can be compared
+-- with a declared default. A nested serializable object cannot be compared.
+lcValueAsJson :: LCValue -> Maybe Value
+lcValueAsJson = \case
+  LCPlain value -> Just value
+  LCNested _ -> Nothing
+  LCList values -> toJSON <$> traverse lcValueAsJson values
+  LCMap values -> toJSON <$> traverse lcValueAsJson values
+
+-- | Merge the declared attributes after the fields, so an attribute overrides
+-- a field of the same name.
+mergeAttributes :: LCFields -> LCFields -> LCFields
+mergeAttributes fields attributes =
+  LCFields (Map.union (unLCFields attributes) (unLCFields fields))
+
+-- | The secret marker written in place of a secret value, carrying the secret
+-- id as its identifier.
+secretMarker :: Text -> LCValue
+secretMarker secretId =
+  LCMap
+    ( Map.fromList
+        [ ("lc", LCPlain (Number 1))
+        , ("type", LCPlain (String "secret"))
+        , ("id", LCList [LCPlain (String secretId)])
+        ]
+    )
+
+-- | Replace every declared secret field's value with its secret marker.
+--
+-- A field named in the secret map is written even when it would otherwise be
+-- omitted, following the Python @to_json@, which includes every secret.
+replaceSecrets :: Map Text Text -> LCFields -> LCFields
+replaceSecrets secrets (LCFields kwargs) =
+  LCFields (Map.union (Map.map secretMarker secrets) kwargs)
+
+-- | Write a value as its LangChain JSON envelope.
+--
+-- A type that opts in becomes a constructor with its identifier and
+-- constructor arguments; a type that opts out becomes the @not_implemented@
+-- form with its identifier and representation.
 toSerialized :: forall a. LCSerializable a => a -> Serialized
 toSerialized value
-  | not (lcIsSerializable (Proxy @a)) =
-      SerializedNotImplemented (lcId (Proxy @a)) (lcRepr value)
+  | lcIsSerializable (Proxy @a) =
+      SerializedConstructor
+        { serializedId = lcId (Proxy @a)
+        , serializedKwargs =
+            replaceSecrets
+              (lcSecrets value)
+              (mergeAttributes (lcToKwargs value) (lcAttributes value))
+        }
   | otherwise =
-      let fields = lcToKwargs value
-          attributes = lcAttributes value
-          merged = Map.union (lcFieldsMap attributes) (lcFieldsMap fields)
-       in SerializedConstructor
-            (lcId (Proxy @a))
-            (applySecrets (lcSecrets value) merged)
+      SerializedNotImplemented
+        { serializedId = lcId (Proxy @a)
+        , serializedRepr = lcRepr value
+        }
 
--- | Replace the secret fields named by the secret map with secret markers.
-applySecrets :: Map Text Text -> Map Text LCValue -> Map Text LCValue
-applySecrets secrets fields =
-  foldr replace fields (Map.toList secrets)
-  where
-    replace (path, secretId) current = case Text.splitOn "." path of
-      [key] -> Map.insert key (LCSecret [secretId]) current
-      _ -> current
-
--- | Recover a typed value from a revived tree.
-fromLoaded :: forall a. LCSerializable a => Loaded -> Either LoadError a
-fromLoaded (LoadedSerializable value) =
-  case cast value of
-    Just typed -> Right typed
-    Nothing -> Left (LCNotSerializable (lcId (Proxy @a)))
-fromLoaded _ =
-  Left (LCInvalidShape "fromLoaded: the value is not a serializable object")
-
--- | Write a serialized object as its @lc=1@ JSON envelope.
+-- | Write a serialized value as its @lc=1@ JSON envelope.
+--
+-- A constructor carries its identifier and constructor arguments; a secret
+-- carries only its identifier; an object that does not opt in carries its
+-- identifier and the type's best-effort representation, or @null@ when the
+-- type gives none.
 serializedToValue :: Serialized -> Value
 serializedToValue serialized = case serialized of
   SerializedConstructor identifier kwargs ->
@@ -212,30 +328,50 @@ serializedToValue serialized = case serialized of
       , "repr" .= reprText
       ]
 
--- | Write a map of serialization values as a JSON object.
-lcValueObject :: Map Text LCValue -> Value
-lcValueObject values =
+-- | Write constructor arguments as a JSON object.
+lcValueObject :: LCFields -> Value
+lcValueObject (LCFields values) =
   Object
     ( KeyMap.fromList
-        [(Key.fromText key, lcValueToValue value) | (key, value) <- Map.toList values]
+        [ (Key.fromText key, lcValueToValue value)
+        | (key, value) <- Map.toList values
+        ]
     )
 
--- | Write one serialization value as JSON.
+-- | Write one constructor-argument value as JSON.
+--
+-- A plain value has its user dictionaries escaped; a nested serializable value
+-- is written as its own constructor; a list and a map recurse into their
+-- elements.
 lcValueToValue :: LCValue -> Value
-lcValueToValue value = case value of
-  LCPlain plainValue -> escapeValue plainValue
+lcValueToValue = \case
+  LCPlain value -> escapeValue value
   LCNested (SomeSerializable nested) -> serializedToValue (toSerialized nested)
   LCList values -> toJSON (map lcValueToValue values)
-  LCMap values -> lcValueObject values
-  LCSecret identifier -> serializedToValue (SerializedSecret identifier)
+  LCMap values -> lcValueObject (LCFields values)
 
--- | Write a revived tree back as JSON without reviving it again.
+-- | Write loaded constructor arguments as a JSON object.
+--
+-- The message declarations build their JSON form and hand it to
+-- 'lcFieldsFromEnvelope'; the reader hands the loaded arguments back to the
+-- same declarations, which convert them with this function before decoding.
+loadedObjectValue :: Map.Map Text Loaded -> Value
+loadedObjectValue values =
+  Object
+    ( KeyMap.fromList
+        [ (Key.fromText key, loadedToValue child)
+        | (key, child) <- Map.toList values
+        ]
+    )
+
+-- | Write a loaded value back as JSON without building its serializable
+-- objects again.
 loadedToValue :: Loaded -> Value
-loadedToValue value = case value of
+loadedToValue = \case
   LoadedNull -> Null
-  LoadedBool boolValue -> Bool boolValue
-  LoadedNumber numberValue -> Number numberValue
-  LoadedString textValue -> String textValue
+  LoadedBool value -> Bool value
+  LoadedNumber value -> Number value
+  LoadedString value -> String value
   LoadedArray values -> toJSON (map loadedToValue values)
   LoadedObject values ->
     Object
@@ -247,29 +383,13 @@ loadedToValue value = case value of
   LoadedSerializable serializable ->
     serializedToValue (toSerialized serializable)
 
--- | Write the arguments of a constructor as a JSON object.
-loadedObjectValue :: Map Text Loaded -> Value
-loadedObjectValue values =
-  Object
-    ( KeyMap.fromList
-        [(Key.fromText key, loadedToValue child) | (key, child) <- Map.toList values]
-    )
-
--- | Read a JSON value as a plain revived tree, without running the reader.
-valueToLoaded :: Value -> Loaded
-valueToLoaded value = case value of
-  Null -> LoadedNull
-  Bool boolValue -> LoadedBool boolValue
-  Number numberValue -> LoadedNumber numberValue
-  String textValue -> LoadedString textValue
-  Array values -> LoadedArray (map valueToLoaded (foldr (:) [] values))
-  Object values ->
-    LoadedObject
-      ( Map.fromList
-          [(Key.toText key, valueToLoaded child) | (key, child) <- KeyMap.toList values]
-      )
-
--- | Read the @data@ object of an envelope, or a bare data object, as fields.
+-- | Read the @data@ object of a message envelope, or a bare data object, as
+-- constructor arguments.
+--
+-- A message type's own JSON form is often an envelope with a @data@ object;
+-- the serialization form wants the constructor arguments themselves, so the
+-- @data@ object is unwrapped when it is present and the whole object is used
+-- otherwise.
 lcFieldsFromEnvelope :: Value -> LCFields
 lcFieldsFromEnvelope (Object envelope) =
   case KeyMap.lookup "data" envelope of
@@ -277,11 +397,13 @@ lcFieldsFromEnvelope (Object envelope) =
     _ -> lcFieldsFromValue (Object envelope)
 lcFieldsFromEnvelope _ = LCFields Map.empty
 
--- | Read a JSON object as plain serialization fields.
+-- | Read a JSON object as plain constructor arguments.
 lcFieldsFromValue :: Value -> LCFields
 lcFieldsFromValue (Object objectValue) =
   LCFields
     ( Map.fromList
-        [(Key.toText key, LCPlain child) | (key, child) <- KeyMap.toList objectValue]
+        [ (Key.toText key, LCPlain child)
+        | (key, child) <- KeyMap.toList objectValue
+        ]
     )
 lcFieldsFromValue _ = LCFields Map.empty

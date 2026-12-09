@@ -26,6 +26,7 @@ import LangChain.Core.LanguageModels.FakeSpec qualified as LanguageModelsFakeSpe
 import LangChain.Core.LanguageModels.ModelProfileSpec qualified as LanguageModelsModelProfileSpec
 import LangChain.Core.LanguageModels.StructuredSpec qualified as LanguageModelsStructuredSpec
 import LangChain.Core.LanguageModelsSpec qualified as LanguageModelsSpec
+import LangChain.Core.LoadSpec qualified as LoadSpec
 import LangChain.Core.Messages.AISpec qualified as MessagesAISpec
 import LangChain.Core.Messages.BaseSpec qualified as MessagesBaseSpec
 import LangChain.Core.Messages.ChatSpec qualified as MessagesChatSpec
@@ -132,6 +133,7 @@ main = hspec $ do
   LanguageModelsModelProfileSpec.spec
   LanguageModelsStructuredSpec.spec
   LanguageModelsSpec.spec
+  LoadSpec.spec
   MessagesAISpec.spec
   MessagesBaseSpec.spec
   MessagesChatSpec.spec

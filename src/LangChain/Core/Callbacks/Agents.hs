@@ -37,22 +37,30 @@ module LangChain.Core.Callbacks.Agents
   -- ^ Convert an agent finish to the AI message that holds its log.
   ) where
 
-import Data.Aeson (Value (..), encode)
+import Data.Aeson (Value (..), encode, object, (.=))
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.ByteString.Lazy as LazyByteString
 import Data.Foldable (toList)
 import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
-import LangChain.Core.Load.Serializable (LCSerializable (..))
+import LangChain.Core.Load.Serializable
+  ( LCSerializable (..)
+  , LoadError (..)
+  , lcFieldsFromEnvelope
+  , loadedObjectValue
+  )
 import LangChain.Core.Messages
   ( Content (..)
   , Message (..)
   , aiMessage
   , functionMessage
   , humanMessage
+  , messageFromValue
+  , messageToValue
   )
 
 -- | A request from an agent to execute a tool.
@@ -196,12 +204,12 @@ observationText value = renderJson value
 
 -- | Render a JSON value with a space after every comma and colon.
 renderJson :: Value -> Text
-renderJson (Object object) =
+renderJson (Object fields) =
   "{"
     <> Text.intercalate
       ", "
       [ renderJson (String (Key.toText key)) <> ": " <> renderJson value
-      | (key, value) <- KeyMap.toList object
+      | (key, value) <- KeyMap.toList fields
       ]
     <> "}"
 renderJson (Array values) =
@@ -214,12 +222,119 @@ encodeJson value =
   TextEncoding.decodeUtf8
     (LazyByteString.toStrict (encode value))
 
+-- | Write an agent action in its Python JSON form.
+agentActionToJson :: AgentAction -> Value
+agentActionToJson action =
+  object
+    [ "tool" .= actionTool action
+    , "tool_input" .= actionToolInput action
+    , "log" .= actionLog action
+    , "type" .= ("AgentAction" :: Text)
+    ]
+
+-- | Read an agent action from its Python JSON form.
+agentActionFromJson :: Value -> Either LoadError AgentAction
+agentActionFromJson (Object fields) = do
+  tool <- requireText "tool" fields
+  input <- requireMember "tool_input" fields
+  logText <- requireText "log" fields
+  Right (AgentAction tool input logText)
+agentActionFromJson _ = Left (LCInvalidShape "AgentAction")
+
+-- | Write an agent action message log in its Python JSON form.
+--
+-- The record keeps the messages that produced the action and, when known, the
+-- tool it asks for. The tool input and the log of the Python record are not kept
+-- by this type and are written as null.
+agentActionMessageLogToJson :: AgentActionMessageLog -> Value
+agentActionMessageLogToJson action =
+  object
+    [ "tool" .= actionMessageLogTool action
+    , "tool_input" .= (Nothing :: Maybe Value)
+    , "log" .= (Nothing :: Maybe Text)
+    , "message_log" .= map messageToValue (actionMessages action)
+    , "type" .= ("AgentActionMessageLog" :: Text)
+    ]
+
+-- | Read an agent action message log from its Python JSON form.
+agentActionMessageLogFromJson :: Value -> Either LoadError AgentActionMessageLog
+agentActionMessageLogFromJson (Object fields) = do
+  messages <- case KeyMap.lookup "message_log" fields of
+    Nothing -> Right []
+    Just (Array values) -> traverse decodeMessage (toList values)
+    Just _ -> Left (LCInvalidShape "message_log")
+  let tool = case KeyMap.lookup "tool" fields of
+        Just (String text) -> Just text
+        _ -> Nothing
+  Right (AgentActionMessageLog messages tool)
+agentActionMessageLogFromJson _ = Left (LCInvalidShape "AgentActionMessageLog")
+
+-- | Read one message of an agent action message log.
+decodeMessage :: Value -> Either LoadError Message
+decodeMessage value =
+  maybe
+    (Left (LCInvalidShape "message_log"))
+    Right
+    (messageFromValue value)
+
+-- | Write an agent finish in its Python JSON form.
+agentFinishToJson :: AgentFinish -> Value
+agentFinishToJson finish =
+  object
+    [ "return_values" .= finishReturnValues finish
+    , "log" .= finishLog finish
+    , "type" .= ("AgentFinish" :: Text)
+    ]
+
+-- | Read an agent finish from its Python JSON form.
+agentFinishFromJson :: Value -> Either LoadError AgentFinish
+agentFinishFromJson (Object fields) = do
+  values <- objectValueMap fields
+  logText <- requireText "log" fields
+  Right (AgentFinish values logText)
+agentFinishFromJson _ = Left (LCInvalidShape "AgentFinish")
+
+-- | Read a required text member of a JSON object.
+requireText :: Text -> KeyMap.KeyMap Value -> Either LoadError Text
+requireText name fields = case KeyMap.lookup (Key.fromText name) fields of
+  Just (String text) -> Right text
+  _ -> Left (LCInvalidShape name)
+
+-- | Read a required member of a JSON object.
+requireMember :: Text -> KeyMap.KeyMap Value -> Either LoadError Value
+requireMember name fields = case KeyMap.lookup (Key.fromText name) fields of
+  Just value -> Right value
+  Nothing -> Left (LCInvalidShape name)
+
+-- | Read the required @return_values@ map of a JSON object.
+objectValueMap :: KeyMap.KeyMap Value -> Either LoadError (Map Text Value)
+objectValueMap fields = case KeyMap.lookup "return_values" fields of
+  Just (Object values) ->
+    Right
+      ( Map.fromList
+          [ (Key.toText key, value)
+          | (key, value) <- KeyMap.toList values
+          ]
+      )
+  _ -> Left (LCInvalidShape "return_values")
+
 -- | The LangChain identifier of an agent action.
 instance LCSerializable AgentAction where
-  lcId _ = ["langchain", "schema", "agent", "AgentAction"]
+  lcId _ = ["langchain_core", "agents", "AgentAction"]
   lcIsSerializable _ = True
+  lcToKwargs action = lcFieldsFromEnvelope (agentActionToJson action)
+  lcFromKwargs kwargs = agentActionFromJson (loadedObjectValue kwargs)
+
+-- | The LangChain identifier of an agent action message log.
+instance LCSerializable AgentActionMessageLog where
+  lcId _ = ["langchain_core", "agents", "AgentActionMessageLog"]
+  lcIsSerializable _ = True
+  lcToKwargs action = lcFieldsFromEnvelope (agentActionMessageLogToJson action)
+  lcFromKwargs kwargs = agentActionMessageLogFromJson (loadedObjectValue kwargs)
 
 -- | The LangChain identifier of an agent finish.
 instance LCSerializable AgentFinish where
-  lcId _ = ["langchain", "schema", "agent", "AgentFinish"]
+  lcId _ = ["langchain_core", "agents", "AgentFinish"]
   lcIsSerializable _ = True
+  lcToKwargs finish = lcFieldsFromEnvelope (agentFinishToJson finish)
+  lcFromKwargs kwargs = agentFinishFromJson (loadedObjectValue kwargs)

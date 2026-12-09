@@ -13,6 +13,8 @@
 module LangChain.Core.Agents
   ( AgentAction (..)
   -- ^ A tool call decided by an agent, with its tool, input and log.
+  , agentAction
+  -- ^ Build an agent action from its tool, input and log.
   , AgentActionMessageLog (..)
   -- ^ An agent action that keeps the messages that produced it.
   , AgentStep (..)
@@ -26,4 +28,5 @@ import LangChain.Core.Callbacks.Agents
   , AgentActionMessageLog (..)
   , AgentFinish (..)
   , AgentStep (..)
+  , agentAction
   )

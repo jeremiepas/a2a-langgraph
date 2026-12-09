@@ -66,6 +66,7 @@ library
                   , LangChain.Core.Load
                   , LangChain.Core.Load.Dump
                   , LangChain.Core.Load.Load
+                  , LangChain.Core.Load.Mapping
                   , LangChain.Core.Load.Serializable
                   , LangChain.Core.Load.Validation
                   , LangChain.Core.Messages
@@ -90,6 +91,7 @@ library
                   , LangChain.Core.Outputs.LLMResult
                   , LangChain.Core.Outputs.RunInfo
                   , LangChain.Core.RateLimiters
+                  , LangChain.Core.Runnables.Passthrough
                   , LangChain.Core.Tools
                   , LangChain.Core.Tools.Base
                   , LangChain.Core.Tools.Convert
@@ -207,6 +209,7 @@ test-suite spec
                   , LangChain.Core.LanguageModels.ModelProfileSpec
                   , LangChain.Core.LanguageModels.StructuredSpec
                   , LangChain.Core.LanguageModelsSpec
+                  , LangChain.Core.LoadSpec
                   , LangChain.Core.Messages.AISpec
                   , LangChain.Core.Messages.BaseSpec
                   , LangChain.Core.Messages.ChatSpec

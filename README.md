@@ -356,6 +356,103 @@ authentication tag or altered ciphertext is a `DecryptionFailed`; no ciphertext,
 value is returned on failure. `encryptedWithAllowlist` returns a new encrypted serializer that shares
 the cipher and merges the tag into the inner allowlist, and the original keeps its old allowlist.
 
+## Serialization to JSON
+
+The checkpoint serializer in the section above writes a value as a type tag and a payload of bytes.
+The modules of `LangChain.Core.Load` write a LangChain object as a JSON document that a Python
+LangChain program reads back, and read such a document into a typed Haskell value. One rule keeps
+the two worlds safe: on read, only the identifiers the caller declared are ever built, and every
+secret comes from the caller rather than from the payload.
+
+The change is six modules. `LangChain.Core.Load` re-exports the public names of the other five so a
+caller can import one module; `LangChain.Core.Load.Serializable` holds the `LCSerializable`
+declaration a type implements and the writer `toSerialized`, together with the `Loaded` value a
+typed read recovers and the `LoadError` a refusal returns; `LangChain.Core.Load.Dump` holds the
+`Dumpable` class and `dumps` that render a value as JSON text; `LangChain.Core.Load.Load` holds the
+reader `loads` and `loadAs`, the `Registry` of allowed identifiers and the `LoadPolicy` that tunes a
+read; `LangChain.Core.Load.Mapping` translates an old identifier to the current one before
+construction; and `LangChain.Core.Load.Validation` holds the escaping that keeps a user dictionary
+from being read as an object and the Jinja2 template refusal.
+
+### The wire format
+
+A serializable object is written as a JSON object with four keys. `lc` is the integer `1`, `type`
+is the text `"constructor"`, `id` is the identifier as a list of text segments and `kwargs` is the
+object of constructor arguments. The identifier is the type's namespace followed by its type name,
+so a `Point` in the `["my", "app"]` namespace carries `["my", "app", "Point"]`.
+
+A field is written when it is required, and when it is optional only if its value is truthy or
+differs from the type's declared default; a field that holds a secret is written even though it is
+optional. Each field named in the type's secret map is replaced by the marker
+`{"lc": 1, "type": "secret", "id": [<secret id>]}`, whose text never contains the secret value. A
+type that does not opt in, and any value that is neither such an object nor JSON itself, is written
+as `{"lc": 1, "type": "not_implemented", "id": <identifier>, "repr": <text or null>}`, which is
+never an error. A plain dictionary that looks like the object format — one that carries an `lc` key
+or whose only key is `__lc_escaped__` — is wrapped as `{"__lc_escaped__": <the dictionary>}`, so it
+survives a round trip as plain data and is never built into an object on read.
+
+### Writing a value
+
+`LangChain.Core.Load.Dump` carries the `Dumpable` class, with instances for the JSON `Value`, for
+lists and maps, and for the primitives that make up a payload. `dumpd` writes a `Dumpable` to a
+`Value` and `dumps` writes it to text; the text form takes a `DumpsOptions` that turns on
+two-space or four-space pretty printing. `dumps` accepts no caller-supplied default encoder, so a
+value that is neither JSON nor serializable always takes the `not_implemented` form and is never
+replaced by a caller's fallback.
+
+### Declaring a serializable type
+
+A Haskell type takes part by implementing the `LCSerializable` declaration of
+`LangChain.Core.Load.Serializable`. The declaration gives the identifier, the secret map, the extra
+attributes that are added to the constructor arguments after the fields, the constructor arguments
+the value writes, and a decoder that rebuilds the value from those arguments. `lcNamespace` supplies
+the namespace every identifier of the type shares, and `toSerialized` returns the JSON object the
+wire format expects. A type that implements only `lcId` writes the `not_implemented` form, so an
+opt-out is the default and opting in is explicit.
+
+A caller builds the identifiers a read may construct as a `Registry` from
+`LangChain.Core.Load.Load`, either from the types it permits with `registryFromTypes`, or with
+the ready-made `messagesRegistry` for the modern message types or `coreRegistry` for the ported core
+types; an empty registry refuses every object.
+
+### Reading with an allowlist
+
+`LangChain.Core.Load.Load` reads a JSON document back with `loads`, and reads it at a specific type
+with `loadAs`. The reader walks a constructor, a secret marker, a not-implemented object, a plain
+dictionary, a list or a scalar, and builds an object only when its identifier is in the allowed
+`Registry`. An identifier that is not declared is refused with a `LoadError` that names it, and the
+reader never imports a name, resolves a path or returns the raw payload; the first segment of the
+identifier must be a namespace in the allowed set, so a root identifier such as `["langchain"]` is
+never built. Before construction the reader translates an old identifier to the current one with the
+mapping table of `LangChain.Core.Load.Mapping`, and calls the caller's validator with the identifier
+and the constructor arguments first, so a validator can refuse a payload before anything is built.
+
+A read is a `LoadError` on any refusal. `LCIdentifierNotAllowed` names a refused identifier,
+`LCTooDeep` reports a value nested more than `200` levels deep, `LCNotSerializable` reports a
+not-implemented object the caller did not ask to ignore, and `LCJsonError` reports a document that is
+not valid JSON. A caller tunes the read through a `LoadPolicy`: `withSecrets` supplies the map a
+secret marker is resolved against, `withMaxDepth` changes the depth limit,
+`withIgnoreUnserializableFields` turns a not-implemented object into `null`, and `withValidator`
+supplies the check that runs before construction. `defaultPolicy` refuses a `template_format` of
+`"jinja2"` and allows `"f-string"`; the `messagesPolicy` and `corePolicy` pair a ready-made registry
+with those defaults.
+
+### Secrets
+
+A secret marker is resolved by looking its secret id up in the map `withSecrets` supplies; an id
+that is absent becomes `null`. The reader reads a secret value from no payload, from no environment
+and from no other source, so a marker with an id the caller did not pass is always `null`.
+
+### Old identifiers and caller mappings
+
+The mapping table of `LangChain.Core.Load.Mapping` translates the identifiers a caller might still
+write — the messages, generations, agent actions and runnables this library ports — to the ones the
+current instances declare: `serializableMapping`, `ogSerializableMapping`, `oldCoreNamespacesMapping`
+and `jsSerializableMapping`, kept to the rows of the ported types. `resolveId` performs the
+translation and `legacyIdsFor` inverts it, and `withMapping` adds a caller's own translation. An
+entry is present only when the type is ported, so an identifier whose current type is not ported is
+refused even with the most permissive registry.
+
 ## Caches
 
 The cache layer stores serialized values under a namespace and a key, in process memory or in a
