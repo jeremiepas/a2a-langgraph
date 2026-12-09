@@ -90,7 +90,15 @@ library
                   , LangChain.Core.Outputs.LLMResult
                   , LangChain.Core.Outputs.RunInfo
                   , LangChain.Core.RateLimiters
+                  , LangChain.Core.Tools
+                  , LangChain.Core.Tools.Base
+                  , LangChain.Core.Tools.Convert
+                  , LangChain.Core.Tools.Render
+                  , LangChain.Core.Tools.Simple
+                  , LangChain.Core.Tools.Structured
+                  , LangChain.Core.Utils.FunctionCalling
                   , LangChain.Core.Utils.Input
+                  , LangChain.Core.Utils.JsonSchema
                   , LangGraph
                   , LangGraph.Cache.Base
                   , LangGraph.Cache.Memory
@@ -214,6 +222,15 @@ test-suite spec
                   , LangChain.Core.Messages.UtilsSpec
                   , LangChain.Core.OutputsSpec
                   , LangChain.Core.RateLimitersSpec
+                  , LangChain.Core.Tools.BaseSpec
+                  , LangChain.Core.Tools.ConvertSpec
+                  , LangChain.Core.Tools.LicenseSpec
+                  , LangChain.Core.Tools.RenderSpec
+                  , LangChain.Core.Tools.SimpleSpec
+                  , LangChain.Core.Tools.StructuredSpec
+                  , LangChain.Core.ToolsSpec
+                  , LangChain.Core.Utils.FunctionCallingSpec
+                  , LangChain.Core.Utils.JsonSchemaSpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
                   , LangGraph.Checkpoint.BaseSpec
