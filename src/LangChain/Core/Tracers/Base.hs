@@ -8,5 +8,12 @@
 -- A tracer declares the events it reports. The base tracer opens and closes runs
 -- through the core, creating and completing runs, and reports token and retry
 -- events.
+--
+-- The run builder lives in 'LangChain.Core.Tracers.Core' and is re-exported
+-- here for the tracer layer that will wrap it: the core owns the run map and the
+-- order map, and this module supplies the hooks and the callback adapter.
 module LangChain.Core.Tracers.Base
-  ( ) where
+  ( module LangChain.Core.Tracers.Core
+  ) where
+
+import LangChain.Core.Tracers.Core

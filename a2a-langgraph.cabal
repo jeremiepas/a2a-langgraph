@@ -39,6 +39,7 @@ library
   exposed-modules:  LangChain.Core.Agents
                    , LangChain.Core.Tracers
                    , LangChain.Core.Tracers.Base
+                   , LangChain.Core.Tracers.Core
                    , LangChain.Core.Tracers.Context
                    , LangChain.Core.Tracers.Exporter
                    , LangChain.Core.Tracers.Evaluation

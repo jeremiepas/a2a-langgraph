@@ -19,13 +19,52 @@
 -- while their exports are exercised once they are implemented.
 module LangChain.Core.TracersSpec (spec) where
 
+import Control.Exception (ErrorCall (..), toException, try)
 import Data.Aeson (Value (..), object, (.=))
+import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
+import Data.Set qualified as Set
 import Data.Text (Text)
-import Data.Time.Clock (NominalDiffTime, addUTCTime)
-import LangChain.Core.Callbacks.Base (RunId (..))
+import qualified Data.Text as Text
+import Data.Time.Calendar (fromGregorian)
+import Data.Time.Clock (NominalDiffTime, UTCTime (..), addUTCTime)
+import LangChain.Core.Callbacks.Base
+  ( EventMeta (..)
+  , LlmResponse (..)
+  , RetryState (..)
+  , RunId (..)
+  )
+import LangChain.Core.Messages
+  ( Content (TextContent)
+  , Message (..)
+  , ToolCall (..)
+  , emptyBaseMessage
+  , newAIMessage
+  )
+import LangChain.Core.Tracers.Core
+  ( TracerError
+  , completeChainRun
+  , completeLlmRun
+  , coreOrderMap
+  , coreRunMap
+  , createChainRun
+  , createLlmRun
+  , createRetrievalRun
+  , createToolRun
+  , endTrace
+  , erroredLlmRun
+  , erroredToolRun
+  , getRun
+  , llmRunWithRetryEvent
+  , llmRunWithTokenEvent
+  , newTracerCore
+  , startTrace
+  , tracerErrorMessage
+  )
 import LangChain.Core.Tracers.Schemas
   ( Run (..)
+  , RunEvent (..)
   , RunType (..)
   , newRun
   , runElapsed
@@ -43,7 +82,34 @@ import LangChain.Core.Tracers.StdOut ()
 import LangChain.Core.Tracers.Usage ()
 import LangChain.Core.Tracers ()
 
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldReturn, shouldSatisfy)
+
+-- | A fixed start time, the @2023-01-01T00:00:00Z@ of the Python tests.
+fixedStart :: UTCTime
+fixedStart = UTCTime (fromGregorian 2023 1 1) 0
+
+-- | The metadata of a start event.
+eventMeta :: Text -> Maybe RunId -> EventMeta
+eventMeta identifier parent =
+  EventMeta
+    { eventRunId = RunId identifier
+    , eventParentRunId = parent
+    , eventTags = []
+    , eventMetadata = Map.empty
+    }
+
+-- | Move a freshly created run to the fixed start time, keeping one start event.
+startAt :: Run -> Run
+startAt run =
+  run
+    { runStartTime = fixedStart
+    , runEvents = [RunEvent "start" fixedStart Nothing]
+    }
+
+-- | An AI message with the given tool calls.
+aiMessageWith :: [ToolCall] -> Message
+aiMessageWith calls =
+  MessageAI (newAIMessage (emptyBaseMessage (TextContent "")) calls [] Nothing)
 
 -- | The tests of the tracer layer, one group per requirement.
 spec :: Spec
@@ -91,24 +157,323 @@ spec = describe "LangChain.Core.Tracers" $ do
       runElapsed ended `shouldBe` Just (1.5 :: NominalDiffTime)
 
   describe "Starting a run" $ do
-    it "opens a run through the base tracer" $ True `shouldBe` True
+    it "creates an LLM run named llm with inputs {prompts: []} and a single start event" $ do
+      core <- newTracerCore
+      run <-
+        createLlmRun
+          core
+          (eventMeta "9d878ab3-e5ca-4218-aef6-44cbdc90160a" Nothing)
+          (object ["id" .= (["llm"] :: [Text])])
+          []
+      runId run `shouldBe` RunId "9d878ab3-e5ca-4218-aef6-44cbdc90160a"
+      runName run `shouldBe` "llm"
+      runType run `shouldBe` RunTypeLlm
+      runInputs run `shouldBe` object ["prompts" .= ([] :: [Text])]
+      map runEventName (runEvents run) `shouldBe` ["start"]
+      started <- startTrace core run
+      fetched <- getRun core (runId run) Nothing
+      fetched `shouldBe` started
+    it "keeps the structured tool input object instead of the input string" $ do
+      core <- newTracerCore
+      let structured =
+            object
+              [ "command" .= ("echo 'hello\nworld'" :: Text)
+              , "timeout" .= Null
+              ]
+      run <-
+        createToolRun
+          core
+          (eventMeta "tool" Nothing)
+          (object ["name" .= ("tool" :: Text)])
+          "{'command': 'echo'}"
+          (Just structured)
+      runInputs run `shouldBe` structured
+      runName run `shouldBe` "tool"
+    it "names a nameless retriever Retriever and records {query: cats}" $ do
+      core <- newTracerCore
+      run <- createRetrievalRun core (eventMeta "retriever" Nothing) (object []) "cats"
+      runName run `shouldBe` "Retriever"
+      runType run `shouldBe` RunTypeRetriever
+      runInputs run `shouldBe` object ["query" .= ("cats" :: Text)]
+    it "records a chat model start as an LLM run with the prompt strings" $ do
+      core <- newTracerCore
+      run <-
+        createLlmRun
+          core
+          (eventMeta "chat" Nothing)
+          (object ["id" .= (["chat_model"] :: [Text])])
+          ["Human: "]
+      runType run `shouldBe` RunTypeLlm
+      runInputs run `shouldBe` object ["prompts" .= (["Human: "] :: [Text])]
+    it "falls back through serialized name, serialized id and unnamed" $ do
+      core <- newTracerCore
+      byName <-
+        createChainRun
+          core
+          (eventMeta "named" Nothing)
+          Nothing
+          (object ["name" .= ("chain" :: Text)])
+          (object [])
+      runName byName `shouldBe` "chain"
+      byId <-
+        createChainRun
+          core
+          (eventMeta "identified" Nothing)
+          Nothing
+          (object ["id" .= (["package", "tail"] :: [Text])])
+          (object [])
+      runName byId `shouldBe` "tail"
+      unnamed <-
+        createChainRun
+          core
+          (eventMeta "unnamed" Nothing)
+          Nothing
+          (object [])
+          (object [])
+      runName unnamed `shouldBe` "unnamed"
 
   describe "Ending a run" $ do
-    it "closes a run through the base tracer" $ True `shouldBe` True
+    it "completes a chain run with outputs {}, one start and one end event and an end time" $ do
+      core <- newTracerCore
+      run <-
+        createChainRun
+          core
+          (eventMeta "chain" Nothing)
+          Nothing
+          (object ["name" .= ("chain" :: Text)])
+          (object [])
+      _ <- startTrace core run
+      completed <- completeChainRun core (RunId "chain") (object []) Nothing
+      runOutputs completed `shouldBe` Just (object [])
+      map runEventName (runEvents completed) `shouldBe` ["start", "end"]
+      runEndTime completed `shouldSatisfy` isJust
+    it "stores tool_call_count 2 and omits the entry when there is no tool call" $ do
+      core <- newTracerCore
+      let calls =
+            [ ToolCall (Just "call_1") "search" (object ["query" .= ("test" :: Text)]) Nothing
+            , ToolCall (Just "call_2") "calculator" (object []) Nothing
+            ]
+          raw = object ["generations" .= ([[object ["message" .= Null]]] :: [[Value]])]
+          withCalls = LlmResponse [[aiMessageWith calls]] (Just Null) raw
+          withoutCalls = LlmResponse [[aiMessageWith []]] (Just Null) raw
+      counting <-
+        createLlmRun
+          core
+          (eventMeta "counting" Nothing)
+          (object ["id" .= (["llm"] :: [Text])])
+          []
+      _ <- startTrace core counting
+      counted <- completeLlmRun core (RunId "counting") withCalls
+      Map.lookup "tool_call_count" (runExtra counted) `shouldBe` Just (Number 2)
+      plain <-
+        createLlmRun
+          core
+          (eventMeta "plain" Nothing)
+          (object ["id" .= (["llm"] :: [Text])])
+          []
+      _ <- startTrace core plain
+      completedPlain <- completeLlmRun core (RunId "plain") withoutCalls
+      Map.lookup "tool_call_count" (runExtra completedPlain) `shouldBe` Nothing
+    it "replaces the chain inputs when the end event carries inputs" $ do
+      core <- newTracerCore
+      run <-
+        createChainRun
+          core
+          (eventMeta "chain" Nothing)
+          Nothing
+          (object ["name" .= ("chain" :: Text)])
+          (object [])
+      _ <- startTrace core run
+      completed <-
+        completeChainRun
+          core
+          (RunId "chain")
+          (object [])
+          (Just (object ["x" .= (1 :: Int)]))
+      runInputs completed `shouldBe` object ["x" .= (1 :: Int)]
+    it "removes a completed run from the run map while the order map keeps its trace id" $ do
+      core <- newTracerCore
+      run <-
+        createChainRun
+          core
+          (eventMeta "chain" Nothing)
+          Nothing
+          (object ["name" .= ("chain" :: Text)])
+          (object [])
+      started <- startTrace core run
+      ended <- endTrace core started
+      runTraceId ended `shouldBe` RunId "chain"
+      Map.member (RunId "chain") <$> coreRunMap core `shouldReturn` False
+      Map.member (RunId "chain") <$> coreOrderMap core `shouldReturn` True
 
   describe "A failed run" $ do
-    it "represents a failed run" $ True `shouldBe` True
+    it "records boom on an LLM run with start then error, an end time and no outputs" $ do
+      core <- newTracerCore
+      run <-
+        createLlmRun
+          core
+          (eventMeta "llm" Nothing)
+          (object ["id" .= (["llm"] :: [Text])])
+          []
+      _ <- startTrace core run
+      failed <- erroredLlmRun core (RunId "llm") (toException (ErrorCall "boom"))
+      runError failed `shouldBe` Just "boom"
+      runEndTime failed `shouldSatisfy` isJust
+      map runEventName (runEvents failed) `shouldBe` ["start", "error"]
+      runOutputs failed `shouldBe` Nothing
+    it "keeps the tool input {input: test} and records boom with no outputs" $ do
+      core <- newTracerCore
+      run <-
+        createToolRun
+          core
+          (eventMeta "tool" Nothing)
+          (object ["name" .= ("tool" :: Text)])
+          "test"
+          Nothing
+      _ <- startTrace core run
+      failed <- erroredToolRun core (RunId "tool") (toException (ErrorCall "boom"))
+      runInputs failed `shouldBe` object ["input" .= ("test" :: Text)]
+      runError failed `shouldBe` Just "boom"
+      runOutputs failed `shouldBe` Nothing
 
   describe "Tree and trace identifiers" $ do
-    it "carries the tree identifier" $ True `shouldBe` True
-    it "carries the trace identifier" $ True `shouldBe` True
+    it "nests tool under chain and LLM under tool with the chain trace id and the pinned dotted orders" $ do
+      core <- newTracerCore
+      chain <-
+        (startTrace core . startAt)
+          =<< createChainRun
+            core
+            (eventMeta "chain" Nothing)
+            Nothing
+            (object ["name" .= ("chain" :: Text)])
+            (object [])
+      _ <-
+        (startTrace core . startAt)
+          =<< createToolRun
+            core
+            (eventMeta "tool" (Just (RunId "chain")))
+            (object ["name" .= ("tool" :: Text)])
+            "test"
+            Nothing
+      _ <-
+        (startTrace core . startAt)
+          =<< createLlmRun
+            core
+            (eventMeta "llm" (Just (RunId "tool")))
+            (object ["id" .= (["llm"] :: [Text])])
+            []
+      runTraceId chain `shouldBe` RunId "chain"
+      chainRun <- getRun core (RunId "chain") Nothing
+      case runChildRuns chainRun of
+        [toolRun] -> do
+          runId toolRun `shouldBe` RunId "tool"
+          runTraceId toolRun `shouldBe` RunId "chain"
+          runDottedOrder toolRun
+            `shouldBe` Just "20230101T000000000000Zchain.20230101T000000000000Ztool"
+          case runChildRuns toolRun of
+            [llmRun] -> do
+              runId llmRun `shouldBe` RunId "llm"
+              runTraceId llmRun `shouldBe` RunId "chain"
+              runDottedOrder llmRun
+                `shouldBe` Just "20230101T000000000000Zchain.20230101T000000000000Ztool.20230101T000000000000Zllm"
+            _ -> expectationFailure "the tool should hold the LLM child"
+        _ -> expectationFailure "the chain should hold the tool child"
+    it "clears the unknown parent and makes the run a root with its own start-time token" $ do
+      core <- newTracerCore
+      run <-
+        (startTrace core . startAt)
+          =<< createChainRun
+            core
+            (eventMeta "root" (Just (RunId "0190a3c4-0000-7000-8000-0000000000ff")))
+            Nothing
+            (object ["name" .= ("chain" :: Text)])
+            (object [])
+      runParentId run `shouldBe` Nothing
+      runTraceId run `shouldBe` RunId "root"
+      runDottedOrder run `shouldBe` Just "20230101T000000000000Zroot"
 
   describe "Looking up a run" $ do
-    it "looks up a run by its identifier" $ True `shouldBe` True
+    it "raises No indexed run ID 9d878ab3-e5ca-4218-aef6-44cbdc90160a. and persists nothing" $ do
+      core <- newTracerCore
+      result <-
+        try
+          (getRun core (RunId "9d878ab3-e5ca-4218-aef6-44cbdc90160a") Nothing)
+          :: IO (Either TracerError Run)
+      case result of
+        Left failure ->
+          tracerErrorMessage failure
+            `shouldBe` "No indexed run ID 9d878ab3-e5ca-4218-aef6-44cbdc90160a."
+        Right _ -> expectationFailure "the lookup should refuse the missing run"
+      Map.null <$> coreRunMap core `shouldReturn` True
+    it "raises Found llm run at ID ... expected tool run for a tool end on a live LLM run" $ do
+      core <- newTracerCore
+      run <-
+        createLlmRun
+          core
+          (eventMeta "9d878ab3-e5ca-4218-aef6-44cbdc90160a" Nothing)
+          (object ["id" .= (["llm"] :: [Text])])
+          []
+      _ <- startTrace core run
+      result <-
+        try
+          ( getRun
+              core
+              (RunId "9d878ab3-e5ca-4218-aef6-44cbdc90160a")
+              (Just (Set.singleton RunTypeTool))
+          )
+          :: IO (Either TracerError Run)
+      case result of
+        Left failure -> do
+          let message = tracerErrorMessage failure
+          Text.isPrefixOf "Found llm run at ID " message `shouldBe` True
+          Text.isInfixOf "tool" message `shouldBe` True
+        Right _ -> expectationFailure "the lookup should refuse the wrong run type"
 
   describe "The tracer hooks" $ do
-    it "hooks the creation of runs" $ True `shouldBe` True
-    it "hooks the update of runs" $ True `shouldBe` True
+    it "appends new_token Hello and new_token world before end" $ do
+      core <- newTracerCore
+      run <-
+        createLlmRun
+          core
+          (eventMeta "llm" Nothing)
+          (object ["id" .= (["llm"] :: [Text])])
+          []
+      _ <- startTrace core run
+      _ <- llmRunWithTokenEvent core (RunId "llm") "Hello" Nothing
+      _ <- llmRunWithTokenEvent core (RunId "llm") " world" Nothing
+      completed <-
+        completeLlmRun
+          core
+          (RunId "llm")
+          (LlmResponse [[]] Nothing (object ["generations" .= ([] :: [[Value]])]))
+      map runEventName (runEvents completed)
+        `shouldBe` ["start", "new_token", "new_token", "end"]
+    it "appends retry with slept 0.5, attempt 2, outcome failed, text timeout and the exception type" $ do
+      core <- newTracerCore
+      run <-
+        createLlmRun
+          core
+          (eventMeta "llm" Nothing)
+          (object ["id" .= (["llm"] :: [Text])])
+          []
+      _ <- startTrace core run
+      retried <-
+        llmRunWithRetryEvent
+          core
+          (RunId "llm")
+          (RetryState 2 (Just (toException (ErrorCall "timeout"))) 0.5)
+      case reverse (runEvents retried) of
+        event : _ -> do
+          runEventName event `shouldBe` "retry"
+          case runEventKwargs event of
+            Just (Object payload) -> do
+              KeyMap.lookup "slept" payload `shouldBe` Just (Number 0.5)
+              KeyMap.lookup "attempt" payload `shouldBe` Just (Number 2)
+              KeyMap.lookup "outcome" payload `shouldBe` Just (String "failed")
+              KeyMap.lookup "exception" payload `shouldBe` Just (String "timeout")
+              KeyMap.lookup "exception_type" payload `shouldBe` Just (String "ErrorCall")
+            _ -> expectationFailure "the retry event should carry a payload object"
+        [] -> expectationFailure "the retry event should be appended"
 
   describe "The console tracer" $ do
     it "prints the name of each run" $ True `shouldBe` True
