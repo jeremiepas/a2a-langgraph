@@ -516,6 +516,29 @@ spec = describe "LangChain.Core.Tracers" $ do
               KeyMap.lookup "exception_type" payload `shouldBe` Just (String "ErrorCall")
             _ -> expectationFailure "the retry event should carry a payload object"
         [] -> expectationFailure "the retry event should be appended"
+    it "records token and retry events dispatched through the tracer handler" $ do
+      seen <- newIORef []
+      let hooks =
+            (defaultTracerHooks (const (pure ())))
+              { onLlmEndRun = \run -> modifyIORef' seen (run :)
+              }
+      tracer <- newTracer "events" hooks
+      let dispatch = handlerOn (tracerHandler tracer)
+          meta = eventMeta "llm" Nothing
+      dispatch (EvLlmStart meta (object ["id" .= (["llm"] :: [Text])]) [])
+      dispatch (EvLlmNewToken meta "Hello" Nothing)
+      dispatch (EvRetry meta (RetryState 1 Nothing 0.25))
+      dispatch (EvLlmEnd meta (LlmResponse [[]] Nothing (object [])))
+      readIORef seen >>= \case
+        [run] -> do
+          map runEventName (runEvents run) `shouldBe` ["start", "new_token", "retry", "end"]
+          case map runEventKwargs (runEvents run) of
+            [_, Just (Object tokenPayload), Just (Object retryPayload), _] -> do
+              KeyMap.lookup "token" tokenPayload `shouldBe` Just (String "Hello")
+              KeyMap.lookup "outcome" retryPayload `shouldBe` Just (String "success")
+              KeyMap.member "exception" retryPayload `shouldBe` False
+            _ -> expectationFailure "the token and retry events should carry payloads"
+        other -> expectationFailure ("expected one run, got " <> show (length other))
     it "uses the tracer name as the handler name" $ do
       tracer <- newTracer "NamedTracer" (defaultTracerHooks (const (pure ())))
       tracerName tracer `shouldBe` "NamedTracer"
