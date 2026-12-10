@@ -23,6 +23,13 @@ import LangChain.Core.Tracers.Stream.Filter
   , includeEvent
   , includeRun
   )
+import LangChain.Core.Tracers.Stream.Patch
+  ( LogOperation (..)
+  , PatchError (..)
+  , PatchOp (..)
+  , applyOperation
+  , applyPatch
+  )
 import LangChain.Core.Tracers.Stream.Schema
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -167,5 +174,29 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
   describe "the event stream driver" $ pure ()
   describe "the run log entry and the run state" $ pure ()
   describe "the JSON patch operations of the run log" $ pure ()
-  describe "rebuilding the run log and its state" $ pure ()
+  describe "rebuilding the run log and its state" $ do
+    let alist xs = object ["alist" .= (xs :: [Text])]
+    it "adds /final_output/alist/1 for the growing list" $ do
+      let doc = object ["final_output" .= alist ["0"]]
+      applyOperation doc (LogOperation PatchAdd "/final_output/alist/1" (Just (String "1")))
+        `shouldBe` Right (object ["final_output" .= alist ["0", "1"]])
+    it "appends with - and replaces the root from the empty document" $ do
+      applyPatch Null [LogOperation PatchReplace "" (Just (object []))]
+        `shouldBe` Right (object [])
+      applyPatch (alist ["0"]) [LogOperation PatchAdd "/alist/-" (Just (String "1"))]
+        `shouldBe` Right (alist ["0", "1"])
+    it "returns Left for add /logs/missing/final_output and leaves the state unchanged" $ do
+      let doc = object ["logs" .= object []]
+      applyOperation doc (LogOperation PatchAdd "/logs/missing/final_output" (Just Null))
+        `shouldBe` Left (PatchParentMissing "/logs/missing/final_output")
+      doc `shouldBe` object ["logs" .= object []]
+    it "refuses a missing target, an out-of-range index and a bad path" $ do
+      applyOperation (object []) (LogOperation PatchRemove "/a" Nothing)
+        `shouldBe` Left (PatchPathMissing "/a")
+      applyOperation (alist []) (LogOperation PatchAdd "/alist/x/y" (Just Null))
+        `shouldBe` Left (PatchParentMissing "/alist/x/y")
+      applyOperation (object ["l" .= ([] :: [Int])]) (LogOperation PatchAdd "/l/3" (Just Null))
+        `shouldBe` Left (PatchIndexOutOfRange "/l/3")
+      applyOperation Null (LogOperation PatchAdd "a" (Just Null))
+        `shouldBe` Left (PatchInvalidPath "a")
   describe "the run log driver" $ pure ()
