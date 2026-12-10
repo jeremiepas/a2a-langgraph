@@ -18,6 +18,9 @@ module LangChain.Core.Tracers.Exporter
   , defaultExporterSettings
   , ExporterTracer (..)
   , newExporterTracer
+  , copyWithMetadataDefaults
+  , mergeTags
+  , mergeMetadata
   , waitForExporter
   , latestRun
   ) where
@@ -30,7 +33,7 @@ import Control.Exception
   , throwIO
   , try
   )
-import Data.Aeson (Value)
+import Data.Aeson (Value, toJSON)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -44,9 +47,11 @@ import LangChain.Core.Tracers.Base
   ( Tracer
   , TracerHooks (..)
   , defaultTracerHooks
-  , newTracer
+  , Tracer (..)
+  , newTracerWith
   )
-import LangChain.Core.Tracers.Schemas (Run (..))
+import LangChain.Core.Tracers.Core (TracerCore, newTracerCore)
+import LangChain.Core.Tracers.Schemas (Run (..), runMetadata)
 import System.IO (hPutStrLn, stderr)
 
 -- | The operations an exporter offers.
@@ -110,11 +115,54 @@ data ExporterTracer = ExporterTracer
 -- per operation and exception type and does not abort the traced call.
 newExporterTracer :: ExporterSettings -> Exporter -> IO ExporterTracer
 newExporterTracer settings backend = do
+  core <- newTracerCore
+  buildExporterTracer settings backend core
+
+-- | Copy an exporter tracer with new metadata defaults.
+--
+-- The copy keeps the earlier value of every metadata key except @ls_agent_type@,
+-- whose new value wins. It shares the run map and the order map of the source
+-- (the 'TracerCore'), has its own latest run view and log-once set, and leaves
+-- the source and its settings unchanged.
+copyWithMetadataDefaults :: ExporterTracer -> Map Text Value -> IO ExporterTracer
+copyWithMetadataDefaults source defaults =
+  buildExporterTracer settings (exporterBackend source) (tracerCore (exporterTracer source))
+  where
+    old = exporterSettings source
+    settings = old {exporterMetadata = mergeMetadata (exporterMetadata old) defaults}
+
+-- | The sorted union of the tags of a run and the tags of an exporter, without
+-- duplicates.
+mergeTags :: [Text] -> [Text] -> [Text]
+mergeTags runTagList exporterTagList = Set.toAscList (Set.fromList (runTagList <> exporterTagList))
+
+-- | Complete the metadata of a run with the entries of the exporter whose key
+-- the run does not hold. The run's own value wins, except for @ls_agent_type@,
+-- whose exporter value always wins.
+mergeMetadata :: Map Text Value -> Map Text Value -> Map Text Value
+mergeMetadata runMeta exporterMeta =
+  Map.union (Map.restrictKeys exporterMeta agentKey) (Map.union runMeta exporterMeta)
+  where
+    agentKey = Set.singleton "ls_agent_type"
+
+-- | Apply 'mergeTags' and 'mergeMetadata' with the settings to a run.
+applyDefaults :: ExporterSettings -> Run -> Run
+applyDefaults settings run =
+  run
+    { runTags = mergeTags (runTags run) (exporterTags settings)
+    , runExtra =
+        if Map.null merged then runExtra run else Map.insert "metadata" (toJSON merged) (runExtra run)
+    }
+  where
+    merged = mergeMetadata (runMetadata run) (exporterMetadata settings)
+
+buildExporterTracer :: ExporterSettings -> Exporter -> TracerCore -> IO ExporterTracer
+buildExporterTracer settings backend core = do
   latest <- newIORef Nothing
   logged <- newIORef Set.empty
   let guarded operation action run
         | exporterEnabled settings = do
-            outcome <- try (action backend (withExample run))
+            outcome <- try (action backend (applyDefaults settings (withExample run)))
             case outcome of
               Right () -> pure ()
               Left failure
@@ -137,7 +185,7 @@ newExporterTracer settings backend = do
           { onRunCreate = guarded "create" exporterCreate
           , onRunUpdate = guarded "update" exporterUpdate
           }
-  tracer <- newTracer (exporterName settings) hooks
+  let tracer = newTracerWith (exporterName settings) core hooks
   pure (ExporterTracer tracer settings backend latest logged)
 
 -- | Wait for the pending work of the exporter.

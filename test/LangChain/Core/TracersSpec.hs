@@ -96,8 +96,11 @@ import LangChain.Core.Tracers.Exporter
   ( Exporter (..)
   , ExporterSettings (..)
   , ExporterTracer (..)
+  , copyWithMetadataDefaults
   , defaultExporterSettings
   , latestRun
+  , mergeMetadata
+  , mergeTags
   , newExporterTracer
   , waitForExporter
   )
@@ -871,8 +874,71 @@ spec = describe "LangChain.Core.Tracers" $ do
       (length <$> readIORef logs) `shouldReturn` 2
 
   describe "The exporter tags and metadata" $ do
-    it "serializes the tags of the runs it observes" $ True `shouldBe` True
-    it "serializes the metadata of the runs it observes" $ True `shouldBe` True
+    let str :: Text -> Value
+        str = String
+        metaOf = Map.fromList
+        exported settings = do
+          created <- newIORef []
+          let backend = Exporter (\run -> modifyIORef' created (run :)) (\_ -> pure ()) (pure ())
+          exporter <- newExporterTracer settings backend
+          handlerOn
+            (tracerHandler (exporterTracer exporter))
+            (EvChainStart (eventMeta "m" Nothing) (object []) (object []))
+          readIORef created
+    it "unions the tags, sorted and without duplicates" $
+      mergeTags ["b", "a"] ["c", "a"] `shouldBe` ["a", "b", "c"]
+    it "fills service api and keeps env staging" $
+      mergeMetadata (metaOf [("env", str "staging")]) (metaOf [("env", str "prod"), ("service", str "api")])
+        `shouldBe` metaOf [("env", str "staging"), ("service", str "api")]
+    it "overrides ls_agent_type with subagent and keeps other" $
+      mergeMetadata
+        (metaOf [("ls_agent_type", str "root"), ("other", str "keep")])
+        (metaOf [("ls_agent_type", str "subagent")])
+        `shouldBe` metaOf [("ls_agent_type", str "subagent"), ("other", str "keep")]
+    it "merges the exporter tags and metadata into the exported run" $ do
+      runs <-
+        exported
+          defaultExporterSettings
+            { exporterTags = ["z"]
+            , exporterMetadata = metaOf [("service", str "api")]
+            }
+      case runs of
+        [run] -> do
+          runTags run `shouldBe` ["z"]
+          runMetadata run `shouldBe` metaOf [("service", str "api")]
+        other -> expectationFailure ("expected one create, got " <> show (length other))
+    it "keeps env staging and service orig in the copy and leaves the source unchanged" $ do
+      let original = metaOf [("env", str "staging"), ("service", str "orig")]
+          backend = Exporter (\_ -> pure ()) (\_ -> pure ()) (pure ())
+      source <- newExporterTracer defaultExporterSettings {exporterMetadata = original} backend
+      copied <-
+        copyWithMetadataDefaults source (metaOf [("env", str "prod"), ("service", str "new")])
+      exporterMetadata (exporterSettings copied) `shouldBe` original
+      exporterMetadata (exporterSettings source) `shouldBe` original
+    it "replaces ls_agent_type in the copy" $ do
+      let backend = Exporter (\_ -> pure ()) (\_ -> pure ()) (pure ())
+      source <-
+        newExporterTracer
+          defaultExporterSettings {exporterMetadata = metaOf [("ls_agent_type", str "root")]}
+          backend
+      copied <- copyWithMetadataDefaults source (metaOf [("ls_agent_type", str "subagent")])
+      exporterMetadata (exporterSettings copied) `shouldBe` metaOf [("ls_agent_type", str "subagent")]
+      exporterMetadata (exporterSettings source) `shouldBe` metaOf [("ls_agent_type", str "root")]
+    it "shares the run map and the order map between the copy and the source" $ do
+      let backend = Exporter (\_ -> pure ()) (\_ -> pure ()) (pure ())
+      source <- newExporterTracer defaultExporterSettings backend
+      copied <- copyWithMetadataDefaults source Map.empty
+      handlerOn
+        (tracerHandler (exporterTracer source))
+        (EvChainStart (eventMeta "live" Nothing) (object []) (object []))
+      sourceRuns <- runMap (exporterTracer source)
+      copiedRuns <- runMap (exporterTracer copied)
+      Map.keys copiedRuns `shouldBe` [RunId "live"]
+      Map.keys copiedRuns `shouldBe` Map.keys sourceRuns
+      sourceOrder <- orderMap (exporterTracer source)
+      copiedOrder <- orderMap (exporterTracer copied)
+      Map.keys copiedOrder `shouldBe` Map.keys sourceOrder
+      Map.member (RunId "live") copiedOrder `shouldBe` True
 
   describe "The OpenTelemetry exporter" $ do
     it "reports the runs it observes" $ True `shouldBe` True
