@@ -78,6 +78,9 @@ data CallbackEvent
     EvRetrieverStart EventMeta Value Text
   | -- | A chain end: the meta and the output.
     EvChainEnd EventMeta Value
+  | -- | A new token of an LLM or chat model run: the meta, the token and the
+    -- message chunk (in its JSON form) when the callback supplies one.
+    EvLlmNewToken EventMeta Text (Maybe Value)
   deriving (Eq, Show)
 
 -- | A callback handler: a name and the action run for every event. An
@@ -195,6 +198,27 @@ handleEvent flt st ev = case ev of
                     , edInput = Just (EventJson input)
                     }
              in (st', send info rid "end" dat st')
+  EvLlmNewToken meta token mchunk ->
+    let rid = emRunId meta
+     in case Map.lookup rid (eventRuns st) of
+          Nothing -> (st, Left (EventRunNotFound rid))
+          Just info
+            | rid `Set.member` eventTappedRuns st -> (st, Right [])
+            | otherwise -> case runInfoType info of
+                "chat_model" ->
+                  let chunk = case mchunk of
+                        Just j -> EventMessageChunk j
+                        Nothing ->
+                          EventMessageChunk
+                            ( object
+                                [ "type" .= ("AIMessageChunk" :: Text)
+                                , "content" .= token
+                                ]
+                            )
+                   in (st, send info rid "stream" (emptyEventData {edChunk = Just chunk}) st)
+                "llm" ->
+                  (st, send info rid "stream" (emptyEventData {edChunk = Just (EventText token)}) st)
+                other -> (st, Left (UnexpectedEventRunType rid other))
   where
     start meta typ serialized stored toolCallId =
       let info =

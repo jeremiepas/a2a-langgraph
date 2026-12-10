@@ -31,6 +31,7 @@ import LangChain.Core.Tracers.Stream.Source (Stream (..), streamOfList)
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import LangChain.Core.Tracers.Stream.Uuid (setUuid7State, uuid7, uuid7FromNanos)
@@ -259,7 +260,56 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
           (_, e2) = run (EvLlmStart (meta Nothing [] Map.empty) Null "p")
           (_, e3) = run (EvLlmStart (meta Nothing [] Map.empty) (object ["name" .= ("N" :: Text), "id" .= (["x"] :: [Text])]) "p")
       (seName e1, seName e2, seName e3) `shouldBe` ("MyModel", "Unnamed", "N")
-  describe "stream events and the chunks they carry" $ pure ()
+  describe "stream events and the chunks they carry" $ do
+    let md = Map.fromList [("a", String "b")]
+        meta = EventMeta (RunId "r") Nothing ["my_model"] md (Just "my_model")
+        step st ev = case handleEvent defaultEventFilter st ev of
+          (st', Right es) -> (st', es)
+          (_, Left err) -> error (show err)
+        tokens ev0 toks =
+          let (st0, _) = step emptyEventStreamState ev0
+           in concat [snd (step st0 (EvLlmNewToken meta t Nothing)) | t <- toks]
+        chunkOf e = case e of
+          StandardEvent {} -> edChunk (seData e)
+          _ -> Nothing
+        aiChunk :: Text -> EventValue
+        aiChunk t =EventMessageChunk (object ["type" .= ("AIMessageChunk" :: Text), "content" .= t])
+    it "emits three on_chat_model_stream events for hello, space, world!" $ do
+      let es = tokens (EvChatModelStart meta Null [[Null]]) ["hello", " ", "world!"]
+      map seEvent es `shouldBe` replicate 3 "on_chat_model_stream"
+      map chunkOf es `shouldBe` map (Just . aiChunk) ["hello", " ", "world!"]
+      map seTags es `shouldBe` replicate 3 ["my_model"]
+      map seMetadata es `shouldBe` replicate 3 md
+      map (edInput . seData) es `shouldBe` replicate 3 Nothing
+    it "prefers the message chunk the callback supplies" $ do
+      let (st0, _) = step emptyEventStreamState (EvChatModelStart meta Null [[Null]])
+          c = object ["type" .= ("AIMessageChunk" :: Text), "content" .= ("x" :: Text), "id" .= ("i" :: Text)]
+          (_, es) = step st0 (EvLlmNewToken meta "x" (Just c))
+      map chunkOf es `shouldBe` [Just (EventMessageChunk c)]
+    it "puts an LLM token in a text chunk" $ do
+      let es = tokens (EvLlmStart meta Null "p") ["foo"]
+      map seEvent es `shouldBe` ["on_llm_stream"]
+      map chunkOf es `shouldBe` [Just (EventText "foo")]
+    it "emits nothing for a token of a tapped run" $ do
+      let (st0, _) = step emptyEventStreamState (EvLlmStart meta Null "p")
+          st1 = st0 {eventTappedRuns = Set.singleton (RunId "r")}
+      step st1 (EvLlmNewToken meta "foo" Nothing) `shouldBe` (st1, [])
+    it "refuses a token for an unknown run" $ do
+      fmap (const ()) (snd (handleEvent defaultEventFilter emptyEventStreamState (EvLlmNewToken meta "t" Nothing)))
+        `shouldBe` Left (EventRunNotFound (RunId "r"))
+    it "puts {x: 5} in the on_chain_stream chunk" $ do
+      let x = object ["x" .= (5 :: Int)]
+          ev =
+            StandardEvent
+              { seEvent = "on_chain_stream"
+              , seName = "c"
+              , seRunId = "r"
+              , seParentIds = []
+              , seTags = []
+              , seMetadata = Map.empty
+              , seData = emptyEventData {edChunk = Just (EventJson x)}
+              }
+      eventDataJSON (seData ev) `shouldBe` object ["chunk" .= x]
   describe "end events and the outputs they carry" $ pure ()
   describe "tool errors" $ pure ()
   describe "custom events" $ pure ()
