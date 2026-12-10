@@ -33,12 +33,14 @@ module LangChain.Core.LanguageModels.Stream.Bridge
   , chunksToEventList
   , chunksToMessage
   , messageToEvents
+  , bridgeChunk
   , streamChatModelEvents
   ) where
 
 import Control.Applicative ((<|>))
 import Control.Exception (SomeException, catch, throwIO, toException, try)
 import Data.Aeson (Value (..), decodeStrict')
+import Data.Aeson.Types (Result (..), fromJSON)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
@@ -48,8 +50,7 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (encodeUtf8)
 import LangChain.Core.Callbacks.Manager
-  ( LlmResponse (..)
-  , RunManager
+  ( RunManager
   , llmEnd
   , llmError
   )
@@ -57,10 +58,9 @@ import LangChain.Core.LanguageModels.ChatModels
   ( CallOptions
   , ChatModel
   , ChatModelStreamError (..)
-  , MessageChunk (..)
   , ModelInput
-  , streamChatModelWithManager
   )
+import qualified LangChain.Core.LanguageModels.ChatModels as Chat
 import LangChain.Core.LanguageModels.Stream.Finish (finishFields)
 import LangChain.Core.LanguageModels.Stream.Model
   ( ChatModelStream (..)
@@ -81,6 +81,29 @@ import LangChain.Core.LanguageModels.Stream.Types
   , TextContentBlock (..)
   , UsageMetadata (..)
   )
+
+-- | One chunk of a streamed assistant message, in the shape the bridge reads.
+--
+-- A chunk carries the content blocks seen in one pull, the identifier the
+-- producer set on the message, and the response metadata, usage and additional
+-- keyword arguments that accumulate across the chunks of a call. The source
+-- index of a block lives on the block itself, so the bridge can group the
+-- pieces of a block without a separate side table. 'streamChatModelEvents'
+-- builds it from a chunk of "LangChain.Core.LanguageModels.ChatModels" with
+-- 'bridgeChunk'.
+data MessageChunk = MessageChunk
+  { messageChunkContent :: ![ContentBlock]
+  -- ^ The content blocks of the chunk, in provider order.
+  , messageChunkId :: !(Maybe Text)
+  -- ^ The identifier of the message, when the producer set one.
+  , messageChunkResponseMetadata :: !(Map Text Value)
+  -- ^ The response metadata the provider set on the chunk.
+  , messageChunkUsageMetadata :: !(Maybe UsageMetadata)
+  -- ^ The token usage of the chunk, when the provider reported one.
+  , messageChunkAdditionalKwargs :: !(Map Text Value)
+  -- ^ The additional keyword arguments the provider set on the chunk.
+  }
+  deriving stock (Eq, Show)
 
 -- | The identity of a block across the chunks of a call.
 --
@@ -306,41 +329,38 @@ streamChatModelEvents ::
   IO ChatModelStream
 streamChatModelEvents runManager model input options = do
   chunksRef <- newIORef []
-  let chunkStream = streamChatModelWithManager runManager model input options
-      countingChunkStream =
-        Stream
-          { streamNext = do
-              next <- streamNext chunkStream
-              case next of
-                Nothing -> pure Nothing
-                Just chunk -> do
-                  modifyIORef' chunksRef (chunk :)
-                  pure (Just chunk)
-          }
-  bridged <-
-    chunksToEvents Nothing countingChunkStream
+  (base, bridged) <-
+    ( do
+        pull <- Chat.streamChatModelWithManager runManager model input options
+        let bridgedChunks =
+              Stream
+                { streamNext = do
+                    next <- pull
+                    case next of
+                      Nothing -> pure Nothing
+                      Just chunk -> do
+                        modifyIORef' chunksRef (chunk :)
+                        pure (Just (bridgeChunk chunk))
+                }
+        bridgedEvents <- chunksToEvents Nothing bridgedChunks
+        reportedRef <- newIORef False
+        finishSeenRef <- newIORef False
+        let chunkCount = length <$> readIORef chunksRef
+            endResponse = Chat.chunksLlmResponse . reverse <$> readIORef chunksRef
+        stream <-
+          newChatModelStream
+            Nothing
+            ( reportingEventSource
+                runManager
+                reportedRef
+                finishSeenRef
+                endResponse
+                chunkCount
+                (eventSourceFromStream (bridgedStream bridgedEvents))
+            )
+        pure (stream, bridgedEvents)
+    )
       `catch` reportChunkFailure runManager
-  reportedRef <- newIORef False
-  finishSeenRef <- newIORef False
-  let chunkCount = length <$> readIORef chunksRef
-      endResponse = do
-        chunks <- reverse <$> readIORef chunksRef
-        if null chunks
-          then pure (LlmResponse Nothing)
-          else do
-            (message, _) <- chunksToMessage Nothing chunks
-            pure (LlmResponse (Just message))
-  base <-
-    newChatModelStream
-      Nothing
-      ( reportingEventSource
-          runManager
-          reportedRef
-          finishSeenRef
-          endResponse
-          chunkCount
-          (eventSourceFromStream (bridgedStream bridged))
-      )
   pure
     base
       { modelStreamGatewayMetadata = bridgedGatewayMetadata bridged
@@ -351,10 +371,138 @@ streamChatModelEvents runManager model input options = do
               translateEmptyCall (length chunks) failure
       }
 
+-- | Read a chunk of a chat model as the chunk the bridge reads.
+--
+-- The content is the block list of the chunk: a text content is one text block
+-- unless it is empty, and every block value becomes a typed text block or a
+-- non-standard carrier that keeps its whole value, its identifier and its
+-- source index. The tool call chunks of an assistant chunk follow as
+-- @tool_call_chunk@ blocks unless the content already holds such blocks. The
+-- identifier, the response metadata, the usage and the additional keyword
+-- arguments are copied. The total cost of a usage has no field in the stream
+-- usage and is dropped.
+bridgeChunk :: Chat.MessageChunk -> MessageChunk
+bridgeChunk chunk =
+  MessageChunk
+    { messageChunkContent = contentBlocks <> toolCallBlocks
+    , messageChunkId = Chat.messageId message
+    , messageChunkResponseMetadata = Chat.messageResponseMetadata message
+    , messageChunkUsageMetadata = streamUsage <$> Chat.messageUsageMetadata message
+    , messageChunkAdditionalKwargs = Chat.messageAdditionalKwargs message
+    }
+  where
+    message = Chat.messageOfChunk chunk
+    contentBlocks = case Chat.messageContent message of
+      Chat.TextContent "" -> []
+      Chat.TextContent text -> [plainTextBlock text]
+      Chat.BlockContent blocks -> map (blockOfValue . Chat.contentBlockToValue) blocks
+    hasToolCallChunkBlocks =
+      any ((== "tool_call_chunk") . contentBlockType) contentBlocks
+    toolCallBlocks = case chunk of
+      Chat.AIChunk assistant
+        | not hasToolCallChunkBlocks ->
+            map toolCallChunkBlock (Chat.aiChunkToolCallChunks assistant)
+      _ -> []
+    streamUsage usage =
+      UsageMetadata
+        { usageInputTokens = Chat.usageInputTokens usage
+        , usageOutputTokens = Chat.usageOutputTokens usage
+        , usageTotalTokens = Chat.usageTotalTokens usage
+        , usageInputTokenDetails = Chat.usageInputTokenDetails usage
+        , usageOutputTokenDetails = Chat.usageOutputTokenDetails usage
+        }
+
+-- | A text block with no annotation, identifier, index or extra field.
+plainTextBlock :: Text -> ContentBlock
+plainTextBlock text =
+  TextBlock
+    TextContentBlock
+      { textBlockText = text
+      , textBlockAnnotations = []
+      , textBlockId = Nothing
+      , textBlockIndex = Nothing
+      , textBlockExtras = Map.empty
+      }
+
+-- | Read a content block value of a chat model chunk.
+--
+-- A string is a text block. An object of type @text@ is a typed text block
+-- whose fields other than the text, the annotations, the identifier and the
+-- index are its extras. Any other value is a non-standard carrier that keeps
+-- the whole value, its identifier and its source index.
+blockOfValue :: Value -> ContentBlock
+blockOfValue (String text) = plainTextBlock text
+blockOfValue value@(Object fields) =
+  case (KeyMap.lookup "type" fields, KeyMap.lookup "text" fields) of
+    (Just (String "text"), Just (String text)) ->
+      TextBlock
+        TextContentBlock
+          { textBlockText = text
+          , textBlockAnnotations =
+              case KeyMap.lookup "annotations" fields of
+                Just annotations -> case fromJSON annotations of
+                  Success parsed -> parsed
+                  Error _ -> []
+                Nothing -> []
+          , textBlockId = identifier
+          , textBlockIndex = index
+          , textBlockExtras =
+              Map.fromList
+                [ (Key.toText key, extra)
+                | (key, extra) <- KeyMap.toList fields
+                , key `notElem` ["type", "text", "annotations", "id", "index"]
+                ]
+          }
+    _ -> carrier
+  where
+    identifier = case KeyMap.lookup "id" fields of
+      Just (String text) -> Just text
+      _ -> Nothing
+    index = case KeyMap.lookup "index" fields of
+      Just indexValue -> case fromJSON indexValue of
+        Success parsed -> Just parsed
+        Error _ -> Nothing
+      Nothing -> Nothing
+    carrier =
+      NonStandardBlock
+        NonStandardContentBlock
+          { nonStandardBlockValue = value
+          , nonStandardBlockId = identifier
+          , nonStandardBlockIndex = index
+          }
+blockOfValue value =
+  NonStandardBlock
+    NonStandardContentBlock
+      { nonStandardBlockValue = value
+      , nonStandardBlockId = Nothing
+      , nonStandardBlockIndex = Nothing
+      }
+
+-- | The @tool_call_chunk@ block of a tool call chunk of an assistant chunk.
+toolCallChunkBlock :: Chat.ToolCallChunk -> ContentBlock
+toolCallChunkBlock toolChunk =
+  NonStandardBlock
+    NonStandardContentBlock
+      { nonStandardBlockValue =
+          Object $
+            KeyMap.fromList $
+              [ ("type", String "tool_call_chunk")
+              , ("args", String (maybe "" id (Chat.toolCallChunkArgs toolChunk)))
+              ]
+                <> maybe [] (\text -> [("id", String text)]) (Chat.toolCallChunkId toolChunk)
+                <> maybe [] (\text -> [("name", String text)]) (Chat.toolCallChunkName toolChunk)
+                <> maybe
+                  []
+                  (\position -> [("index", Number (fromIntegral position))])
+                  (Chat.toolCallChunkIndex toolChunk)
+      , nonStandardBlockId = Chat.toolCallChunkId toolChunk
+      , nonStandardBlockIndex = BlockIndexInt <$> Chat.toolCallChunkIndex toolChunk
+      }
+
 -- | Report a chunk-stream failure once and rethrow it.
-reportChunkFailure :: RunManager -> SomeException -> IO BridgedEvents
+reportChunkFailure :: RunManager -> SomeException -> IO a
 reportChunkFailure runManager failure = do
-  llmError runManager failure
+  llmError runManager failure Nothing
   throwIO failure
 
 -- | Build an event source over an event stream with no resource to release.
@@ -375,7 +523,7 @@ reportingEventSource ::
   RunManager ->
   IORef Bool ->
   IORef Bool ->
-  IO LlmResponse ->
+  IO Chat.LlmResponse ->
   IO Int ->
   EventSource ->
   EventSource
@@ -385,7 +533,7 @@ reportingEventSource runManager reportedRef finishSeenRef endResponse chunkCount
         outcome <- try (eventSourceNext inner) :: IO (Either SomeException (Maybe StreamEvent))
         case outcome of
           Left failure -> do
-            reportOnce reportedRef (llmError runManager failure)
+            reportOnce reportedRef (llmError runManager failure Nothing)
             throwIO failure
           Right Nothing -> do
             finished <- readIORef finishSeenRef
@@ -395,7 +543,7 @@ reportingEventSource runManager reportedRef finishSeenRef endResponse chunkCount
                 count <- chunkCount
                 reportOnce
                   reportedRef
-                  (llmError runManager (missingFinishError count))
+                  (llmError runManager (missingFinishError count) Nothing)
                 pure Nothing
           Right (Just event) -> do
             if isMessageFinishEvent event
@@ -413,7 +561,7 @@ reportingEventSource runManager reportedRef finishSeenRef endResponse chunkCount
           else
             reportOnce
               reportedRef
-              (llmError runManager (toException ModelStreamClosed))
+              (llmError runManager (toException ModelStreamClosed) Nothing)
     }
 
 -- | Report a callback only when it has not been reported yet.

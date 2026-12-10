@@ -8,18 +8,32 @@ import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as Text
-import LangChain.Core.Callbacks.Manager (RunManager (..))
-import LangChain.Core.LanguageModels.ChatModels
-  ( ChatModel
-  , ChatModelStreamError (..)
-  , ModelInput (..)
-  , defaultCallOptions
-  , mkChatModel
-  , streamChatModel
+import LangChain.Core.Outputs.ChatGeneration (ChatGenerationChunk (..))
+import LangChain.Core.Outputs.ChatResult (ChatResult (..))
+import System.IO.Unsafe (unsafeInterleaveIO)
+import LangChain.Core.Callbacks.Base
+  ( CallbackEvent (..)
+  , CallbackHandler (..)
+  , defaultHandlerIgnore
   )
+import LangChain.Core.Callbacks.Manager (RunManager)
+import LangChain.Core.Callbacks.TestSupport (runManagerWithHandlers)
+import LangChain.Core.LanguageModels.ChatModels
+  ( ChatModel (..)
+  , ChatModelStreamError (..)
+  , Content (..)
+  , GenerateRequest
+  , ModelInput (..)
+  , aiMessageChunk
+  , defaultCallOptions
+  , defaultChatModel
+  , streamChatModelWithManager
+  )
+import qualified LangChain.Core.LanguageModels.ChatModels as Chat
 import LangChain.Core.LanguageModels.Stream.Bridge
   ( BridgedEvents (..)
   , MessageChunk (..)
+  , bridgeChunk
   , chunksToEventList
   , chunksToEvents
   , chunksToMessage
@@ -926,10 +940,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
     errors <- newIORef 0
     let runManager = recordingRunManager ends errors
     model <-
-      chunkModel
-        [ chunkOf [textBlockAt Nothing "Hello"]
-        , chunkOf [textBlockAt Nothing " world"]
-        ]
+      chunkModel ["Hello", " world"]
     stream <-
       streamChatModelEvents
         runManager
@@ -946,10 +957,7 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
     errors <- newIORef 0
     let runManager = recordingRunManager ends errors
     model <-
-      chunkModel
-        [ chunkOf [textBlockAt Nothing "Hi"]
-        , chunkOf [textBlockAt Nothing " there"]
-        ]
+      chunkModel ["Hi", " there"]
     stream <-
       streamChatModelEvents
         runManager
@@ -981,24 +989,14 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
     ends <- newIORef 0
     errors <- newIORef 0
     pulls <- newIORef (0 :: Int)
-    chunksRef <-
-      newIORef
-        [ chunkOf [textBlockAt Nothing "Hi"]
-        , chunkOf [textBlockAt Nothing " there"]
-        ]
     let runManager = recordingRunManager ends errors
         model =
-          mkChatModel "fake" $ \_ _ _ ->
-            Stream
-              { streamNext = do
-                  modifyIORef' pulls (+ 1)
-                  current <- readIORef chunksRef
-                  case current of
-                    [] -> pure Nothing
-                    (chunk : rest) -> do
-                      writeIORef chunksRef rest
-                      pure (Just chunk)
-              }
+          streamingModel $ \_ ->
+            lazyChunks
+              pulls
+              [ textGenerationChunk "Hi"
+              , textGenerationChunk " there"
+              ]
     stream <-
       streamChatModelEvents
         runManager
@@ -1017,32 +1015,58 @@ spec = describe "LangChain.Core.LanguageModels.Stream.Bridge" $ do
     readIORef errors `shouldReturn` 1
     readIORef ends `shouldReturn` 0
 
-  it "streams a model through streamChatModel with one run manager" $ do
-    managerIds <- newIORef []
-    chunksRef <- newIORef [chunkOf [textBlockAt Nothing "Hello"]]
-    recorded <- newIORef False
-    let model =
-          mkChatModel "fake" $ \runManager _ _ ->
-            Stream
-              { streamNext = do
-                  seen <- readIORef recorded
-                  if seen
-                    then pure ()
-                    else do
-                      writeIORef recorded True
-                      modifyIORef' managerIds (runManagerId runManager :)
-                  current <- readIORef chunksRef
-                  case current of
-                    [] -> pure Nothing
-                    (chunk : rest) -> do
-                      writeIORef chunksRef rest
-                      pure (Just chunk)
-              }
-    chunks <-
-      drainChunkStream
-        (streamChatModel model (ModelText "test") defaultCallOptions)
-    length chunks `shouldBe` 1
-    readIORef managerIds `shouldReturn` ["lc_run-fake"]
+  it "streams a model through streamChatModelWithManager without opening a run or reporting a callback" $ do
+    events <- newIORef []
+    let runManager = eventRunManager events
+        model = streamingModel (\_ -> pure [textGenerationChunk "Hello"])
+    pull <-
+      streamChatModelWithManager
+        runManager
+        model
+        (ModelText "test")
+        defaultCallOptions
+    chunks <- drainPull pull
+    length chunks `shouldBe` 2
+    map (Chat.messageId . Chat.messageOfChunk) chunks
+      `shouldBe` replicate 2 (Just "lc_run-00000000-0000-0000-0000-000000000007")
+    recorded <- readIORef events
+    map eventKind recorded `shouldBe` []
+
+  it "reports only the end of the caller's run when a model streams through streamChatModelEvents" $ do
+    events <- newIORef []
+    let runManager = eventRunManager events
+        model = streamingModel (\_ -> pure [textGenerationChunk "Hello"])
+    stream <-
+      streamChatModelEvents
+        runManager
+        model
+        (ModelText "test")
+        defaultCallOptions
+    message <- modelStreamOutput stream
+    messageText message `shouldBe` "Hello"
+    recorded <- readIORef events
+    map eventKind recorded `shouldBe` ["end"]
+
+  it "reads the text, the tool call chunks and the usage of a chat model chunk" $ do
+    let base = aiMessageChunk (TextContent "Hi")
+        withTools =
+          base
+            { Chat.aiChunkToolCallChunks =
+                [ Chat.ToolCallChunk
+                    (Just "tc1")
+                    (Just "search")
+                    (Just "{\"q\"")
+                    (Just 0)
+                ]
+            }
+    messageChunkContent (bridgeChunk (Chat.AIChunk base))
+      `shouldBe` [textBlockAt Nothing "Hi"]
+    messageChunkContent (bridgeChunk (Chat.AIChunk (aiMessageChunk (TextContent ""))))
+      `shouldBe` []
+    messageChunkContent (bridgeChunk (Chat.AIChunk withTools))
+      `shouldBe` [ textBlockAt Nothing "Hi"
+                 , toolCallChunkAt (Just 0) (Just "tc1") (Just "search") "{\"q\""
+                 ]
 
 -- | Build the non-standard carrier of a provider block object.
 nonStandardBlock :: Value -> Maybe Text -> ContentBlock
@@ -1147,37 +1171,75 @@ chunkStream chunks = do
               pure (Just chunk)
       }
 
--- | A run manager that counts its end and error callbacks.
+-- | A run manager whose handler counts the end and error events.
 recordingRunManager :: IORef Int -> IORef Int -> RunManager
 recordingRunManager ends errors =
-  RunManager
-    { runManagerId = "lc_run-recorded"
-    , runManagerOnEnd = \_ -> modifyIORef' ends (+ 1)
-    , runManagerOnError = \_ -> modifyIORef' errors (+ 1)
+  runManagerWithHandlers
+    [ countingHandler $ \event -> case event of
+        EvLlmEnd {} -> modifyIORef' ends (+ 1)
+        EvLlmError {} -> modifyIORef' errors (+ 1)
+        _ -> pure ()
+    ]
+
+-- | A run manager whose handler records every event it receives.
+eventRunManager :: IORef [CallbackEvent] -> RunManager
+eventRunManager events =
+  runManagerWithHandlers
+    [countingHandler (\event -> modifyIORef' events (event :))]
+
+-- | A handler that runs an action on every event.
+countingHandler :: (CallbackEvent -> IO ()) -> CallbackHandler
+countingHandler action =
+  CallbackHandler
+    { handlerName = "counter"
+    , handlerIgnore = defaultHandlerIgnore
+    , handlerRaiseError = False
+    , handlerOn = action
     }
 
--- | A chat model over a fixed list of chunks.
-chunkModel :: [MessageChunk] -> IO ChatModel
-chunkModel chunks = do
-  remaining <- newIORef chunks
-  pure $
-    mkChatModel "fake" $ \_ _ _ ->
-      Stream
-        { streamNext = do
-            current <- readIORef remaining
-            case current of
-              [] -> pure Nothing
-              (chunk : rest) -> do
-                writeIORef remaining rest
-                pure (Just chunk)
-        }
+-- | The kind of a language-model event, or its constructor name otherwise.
+eventKind :: CallbackEvent -> Text
+eventKind event = case event of
+  EvLlmEnd {} -> "end"
+  EvLlmError {} -> "error"
+  EvLlmNewToken {} -> "token"
+  EvChatModelStart {} -> "start"
+  _ -> "other"
 
--- | Drain a chunk stream into its list.
-drainChunkStream :: Stream MessageChunk -> IO [MessageChunk]
-drainChunkStream stream = go []
+-- | A chat model that streams the chunks of an operation and cannot generate.
+streamingModel :: (GenerateRequest -> IO [ChatGenerationChunk]) -> ChatModel
+streamingModel stream =
+  (defaultChatModel "fake" (\_ -> pure (ChatResult [] Nothing)))
+    { chatModelStream = Just stream
+    }
+
+-- | A provider chunk of one text.
+textGenerationChunk :: Text -> ChatGenerationChunk
+textGenerationChunk text =
+  ChatGenerationChunk (Chat.AIChunk (aiMessageChunk (TextContent text))) Nothing
+
+-- | A chunk list whose cells are produced as they are forced.
+--
+-- The counter holds the number of cells produced so far.
+lazyChunks :: IORef Int -> [ChatGenerationChunk] -> IO [ChatGenerationChunk]
+lazyChunks pulls items = case items of
+  [] -> pure []
+  item : rest -> do
+    modifyIORef' pulls (+ 1)
+    later <- unsafeInterleaveIO (lazyChunks pulls rest)
+    pure (item : later)
+
+-- | A chat model over a fixed list of text chunks.
+chunkModel :: [Text] -> IO ChatModel
+chunkModel texts =
+  pure (streamingModel (\_ -> pure (map textGenerationChunk texts)))
+
+-- | Drain a pull action into its chunks.
+drainPull :: IO (Maybe Chat.MessageChunk) -> IO [Chat.MessageChunk]
+drainPull pull = go []
   where
     go completed = do
-      next <- streamNext stream
+      next <- pull
       case next of
         Nothing -> pure (reverse completed)
         Just chunk -> go (chunk : completed)
