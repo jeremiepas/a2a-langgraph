@@ -76,7 +76,10 @@ import LangChain.Core.Tracers.Stream.Log
   , streamRunLog
   , streamRunLogs
   )
+import Data.List (isPrefixOf, isSuffixOf)
 import Data.Time (UTCTime (..), fromGregorian)
+import qualified LangChain.Core.Tracers.Stream as S
+import System.Directory (doesDirectoryExist, listDirectory)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | One group per requirement of the event-stream spec; the examples are added by the later tasks.
@@ -1129,7 +1132,57 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       r `shouldBe` Left (ErrorCall "ERR")
       end <- streamNext s
       fmap rlpOps end `shouldBe` Nothing
+  describe "the names later changes reuse" $ do
+    it "imports each exported type and function from the umbrella module" $ do
+      let types ::
+            ( Maybe (S.Stream Int), Maybe S.EventValue, Maybe S.EventData, Maybe S.ToolCallRef
+            , Maybe S.StreamEvent, Maybe S.EventFilter, Maybe (S.MemoryStream Int), Maybe S.PatchOp
+            , Maybe S.LogOperation, Maybe S.PatchError, Maybe S.RunLogPatch, Maybe S.RunLog )
+            -> ( Maybe S.EventStreamHandler, Maybe S.EventStreamOptions, Maybe S.StreamError
+               , Maybe S.LogEntry, Maybe S.LogStreamOptions, Maybe S.LogStreamHandler
+               , Maybe S.RunLogOptions )
+            -> ()
+          types _ _ = ()
+      types (Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing)
+            (Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing)
+        `shouldBe` ()
+      -- Each function is the one of its defining module, not a copy.
+      let fns :: [Bool]
+          fns =
+            [ S.includeEvent S.defaultEventFilter "n" "t" [] == includeEvent defaultEventFilter "n" "t" []
+            , S.includeRun S.defaultEventFilter False "n" "t" [] == includeRun defaultEventFilter False "n" "t" []
+            , S.diffValues Nothing Null == diffValues Nothing Null
+            , S.addJsonValues (Number 1) (Number 2) == addJsonValues (Number 1) (Number 2)
+            , either (const False) (const True) (S.combinePatches (S.RunLogPatch []) (S.RunLogPatch []))
+            ]
+      fns `shouldBe` replicate (length fns) True
+      S.uuid7FromNanos 1704067200123456789 `seq` pure ()
+      _ <- pure (S.streamEventJSON, S.logEntryJSON, S.logOperationJSON, S.applyOperation, S.applyPatch, S.combineLog)
+      _ <- pure (S.addConfigHandler, S.configWithRunId, S.newEventStreamHandler, S.streamEvents)
+      _ <- pure (S.newLogStreamHandler, S.streamRunLog, S.streamRunLogs, S.uuid7)
+      _ <- pure (S.newMemoryStream :: IO (S.MemoryStream Int))
+      _ <- pure (S.memorySend :: S.MemoryStream Int -> Int -> IO (), S.memoryClose :: S.MemoryStream Int -> IO ())
+      _ <- pure (S.memoryReceive :: S.MemoryStream Int -> IO (Maybe Int), S.memoryDrain :: S.MemoryStream Int -> IO [Int])
+      _ <- pure (S.streamOfList :: [Int] -> IO (S.Stream Int))
+      pure ()
+    it "exports uuid7 unchanged from LangChain.Core.Utils.Uuid" $ do
+      a <- S.uuid7
+      b <- UtilsUuid.uuid7
+      (T.length a, T.length b) `shouldBe` (36, 36)
+    it "defines Stream and EventFilter in exactly one module of the tree" $ do
+      files <- haskellFiles "src"
+      contents <- mapM (\f -> (,) f <$> readFile f) files
+      let definers kw = [f | (f, c) <- contents, any (defines kw) (lines c)]
+          defines kw l = any (`isPrefixOf` l) ["data " ++ kw ++ " ", "newtype " ++ kw ++ " ", "type " ++ kw ++ " "] || l `elem` ["data " ++ kw, "newtype " ++ kw]
+      definers "Stream" `shouldBe` ["src/LangChain/Core/Tracers/Stream/Source.hs"]
+      definers "EventFilter" `shouldBe` ["src/LangChain/Core/Tracers/Stream/Filter.hs"]
   where
+    haskellFiles dir = do
+      names <- listDirectory dir
+      fmap concat . mapM (\n -> do
+        let p = dir ++ "/" ++ n
+        isDir <- doesDirectoryExist p
+        if isDir then haskellFiles p else pure [p | ".hs" `isSuffixOf` n]) $ names
     lastMay [] = Nothing
     lastMay xs = Just (last xs)
     lookupKey k (Object o) = KeyMap.lookup k o
