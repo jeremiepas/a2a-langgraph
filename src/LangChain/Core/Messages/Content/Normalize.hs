@@ -9,10 +9,11 @@
 -- 'ContentNormalizable' class names what a message type must expose to be
 -- normalised, and the local 'NormalizeTestMessage' type exercises it.
 module LangChain.Core.Messages.Content.Normalize
-   ( ContentNormalizable (..)
-   , NormalizeTestMessage (..)
-   , isOpenAIDataBlock
-  ) where
+    ( ContentNormalizable (..)
+    , NormalizeTestMessage (..)
+    , isOpenAIDataBlock
+    , parseDataUri
+   ) where
 
 import Data.Aeson (Value (..))
 import qualified Data.Aeson.Key as Key
@@ -20,6 +21,7 @@ import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Map.Strict (Map)
 import Data.Maybe (isJust)
 import Data.Text (Text)
+import qualified Data.Text as Text
 
 -- | A message whose content and response metadata can be read and rebuilt.
 --
@@ -68,6 +70,20 @@ isOpenAIDataBlock kind value = case kind of
   Just wanted -> blockTypeIs wanted value && blockShapeValid wanted value
   Nothing ->
     imageUrlBlockValid value || inputAudioBlockValid value || fileBlockValid value
+
+-- | Split @data:<mime>;base64,<data>@ into the MIME type and the data.
+--
+-- Returns 'Just' @'(mime, data)'@ when @url@ is a well formed data URI, and
+-- 'Nothing' otherwise. A data URI that carries no MIME type, or one whose
+-- payload is missing, yields 'Nothing'.
+parseDataUri :: Text -> Maybe (Text, Text)
+parseDataUri url = do
+  rest <- Text.stripPrefix "data:" url
+  let (mime, afterMime) = Text.breakOn ";" rest
+  payload <- Text.stripPrefix ";base64," afterMime
+  if Text.null mime || Text.null payload
+    then Nothing
+    else Just (mime, payload)
 
 -- | Whether the request block of the given kind passes the strict shape check.
 blockShapeValid :: Text -> Value -> Bool

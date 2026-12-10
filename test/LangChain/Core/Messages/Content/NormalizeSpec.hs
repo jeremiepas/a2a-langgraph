@@ -7,6 +7,7 @@ import LangChain.Core.Messages.Content.Normalize
     ( ContentNormalizable (..)
     , NormalizeTestMessage (..)
     , isOpenAIDataBlock
+    , parseDataUri
     )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -119,3 +120,13 @@ spec =
       isOpenAIDataBlock (Just "image_url") malformed `shouldBe` False
       isOpenAIDataBlock (Just "input_audio") incompleteAudio `shouldBe` False
       isOpenAIDataBlock (Just "unknown_kind") incompleteAudio `shouldBe` False
+
+    it "parses a data URI into its MIME type and data" $ do
+      let uri = "data:image/jpeg;base64,/9j/4AAQSkZJRg"
+      parseDataUri uri `shouldBe` Just ("image/jpeg", "/9j/4AAQSkZJRg")
+
+    it "returns Nothing for text that is not a data URI" $ do
+      parseDataUri "not a data uri" `shouldBe` Nothing
+
+    it "returns Nothing for a data URI with no MIME type" $ do
+      parseDataUri "data:;base64,/9j/4AAQSkZJRg" `shouldBe` Nothing
