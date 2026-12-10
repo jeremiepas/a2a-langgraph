@@ -1,0 +1,58 @@
+✨ devenv 2.1.2 is out of date. Please update to 2.4.0: https://devenv.sh/getting-started/#installation
+a2a-langgraph: ghc 9.10.3, cabal 3.16.1.0
+Build profile: -w ghc-9.10.3 -O1
+In order, the following will be built (use -v for more details):
+ - a2a-langgraph-0.1.0.0 (test:spec) (file test/LangChain/Core/Runnables/RunnablesSpec.hs changed)
+Preprocessing test suite 'spec' for a2a-langgraph-0.1.0.0...
+Building test suite 'spec' for a2a-langgraph-0.1.0.0...
+[11 of 58] Compiling LangChain.Core.Runnables.RunnablesSpec ( test/LangChain/Core/Runnables/RunnablesSpec.hs, dist-newstyle/build/x86_64-linux/ghc-9.10.3/a2a-langgraph-0.1.0.0/t/spec/build/spec/spec-tmp/LangChain/Core/Runnables/RunnablesSpec.o ) [Source file changed]
+test/LangChain/Core/Runnables/RunnablesSpec.hs:49:65: error: [GHC-83865]
+    • Couldn't match expected type ‘RunnableConfig c’
+                  with actual type ‘Value’
+    • In the second argument of ‘invoke’, namely ‘(String "1")’
+      In the first argument of ‘shouldBe’, namely
+        ‘invoke
+           (fromFunction valueRunnableWith :: ValueRunnable) (String "1")
+           defaultRunnableConfig’
+      In the second argument of ‘($)’, namely
+        ‘invoke
+           (fromFunction valueRunnableWith :: ValueRunnable) (String "1")
+           defaultRunnableConfig
+           `shouldBe` Right (String "2")’
+   |
+49 |       invoke (fromFunction valueRunnableWith :: ValueRunnable) (String "1") defaultRunnableConfig `shouldBe` Right (String "2")
+   |                                                                 ^^^^^^^^^^
+
+test/LangChain/Core/Runnables/RunnablesSpec.hs:49:77: error: [GHC-83865]
+    • Couldn't match expected type ‘Value’
+                  with actual type ‘RunnableConfig c0’
+    • In the third argument of ‘invoke’, namely ‘defaultRunnableConfig’
+      In the first argument of ‘shouldBe’, namely
+        ‘invoke
+           (fromFunction valueRunnableWith :: ValueRunnable) (String "1")
+           defaultRunnableConfig’
+      In the second argument of ‘($)’, namely
+        ‘invoke
+           (fromFunction valueRunnableWith :: ValueRunnable) (String "1")
+           defaultRunnableConfig
+           `shouldBe` Right (String "2")’
+   |
+49 |       invoke (fromFunction valueRunnableWith :: ValueRunnable) (String "1") defaultRunnableConfig `shouldBe` Right (String "2")
+   |                                                                             ^^^^^^^^^^^^^^^^^^^^^
+
+test/LangChain/Core/Runnables/RunnablesSpec.hs:51:32: error: [GHC-83865]
+    • Couldn't match expected type ‘RunnableConfig c’
+                  with actual type ‘Value’
+    • In the second argument of ‘invoke’, namely ‘(String "1")’
+      In the first argument of ‘shouldBe’, namely
+        ‘invoke erroringRunnable (String "1") defaultRunnableConfig’
+      In the second argument of ‘($)’, namely
+        ‘invoke erroringRunnable (String "1") defaultRunnableConfig
+           `shouldBe` Left (Error "boom")’
+   |
+51 |       invoke erroringRunnable (String "1") defaultRunnableConfig `shouldBe` Left (Error "boom")
+   |                                ^^^^^^^^^^
+
+Error: [Cabal-7125]
+Failed to build test:spec from a2a-langgraph-0.1.0.0.
+

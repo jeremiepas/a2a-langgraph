@@ -30,6 +30,7 @@ common shared
   default-extensions: DerivingStrategies
                       LambdaCase
                       OverloadedStrings
+                      ImpredicativeTypes
   ghc-options:        -Wall -Wcompat -Wincomplete-uni-patterns -Wincomplete-record-updates
                       -Wredundant-constraints -Wmissing-export-lists
 
