@@ -7,22 +7,38 @@
 -- Rewrites the OpenAI and LangChain v0 content shapes a message may hold into
 -- standard blocks, leaving an already standard message unchanged. The
 -- 'ContentNormalizable' class names what a message type must expose to be
--- normalised, and the local 'NormalizeTestMessage' type exercises it.
+-- normalised, and the local 'NormalizeTestMessage' type exercises it. The
+-- 'messageWithContentBlocks' function replaces a message's content with typed
+-- blocks and records the output version in its response metadata.
 module LangChain.Core.Messages.Content.Normalize
     ( ContentNormalizable (..)
     , NormalizeTestMessage (..)
+    , messageWithContentBlocks
     , isOpenAIDataBlock
     , parseDataUri
     , filterInvocationParamsForTracing
+    , normalizeMessage
+    , normalizeMessages
+    , convertOpenAIFormatToDataBlock
    ) where
 
 import Data.Aeson (Value (..), object)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
+import qualified Data.Vector as Vector
 import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as Text
+import LangChain.Core.Messages.Content
+    ( AudioContentBlock (..)
+    , ContentBlock (..)
+    , ContentError (..)
+    , FileContentBlock (..)
+    , blocksToValue
+    , contentBlockToValue
+    )
 
 -- | A message whose content and response metadata can be read and rebuilt.
 --
@@ -57,6 +73,131 @@ instance ContentNormalizable NormalizeTestMessage where
   normalizableResponseMetadata = normalizeTestMessageMetadata
   withNormalizableResponseMetadata metadata message =
     message {normalizeTestMessageMetadata = metadata}
+
+-- | Replace a message's content with typed blocks and record the output version.
+--
+-- The blocks are written as the Python content array and @output_version@ is
+-- inserted into the response metadata while the other entries are kept,
+-- following the Python @_update_message_content_to_blocks@ helper.
+messageWithContentBlocks :: ContentNormalizable m => Text -> [ContentBlock] -> m -> m
+messageWithContentBlocks version blocks message =
+  withNormalizableResponseMetadata
+    (Map.insert "output_version" (String version) (normalizableResponseMetadata message))
+    (withNormalizableContent (blocksToValue blocks) message)
+
+-- | Convert one OpenAI data block into a standard block.
+--
+-- An @input_audio@ block becomes an 'AudioBlock' whose MIME type is
+-- @audio/<format>@@, and a @file@ block carrying base64 data and a filename
+-- becomes a 'FileBlock' whose MIME type is taken from the filename and whose
+-- filename is carried in the extras. A block the Python reader would refuse
+-- returns 'Left'.
+convertOpenAIFormatToDataBlock :: Value -> Either ContentError ContentBlock
+convertOpenAIFormatToDataBlock block =
+  case fieldText "type" block of
+    Just "input_audio" | Just inner <- fieldOf "input_audio" block ->
+      case (fieldText "data" inner, fieldText "format" inner) of
+        (Just dataText, Just format) ->
+          pure . AudioBlock $
+            AudioContentBlock
+              { audioBlockBase64 = Just dataText
+              , audioBlockMimeType = Just ("audio/" <> format)
+              , audioBlockId = fieldText "id" block
+              , audioBlockExtras = Map.empty
+              , audioBlockUnknownFields = Map.empty
+              , audioBlockFileId = Nothing
+              , audioBlockUrl = Nothing
+              , audioBlockIndex = Nothing
+              }
+        _ ->
+          Left (ContentUnsupportedBlock "input_audio requires data and format text.")
+    Just "file" ->
+      case fieldText "file_data" block of
+        Just dataText ->
+          case fieldText "filename" block of
+            Just filename ->
+              pure . FileBlock $
+                FileContentBlock
+                  { fileBlockBase64 = Just dataText
+                  , fileBlockMimeType = fileMimeType filename
+                  , fileBlockId = fieldText "id" block
+                  , fileBlockExtras = Map.fromList [("filename", String filename)]
+                  , fileBlockFileId = Nothing
+                  , fileBlockUrl = Nothing
+                  , fileBlockIndex = Nothing
+                  , fileBlockUnknownFields = Map.empty
+                  }
+            Nothing ->
+              Left (ContentUnsupportedBlock "file_data without a filename is not portable.")
+        Nothing ->
+          Left (ContentUnsupportedBlock "Keys base64, url, or file_id required for file blocks.")
+    _ ->
+      Left (ContentUnsupportedBlock "Keys base64, url, or file_id required for file blocks.")
+
+-- | The MIME type of a filename, taken from its extension.
+fileMimeType :: Text -> Maybe Text
+fileMimeType filename
+  | Text.null extension = Nothing
+  | otherwise = Map.lookup extension mimeTypes
+  where
+    extension =
+      let (before, lastDot) = Text.breakOnEnd "." (Text.toLower filename)
+       in if Text.null before then "" else Text.drop 1 lastDot
+    mimeTypes =
+      Map.fromList
+        [ ("pdf", "application/pdf")
+        , ("txt", "text/plain")
+        , ("md", "text/plain")
+        , ("html", "text/html")
+        , ("wav", "audio/wav")
+        , ("mp3", "audio/mpeg")
+        , ("png", "image/png")
+        , ("jpg", "image/jpeg")
+        , ("jpeg", "image/jpeg")
+        , ("gif", "image/gif")
+        ]
+
+-- | Normalise one message's content, converting its OpenAI data blocks.
+--
+-- A content array is walked element by element: an OpenAI data block
+-- (@input_audio@ or @file@) is converted with 'convertOpenAIFormatToDataBlock'
+-- and a conversion failure leaves the element unchanged, while every other
+-- element passes through. Any other content passes through unchanged. When no
+-- element changed the same message value is returned because
+-- 'withNormalizableContent' is not called.
+normalizeMessage :: ContentNormalizable m => m -> m
+normalizeMessage message =
+  let content = normalizableContent message
+      changed = walkContent content
+  in if changed /= content
+     then withNormalizableContent changed message
+     else message
+
+-- | Walk the content of a message, converting only the OpenAI data blocks.
+--
+-- A non-array content passes through, and an array element that is not an
+-- OpenAI data block passes through unchanged.
+walkContent :: Value -> Value
+walkContent (Array elements) = Array (Vector.map convertDataBlock elements)
+walkContent other = other
+
+-- | Convert an OpenAI data block element, or leave it when it is not one or
+-- the conversion fails.
+convertDataBlock :: Value -> Value
+convertDataBlock element
+  | isOpenAIDataBlock Nothing element =
+      case convertOpenAIFormatToDataBlock element of
+        Right block -> blockToValue block
+        Left _ -> element
+  | otherwise = element
+
+-- | Convert a single standard block back to its JSON value.
+blockToValue :: ContentBlock -> Value
+blockToValue block = contentBlockToValue block
+
+-- | Normalise a list of messages with 'normalizeMessage'.
+normalizeMessages :: ContentNormalizable m => [m] -> [m]
+normalizeMessages = Prelude.map normalizeMessage
 
 -- | Whether a request block is the given OpenAI data block.
 --

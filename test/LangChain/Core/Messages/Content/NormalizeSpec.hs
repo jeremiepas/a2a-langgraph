@@ -1,16 +1,26 @@
 module LangChain.Core.Messages.Content.NormalizeSpec (spec) where
 
-import Data.Aeson (Value (..), object, (.=))
+import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
+import LangChain.Core.Messages.Content
+    ( AudioContentBlock (..)
+    , ContentBlock (..)
+    , FileContentBlock (..)
+    , TextContentBlock (..)
+    , blocksFromValue
+    , blocksToValue
+    )
 import LangChain.Core.Messages.Content.Normalize
     ( ContentNormalizable (..)
     , NormalizeTestMessage (..)
+    , messageWithContentBlocks
     , isOpenAIDataBlock
     , parseDataUri
     , filterInvocationParamsForTracing
+    , normalizeMessage
     )
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
 
 spec :: Spec
 spec =
@@ -59,6 +69,28 @@ spec =
                   message
               )
       roundTripped `shouldBe` message
+
+    it "replaces the content with blocks, records the output version and keeps the metadata" $ do
+      let blocks = [TextBlock (TextContentBlock
+            { textBlockText = "block"
+            , textBlockAnnotations = []
+            , textBlockId = Nothing
+            , textBlockIndex = Nothing
+            , textBlockExtras = Map.empty
+            })]
+          version = "v1"
+          message =
+            NormalizeTestMessage
+              (String "before")
+              (Map.fromList [("keep", String "y")])
+          expected =
+            NormalizeTestMessage
+              (blocksToValue blocks)
+              (Map.fromList
+                 [ ("output_version", String version)
+                 , ("keep", String "y")
+                 ])
+      messageWithContentBlocks version blocks message `shouldBe` expected
 
     it "accepts an image_url block only when the filter names image_url" $ do
       let block = object
@@ -143,3 +175,39 @@ spec =
               ]
           filtered = filterInvocationParamsForTracing params
       filtered `shouldBe` object ["temperature" .= (0.5 :: Double)]
+
+    it "normalises an input_audio and a file block into standard blocks" $ do
+      let audioBlock =
+            object
+              [ "type" .= ("input_audio" :: Text)
+              , "input_audio" .= object
+                    [ "data" .= ("base64audio" :: Text)
+                    , "format" .= ("wav" :: Text)
+                    ]
+              ]
+          fileBlock =
+            object
+              [ "type" .= ("file" :: Text)
+              , "file" .= object
+                    [ "file_data" .= ("base64file" :: Text)
+                    , "filename" .= ("dragonomicon.pdf" :: Text)
+                    ]
+              ]
+          content = toJSON [audioBlock, fileBlock]
+          message = NormalizeTestMessage content Map.empty
+          blocks = blocksFromValue (normalizableContent (normalizeMessage message))
+      length blocks `shouldBe` 2
+      case blocks of
+        AudioBlock audio : _ -> do
+          audioBlockMimeType audio `shouldBe` Just ("audio/wav" :: Text)
+          audioBlockBase64 audio `shouldBe` Just "base64audio"
+        FileBlock file : _ -> do
+          fileBlockMimeType file `shouldBe` Just ("application/pdf" :: Text)
+          fileBlockExtras file `shouldBe` Map.fromList [("filename", String "dragonomicon.pdf")]
+        _ ->
+          expectationFailure "expected an audio and a file block"
+
+    it "leaves a standard message unchanged" $ do
+      let content = toJSON [String "plain text"]
+          message = NormalizeTestMessage content Map.empty
+      normalizableContent (normalizeMessage message) `shouldBe` content
