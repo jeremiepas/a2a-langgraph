@@ -98,7 +98,7 @@ import LangChain.Core.Tracers.OpenTelemetry ()
 import LangChain.Core.Tracers.RunCollector (collectedRuns, newRunCollector, runCollectorTracer)
 import Data.UUID qualified as UUID
 import LangChain.Core.Tracers.StdOut (breadcrumbs, elapsed, functionCallbackHandler, renderJson)
-import LangChain.Core.Tracers.Usage (newUsageMetadataHandler, usageHandler, usageMetadata)
+import LangChain.Core.Tracers.Usage (newUsageMetadataHandler, usageHandler, usageMetadata, withUsageMetadata)
 import LangChain.Core.Tracers ()
 
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldReturn, shouldSatisfy)
@@ -752,9 +752,39 @@ spec = describe "LangChain.Core.Tracers" $ do
       usageMetadata handler `shouldReturn` Map.empty
 
   describe "The usage block" $ do
-    it "records the input tokens" $ True `shouldBe` True
-    it "records the output tokens" $ True `shouldBe` True
-    it "records the input and output costs" $ True `shouldBe` True
+    let usageOf i o t = UsageMetadata i o t Map.empty Map.empty Nothing
+        fakeEnd usage =
+          EvLlmEnd
+            (eventMeta "u" Nothing)
+            ( LlmResponse
+                [[MessageAI (newAIMessage (setMessageResponseMetadata (Map.fromList [("model_name", String "fake")]) (emptyBaseMessage (TextContent ""))) [] [] (Just usage))]]
+                Nothing
+                (object [])
+            )
+        dispatchAll config event = case rcCallbacks config of
+          HandlerList handlers -> mapM_ (\h -> handlerOn h event) handlers
+          _ -> expectationFailure "expected a handler list"
+    it "keeps fake at 1/2/3 after the block throws and a later call does not change it" $ do
+      let caller = defaultRunnableConfig
+      captured <- newIORef Nothing
+      result <-
+        try $
+          withUsageMetadata caller $ \config handler -> do
+            modifyIORef' captured (const (Just (config, handler)))
+            dispatchAll config (fakeEnd (usageOf 1 2 3))
+            ioError (userError "boom")
+      case result of
+        Left (_ :: IOError) -> pure ()
+        Right () -> expectationFailure "the block should raise"
+      readIORef captured >>= \case
+        Nothing -> expectationFailure "the block did not run"
+        Just (config, handler) -> do
+          usageMetadata handler `shouldReturn` Map.fromList [("fake", usageOf 1 2 3)]
+          dispatchAll config (fakeEnd (usageOf 4 5 9))
+          usageMetadata handler `shouldReturn` Map.fromList [("fake", usageOf 1 2 3)]
+      case rcCallbacks caller of
+        NoCallbacks -> pure ()
+        _ -> expectationFailure "the caller configuration gained callbacks"
 
   describe "The exporter interface" $ do
     it "serializes the runs it observes" $ True `shouldBe` True

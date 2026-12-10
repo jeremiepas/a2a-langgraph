@@ -14,9 +14,12 @@ module LangChain.Core.Tracers.Usage
   , newUsageMetadataHandler
   , usageHandler
   , usageMetadata
+  , withUsageMetadata
   ) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar, readMVar)
+import Control.Exception (finally)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Aeson (Value (String))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -27,6 +30,7 @@ import LangChain.Core.Callbacks.Base
   , LlmResponse (..)
   , defaultHandlerIgnore
   )
+import LangChain.Core.Callbacks.Config (RunnableConfig)
 import LangChain.Core.Messages
   ( AIMessage (..)
   , Message (..)
@@ -34,16 +38,34 @@ import LangChain.Core.Messages
   , addUsage
   , messageResponseMetadata
   )
+import LangChain.Core.Tracers.Context (withHandler)
 
 -- | The per-model token usage accumulated from the end events it receives.
-newtype UsageMetadataHandler = UsageMetadataHandler
+data UsageMetadataHandler = UsageMetadataHandler
   { usageTotals :: MVar (Map Text UsageMetadata)
   -- ^ The total usage of every model name seen so far.
+  , usageActive :: IORef Bool
+  -- ^ Whether the handler still accumulates; 'withUsageMetadata' clears it.
   }
 
 -- | Build a handler with an empty map.
 newUsageMetadataHandler :: IO UsageMetadataHandler
-newUsageMetadataHandler = UsageMetadataHandler <$> newMVar Map.empty
+newUsageMetadataHandler =
+  UsageMetadataHandler <$> newMVar Map.empty <*> newIORef True
+
+-- | Run an action with the usage handler added to the configuration.
+--
+-- The action receives the completed configuration and the handler; the
+-- totals stay readable after the block. The handler stops accumulating when
+-- the block ends, also when it raises, so a later call made with a
+-- configuration that still holds it cannot change the totals. The caller's
+-- configuration is a value and stays unchanged.
+withUsageMetadata ::
+  RunnableConfig -> (RunnableConfig -> UsageMetadataHandler -> IO a) -> IO a
+withUsageMetadata config action = do
+  handler <- newUsageMetadataHandler
+  action (withHandler (usageHandler handler) config) handler
+    `finally` writeIORef (usageActive handler) False
 
 -- | Read the usage accumulated so far, keyed by model name.
 usageMetadata :: UsageMetadataHandler -> IO (Map Text UsageMetadata)
@@ -63,8 +85,12 @@ usageHandler handler =
     , handlerOn = \case
         EvLlmEnd _ response -> case firstUsage response of
           Just (model, usage) ->
-            modifyMVar_ (usageTotals handler) $
-              pure . Map.insertWith (\new old -> addUsage (Just old) (Just new)) model usage
+            modifyMVar_ (usageTotals handler) $ \totals -> do
+              active <- readIORef (usageActive handler)
+              pure $
+                if active
+                  then Map.insertWith (\new old -> addUsage (Just old) (Just new)) model usage totals
+                  else totals
           Nothing -> pure ()
         _ -> pure ()
     }
