@@ -723,3 +723,27 @@ vulnerability, see [SECURITY.md](SECURITY.md).
 ## License
 
 [MIT](LICENSE)
+
+## Event Streams and Run Logs
+
+This change describes two new streaming APIs that let callers observe the execution of
+LangChain runs and their outputs in real time. They live in `LangChain.Core.Tracers.Stream` and
+`LangChain.Core.Utils.Uuid`, which do not exist in this checkout yet and are added in a later code
+step. Their Haddock documentation carries the precise type signatures, semantic guarantees and
+usage examples described below.
+
+- **Event stream**: `LangChain.Core.Tracers.Stream.eventStream` yields `StreamEvent` objects
+  describing the start, intermediate chunk and end events of every run. Each read returns the
+  next event in the order produced by the underlying run. Once all queued events have been read,
+  the stream stays closed: further reads return an `End` value and block accordingly.
+
+- **Run‑log stream**: `LangChain.Core.Tracers.Stream.runLogStream` yields JSON patch
+  operations (`PatchOp`) that reconstruct the run‑state document while a run runs. Each patch
+  is one atomic modification (add, replace, remove) to the JSON representation of the root or
+  sub‑run state. After the run ends, the stream yields the patches that build the final state,
+  and further reads return an `End` token.
+
+The APIs expose helper functions for creating in‑memory streams (`streamOfList`, `newMemoryStream`),
+for taking part in the streaming handler via `streamingHandler` and `addConfigHandler`, and for
+generating monotonic UUID‑v7 identifiers (`uuid7`, `uuid7FromNanos`).
+
