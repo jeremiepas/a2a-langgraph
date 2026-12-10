@@ -3,7 +3,17 @@
 module LangChain.Core.Tracers.StreamSpec (spec) where
 
 import Control.Concurrent (forkIO, threadDelay)
+import Control.Exception (try)
 import Control.Monad (forM_)
+import LangChain.Core.Tracers.Stream.Event
+  ( CallbackEvent (..)
+  , CallbackHandler (..)
+  , EventMeta (..)
+  , EventStreamHandler (..)
+  , RunId (..)
+  , StreamError (..)
+  , newEventStreamHandler
+  )
 import LangChain.Core.Tracers.Stream.Memory
   ( MemoryStream
   , memoryClose
@@ -187,7 +197,48 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
   describe "end events and the outputs they carry" $ pure ()
   describe "tool errors" $ pure ()
   describe "custom events" $ pure ()
-  describe "the name and the parent identifiers of a run" $ pure ()
+  describe "the name and the parent identifiers of a run" $ do
+    let rid :: Int -> RunId
+        rid n = RunId ("00000000-0000-0000-0000-00000000000" <> T.pack (show n))
+        startOf n parent =
+          EvChainStart
+            (EventMeta (rid n) (rid <$> parent) [] Map.empty (Just "c"))
+            Nothing
+            Null
+            (object ["x" .= (1 :: Int)])
+        readAll s = do
+          r <- streamNext s
+          case r of
+            Nothing -> pure []
+            Just e -> (e :) <$> readAll s
+    it "reports parents 7 and 8 for run 9" $ do
+      h <- newEventStreamHandler defaultEventFilter
+      let on = handlerOnEvent (eventStreamCallbacks h)
+      on (startOf 7 Nothing)
+      on (startOf 8 (Just 7))
+      on (startOf 9 (Just 8))
+      eventStreamClose h
+      evs <- readAll (eventStreamEvents h)
+      map seParentIds evs
+        `shouldBe` [[], [unRunId (rid 7)], [unRunId (rid 7), unRunId (rid 8)]]
+    it "keeps only the root start when parent and child share run 7" $ do
+      h <- newEventStreamHandler defaultEventFilter
+      let on = handlerOnEvent (eventStreamCallbacks h)
+      on (startOf 7 Nothing)
+      r <- try (on (startOf 7 (Just 7)))
+      r `shouldBe` Left (RepeatedParentId (rid 7))
+      eventStreamClose h
+      evs <- readAll (eventStreamEvents h)
+      map seEvent evs `shouldBe` ["on_chain_start"]
+    it "recomputes a late child's parents from a table that survives the parent's end" $ do
+      h <- newEventStreamHandler defaultEventFilter
+      let on = handlerOnEvent (eventStreamCallbacks h)
+      on (startOf 7 Nothing)
+      on (EvChainEnd (EventMeta (rid 7) Nothing [] Map.empty Nothing) Null)
+      on (startOf 8 (Just 7))
+      eventStreamClose h
+      evs <- readAll (eventStreamEvents h)
+      map seParentIds evs `shouldBe` [[], [], [unRunId (rid 7)]]
   describe "filters by name, type and tag" $ do
     let run n = (n, "chain" :: Text, ["my_tag" | n `elem` ["2", "3"]] :: [Text])
         kept f = [n | n <- ["seq", "1", "2", "3"], let (nm, ty, tg) = run n, includeEvent f nm ty tg]

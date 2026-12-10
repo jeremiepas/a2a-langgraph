@@ -5,4 +5,234 @@
 -- the MIT permission text.
 --
 -- | The event stream handler and its driver.
-module LangChain.Core.Tracers.Stream.Event () where
+module LangChain.Core.Tracers.Stream.Event
+  ( RunId (..)
+  , EventMeta (..)
+  , CallbackEvent (..)
+  , CallbackHandler (..)
+  , InputState (..)
+  , RunInfo (..)
+  , EventStreamState (..)
+  , emptyEventStreamState
+  , StreamError (..)
+  , EventStreamHandler (..)
+  , newEventStreamHandler
+  , handleEvent
+  , parentIds
+  ) where
+
+import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar, readMVar)
+import Control.Exception (Exception, throwIO)
+import Data.Aeson (Value (..), object, (.=))
+import qualified Data.Aeson.KeyMap as KeyMap
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Set (Set)
+import qualified Data.Set as Set
+import Data.Text (Text)
+import LangChain.Core.Tracers.Stream.Filter (EventFilter, includeEvent)
+import LangChain.Core.Tracers.Stream.Memory
+  ( memoryClose
+  , memoryReceive
+  , memorySend
+  , newMemoryStream
+  )
+import LangChain.Core.Tracers.Stream.Schema
+  ( EventData (..)
+  , EventValue (..)
+  , StreamEvent (..)
+  , ToolCallRef (..)
+  , emptyEventData
+  )
+import LangChain.Core.Tracers.Stream.Source (Stream (..))
+
+-- | The identifier of a run.
+newtype RunId = RunId {unRunId :: Text}
+  deriving (Eq, Ord, Show)
+
+-- | What every callback event says about its run.
+data EventMeta = EventMeta
+  { emRunId :: RunId
+  , emParentRunId :: Maybe RunId
+  , emTags :: [Text]
+  , emMetadata :: Map Text Value
+  , emName :: Maybe Text
+  -- ^ The name carried by the event, which wins over the serialized form.
+  }
+  deriving (Eq, Show)
+
+-- | The callback events the event handler reacts to.
+data CallbackEvent
+  = -- | A chain start: the meta, the run type (default @chain@), the
+    -- serialized form and the inputs.
+    EvChainStart EventMeta (Maybe Text) Value Value
+  | -- | A chain end: the meta and the output.
+    EvChainEnd EventMeta Value
+  deriving (Eq, Show)
+
+-- | A callback handler: a name and the action run for every event. An
+-- exception raised by the action is reported by the callback manager.
+data CallbackHandler = CallbackHandler
+  { handlerName :: Text
+  , handlerOnEvent :: CallbackEvent -> IO ()
+  }
+
+-- | The input recorded at a run's start.
+data InputState = InputAbsent | InputNull | InputValue Value
+  deriving (Eq, Show)
+
+-- | What the handler stores of a run for its later events.
+data RunInfo = RunInfo
+  { runInfoName :: Text
+  , runInfoType :: Text
+  , runInfoTags :: [Text]
+  , runInfoMetadata :: Map Text Value
+  , runInfoInputs :: InputState
+  , runInfoParentId :: Maybe RunId
+  , runInfoToolCallId :: ToolCallRef
+  }
+  deriving (Eq, Show)
+
+-- | The three tables of the handler. 'eventRuns' is pruned at every end;
+-- 'eventParents' never is, so a late child still finds its ancestors.
+data EventStreamState = EventStreamState
+  { eventRuns :: Map RunId RunInfo
+  , eventParents :: Map RunId (Maybe RunId)
+  , eventTappedRuns :: Set RunId
+  }
+  deriving (Eq, Show)
+
+-- | The state of a handler that has seen no run.
+emptyEventStreamState :: EventStreamState
+emptyEventStreamState = EventStreamState Map.empty Map.empty Set.empty
+
+-- | The internal errors of the event handler. The callback manager reports
+-- them; they never reach the caller of the stream.
+data StreamError
+  = EventRunNotFound RunId
+  | UnexpectedEventRunType RunId Text
+  | ToolRunInputsMissing RunId
+  | RepeatedParentId RunId
+  deriving (Eq, Show)
+
+instance Exception StreamError
+
+-- | The event handler: its callback handler, the stream of events it
+-- produces and the idempotent close of that stream.
+data EventStreamHandler = EventStreamHandler
+  { eventStreamCallbacks :: CallbackHandler
+  , eventStreamEvents :: Stream StreamEvent
+  , eventStreamClose :: IO ()
+  }
+
+-- | Create a handler whose events pass the filter.
+newEventStreamHandler :: EventFilter -> IO EventStreamHandler
+newEventStreamHandler flt = do
+  queue <- newMemoryStream
+  var <- newMVar emptyEventStreamState :: IO (MVar EventStreamState)
+  let onEvent ev = do
+        st <- readMVar var
+        let (st', result) = handleEvent flt st ev
+        modifyMVar_ var (const (pure st'))
+        case result of
+          Left err -> throwIO err
+          Right evs -> mapM_ (memorySend queue) evs
+  pure
+    EventStreamHandler
+      { eventStreamCallbacks = CallbackHandler "event stream" onEvent
+      , eventStreamEvents = Stream (memoryReceive queue)
+      , eventStreamClose = memoryClose queue
+      }
+
+-- | One transition of the handler. The state is updated even when the result
+-- is an error, as the Python tables are written before the parent walk.
+handleEvent
+  :: EventFilter
+  -> EventStreamState
+  -> CallbackEvent
+  -> (EventStreamState, Either StreamError [StreamEvent])
+handleEvent flt st ev = case ev of
+  EvChainStart meta mtyp serialized inputs ->
+    let typ = maybe "chain" id mtyp
+        name = assignName meta serialized
+        stored
+          | inputs == object ["input" .= ("" :: Text)] = InputAbsent
+          | otherwise = InputValue inputs
+        info =
+          RunInfo
+            { runInfoName = name
+            , runInfoType = typ
+            , runInfoTags = emTags meta
+            , runInfoMetadata = emMetadata meta
+            , runInfoInputs = stored
+            , runInfoParentId = emParentRunId meta
+            , runInfoToolCallId = ToolCallAbsent
+            }
+        rid = emRunId meta
+        st' =
+          st
+            { eventRuns = Map.insert rid info (eventRuns st)
+            , eventParents = Map.insert rid (emParentRunId meta) (eventParents st)
+            }
+        dat = case stored of
+          InputValue v -> emptyEventData {edInput = Just (EventJson v)}
+          _ -> emptyEventData
+     in (st', send info rid "start" dat st')
+  EvChainEnd meta output ->
+    let rid = emRunId meta
+     in case Map.lookup rid (eventRuns st) of
+          Nothing -> (st, Left (EventRunNotFound rid))
+          Just info ->
+            let st' = st {eventRuns = Map.delete rid (eventRuns st)}
+                input = case runInfoInputs info of
+                  InputValue v -> v
+                  _ -> object []
+                dat =
+                  emptyEventData
+                    { edOutput = Just (EventJson output)
+                    , edInput = Just (EventJson input)
+                    }
+             in (st', send info rid "end" dat st')
+  where
+    send info rid phase dat s = do
+      pids <- parentIds s rid
+      let typ = runInfoType info
+          name = runInfoName info
+          tags = runInfoTags info
+      pure
+        [ StandardEvent
+            { seEvent = "on_" <> typ <> "_" <> phase
+            , seName = name
+            , seRunId = unRunId rid
+            , seParentIds = pids
+            , seTags = tags
+            , seMetadata = runInfoMetadata info
+            , seData = dat
+            }
+        | includeEvent flt name typ tags
+        ]
+
+-- | The name of a run: the event's name, then the @name@ entry of the
+-- serialized form, then the last segment of its @id@, then @Unnamed@.
+assignName :: EventMeta -> Value -> Text
+assignName meta serialized = case emName meta of
+  Just n -> n
+  Nothing -> case serialized of
+    Object o
+      | Just (String n) <- KeyMap.lookup "name" o -> n
+      | Just (Array ids) <- KeyMap.lookup "id" o
+      , (String n : _) <- reverse (foldr (:) [] ids) ->
+          n
+    _ -> "Unnamed"
+
+-- | The ancestors of a run, from the root to the immediate parent, walked over
+-- the table that survives ends. An identifier that repeats in the chain is a
+-- 'RepeatedParentId' error.
+parentIds :: EventStreamState -> RunId -> Either StreamError [Text]
+parentIds st = go []
+  where
+    go acc rid = case Map.lookup rid (eventParents st) of
+      Just (Just p)
+        | unRunId p `elem` acc -> Left (RepeatedParentId p)
+        | otherwise -> go (unRunId p : acc) p
+      _ -> Right acc
