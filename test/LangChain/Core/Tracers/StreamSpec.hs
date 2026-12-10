@@ -608,7 +608,61 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       includeRun defaultEventFilter True "a" "chain" [] `shouldBe` False
       includeRun defaultEventFilter False "a" "chain" [] `shouldBe` True
   describe "the order of nested events" $ pure ()
-  describe "the event stream driver" $ pure ()
+  describe "the event stream driver" $ do
+    let rid :: Int -> RunId
+        rid n = RunId ("00000000-0000-0000-0000-00000000000" <> T.pack (show n))
+        fire cfg ev = forM_ (rcCallbacks cfg) (\h -> handlerOnEvent h ev)
+        readAll s = do
+          r <- streamNext s
+          case r of
+            Nothing -> pure []
+            Just e -> (e :) <$> readAll s
+        opts = EventStreamOptions defaultEventFilter
+    it "puts hello in the first chat model start even when the handler had no input" $ do
+      let meta = EventMeta (rid 1) Nothing [] Map.empty (Just "my_model")
+          call cfg = do
+            done <- newIORef False
+            pure . Stream $ do
+              d <- readIORef done
+              if d
+                then fire cfg (EvChainEnd meta Null) >> pure Nothing
+                else do
+                  atomicModifyIORef' done (const (True, ()))
+                  fire cfg (EvChainStart meta Nothing Null (object ["input" .= ("" :: Text)]))
+                  pure (Just (String "x"))
+      s <- streamEvents opts (String "hello") call (RunnableConfig [] (Just (rid 1)))
+      evs <- readAll s
+      fmap (edInput . seData) (take 1 evs) `shouldBe` [Just (EventJson (String "hello"))]
+      map seEvent (take 1 evs) `shouldBe` ["on_chain_start"]
+    it "keeps input on the ends of 8 and 9 and drops it from the end of 7" $ do
+      let meta n p = EventMeta (rid n) (rid <$> p) [] Map.empty (Just "c")
+          inp = object ["x" .= (1 :: Int)]
+          call cfg = do
+            done <- newIORef False
+            pure . Stream $ do
+              d <- readIORef done
+              if d
+                then do
+                  fire cfg (EvChainEnd (meta 9 (Just 8)) Null)
+                  fire cfg (EvChainEnd (meta 8 (Just 7)) Null)
+                  fire cfg (EvChainEnd (meta 7 Nothing) Null)
+                  pure Nothing
+                else do
+                  atomicModifyIORef' done (const (True, ()))
+                  fire cfg (EvChainStart (meta 7 Nothing) Nothing Null inp)
+                  fire cfg (EvChainStart (meta 8 (Just 7)) Nothing Null inp)
+                  fire cfg (EvChainStart (meta 9 (Just 8)) Nothing Null inp)
+                  pure (Just (String "x"))
+      s <- streamEvents opts inp call (RunnableConfig [] (Just (rid 7)))
+      evs <- readAll s
+      [ (seRunId e, edInput (seData e))
+        | e <- evs
+        , seEvent e == "on_chain_end"
+        ]
+        `shouldBe` [ (unRunId (rid 9), Just (EventJson inp))
+                   , (unRunId (rid 8), Just (EventJson inp))
+                   , (unRunId (rid 7), Nothing)
+                   ]
   describe "the run log entry and the run state" $ pure ()
   describe "the JSON patch operations of the run log" $ pure ()
   describe "rebuilding the run log and its state" $ do
