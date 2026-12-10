@@ -6,6 +6,7 @@ import Data.Text (Text)
 import LangChain.Core.Messages.Content.Normalize
     ( ContentNormalizable (..)
     , NormalizeTestMessage (..)
+    , isOpenAIDataBlock
     )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -56,3 +57,65 @@ spec =
                   message
               )
       roundTripped `shouldBe` message
+
+    it "accepts an image_url block only when the filter names image_url" $ do
+      let block = object
+            [ "type" .= ("image_url" :: Text)
+            , "image_url" .= object
+                  [ "url" .= ("http://example.com/a.png" :: Text)
+                  ]
+            ]
+      isOpenAIDataBlock (Just "image_url") block `shouldBe` True
+      isOpenAIDataBlock (Just "input_audio") block `shouldBe` False
+
+    it "accepts an input_audio block only when the filter names input_audio" $ do
+      let block = object
+            [ "type" .= ("input_audio" :: Text)
+            , "input_audio" .= object
+                  [ "data" .= ("abc123" :: Text)
+                  , "format" .= ("wav" :: Text)
+                  ]
+            ]
+      isOpenAIDataBlock (Just "input_audio") block `shouldBe` True
+      isOpenAIDataBlock (Just "file") block `shouldBe` False
+
+    it "accepts a file block only when the filter names file" $ do
+      let block = object
+            [ "type" .= ("file" :: Text)
+            , "file" .= object ["file_id" .= ("file_123" :: Text)]
+            ]
+      isOpenAIDataBlock (Just "file") block `shouldBe` True
+      isOpenAIDataBlock (Just "image_url") block `shouldBe` False
+
+    it "accepts any of the three block shapes when the filter is Nothing" $ do
+      let imageBlock = object
+            [ "type" .= ("image_url" :: Text)
+            , "image_url" .= object ["url" .= ("http://example.com/a.png" :: Text)]
+            ]
+          audioBlock = object
+            [ "type" .= ("input_audio" :: Text)
+            , "input_audio" .= object
+                  [ "data" .= ("abc123" :: Text)
+                  , "format" .= ("wav" :: Text)
+                  ]
+            ]
+          fileBlock = object
+            [ "type" .= ("file" :: Text)
+            , "file" .= object ["file_data" .= ("base64data" :: Text)]
+            ]
+      isOpenAIDataBlock Nothing imageBlock `shouldBe` True
+      isOpenAIDataBlock Nothing audioBlock `shouldBe` True
+      isOpenAIDataBlock Nothing fileBlock `shouldBe` True
+
+    it "rejects blocks whose nested value is missing or malformed" $ do
+      let malformed = object
+            [ "type" .= ("image_url" :: Text)
+            , "image_url" .= object ["foo" .= ("bar" :: Text)]
+            ]
+          incompleteAudio = object
+            [ "type" .= ("input_audio" :: Text)
+            , "input_audio" .= object ["data" .= ("abc123" :: Text)]
+            ]
+      isOpenAIDataBlock (Just "image_url") malformed `shouldBe` False
+      isOpenAIDataBlock (Just "input_audio") incompleteAudio `shouldBe` False
+      isOpenAIDataBlock (Just "unknown_kind") incompleteAudio `shouldBe` False

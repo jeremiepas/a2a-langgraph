@@ -11,10 +11,14 @@
 module LangChain.Core.Messages.Content.Normalize
    ( ContentNormalizable (..)
    , NormalizeTestMessage (..)
-   ) where
+   , isOpenAIDataBlock
+  ) where
 
-import Data.Aeson (Value)
+import Data.Aeson (Value (..))
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Map.Strict (Map)
+import Data.Maybe (isJust)
 import Data.Text (Text)
 
 -- | A message whose content and response metadata can be read and rebuilt.
@@ -50,3 +54,83 @@ instance ContentNormalizable NormalizeTestMessage where
   normalizableResponseMetadata = normalizeTestMessageMetadata
   withNormalizableResponseMetadata metadata message =
     message {normalizeTestMessageMetadata = metadata}
+
+-- | Whether a request block is the given OpenAI data block.
+--
+-- Validates the three request-block shapes an OpenAI message may carry: an
+-- @image_url@ block (@image_url.url@ text, only other key @detail@), an
+-- @input_audio@ block (@input_audio.data@ and @input_audio.format@ text), and a
+-- @file@ block (@file.file_data@ or @file.file_id@ text). The @kind@ filters the
+-- block kind: @Nothing@ accepts any of the three shapes, and a @Just kind@
+-- accepts only that shape.
+isOpenAIDataBlock :: Maybe Text -> Value -> Bool
+isOpenAIDataBlock kind value = case kind of
+  Just wanted -> blockTypeIs wanted value && blockShapeValid wanted value
+  Nothing ->
+    imageUrlBlockValid value || inputAudioBlockValid value || fileBlockValid value
+
+-- | Whether the request block of the given kind passes the strict shape check.
+blockShapeValid :: Text -> Value -> Bool
+blockShapeValid "image_url" = imageUrlBlockValid
+blockShapeValid "input_audio" = inputAudioBlockValid
+blockShapeValid "file" = fileBlockValid
+blockShapeValid _ = const False
+
+-- | A valid @image_url@ request block.
+--
+-- Its @image_url@ object carries @url@ as text and, as its only other key,
+-- @detail@.
+imageUrlBlockValid :: Value -> Bool
+imageUrlBlockValid value =
+  blockTypeIs "image_url" value
+    && case fieldOf "image_url" value of
+          Just (Object fields) -> keysSubset ["url", "detail"] (keysOf (Object fields))
+          _ -> False
+
+-- | A valid @input_audio@ request block.
+--
+-- Its @input_audio@ object carries both @data@ and @format@ as text.
+inputAudioBlockValid :: Value -> Bool
+inputAudioBlockValid value =
+  blockTypeIs "input_audio" value
+    && case fieldOf "input_audio" value of
+          Just (Object fields) ->
+            isJust (fieldText "data" (Object fields))
+            && isJust (fieldText "format" (Object fields))
+          _ -> False
+
+-- | A valid @file@ request block.
+--
+-- Its @file@ object carries @file_data@ or @file_id@ as text.
+fileBlockValid :: Value -> Bool
+fileBlockValid value =
+  blockTypeIs "file" value
+    && case fieldOf "file" value of
+          Just (Object fields) ->
+            isJust (fieldText "file_data" (Object fields))
+            || isJust (fieldText "file_id" (Object fields))
+          _ -> False
+
+-- | The object keys of a JSON object as text, empty for a non-object.
+keysOf :: Value -> [Text]
+keysOf (Object fields) = [Key.toText key | (key, _) <- KeyMap.toList fields]
+keysOf _ = []
+
+-- | Whether every key is in the allowed set.
+keysSubset :: [Text] -> [Text] -> Bool
+keysSubset allowed keys = all (`elem` allowed) keys
+
+-- | Whether a JSON value names the given block type.
+blockTypeIs :: Text -> Value -> Bool
+blockTypeIs expected value = fieldText "type" value == Just expected
+
+-- | A member of a JSON object, when the object carries one.
+fieldOf :: Text -> Value -> Maybe Value
+fieldOf key (Object fields) = KeyMap.lookup (Key.fromText key) fields
+fieldOf _ _ = Nothing
+
+-- | A field of a JSON object, when its value is text.
+fieldText :: Text -> Value -> Maybe Text
+fieldText key value = case fieldOf key value of
+  Just (String text) -> Just text
+  _ -> Nothing
