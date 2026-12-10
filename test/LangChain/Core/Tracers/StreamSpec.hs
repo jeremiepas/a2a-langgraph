@@ -835,7 +835,53 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
                    , LogOperation PatchAdd "/logs/FakeListLLM/final_output" (Just (String "x"))
                    , LogOperation PatchAdd "/logs/FakeListLLM/end_time" (Just (String "2023-01-01T00:00:00.000+00:00"))
                    ]
-  describe "the JSON patch operations of the run log" $ pure ()
+  describe "the JSON patch operations of the run log" $ do
+    let t0 = UTCTime (fromGregorian 2023 1 1) 0
+        mkRun rid name typ =
+          LogRun
+            { lrId = rid, lrName = name, lrType = typ, lrTags = [], lrMetadata = Map.empty
+            , lrStartTime = t0, lrEndTime = Nothing, lrOutputs = Nothing }
+        patchesOf h = concatMap rlpOps <$> logStreamDrain h
+        newHandler = newLogStreamHandler (defaultLogStreamOptions defaultEventFilter)
+        timeText = String "2023-01-01T00:00:00.000+00:00"
+    it "adds final_output and end_time for ChatPromptTemplate" $ do
+      h <- newHandler
+      onRunCreate h (mkRun "root" "seq" "chain")
+      onRunCreate h (mkRun "p" "ChatPromptTemplate" "prompt")
+      _ <- logStreamDrain h
+      let pv = object ["messages" .= ([] :: [Value])]
+      onRunUpdate h (mkRun "p" "ChatPromptTemplate" "prompt") {lrEndTime = Just t0, lrOutputs = Just (object ["output" .= pv])}
+      ops <- patchesOf h
+      ops
+        `shouldBe` [ LogOperation PatchAdd "/logs/ChatPromptTemplate/final_output" (Just pv)
+                   , LogOperation PatchAdd "/logs/ChatPromptTemplate/end_time" (Just timeText)
+                   ]
+    it "adds token foo to streamed_output_str and streamed_output, and a message chunk to the second list" $ do
+      h <- newHandler
+      onRunCreate h (mkRun "root" "seq" "chain")
+      onRunCreate h (mkRun "l" "FakeListLLM" "llm")
+      onRunCreate h (mkRun "c" "Chat" "llm")
+      _ <- logStreamDrain h
+      let chunk = object ["content" .= ("foo" :: Text)]
+      onLlmNewToken h (mkRun "l" "FakeListLLM" "llm") "foo" Nothing
+      onLlmNewToken h (mkRun "c" "Chat" "llm") "foo" (Just chunk)
+      ops <- patchesOf h
+      ops
+        `shouldBe` [ LogOperation PatchAdd "/logs/FakeListLLM/streamed_output_str/-" (Just (String "foo"))
+                   , LogOperation PatchAdd "/logs/FakeListLLM/streamed_output/-" (Just (String "foo"))
+                   , LogOperation PatchAdd "/logs/Chat/streamed_output_str/-" (Just (String "foo"))
+                   , LogOperation PatchAdd "/logs/Chat/streamed_output/-" (Just chunk)
+                   ]
+    it "ends the log after the root run ends" $ do
+      h <- newHandler
+      onRunCreate h (mkRun "root" "seq" "chain")
+      onRunUpdate h (mkRun "root" "seq" "chain") {lrEndTime = Just t0, lrOutputs = Just (String "x")}
+      a <- streamNext (logStreamPatches h)
+      fmap (map loPath . rlpOps) a `shouldBe` Just [""]
+      b <- streamNext (logStreamPatches h)
+      b `shouldBe` Nothing
+      c <- streamNext (logStreamPatches h)
+      c `shouldBe` Nothing
   describe "rebuilding the run log and its state" $ do
     let alist xs = object ["alist" .= (xs :: [Text])]
     it "adds /final_output/alist/1 for the growing list" $ do
