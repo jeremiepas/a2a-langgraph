@@ -71,6 +71,22 @@ library
                   , Network.A2A.Server
                   , Network.A2A.TaskStore
                   , Network.A2A.Types
+                   , LangChain.Core.Runnables
+                   , LangChain.Core.Runnables.Base
+                   , LangChain.Core.Runnables.Branch
+                    , LangChain.Core.Runnables.Config
+                   , LangChain.Core.Runnables.Fallbacks
+                   , LangChain.Core.Runnables.Graph.Ascii
+                   , LangChain.Core.Runnables.Graph.Mermaid
+                   , LangChain.Core.Runnables.Graph.Types
+                   , LangChain.Core.Runnables.History
+                   , LangChain.Core.Runnables.Iter
+                   , LangChain.Core.Runnables.Node
+                   , LangChain.Core.Runnables.Passthrough
+                   , LangChain.Core.Runnables.Retry
+                   , LangChain.Core.Runnables.Router
+                   , LangChain.Core.Runnables.Types
+                   , LangChain.Core.Runnables.Utils
   other-modules:    LangGraph.Checkpoint.Conformance.Check
                   , LangGraph.Checkpoint.Conformance.Spec.CopyThread
                   , LangGraph.Checkpoint.Conformance.Spec.DeleteForRuns
