@@ -171,6 +171,17 @@ test-suite spec
                   , Network.A2A.ServerSpec
                   , Network.A2A.TaskStoreSpec
                   , Network.A2A.TypesSpec
+                  , LangChain.Core.Runnables.AsciiSpec
+                  , LangChain.Core.Runnables.BranchRouterSpec
+                  , LangChain.Core.Runnables.FallbacksSpec
+                  , LangChain.Core.Runnables.GraphSpec
+                  , LangChain.Core.Runnables.HistorySpec
+                  , LangChain.Core.Runnables.IterSpec
+                  , LangChain.Core.Runnables.ListenersSpec
+                  , LangChain.Core.Runnables.MermaidSpec
+                  , LangChain.Core.Runnables.PassthroughSpec
+                  , LangChain.Core.Runnables.RetrySpec
+                  , LangChain.Core.Runnables.RunnablesSpec
   ghc-options:      -threaded
   build-depends:    base
                   , a2a-langgraph
