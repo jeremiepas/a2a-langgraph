@@ -20,11 +20,13 @@ import LangChain.Core.Messages.Content
   , ToolCallContentBlock (..)
   )
 import LangChain.Core.Messages.Content.GoogleGenAI
-  ( translateGenAIListContent
+  ( genAITranslator
+  , translateGenAIListContent
   , translateGenAIStringContent
   , translateGroundingMetadataToCitations
   )
-import LangChain.Core.Messages.Content.Translate (MessageView (..))
+import LangChain.Core.Messages.Content.GoogleVertexAI (googleVertexAITranslator)
+import LangChain.Core.Messages.Content.Translate (MessageView (..), Translator (..))
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
 
 -- | The grounding metadata of a single support over one chunk.
@@ -63,6 +65,18 @@ callsOf blocks = [b | ToolCallBlock b <- blocks]
 spec :: Spec
 spec =
   describe "LangChain.Core.Messages.Content.GoogleGenAI" $ do
+    it "re-exports the GenAI translator from the Vertex AI module" $ do
+      let textItem = listView [object ["type" .= ("text" :: String), "text" .= ("hi" :: String)]]
+          views =
+            [ textItem
+            , (listView []) {viewContent = String "hello"}
+            , (listView []) {viewContent = String ""}
+            ]
+      map (translateMessage googleVertexAITranslator) views
+        `shouldBe` map (translateMessage genAITranslator) views
+      map (translateChunk googleVertexAITranslator) views
+        `shouldBe` map (translateChunk genAITranslator) views
+      translateMessage googleVertexAITranslator textItem `shouldBe` Just [TextBlock (TextContentBlock "hi" [] Nothing Nothing Map.empty)]
     it "turns a web grounding support into one citation with metadata" $ do
       let chunk =
             object

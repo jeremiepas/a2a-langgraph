@@ -7,7 +7,8 @@
 -- Turns grounding metadata into citations and translates Gemini content,
 -- tool calls, code execution and refusals into standard blocks.
 module LangChain.Core.Messages.Content.GoogleGenAI
-  ( translateGroundingMetadataToCitations
+  ( genAITranslator
+  , translateGroundingMetadataToCitations
   , translateGenAIStringContent
   , translateGenAIListContent
   ) where
@@ -50,11 +51,28 @@ import LangChain.Core.Messages.Content
   )
 import LangChain.Core.Messages.Content.Translate
   ( MessageView (..)
+  , Translator (..)
   , toolCallArgs
   , toolCallId
   , toolCallIndexOf
   , toolCallName
   )
+
+-- | The translator of the Google GenAI provider, shared by Google Vertex AI.
+--
+-- A message or a chunk whose content is a text takes the string path, and every
+-- other content takes the list path.
+genAITranslator :: Translator
+genAITranslator = Translator
+  { translateMessage = translateGenAI
+  , translateChunk = translateGenAI
+  }
+
+-- | Pick the string or the list translation from the shape of the content.
+translateGenAI :: MessageView -> Maybe [ContentBlock]
+translateGenAI view = case viewContent view of
+  String _ -> translateGenAIStringContent view
+  _ -> translateGenAIListContent view
 
 -- | Translate the string content of a Google GenAI message to standard blocks.
 --
