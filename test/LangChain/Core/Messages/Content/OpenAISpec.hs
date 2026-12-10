@@ -9,6 +9,7 @@ import LangChain.Core.Messages.Content
   , BlockIndex (..)
   , Citation (..)
   , ContentBlock (..)
+  , ContentError (..)
   , ImageContentBlock (..)
   , NonStandardContentBlock (..)
   , ReasoningContentBlock (..)
@@ -20,7 +21,12 @@ import LangChain.Core.Messages.Content
   , ToolCallContentBlock (..)
   )
 import LangChain.Core.Messages.Content.OpenAI
-  ( openAITranslator
+  ( OpenAIApi (..)
+  , chatCompletionsBlocks
+  , convertToOpenAIDataBlock
+  , convertToOpenAIImageBlock
+  , responsesBlocks
+  , openAITranslator
   , convertFromResponses
   , convertFromResponsesMessage
   , convertFromV03
@@ -268,3 +274,91 @@ spec =
               }
       translateChunk openAITranslator view
         `shouldBe` translateMessage openAITranslator view
+
+    it "converts a base64 image to image_url with a data URI" $ do
+      let block =
+            object
+              [ "type" .= ("image" :: Text)
+              , "base64" .= ("<base64 string>" :: Text)
+              , "mime_type" .= ("image/png" :: Text)
+              ]
+          expected =
+            object
+              [ "type" .= ("image_url" :: Text)
+              , "image_url" .= object ["url" .= ("data:image/png;base64,<base64 string>" :: Text)]
+              ]
+      convertToOpenAIImageBlock block `shouldBe` Right expected
+      convertToOpenAIDataBlock ChatCompletionsApi block `shouldBe` Right expected
+      convertToOpenAIDataBlock ResponsesApi block
+        `shouldBe` Right
+          ( object
+              [ "type" .= ("input_image" :: Text)
+              , "image_url" .= ("data:image/png;base64,<base64 string>" :: Text)
+              ]
+          )
+
+    it "rejects a file URL with ContentFileUrlUnsupported" $ do
+      let block = object ["type" .= ("file" :: Text), "url" .= ("https://example.com/test.pdf" :: Text)]
+      convertToOpenAIDataBlock ChatCompletionsApi block
+        `shouldBe` Left (ContentFileUrlUnsupported "OpenAI Chat Completions does not support file URLs.")
+      convertToOpenAIDataBlock ResponsesApi block
+        `shouldBe` Right
+          (object ["type" .= ("input_file" :: Text), "file_url" .= ("https://example.com/test.pdf" :: Text)])
+
+    it "converts base64 files, file ids and audio" $ do
+      let pdf =
+            object
+              [ "type" .= ("file" :: Text)
+              , "base64" .= ("QQ==" :: Text)
+              , "mime_type" .= ("application/pdf" :: Text)
+              , "extras" .= object ["filename" .= ("a.pdf" :: Text)]
+              ]
+      convertToOpenAIDataBlock ChatCompletionsApi pdf
+        `shouldBe` Right
+          ( object
+              [ "type" .= ("file" :: Text)
+              , "file" .= object ["file_data" .= ("data:application/pdf;base64,QQ==" :: Text), "filename" .= ("a.pdf" :: Text)]
+              ]
+          )
+      convertToOpenAIDataBlock ResponsesApi (object ["type" .= ("file" :: Text), "file_id" .= ("f1" :: Text)])
+        `shouldBe` Right (object ["type" .= ("input_file" :: Text), "file_id" .= ("f1" :: Text)])
+      convertToOpenAIDataBlock
+        ChatCompletionsApi
+        (object ["type" .= ("audio" :: Text), "base64" .= ("QQ==" :: Text), "mime_type" .= ("audio/wav" :: Text)])
+        `shouldBe` Right
+          ( object
+              [ "type" .= ("input_audio" :: Text)
+              , "input_audio" .= object ["data" .= ("QQ==" :: Text), "format" .= ("wav" :: Text)]
+              ]
+          )
+
+    it "rejects an unsupported block and base64 without a MIME type" $ do
+      convertToOpenAIDataBlock ChatCompletionsApi (object ["type" .= ("video" :: Text)])
+        `shouldBe` Left (ContentUnsupportedBlock "Block of type video is not supported.")
+      convertToOpenAIImageBlock (object ["type" .= ("image" :: Text), "base64" .= ("QQ==" :: Text)])
+        `shouldBe` Left (ContentMissingMimeType "mime_type key is required for base64 data.")
+
+    it "builds Chat Completions and Responses request blocks" $ do
+      let text =
+            object
+              [ "type" .= ("text" :: Text)
+              , "text" .= ("hi" :: Text)
+              , "annotations" .= ([] :: [Value])
+              ]
+          reasoning = object ["type" .= ("reasoning" :: Text)]
+          image = object ["type" .= ("image" :: Text), "url" .= ("https://example.com/i.png" :: Text)]
+      chatCompletionsBlocks [text, reasoning, image]
+        `shouldBe` Right
+          [ object ["type" .= ("text" :: Text), "text" .= ("hi" :: Text)]
+          , object
+              [ "type" .= ("image_url" :: Text)
+              , "image_url" .= object ["url" .= ("https://example.com/i.png" :: Text)]
+              ]
+          ]
+      responsesBlocks [reasoning, image]
+        `shouldBe` Right
+          [ reasoning
+          , object ["type" .= ("input_image" :: Text), "image_url" .= ("https://example.com/i.png" :: Text)]
+          ]
+      chatCompletionsBlocks [object ["type" .= ("file" :: Text), "url" .= ("u" :: Text)]]
+        `shouldBe` Left (ContentFileUrlUnsupported "OpenAI Chat Completions does not support file URLs.")
