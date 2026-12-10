@@ -29,7 +29,9 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (maybeToList)
 import Data.Text (Text)
 import Data.Text qualified as Text
+import Data.Scientific (toBoundedInteger)
 import Data.Text.Lazy qualified as LazyText
+import Data.Vector qualified as Vector
 import Data.Time.Clock (UTCTime)
 import LangChain.Core.Callbacks.Base (RunId (..))
 import LangChain.Core.Tracers.Exporter (Exporter (..))
@@ -175,8 +177,8 @@ otelAttributes run =
   where
     text key value = Attribute key (AttributeText value)
     kindAttributes = case runType run of
-      RunTypeLlm -> text "gen_ai.operation.name" "text_completion" : requestModel
-      RunTypeChatModel -> text "gen_ai.operation.name" "chat" : requestModel
+      RunTypeLlm -> text "gen_ai.operation.name" "text_completion" : requestModel <> usageAttributes
+      RunTypeChatModel -> text "gen_ai.operation.name" "chat" : requestModel <> usageAttributes
       RunTypeTool ->
         [ text "gen_ai.operation.name" "execute_tool"
         , text "gen_ai.tool.name" (runName run)
@@ -193,3 +195,32 @@ otelAttributes run =
     textField _ _ = Nothing
     asText (String t) = Just t
     asText _ = Nothing
+    -- The @kwargs@ of the first generation's message, in the serialized outputs.
+    firstKwargs = do
+      Object outputs <- runOutputs run
+      Array batches <- KeyMap.lookup "generations" outputs
+      Array generations <- batches Vector.!? 0
+      Object generation <- generations Vector.!? 0
+      Object message <- KeyMap.lookup "message" generation
+      Object kwargs <- KeyMap.lookup "kwargs" message
+      pure kwargs
+    usage = do
+      kwargs <- firstKwargs
+      Object counts <- KeyMap.lookup "usage_metadata" kwargs
+      pure counts
+    usageAttributes =
+      [ Attribute key (AttributeInt n)
+      | counts <- maybeToList usage
+      , (key, field) <-
+          [ ("gen_ai.usage.input_tokens", "input_tokens")
+          , ("gen_ai.usage.output_tokens", "output_tokens")
+          , ("gen_ai.usage.total_tokens", "total_tokens")
+          ]
+      , Number number <- maybeToList (KeyMap.lookup field counts)
+      , Just n <- [toBoundedInteger number]
+      ]
+        <> [ text "gen_ai.response.model" model
+           | kwargs <- maybeToList firstKwargs
+           , Object metadata <- maybeToList (KeyMap.lookup "response_metadata" kwargs)
+           , String model <- maybeToList (KeyMap.lookup "model_name" metadata)
+           ]

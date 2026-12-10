@@ -1000,6 +1000,68 @@ spec = describe "LangChain.Core.Tracers" $ do
           textAttr s "langchain.run.type" `shouldBe` ["tool"]
           textAttr s "gen_ai.operation.name" `shouldBe` ["execute_tool"]
         other -> expectationFailure ("expected one end, got " <> show (length other))
+    it "maps a Client text_completion span with request gpt-4o, response gpt-4o-2024 and 100/200/300 tokens" $ do
+      (_, ended, dispatch) <- capture
+      let meta = eventMeta "0190a3c4-0000-7000-8000-0000000000c3" Nothing
+          usage = UsageMetadata 100 200 300 Map.empty Map.empty Nothing
+          message =
+            MessageAI
+              ( newAIMessage
+                  (setMessageResponseMetadata (Map.fromList [("model_name", String "gpt-4o-2024")]) (emptyBaseMessage (TextContent "hi")))
+                  []
+                  []
+                  (Just usage)
+              )
+          raw = object ["generations" .= [[object ["text" .= ("hi" :: Text)]]]]
+      dispatch (EvLlmStart meta (object ["model_name" .= ("gpt-4o" :: Text)]) ["p"])
+      dispatch (EvLlmEnd meta (LlmResponse [[message]] Nothing raw))
+      readIORef ended >>= \case
+        [s] -> do
+          spanKind s `shouldBe` SpanKindClient
+          textAttr s "gen_ai.operation.name" `shouldBe` ["text_completion"]
+          textAttr s "gen_ai.request.model" `shouldBe` ["gpt-4o"]
+          textAttr s "gen_ai.response.model" `shouldBe` ["gpt-4o-2024"]
+          [v | Attribute k (AttributeInt v) <- spanAttributes s, k == "gen_ai.usage.input_tokens"] `shouldBe` [100]
+          [v | Attribute k (AttributeInt v) <- spanAttributes s, k == "gen_ai.usage.output_tokens"] `shouldBe` [200]
+          [v | Attribute k (AttributeInt v) <- spanAttributes s, k == "gen_ai.usage.total_tokens"] `shouldBe` [300]
+        other -> expectationFailure ("expected one end, got " <> show (length other))
+    it "writes the common langchain.* attributes and the optional parent, tags, outputs and error" $ do
+      (_, ended, dispatch) <- capture
+      let parentMeta = eventMeta chainId Nothing
+          meta = eventMeta toolId (Just (RunId chainId))
+      dispatch (EvChainStart parentMeta (object []) (object []))
+      dispatch (EvToolStart meta (object []) "in" Nothing)
+      dispatch (EvToolEnd meta (String "ok"))
+      readIORef ended >>= \case
+        [s] -> do
+          mapM_
+            (\key -> textAttr s key `shouldSatisfy` (not . null))
+            [ "langchain.run.id"
+            , "langchain.run.name"
+            , "langchain.run.type"
+            , "langchain.trace.id"
+            , "langchain.run.inputs"
+            , "langchain.metadata"
+            , "langchain.parent_run.id"
+            , "langchain.run.outputs"
+            ]
+          textAttr s "langchain.parent_run.id" `shouldBe` [chainId]
+          textAttr s "langchain.trace.id" `shouldBe` [chainId]
+          [t | Attribute "langchain.tags" (AttributeTexts t) <- spanAttributes s] `shouldBe` [[]]
+          textAttr s "langchain.run.error" `shouldBe` []
+          textAttr s "gen_ai.tool.name" `shouldBe` textAttr s "langchain.run.name"
+        other -> expectationFailure ("expected one end, got " <> show (length other))
+    it "maps a retriever span to gen_ai.operation.name retrieval" $ do
+      (_, ended, dispatch) <- capture
+      let meta = eventMeta "0190a3c4-0000-7000-8000-0000000000d4" Nothing
+      dispatch (EvRetrieverStart meta (object []) "cats")
+      dispatch (EvRetrieverEnd meta [])
+      readIORef ended >>= \case
+        [s] -> do
+          spanKind s `shouldBe` SpanKindInternal
+          textAttr s "gen_ai.operation.name" `shouldBe` ["retrieval"]
+          textAttr s "langchain.run.inputs" `shouldBe` ["{\"query\":\"cats\"}"]
+        other -> expectationFailure ("expected one end, got " <> show (length other))
 
   describe "The evaluator interface" $ do
     it "evaluates the runs it observes" $ True `shouldBe` True
