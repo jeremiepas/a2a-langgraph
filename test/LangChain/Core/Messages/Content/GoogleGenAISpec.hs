@@ -8,11 +8,19 @@ import LangChain.Core.Messages.Content
   , BlockIndex (..)
   , Citation (..)
   , ContentBlock (..)
+  , FileContentBlock (..)
+  , ImageContentBlock (..)
+  , NonStandardContentBlock (..)
+  , ReasoningContentBlock (..)
+  , ServerToolCallContentBlock (..)
+  , ServerToolResultContentBlock (..)
+  , ServerToolStatus (..)
   , TextContentBlock (..)
   , ToolCallContentBlock (..)
   )
 import LangChain.Core.Messages.Content.GoogleGenAI
-  ( translateGenAIStringContent
+  ( translateGenAIListContent
+  , translateGenAIStringContent
   , translateGroundingMetadataToCitations
   )
 import LangChain.Core.Messages.Content.Translate (MessageView (..))
@@ -37,6 +45,16 @@ metadataOf chunk scores queries =
            ]
     , "web_search_queries" .= queries
     ]
+
+-- | A message view whose content is a list of items.
+listView :: [Value] -> MessageView
+listView items = MessageView (toJSON items) [] [] [] Map.empty Map.empty Nothing False
+
+imagesOf :: [ContentBlock] -> [ImageContentBlock]
+imagesOf blocks = [b | ImageBlock b <- blocks]
+
+callsOf :: [ContentBlock] -> [ToolCallContentBlock]
+callsOf blocks = [b | ToolCallBlock b <- blocks]
 
 spec :: Spec
 spec =
@@ -125,6 +143,78 @@ spec =
           toolCallBlockIndex call `shouldBe` Just (BlockIndexText "lc_tc_0")
           audioBlockMimeType audio `shouldBe` Just "audio/wav"
           audioBlockBase64 audio `shouldBe` Just "YWJj"
+        other -> expectationFailure ("unexpected blocks: " <> show other)
+
+    it "preserves image indices 0 and 1 and mints lc_tc_0 and lc_tc_1" $ do
+      let image index =
+            object
+              [ "type" .= ("image_url" :: String)
+              , "image_url" .= object ["url" .= ("data:image/png;base64,AAAA" :: String)]
+              , "index" .= (index :: Int)
+              ]
+          imageView = listView [image 0, image 1]
+          call callId = object ["id" .= (callId :: String), "name" .= ("f" :: String), "args" .= object []]
+          chunk callId index = object ["id" .= (callId :: String), "index" .= (index :: Int)]
+          toolView =
+            (listView [])
+              { viewContent = String ""
+              , viewToolCalls = [call "a", call "b"]
+              , viewToolCallChunks = [chunk "a" 0, chunk "b" 1]
+              }
+      fmap (map imageBlockIndex . imagesOf) (translateGenAIListContent imageView)
+        `shouldBe` Just [Just (BlockIndexInt 0), Just (BlockIndexInt 1)]
+      fmap (map imageBlockMimeType . imagesOf) (translateGenAIListContent imageView)
+        `shouldBe` Just [Just "image/png", Just "image/png"]
+      fmap (map toolCallBlockIndex . callsOf) (translateGenAIStringContent toolView)
+        `shouldBe` Just [Just (BlockIndexText "lc_tc_0"), Just (BlockIndexText "lc_tc_1")]
+
+    it "invents no index and wraps unknown items as non-standard" $ do
+      let unknown = object ["type" .= ("mystery" :: String)]
+          view = listView [unknown, String "plain", Number 3]
+      case translateGenAIListContent view of
+        Just [NonStandardBlock a, TextBlock t, NonStandardBlock b] -> do
+          nonStandardBlockValue a `shouldBe` unknown
+          nonStandardBlockIndex a `shouldBe` Nothing
+          textBlockText t `shouldBe` "plain"
+          textBlockIndex t `shouldBe` Nothing
+          nonStandardBlockValue b `shouldBe` Number 3
+        other -> expectationFailure ("unexpected blocks: " <> show other)
+
+    it "converts raw base64, function_call, file_data and thinking items" $ do
+      let items =
+            [ object ["type" .= ("image_url" :: String), "image_url" .= object ["url" .= ("QUJD" :: String)], "index" .= (2 :: Int)]
+            , object ["type" .= ("function_call" :: String), "name" .= ("f" :: String), "args" .= object [], "id" .= ("c1" :: String)]
+            , object ["type" .= ("file_data" :: String), "file_uri" .= ("gs://b/f" :: String), "mime_type" .= ("application/pdf" :: String)]
+            , object ["type" .= ("thinking" :: String), "thinking" .= ("hm" :: String), "signature" .= ("sig" :: String)]
+            , object ["type" .= ("text" :: String), "text" .= ("hi" :: String)]
+            ]
+      case translateGenAIListContent (listView items) of
+        Just [ImageBlock img, ToolCallBlock call, FileBlock file, ReasoningBlock reasoning, TextBlock text] -> do
+          imageBlockBase64 img `shouldBe` Just "QUJD"
+          imageBlockMimeType img `shouldBe` Nothing
+          imageBlockIndex img `shouldBe` Just (BlockIndexInt 2)
+          toolCallBlockId call `shouldBe` Just "c1"
+          fileBlockUrl file `shouldBe` Just "gs://b/f"
+          fileBlockMimeType file `shouldBe` Just "application/pdf"
+          reasoningBlockReasoning reasoning `shouldBe` Just "hm"
+          reasoningBlockExtras reasoning `shouldBe` Map.singleton "signature" (String "sig")
+          textBlockText text `shouldBe` "hi"
+        other -> expectationFailure ("unexpected blocks: " <> show other)
+
+    it "maps executable_code and code_execution_result to a server call and result" $ do
+      let items =
+            [ object ["type" .= ("executable_code" :: String), "executable_code" .= ("print(1)" :: String), "id" .= ("s1" :: String)]
+            , object ["type" .= ("code_execution_result" :: String), "outcome" .= (1 :: Int), "code_execution_result" .= ("1" :: String), "tool_call_id" .= ("s1" :: String)]
+            , object ["type" .= ("code_execution_result" :: String), "outcome" .= (2 :: Int)]
+            ]
+      case translateGenAIListContent (listView items) of
+        Just [ServerToolCallBlock call, ServerToolResultBlock ok, ServerToolResultBlock bad] -> do
+          serverToolCallBlockName call `shouldBe` "code_interpreter"
+          serverToolCallBlockArgs call
+            `shouldBe` object ["code" .= ("print(1)" :: String), "language" .= ("python" :: String)]
+          serverToolResultBlockStatus ok `shouldBe` ServerToolStatusSuccess
+          serverToolResultBlockOutput ok `shouldBe` Just (String "1")
+          serverToolResultBlockStatus bad `shouldBe` ServerToolStatusError
         other -> expectationFailure ("unexpected blocks: " <> show other)
 
     it "gives no text block for empty string content" $ do
