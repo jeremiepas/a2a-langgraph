@@ -1,6 +1,7 @@
 module LangChain.Core.Messages.Content.OpenAISpec (spec) where
 
 import Data.Aeson (Value (..), object, (.=))
+import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -19,6 +20,7 @@ import LangChain.Core.Messages.Content
   , ServerToolStatus (..)
   , TextContentBlock (..)
   , ToolCallContentBlock (..)
+  , contentBlockToValue
   )
 import LangChain.Core.Messages.Content.OpenAI
   ( OpenAIApi (..)
@@ -44,6 +46,12 @@ import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
 annotationKind :: Annotation -> Text
 annotationKind (CitationAnnotation _) = "citation"
 annotationKind (NonStandardAnnotation _) = "non_standard_annotation"
+
+-- | The JSON type name of a block.
+blockKind :: ContentBlock -> Maybe Value
+blockKind block = case contentBlockToValue block of
+  Object o -> KeyMap.lookup "type" o
+  _ -> Nothing
 
 -- | The MessageView of the test with the given fields. This is the view
 -- passed to the translator for the tests.
@@ -274,6 +282,45 @@ spec =
               }
       translateChunk openAITranslator view
         `shouldBe` translateMessage openAITranslator view
+
+    it "gives a chunk at index 0 and a whole message the same block kinds" $ do
+      let content = String "Hello"
+          kwargs = Map.fromList [("refusal", String "blocked")]
+          whole =
+            mkView
+              content
+              [object ["name" .= ("f" :: Text), "id" .= ("c1" :: Text), "args" .= object []]]
+              []
+              kwargs
+          chunk =
+            (mkView content [] [object ["name" .= ("f" :: Text), "id" .= ("c1" :: Text), "args" .= ("{" :: Text), "index" .= (0 :: Int)]] kwargs)
+              { viewChunkPosition = Just ChunkPositionFirst
+              , viewIsChunk = True
+              }
+          kinds = fmap (map blockKind)
+      kinds (translateMessage openAITranslator whole)
+        `shouldBe` Just (map (Just . String) ["text", "refusal", "tool_call"])
+      kinds (translateChunk openAITranslator chunk)
+        `shouldBe` Just (map (Just . String) ["text", "refusal", "tool_call_chunk"])
+      -- Without tool calls the two translations agree on every block.
+      let plain = mkView content [] [] kwargs
+      translateChunk openAITranslator plain { viewChunkPosition = Just ChunkPositionFirst, viewIsChunk = True }
+        `shouldBe` translateMessage openAITranslator plain
+
+    it "translates a Responses list the same way as a chunk and as a whole message" $ do
+      let content =
+            Array
+              ( pure
+                  ( object
+                      [ "type" .= ("text" :: Text)
+                      , "text" .= ("hi" :: Text)
+                      ]
+                  )
+              )
+          whole = mkView content [] [] Map.empty
+          chunk = whole { viewChunkPosition = Just ChunkPositionFirst, viewIsChunk = True }
+      fmap (map blockKind) (translateChunk openAITranslator chunk)
+        `shouldBe` fmap (map blockKind) (translateMessage openAITranslator whole)
 
     it "converts a base64 image to image_url with a data URI" $ do
       let block =
