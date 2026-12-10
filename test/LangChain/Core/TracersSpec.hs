@@ -33,10 +33,13 @@ import Data.Time.Clock (NominalDiffTime, UTCTime (..), addUTCTime)
 import LangChain.Core.Callbacks.Base
   ( CallbackEvent (..)
   , CallbackHandler (..)
+  , CallbackManager (..)
+  , CallbackSpec (..)
   , EventMeta (..)
   , LlmResponse (..)
   , RetryState (..)
   , RunId (..)
+  , emptyManager
   )
 import LangChain.Core.Messages
   ( Content (TextContent)
@@ -84,7 +87,8 @@ import LangChain.Core.Tracers.Base
   , runMap
   , tracerHandler
   )
-import LangChain.Core.Tracers.Context ()
+import LangChain.Core.Callbacks.Config (RunnableConfig (..), defaultRunnableConfig)
+import LangChain.Core.Tracers.Context (withHandler, withRunCollector, withTracing)
 import LangChain.Core.Tracers.Exporter ()
 import LangChain.Core.Tracers.Evaluation ()
 import LangChain.Core.Tracers.OpenTelemetry ()
@@ -661,8 +665,44 @@ spec = describe "LangChain.Core.Tracers" $ do
       map (map runId . runChildRuns) runs `shouldBe` [[], [RunId "child"]]
 
   describe "The tracing context" $ do
-    it "carries the run identifiers" $ True `shouldBe` True
-    it "carries the tags and metadata of a tracer" $ True `shouldBe` True
+    let handlersOf config = case rcCallbacks config of
+          NoCallbacks -> []
+          HandlerList handlers -> handlers
+          ManagerCallbacks manager -> managerHandlers manager
+        dispatchAll config event = mapM_ (\h -> handlerOn h event) (handlersOf config)
+        chainMeta = eventMeta "chain" Nothing
+        chainSerialized = object ["id" .= (["chain"] :: [Text])]
+        runChain config = do
+          dispatchAll config (EvChainStart chainMeta chainSerialized (object []))
+          dispatchAll config (EvChainEnd chainMeta (object []))
+    it "collects the chain inside the block, leaves the caller config without callbacks and does not collect after" $ do
+      let caller = defaultRunnableConfig
+      collector <-
+        withRunCollector caller $ \config collector -> do
+          runChain config
+          pure collector
+      map runId <$> collectedRuns collector `shouldReturn` [RunId "chain"]
+      case rcCallbacks caller of
+        NoCallbacks -> pure ()
+        _ -> expectationFailure "the caller configuration gained callbacks"
+      runChain caller
+      length <$> collectedRuns collector `shouldReturn` 1
+    it "adds no second handler when the configuration already holds one named exporter" $ do
+      tracer <- newTracer "exporter" (defaultTracerHooks (\_ -> pure ()))
+      let existing = withHandler (tracerHandler tracer) defaultRunnableConfig
+      withTracing tracer existing (pure . length . handlersOf) `shouldReturn` 1
+    it "starts a NoCallbacks list, appends to HandlerList and adds an inheritable ManagerCallbacks handler" $ do
+      tracer <- newTracer "t" (defaultTracerHooks (\_ -> pure ()))
+      let handler = tracerHandler tracer
+          other = (tracerHandler tracer) {handlerName = "other"}
+      map handlerName (handlersOf (withHandler handler defaultRunnableConfig)) `shouldBe` ["t"]
+      let listed = defaultRunnableConfig {rcCallbacks = HandlerList [other]}
+      map handlerName (handlersOf (withHandler handler listed)) `shouldBe` ["other", "t"]
+      let managed = defaultRunnableConfig {rcCallbacks = ManagerCallbacks emptyManager}
+      case rcCallbacks (withHandler handler managed) of
+        ManagerCallbacks manager ->
+          map handlerName (managerInheritableHandlers manager) `shouldBe` ["t"]
+        _ -> expectationFailure "expected a manager"
 
   describe "The usage handler" $ do
     it "accumulates the input and output tokens" $ True `shouldBe` True

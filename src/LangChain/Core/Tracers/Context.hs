@@ -3,9 +3,72 @@
 -- Licensed under the MIT License; see LICENSE.
 --
 
--- | The context of a tracer.
+-- | The tracing context.
 --
--- The tracer context carries the run identifiers and the tags and metadata that
--- a tracer needs to report its events.
+-- Two blocks replace the context variables of @tracers/context.py@: one turns
+-- tracing on for a block and one collects the runs of a block. Each block adds
+-- its handler to the configuration it is given and passes the result to the
+-- action; the caller's configuration is a value and stays unchanged.
 module LangChain.Core.Tracers.Context
-  ( ) where
+  ( withHandler
+  , withTracing
+  , withRunCollector
+  , withRunCollectorFor
+  ) where
+
+import Data.UUID (UUID)
+import LangChain.Core.Callbacks.Base
+  ( CallbackHandler (..)
+  , CallbackSpec (..)
+  , addHandler
+  )
+import LangChain.Core.Callbacks.Config (RunnableConfig (..))
+import LangChain.Core.Tracers.Base (Tracer, tracerHandler)
+import LangChain.Core.Tracers.RunCollector
+  ( RunCollector
+  , newRunCollector
+  , runCollectorTracer
+  )
+
+-- | Add a handler to the callbacks of a configuration.
+--
+-- A call without callbacks gets a one-handler list, a handler list gets the
+-- handler appended, and a manager gets an inheritable handler. A handler whose
+-- name is already present is not added a second time.
+withHandler :: CallbackHandler -> RunnableConfig -> RunnableConfig
+withHandler handler config = config {rcCallbacks = callbacks}
+  where
+    callbacks = case rcCallbacks config of
+      NoCallbacks -> HandlerList [handler]
+      HandlerList handlers
+        | any sameName handlers -> HandlerList handlers
+        | otherwise -> HandlerList (handlers <> [handler])
+      ManagerCallbacks manager ->
+        ManagerCallbacks (addHandler True handler manager)
+    sameName other = handlerName other == handlerName handler
+
+-- | Run an action with tracing turned on.
+--
+-- The action receives the configuration completed with the tracer; a tracer
+-- whose name is already present is not added twice.
+withTracing :: Tracer -> RunnableConfig -> (RunnableConfig -> IO a) -> IO a
+withTracing tracer config action =
+  action (withHandler (tracerHandler tracer) config)
+
+-- | Run an action that collects the root runs of the block.
+--
+-- The collector is built without a reference example identifier.
+withRunCollector ::
+  RunnableConfig -> (RunnableConfig -> RunCollector -> IO a) -> IO a
+withRunCollector = withRunCollectorFor Nothing
+
+-- | Run an action that collects the root runs of the block, setting the given
+-- reference example identifier on every collected run.
+withRunCollectorFor ::
+  Maybe UUID ->
+  RunnableConfig ->
+  (RunnableConfig -> RunCollector -> IO a) ->
+  IO a
+withRunCollectorFor exampleId config action = do
+  collector <- newRunCollector exampleId
+  action (withHandler (tracerHandler (runCollectorTracer collector)) config) collector
