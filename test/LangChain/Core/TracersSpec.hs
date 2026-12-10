@@ -104,7 +104,14 @@ import LangChain.Core.Tracers.Exporter
   , newExporterTracer
   , waitForExporter
   )
-import LangChain.Core.Tracers.Evaluation ()
+import LangChain.Core.Tracers.Evaluation
+  ( EvaluationResult (..)
+  , EvaluationSettings (..)
+  , EvaluatorTracer (..)
+  , defaultEvaluationSettings
+  , evaluationLog
+  , newEvaluatorTracer
+  )
 import LangChain.Core.Tracers.OpenTelemetry
   ( Attribute (..)
   , AttributeValue (..)
@@ -1064,6 +1071,48 @@ spec = describe "LangChain.Core.Tracers" $ do
         other -> expectationFailure ("expected one end, got " <> show (length other))
 
   describe "The evaluator interface" $ do
-    it "evaluates the runs it observes" $ True `shouldBe` True
-    it "checks the runs against assertions" $ True `shouldBe` True
-    it "fails against failing assertions" $ True `shouldBe` True
+    let result key =
+          EvaluationResult key Nothing Nothing Nothing Nothing Nothing Nothing Map.empty
+        recording calls key = \run example -> do
+          modifyIORef' calls ((runOutputs run, example) :)
+          pure [result key]
+        completeChain outputs tracer = do
+          let meta = eventMeta "chain" Nothing
+          mapM_
+            (handlerOn (tracerHandler (evaluatorTracer tracer)))
+            [EvChainStart meta (object []) (object []), EvChainEnd meta outputs]
+        sinkInto sunk = \_ results -> modifyIORef' sunk (results :)
+    it "calls both evaluators once with {ok: true} and sends their two results" $ do
+      calls <- newIORef []
+      sunk <- newIORef []
+      tracer <-
+        newEvaluatorTracer
+          defaultEvaluationSettings {evaluationSink = sinkInto sunk}
+          [recording calls "a", recording calls "b"]
+      completeChain (object ["ok" .= True]) tracer
+      readIORef calls `shouldReturn` replicate 2 (Just (object ["ok" .= True]), Nothing)
+      readIORef sunk `shouldReturn` [[result "a", result "b"]]
+      map snd <$> evaluationLog tracer `shouldReturn` [[result "a", result "b"]]
+    it "skips a run with no outputs by default and evaluates it once when the setting is off" $ do
+      calls <- newIORef []
+      skipping <- newEvaluatorTracer defaultEvaluationSettings [recording calls "a"]
+      completeChain (object []) skipping
+      (length <$> readIORef calls) `shouldReturn` 0
+      evaluating <-
+        newEvaluatorTracer defaultEvaluationSettings {evaluationSkipUnfinished = False} [recording calls "a"]
+      completeChain (object []) evaluating
+      (length <$> readIORef calls) `shouldReturn` 1
+    it "passes Just {answer: 42} to the evaluator for example id 57e42c57-8c79-4d9f-8765-bf6cd3a98055" $ do
+      calls <- newIORef []
+      let exampleId = UUID.fromString "57e42c57-8c79-4d9f-8765-bf6cd3a98055"
+          answer = object ["answer" .= (42 :: Int)]
+      tracer <-
+        newEvaluatorTracer
+          defaultEvaluationSettings {evaluationLookupExample = \_ -> pure (Just answer)}
+          [recording calls "a"]
+      run <- newRun (RunId "r") "root" RunTypeChain (object [])
+      onPersistRun
+        (tracerHooks (evaluatorTracer tracer))
+        run {runOutputs = Just (object ["ok" .= True]), runReferenceExampleId = exampleId}
+      readIORef calls `shouldReturn` [(Just (object ["ok" .= True]), Just answer)]
+      map fst <$> evaluationLog tracer `shouldReturn` [(RunId "r", exampleId)]
