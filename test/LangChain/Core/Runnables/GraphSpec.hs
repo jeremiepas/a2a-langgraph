@@ -10,8 +10,12 @@ import LangChain.Core.Runnables.Graph.Types
   , Node (..)
   , NodeData (..)
   , NodeStyles (..)
+  , addEdge
+  , addNode
   , defaultNodeStyles
   , emptyGraph
+  , extend
+  , reid
   )
 
 -- | A graph of two nodes and one edge.
@@ -37,3 +41,36 @@ spec = describe "the drawable graph types" $ do
   it "has the default node styles" $
     (nodeStyleDefault defaultNodeStyles, nodeStyleFirst defaultNodeStyles, nodeStyleLast defaultNodeStyles)
       `shouldBe` ("fill:#f2f0ff,line-height:1.2", "fill-opacity:0", "fill:#bfb6fc")
+  it "refuses a duplicate identifier with Node with id <id> already exists" $
+    addNode (Node "a" "other" Nothing Nothing) twoNodeGraph
+      `shouldBe` Left "Node with id a already exists"
+  it "adds a node with a new identifier" $
+    fmap (Map.keys . graphNodes) (addNode (Node "c" "c" Nothing Nothing) twoNodeGraph)
+      `shouldBe` Right ["a", "b", "c"]
+  it "refuses an edge whose source or target is missing" $ do
+    addEdge (Edge "x" "b" Nothing False) twoNodeGraph `shouldBe` Left "Source node x not in graph"
+    addEdge (Edge "a" "y" Nothing False) twoNodeGraph `shouldBe` Left "Target node y not in graph"
+    fmap (length . graphEdges) (addEdge (Edge "b" "a" Nothing True) twoNodeGraph) `shouldBe` Right 2
+  it "extends a subgraph with a prefix" $ do
+    let g = extend "sub" twoNodeGraph emptyGraph
+    Map.keys (graphNodes g) `shouldBe` ["sub:a", "sub:b"]
+    graphEdges g `shouldBe` [Edge "sub:a" "sub:b" Nothing False]
+    fmap nodeName (Map.lookup "sub:a" (graphNodes g)) `shouldBe` Just "a"
+  it "extends without a prefix keeping the identifiers" $
+    Map.keys (graphNodes (extend "" twoNodeGraph emptyGraph)) `shouldBe` ["a", "b"]
+  it "re-ids repeated names name_1, name_2" $ do
+    let u1 = "00000000-0000-0000-0000-000000000001"
+        u2 = "00000000-0000-0000-0000-000000000002"
+        u3 = "00000000-0000-0000-0000-000000000003"
+        g = emptyGraph
+          { graphNodes = Map.fromList
+              [ (u1, Node u1 "step" Nothing Nothing)
+              , (u2, Node u2 "step" Nothing Nothing)
+              , (u3, Node u3 "end" Nothing Nothing)
+              , ("keep", Node "keep" "step" Nothing Nothing)
+              ]
+          , graphEdges = [Edge u1 u2 Nothing False, Edge u2 u3 Nothing False]
+          }
+        r = reid g
+    Map.keys (graphNodes r) `shouldBe` ["end", "keep", "step_1", "step_2"]
+    graphEdges r `shouldBe` [Edge "step_1" "step_2" Nothing False, Edge "step_2" "end" Nothing False]

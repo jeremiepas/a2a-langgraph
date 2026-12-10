@@ -13,6 +13,10 @@ module LangChain.Core.Runnables.Graph.Types
   ( -- * The graph
     Graph (..)
   , emptyGraph
+  , addNode
+  , addEdge
+  , extend
+  , reid
   , -- * A node
     Node (..)
   , NodeData (..)
@@ -25,9 +29,11 @@ module LangChain.Core.Runnables.Graph.Types
   ) where
 
 import Data.Aeson (Value)
+import Data.Char (isHexDigit)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
+import qualified Data.Text as T
 
 -- | The data a node carries: the runnable it stands for or the name of a schema.
 -- A node with no data holds 'Nothing' in 'nodeData'.
@@ -76,6 +82,63 @@ data Graph = Graph
 -- | The graph with no node and no edge.
 emptyGraph :: Graph
 emptyGraph = Graph Map.empty []
+
+-- | Add a node to a graph. Fails with @Node with id \<id\> already exists@ when
+-- the identifier is already used (@Graph.add_node@).
+addNode :: Node -> Graph -> Either Text Graph
+addNode node g
+  | Map.member (nodeId node) (graphNodes g) =
+      Left ("Node with id " <> nodeId node <> " already exists")
+  | otherwise = Right g {graphNodes = Map.insert (nodeId node) node (graphNodes g)}
+
+-- | Add an edge to a graph. Fails when its source or its target is not a node
+-- of the graph (@Graph.add_edge@).
+addEdge :: Edge -> Graph -> Either Text Graph
+addEdge e g
+  | not (Map.member (edgeSource e) (graphNodes g)) =
+      Left ("Source node " <> edgeSource e <> " not in graph")
+  | not (Map.member (edgeTarget e) (graphNodes g)) =
+      Left ("Target node " <> edgeTarget e <> " not in graph")
+  | otherwise = Right g {graphEdges = graphEdges g ++ [e]}
+
+-- | Add the nodes and edges of a subgraph, prefixing every identifier with
+-- @prefix:@ when the prefix is not empty (@Graph.extend@). The first and last
+-- nodes of the subgraph are not returned; callers read them from the subgraph.
+extend :: Text -> Graph -> Graph -> Graph
+extend prefix sub g =
+  g
+    { graphNodes = Map.union (graphNodes g) (Map.fromList (map renameNode (Map.elems (graphNodes sub))))
+    , graphEdges = graphEdges g ++ map renameEdge (graphEdges sub)
+    }
+  where
+    prefixed i = if T.null prefix then i else prefix <> ":" <> i
+    renameNode n = let n' = n {nodeId = prefixed (nodeId n)} in (nodeId n', n')
+    renameEdge e = e {edgeSource = prefixed (edgeSource e), edgeTarget = prefixed (edgeTarget e)}
+
+-- | Re-identify the nodes with readable names (@Graph.reid@). A node whose
+-- identifier is a UUID takes its name, or @name_1@, @name_2@ ... when the name
+-- repeats, numbered in identifier order; other identifiers are kept.
+reid :: Graph -> Graph
+reid g = g {graphNodes = Map.fromList [(nodeId n, n) | n <- renamed], graphEdges = map renameEdge (graphEdges g)}
+  where
+    byName = Map.fromListWith (flip (++)) [(nodeName n, [nodeId n]) | n <- Map.elems (graphNodes g)]
+    labels = Map.fromList
+      [ (i, label)
+      | (name, ids) <- Map.toList byName
+      , (k, i) <- zip [1 :: Int ..] ids
+      , let label = case ids of
+              [_] -> name
+              _ -> name <> "_" <> T.pack (show k)
+      ]
+    newId i
+      | isUuid i = Map.findWithDefault i i labels
+      | otherwise = i
+    renamed = [n {nodeId = newId (nodeId n)} | n <- Map.elems (graphNodes g)]
+    renameEdge e = e {edgeSource = newId (edgeSource e), edgeTarget = newId (edgeTarget e)}
+
+-- | Whether a text has the shape of a UUID: 8-4-4-4-12 hexadecimal digits.
+isUuid :: Text -> Bool
+isUuid t = map T.length (T.splitOn "-" t) == [8, 4, 4, 4, 12] && T.all (\c -> c == '-' || isHexDigit c) t
 
 -- | The curve used to join the nodes when a graph is drawn, named as in Mermaid.
 data CurveStyle
