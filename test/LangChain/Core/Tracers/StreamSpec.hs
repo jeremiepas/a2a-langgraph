@@ -30,7 +30,9 @@ import LangChain.Core.Tracers.Stream.Patch
   , applyOperation
   , RunLog (..)
   , RunLogPatch (..)
+  , addJsonValues
   , applyPatch
+  , diffValues
   , combineLog
   , combinePatches
   , logOperationJSON
@@ -254,6 +256,28 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       one (LogOperation PatchRemove "/a" Nothing) `shouldBe` one (LogOperation PatchRemove "/a" Nothing)
       RunLog [] Null `shouldBe` RunLog [] Null
       (RunLog [] Null == RunLog [] (object [])) `shouldBe` False
+    it "produces one add /alist/1 from the growing list diff" $
+      diffValues (Just (alist ["0"])) (alist ["0", "1"])
+        `shouldBe` [LogOperation PatchAdd "/alist/1" (Just (String "1"))]
+    it "produces no operation for an equal pair" $
+      diffValues (Just (alist ["0"])) (alist ["0"]) `shouldBe` []
+    it "produces one replace at the empty path for an absent left side" $
+      diffValues Nothing (alist ["0"])
+        `shouldBe` [LogOperation PatchReplace "" (Just (alist ["0"]))]
+    it "diffs object keys and scalars" $
+      diffValues (Just (object ["a" .= (1 :: Int), "b" .= (2 :: Int)])) (object ["a" .= (3 :: Int), "c" .= (4 :: Int)])
+        `shouldBe`
+          [ LogOperation PatchReplace "/a" (Just (Number 3))
+          , LogOperation PatchRemove "/b" Nothing
+          , LogOperation PatchAdd "/c" (Just (Number 4))
+          ]
+    it "merges objects, concatenates lists and refuses mismatched values on addJsonValues" $ do
+      addJsonValues (alist ["0"]) (alist ["1"]) `shouldBe` Just (alist ["0", "1"])
+      addJsonValues (String "a") (String "b") `shouldBe` Just (String "ab")
+      addJsonValues (Number 1) (Number 2) `shouldBe` Just (Number 3)
+      addJsonValues (object ["x" .= (1 :: Int)]) (object ["y" .= (2 :: Int)])
+        `shouldBe` Just (object ["x" .= (1 :: Int), "y" .= (2 :: Int)])
+      addJsonValues (String "a") (Number 1) `shouldBe` Nothing
     it "writes an operation with op, path and value and no value for a remove" $ do
       logOperationJSON (LogOperation PatchAdd "/a" (Just (Number 1)))
         `shouldBe` object ["op" .= ("add" :: Text), "path" .= ("/a" :: Text), "value" .= (1 :: Int)]

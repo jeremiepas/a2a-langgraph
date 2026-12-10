@@ -17,6 +17,8 @@ module LangChain.Core.Tracers.Stream.Patch
   , RunLog (..)
   , combinePatches
   , combineLog
+  , diffValues
+  , addJsonValues
   , logOperationJSON
   , runLogPatchJSON
   ) where
@@ -25,6 +27,7 @@ import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Char (isDigit)
+import Data.List (nub, sort)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Vector as V
@@ -161,6 +164,54 @@ combinePatches (RunLogPatch a) (RunLogPatch b) =
 combineLog :: RunLog -> RunLogPatch -> Either PatchError RunLog
 combineLog (RunLog ops st) (RunLogPatch new) =
   RunLog (ops ++ new) <$> applyPatch st new
+
+-- | The operations that turn the left value into the right one. An absent left
+-- value is one @replace@ at the empty path; equal values give no operation;
+-- objects diff key by key in sorted order; arrays diff by common index, an
+-- extra right element is an @add@ at its index and an extra left element a
+-- @remove@, from the last index down; any other pair is one @replace@.
+diffValues :: Maybe Value -> Value -> [LogOperation]
+diffValues Nothing new = [LogOperation PatchReplace "" (Just new)]
+diffValues (Just old) new = go "" old new
+  where
+    go path a b
+      | a == b = []
+      | otherwise = case (a, b) of
+          (Object x, Object y) ->
+            let keys = sort (nub (KeyMap.keys x ++ KeyMap.keys y))
+             in concatMap (objKey path x y) keys
+          (Array x, Array y) ->
+            let n = min (V.length x) (V.length y)
+                common = concat [go (child path (T.pack (show i))) (x V.! i) (y V.! i) | i <- [0 .. n - 1]]
+                added = [LogOperation PatchAdd (child path (T.pack (show i))) (Just (y V.! i)) | i <- [n .. V.length y - 1]]
+                removed = [LogOperation PatchRemove (child path (T.pack (show i))) Nothing | i <- reverse [n .. V.length x - 1]]
+             in common ++ added ++ removed
+          _ -> [LogOperation PatchReplace path (Just b)]
+    objKey path x y k =
+      let p = child path (escape (Key.toText k))
+       in case (KeyMap.lookup k x, KeyMap.lookup k y) of
+            (Just _, Nothing) -> [LogOperation PatchRemove p Nothing]
+            (Nothing, Just b) -> [LogOperation PatchAdd p (Just b)]
+            (Just a, Just b) -> go p a b
+            (Nothing, Nothing) -> []
+    child path tok = path <> "/" <> tok
+    escape = T.replace "/" "~1" . T.replace "~" "~0"
+
+-- | The structural @+@ of two output chunks: objects merge key by key (a key on
+-- both sides adds recursively, a key on one side is taken), arrays
+-- concatenate, texts append and numbers add; any other pair is 'Nothing', which
+-- tells the driver to restart the final output at the new chunk.
+addJsonValues :: Value -> Value -> Maybe Value
+addJsonValues (Object a) (Object b) =
+  Object <$> sequenceA (KeyMap.unionWith merge (fmap Just a) (fmap Just b))
+  where
+    merge (Just x) (Just y) = addJsonValues x y
+    merge x Nothing = x
+    merge Nothing y = y
+addJsonValues (Array a) (Array b) = Just (Array (a V.++ b))
+addJsonValues (String a) (String b) = Just (String (a <> b))
+addJsonValues (Number a) (Number b) = Just (Number (a + b))
+addJsonValues _ _ = Nothing
 
 -- | The JSON form of an operation: @op@, @path@ and, except for a removal,
 -- @value@.
