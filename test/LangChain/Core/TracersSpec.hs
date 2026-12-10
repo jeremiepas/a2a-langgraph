@@ -1,3 +1,5 @@
+{-# OPTIONS_GHC -Wno-unused-imports #-}
+
 -- | The tests of the tracer layer of the @a2a-langgraph-core-tracers@ change.
 --
 -- Each of the @a2a-langgraph-core-tracers@ OpenSpec requirements is grouped into
@@ -127,7 +129,63 @@ import LangChain.Core.Tracers.RunCollector (collectedRuns, newRunCollector, runC
 import Data.UUID qualified as UUID
 import LangChain.Core.Tracers.StdOut (breadcrumbs, elapsed, functionCallbackHandler, renderJson)
 import LangChain.Core.Tracers.Usage (newUsageMetadataHandler, usageHandler, usageMetadata, withUsageMetadata)
-import LangChain.Core.Tracers ()
+import Data.List (isInfixOf)
+import LangChain.Core.Tracers qualified as T
+import LangChain.Core.Tracers
+  ( Attribute
+  , BaseTracer
+  , Exporter
+  , ExporterSettings
+  , ExporterTracer
+  , EvaluationResult
+  , EvaluationSettings
+  , EvaluatorTracer
+  , Run
+  , RunCollector
+  , RunEvaluator
+  , RunEvent
+  , RunType
+  , Span
+  , SpanKind
+  , SpanSink
+  , SpanStatus
+  , Tracer (tracerCore, tracerName)
+  , TracerError
+  , TracerHooks
+  , UsageMetadataHandler
+  , breadcrumbs
+  , consoleCallbackHandler
+  , copyWithMetadataDefaults
+  , defaultExporterSettings
+  , defaultTracerHooks
+  , elapsed
+  , functionCallbackHandler
+  , newEvaluatorTracer
+  , newExporterTracer
+  , newRun
+  , newRunCollector
+  , newTracer
+  , newTracerWith
+  , newUsageMetadataHandler
+  , orderMap
+  , otelAttributes
+  , otelExporter
+  , renderJson
+  , runCollectorTracer
+  , runElapsed
+  , runMap
+  , runMetadata
+  , tracerErrorMessage
+  , tracerHandler
+  , usageHandler
+  , usageMetadata
+  , waitForExporter
+  , withHandler
+  , withRunCollector
+  , withRunCollectorFor
+  , withTracing
+  , withUsageMetadata
+  )
 
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldReturn, shouldSatisfy)
 
@@ -1140,3 +1198,14 @@ spec = describe "LangChain.Core.Tracers" $ do
       waitForEvaluators tracer
       (length <$> readIORef calls) `shouldReturn` 2
       readIORef sunk `shouldReturn` [[result "slow", result "fast"]]
+
+  describe "The umbrella module" $ do
+    it "exports every name later changes must reuse" $ do
+      -- The import list of the umbrella names each of them, so a missing export
+      -- fails the build; the names are not used otherwise.
+      run <- T.newRun (RunId "u") "umbrella" T.RunTypeChain Null
+      T.runMetadata run `shouldBe` Map.empty
+    it "exports no event-stream name" $ do
+      source <- readFile "src/LangChain/Core/Tracers.hs"
+      let leaks = [n | n <- ["RunLog", "RunLogPatch", "LogStreamCallbackHandler"], n `isInfixOf` source]
+      leaks `shouldBe` []

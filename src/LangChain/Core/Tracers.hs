@@ -5,9 +5,90 @@
 
 -- | The tracer layer of @langchain-core@.
 --
--- The submodules carry their own documentation: the run schema and its context,
--- the base tracer, the standard-out tracer, the run collector, the token and
--- cost usage, the export tracer, the OpenTelemetry tracer and the evaluation
--- tracer.
+-- This umbrella re-exports the public names of the submodules: the run schema,
+-- the base tracer, the standard-out tracer, the run collector, the token usage
+-- handler, the tracing blocks, the exporter interface, the OpenTelemetry
+-- exporter and the evaluation tracer. The run-log names of the event-stream
+-- layer are not part of it.
 module LangChain.Core.Tracers
-  () where
+  ( -- * The run record
+    Run (..)
+  , RunType (..)
+  , RunEvent (..)
+  , newRun
+  , runMetadata
+  , runElapsed
+
+    -- * The base tracer
+  , Tracer (..)
+  , BaseTracer
+  , TracerHooks (..)
+  , defaultTracerHooks
+  , newTracer
+  , newTracerWith
+  , runMap
+  , orderMap
+  , tracerHandler
+  , TracerError (..)
+  , tracerErrorMessage
+
+    -- * The console tracer
+  , functionCallbackHandler
+  , consoleCallbackHandler
+  , elapsed
+  , renderJson
+  , breadcrumbs
+
+    -- * The run collector
+  , RunCollector (..)
+  , newRunCollector
+  , runCollectorTracer
+
+    -- * The usage handler
+  , UsageMetadataHandler
+  , newUsageMetadataHandler
+  , usageMetadata
+  , usageHandler
+  , withUsageMetadata
+
+    -- * The tracing blocks
+  , withTracing
+  , withRunCollector
+  , withRunCollectorFor
+  , withHandler
+
+    -- * The exporter interface
+  , Exporter (..)
+  , ExporterSettings (..)
+  , defaultExporterSettings
+  , ExporterTracer (..)
+  , newExporterTracer
+  , copyWithMetadataDefaults
+  , waitForExporter
+
+    -- * The OpenTelemetry exporter
+  , Span (..)
+  , SpanKind (..)
+  , SpanStatus (..)
+  , Attribute (..)
+  , SpanSink (..)
+  , otelExporter
+  , otelAttributes
+
+    -- * The evaluator interface
+  , EvaluationResult (..)
+  , RunEvaluator
+  , EvaluationSettings (..)
+  , EvaluatorTracer (..)
+  , newEvaluatorTracer
+  ) where
+
+import LangChain.Core.Tracers.Base
+import LangChain.Core.Tracers.Context
+import LangChain.Core.Tracers.Evaluation
+import LangChain.Core.Tracers.Exporter
+import LangChain.Core.Tracers.OpenTelemetry
+import LangChain.Core.Tracers.RunCollector
+import LangChain.Core.Tracers.Schemas
+import LangChain.Core.Tracers.StdOut
+import LangChain.Core.Tracers.Usage
