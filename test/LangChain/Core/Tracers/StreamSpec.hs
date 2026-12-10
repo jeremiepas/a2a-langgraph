@@ -5,6 +5,7 @@ import Control.Monad (forM_)
 import LangChain.Core.Tracers.Stream.Memory
   ( MemoryStream
   , memoryClose
+  , memoryDrain
   , memoryReceive
   , memorySend
   , newMemoryStream
@@ -51,6 +52,18 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
         memoryClose m
       r <- sequence (replicate 4 (memoryReceive m))
       r `shouldBe` [Just 0, Just 1, Just 2, Nothing]
+    it "drains every queued item without waiting and leaves the channel open" $ do
+      m <- newMemoryStream
+      mapM_ (memorySend m) [0, 1, 2 :: Int]
+      memoryDrain m >>= (`shouldBe` [0, 1, 2])
+      memoryDrain m >>= (`shouldBe` [])
+      memorySend m 3
+      memoryDrain m >>= (`shouldBe` [3])
+      memoryClose m
+      memoryReceive m >>= (`shouldBe` Nothing)
+    it "drains an empty channel to []" $ do
+      m <- newMemoryStream :: IO (MemoryStream Int)
+      memoryDrain m >>= (`shouldBe` [])
   describe "monotonic time-ordered run identifiers" $ pure ()
   describe "the record of a stream event" $ pure ()
   describe "start events and the inputs they carry" $ pure ()
