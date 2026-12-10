@@ -10,6 +10,7 @@ module LangChain.Core.Tracers.Stream.Event
   , EventMeta (..)
   , CallbackEvent (..)
   , CallbackHandler (..)
+  , LlmResponse (..)
   , InputState (..)
   , RunInfo (..)
   , EventStreamState (..)
@@ -23,7 +24,7 @@ module LangChain.Core.Tracers.Stream.Event
 
 import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar, readMVar)
 import Control.Exception (Exception, throwIO)
-import Data.Aeson (Value (..), object, (.=))
+import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -81,6 +82,26 @@ data CallbackEvent
   | -- | A new token of an LLM or chat model run: the meta, the token and the
     -- message chunk (in its JSON form) when the callback supplies one.
     EvLlmNewToken EventMeta Text (Maybe Value)
+  | -- | An LLM or chat model end: the meta and the model result.
+    EvLlmEnd EventMeta LlmResponse
+  | -- | A tool end: the meta and the tool's output.
+    EvToolEnd EventMeta Value
+  | -- | A retriever end: the meta and the documents in their JSON form.
+    EvRetrieverEnd EventMeta [Value]
+  | -- | A tool error: the meta, the rendered error and the tool-call
+    -- identifier carried by the error event, when there is one.
+    EvToolError EventMeta Text (Maybe Text)
+  deriving (Eq, Show)
+
+-- | The result of a model call, as the end events read it.
+data LlmResponse = LlmResponse
+  { llmResponseGenerations :: [[Value]]
+  -- ^ The batches of generations, each message in its JSON form.
+  , llmResponseGenerationInfo :: [[Value]]
+  -- ^ The @generation_info@ of the matching generation; null when absent.
+  , llmResponseOutput :: Value
+  -- ^ The model output (@llm_output@); null when absent.
+  }
   deriving (Eq, Show)
 
 -- | A callback handler: a name and the action run for every event. An
@@ -184,20 +205,45 @@ handleEvent flt st ev = case ev of
   EvRetrieverStart meta serialized query ->
     start meta "retriever" serialized (InputValue (object ["query" .= query])) ToolCallAbsent
   EvChainEnd meta output ->
+    endRun meta (const True) $ \info ->
+      Right (EventJson output, inputOf info)
+  EvLlmEnd meta response ->
+    endRun meta (`elem` ["llm", "chat_model"]) $ \info ->
+      if runInfoType info == "chat_model"
+        then
+          let firstMessage = case concat (take 1 (filter (not . null) (llmResponseGenerations response))) of
+                (m : _) -> m
+                [] -> Null
+           in Right (EventMessage firstMessage, inputOf info)
+        else Right (EventJson (llmResult response), inputOf info)
+  EvToolEnd meta output ->
+    endRun meta (== "tool") $ \info ->
+      Right (EventJson output, inputOf info)
+  EvRetrieverEnd meta documents ->
+    endRun meta (== "retriever") $ \info ->
+      Right (EventJson (toJSON documents), inputOf info)
+  EvToolError meta err errToolCallId ->
     let rid = emRunId meta
      in case Map.lookup rid (eventRuns st) of
+          Just info
+            | runInfoType info == "tool" -> case runInfoInputs info of
+                InputValue input ->
+                  let st' = st {eventRuns = Map.delete rid (eventRuns st)}
+                      toolCallId = case errToolCallId of
+                        Just i -> ToolCallId i
+                        Nothing -> case runInfoToolCallId info of
+                          ToolCallAbsent -> ToolCallNull
+                          other -> other
+                      dat =
+                        emptyEventData
+                          { edError = Just (EventText err)
+                          , edInput = Just (EventJson input)
+                          , edToolCallId = toolCallId
+                          }
+                   in (st', send info rid "error" dat st')
+                _ -> (st, Left (ToolRunInputsMissing rid))
+            | otherwise -> (st, Left (UnexpectedEventRunType rid (runInfoType info)))
           Nothing -> (st, Left (EventRunNotFound rid))
-          Just info ->
-            let st' = st {eventRuns = Map.delete rid (eventRuns st)}
-                input = case runInfoInputs info of
-                  InputValue v -> v
-                  _ -> object []
-                dat =
-                  emptyEventData
-                    { edOutput = Just (EventJson output)
-                    , edInput = Just (EventJson input)
-                    }
-             in (st', send info rid "end" dat st')
   EvLlmNewToken meta token mchunk ->
     let rid = emRunId meta
      in case Map.lookup rid (eventRuns st) of
@@ -220,6 +266,48 @@ handleEvent flt st ev = case ev of
                   (st, send info rid "stream" (emptyEventData {edChunk = Just (EventText token)}) st)
                 other -> (st, Left (UnexpectedEventRunType rid other))
   where
+    inputOf info = case runInfoInputs info of
+      InputValue v -> v
+      _ -> object []
+    -- Pop the run after checking its type, and emit the end event whose
+    -- output the builder gives with the input recorded at the start. A tool
+    -- end requires the recorded input, as the Python helper does.
+    endRun meta okType build =
+      let rid = emRunId meta
+       in case Map.lookup rid (eventRuns st) of
+            Nothing -> (st, Left (EventRunNotFound rid))
+            Just info
+              | not (okType (runInfoType info)) ->
+                  (st, Left (UnexpectedEventRunType rid (runInfoType info)))
+              | runInfoType info == "tool" && runInfoInputs info == InputAbsent ->
+                  (st, Left (ToolRunInputsMissing rid))
+              | otherwise -> case build info of
+                  Left err -> (st, Left err)
+                  Right (output, input) ->
+                    let st' = st {eventRuns = Map.delete rid (eventRuns st)}
+                        dat =
+                          emptyEventData
+                            { edOutput = Just output
+                            , edInput = Just (EventJson input)
+                            }
+                     in (st', send info rid "end" dat st')
+    llmResult response =
+      object
+        [ "generations"
+            .= [ [ object
+                     [ "text" .= messageText g
+                     , "generation_info" .= info
+                     , "type" .= ("Generation" :: Text)
+                     ]
+                 | (g, info) <- zip batch (infos ++ repeat Null)
+                 ]
+               | (batch, infos) <- zip (llmResponseGenerations response) (llmResponseGenerationInfo response ++ repeat [])
+               ]
+        , "llm_output" .= llmResponseOutput response
+        ]
+    messageText m = case m of
+      Object o | Just (String t) <- KeyMap.lookup "content" o -> t
+      _ -> ""
     start meta typ serialized stored toolCallId =
       let info =
             RunInfo

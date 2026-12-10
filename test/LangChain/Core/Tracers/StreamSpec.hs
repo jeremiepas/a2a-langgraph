@@ -12,6 +12,7 @@ import LangChain.Core.Tracers.Stream.Event
   , EventStreamHandler (..)
   , EventStreamState (..)
   , InputState (..)
+  , LlmResponse (..)
   , RunId (..)
   , RunInfo (..)
   , StreamError (..)
@@ -28,7 +29,7 @@ import LangChain.Core.Tracers.Stream.Memory
   , newMemoryStream
   )
 import LangChain.Core.Tracers.Stream.Source (Stream (..), streamOfList)
-import Data.Aeson (Value (..), object, (.=))
+import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -310,8 +311,97 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
               , seData = emptyEventData {edChunk = Just (EventJson x)}
               }
       eventDataJSON (seData ev) `shouldBe` object ["chunk" .= x]
-  describe "end events and the outputs they carry" $ pure ()
-  describe "tool errors" $ pure ()
+  describe "end events and the outputs they carry" $ do
+    let meta name = EventMeta (RunId "r") Nothing [] Map.empty (Just name)
+        step st ev = case handleEvent defaultEventFilter st ev of
+          (st', Right es) -> (st', es)
+          (_, Left err) -> error (show err)
+        startEnd start end =
+          let (st0, _) = step emptyEventStreamState start
+           in step st0 end
+        dataOf e = case e of
+          StandardEvent {} -> seData e
+          _ -> emptyEventData
+        msg t = object ["type" .= ("ai" :: Text), "content" .= (t :: Text)]
+        hello = object ["type" .= ("human" :: Text), "content" .= ("hello" :: Text)]
+        query = object ["query" .= ("hello" :: Text)]
+    it "ends my_model with input messages and output hello world!" $ do
+      let resp = LlmResponse [[], [msg "hello world!", msg "other"]] [] Null
+          (st, es) = startEnd (EvChatModelStart (meta "my_model") Null [[hello]]) (EvLlmEnd (meta "my_model") resp)
+      map seEvent es `shouldBe` ["on_chat_model_end"]
+      map (edOutput . dataOf) es `shouldBe` [Just (EventMessage (msg "hello world!"))]
+      map (edInput . dataOf) es `shouldBe` [Just (EventJson (object ["messages" .= [[hello]]]))]
+      Map.member (RunId "r") (eventRuns st) `shouldBe` False
+    it "ends an LLM with the generations object and null llm_output" $ do
+      let resp = LlmResponse [[msg "foo"]] [] Null
+          (_, es) = startEnd (EvLlmStart (meta "l") Null "p") (EvLlmEnd (meta "l") resp)
+      map seEvent es `shouldBe` ["on_llm_end"]
+      map (edOutput . dataOf) es
+        `shouldBe` [ Just
+                       ( EventJson
+                           ( object
+                               [ "generations"
+                                   .= [[object ["text" .= ("foo" :: Text), "generation_info" .= Null, "type" .= ("Generation" :: Text)]]]
+                               , "llm_output" .= Null
+                               ]
+                           )
+                       )
+                   ]
+    it "ends HardCodedRetriever with input {query: hello} and two documents" $ do
+      let docs = [object ["page_content" .= ("a" :: Text)], object ["page_content" .= ("b" :: Text)]]
+          (_, es) = startEnd (EvRetrieverStart (meta "HardCodedRetriever") Null "hello") (EvRetrieverEnd (meta "HardCodedRetriever") docs)
+      map seEvent es `shouldBe` ["on_retriever_end"]
+      map (edInput . dataOf) es `shouldBe` [Just (EventJson query)]
+      map (edOutput . dataOf) es `shouldBe` [Just (EventJson (toJSON docs))]
+    it "ends a chain with its output object as is" $ do
+      let out = object ["x" .= (1 :: Int)]
+          (_, es) = startEnd (EvChainStart (meta "c") Nothing Null Null) (EvChainEnd (meta "c") out)
+      map (edOutput . dataOf) es `shouldBe` [Just (EventJson out)]
+    it "ends a tool with its output and recorded inputs" $ do
+      let x = object ["x" .= (5 :: Int)]
+          (_, es) = startEnd (EvToolStart (meta "t") Null (Just x) Nothing) (EvToolEnd (meta "t") (String "10"))
+      map seEvent es `shouldBe` ["on_tool_end"]
+      map (edInput . dataOf) es `shouldBe` [Just (EventJson x)]
+      map (edOutput . dataOf) es `shouldBe` [Just (EventJson (String "10"))]
+    it "refuses a later event for a run that has ended" $ do
+      let (st, _) = startEnd (EvChainStart (meta "c") Nothing Null Null) (EvChainEnd (meta "c") Null)
+      fmap (const ()) (snd (handleEvent defaultEventFilter st (EvChainEnd (meta "c") Null)))
+        `shouldBe` Left (EventRunNotFound (RunId "r"))
+  describe "tool errors" $ do
+    let meta = EventMeta (RunId "r") Nothing [] Map.empty (Just "failing_tool")
+        x42 = object ["x" .= (42 :: Int)]
+        run start err =
+          let (st0, _) = case handleEvent defaultEventFilter emptyEventStreamState start of
+                (s, Right es) -> (s, es)
+                (_, Left e) -> error (show e)
+           in handleEvent defaultEventFilter st0 err
+        dataOf e = case e of
+          StandardEvent {} -> seData e
+          _ -> emptyEventData
+        ok (st, r) = either (error . show) (\es -> (st, es)) r
+    it "reports failing_tool with Tool execution failed, {x: 42} and test-tool-call-id-123, then raises" $ do
+      let (st, es) = ok (run (EvToolStart meta Null (Just x42) (Just "test-tool-call-id-123")) (EvToolError meta "Tool execution failed" Nothing))
+      map seEvent es `shouldBe` ["on_tool_error"]
+      map seName es `shouldBe` ["failing_tool"]
+      map (edError . dataOf) es `shouldBe` [Just (EventText "Tool execution failed")]
+      map (edInput . dataOf) es `shouldBe` [Just (EventJson x42)]
+      map (edToolCallId . dataOf) es `shouldBe` [ToolCallId "test-tool-call-id-123"]
+      Map.member (RunId "r") (eventRuns st) `shouldBe` False
+    it "prefers the identifier of the error event" $ do
+      let (_, es) = ok (run (EvToolStart meta Null (Just x42) (Just "start-id")) (EvToolError meta "e" (Just "err-id")))
+      map (edToolCallId . dataOf) es `shouldBe` [ToolCallId "err-id"]
+    it "writes a null tool_call_id for failing_tool_no_id" $ do
+      let (_, es) = ok (run (EvToolStart meta Null (Just x42) Nothing) (EvToolError meta "e" Nothing))
+      map (edToolCallId . dataOf) es `shouldBe` [ToolCallNull]
+      fmap (KeyMap.lookup "tool_call_id" . (\d -> case eventDataJSON d of Object o -> o; _ -> KeyMap.empty) . dataOf) es
+        `shouldBe` [Just Null]
+    it "raises an internal error for an error event whose run is not a live tool run" $ do
+      let (_, r) = run (EvChainStart meta Nothing Null Null) (EvToolError meta "e" Nothing)
+      fmap (const ()) r `shouldBe` Left (UnexpectedEventRunType (RunId "r") "chain")
+    it "refuses an end or an error for a tool that never started" $ do
+      let f ev = fmap (const ()) (snd (handleEvent defaultEventFilter emptyEventStreamState ev))
+      f (EvToolError meta "e" Nothing) `shouldBe` Left (EventRunNotFound (RunId "r"))
+      f (EvToolEnd meta Null) `shouldBe` Left (EventRunNotFound (RunId "r"))
   describe "custom events" $ pure ()
   describe "the name and the parent identifiers of a run" $ do
     let rid :: Int -> RunId
