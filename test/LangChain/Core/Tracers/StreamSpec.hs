@@ -5,12 +5,18 @@ module LangChain.Core.Tracers.StreamSpec (spec) where
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Exception (try)
 import Control.Monad (forM_)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import LangChain.Core.Tracers.Stream.Event
   ( CallbackEvent (..)
   , CallbackHandler (..)
   , EventMeta (..)
   , EventStreamHandler (..)
+  , EventStreamOptions (..)
   , EventStreamState (..)
+  , RunnableConfig (..)
+  , addConfigHandler
+  , configWithRunId
+  , streamEvents
   , InputState (..)
   , LlmResponse (..)
   , RunId (..)
@@ -72,6 +78,64 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       s <- streamOfList [1, 2 :: Int]
       r <- sequence (replicate 5 (streamNext s))
       r `shouldBe` [Just 1, Just 2, Nothing, Nothing, Nothing]
+    let fire cfg ev = forM_ (rcCallbacks cfg) (\h -> handlerOnEvent h ev)
+        metaFor cfg = EventMeta (maybe (RunId "none") id (rcRunId cfg)) Nothing [] Map.empty (Just "reverse")
+        -- The lambda reverse: start on the first pull, end on the second.
+        reverseCall pulls cfg = do
+          pure . Stream $ do
+            n <- atomicModifyIORef' pulls (\k -> (k + 1, k))
+            case n of
+              0 -> do
+                fire cfg (EvChainStart (metaFor cfg) Nothing Null (String "hello"))
+                pure (Just (String "olleh"))
+              1 -> do
+                fire cfg (EvChainEnd (metaFor cfg) (String "olleh"))
+                pure Nothing
+              _ -> pure Nothing
+        eventsOf pulls = do
+          s <- streamEvents (EventStreamOptions defaultEventFilter) (String "hello") (reverseCall pulls) (RunnableConfig [] Nothing)
+          pure s
+        outcome e = case e of
+          StandardEvent {} -> (seEvent e, seName e, edInput (seData e), edOutput (seData e), edChunk (seData e))
+          _ -> ("custom", "", Nothing, Nothing, Nothing)
+    it "reads reverse as chain start, chain stream, chain end, then the end" $ do
+      pulls <- newIORef (0 :: Int)
+      s <- eventsOf pulls
+      rs <- sequence (replicate 4 (streamNext s))
+      map (fmap outcome) rs
+        `shouldBe` [ Just ("on_chain_start", "reverse", Just (EventJson (String "hello")), Nothing, Nothing)
+                   , Just ("on_chain_stream", "reverse", Nothing, Nothing, Just (EventJson (String "olleh")))
+                   , Just ("on_chain_end", "reverse", Nothing, Just (EventJson (String "olleh")), Nothing)
+                   , Nothing
+                   ]
+    it "keeps returning the end after the last event" $ do
+      pulls <- newIORef (0 :: Int)
+      s <- eventsOf pulls
+      rs <- sequence (replicate 6 (streamNext s))
+      map (fmap seEvent) rs
+        `shouldBe` [Just "on_chain_start", Just "on_chain_stream", Just "on_chain_end", Nothing, Nothing, Nothing]
+    it "does not advance the call after two events until the next read" $ do
+      pulls <- newIORef (0 :: Int)
+      s <- eventsOf pulls
+      readIORef pulls >>= (`shouldBe` 0)
+      _ <- streamNext s
+      _ <- streamNext s
+      readIORef pulls >>= (`shouldBe` 1)
+      _ <- streamNext s
+      readIORef pulls >>= (`shouldBe` 2)
+    it "keeps an existing callback handler and appends the event handler" $ do
+      let h = CallbackHandler "mine" (\_ -> pure ())
+          cfg = addConfigHandler (CallbackHandler "extra" (\_ -> pure ())) (RunnableConfig [h] Nothing)
+      map handlerName (rcCallbacks cfg) `shouldBe` ["mine", "extra"]
+    it "keeps an explicit rcRunId and fills an absent one with a UUIDv7" $ do
+      kept <- configWithRunId (RunnableConfig [] (Just (RunId "fixed")))
+      rcRunId kept `shouldBe` Just (RunId "fixed")
+      filled <- configWithRunId (RunnableConfig [] Nothing)
+      fmap (T.length . unRunId) (rcRunId filled) `shouldBe` Just 36
+    it "closes the stream when the call ends" $ do
+      s <- streamEvents (EventStreamOptions defaultEventFilter) Null (\_ -> streamOfList []) (RunnableConfig [] Nothing)
+      rs <- sequence (replicate 2 (streamNext s))
+      map (fmap seEvent) rs `shouldBe` [Nothing, Nothing]
   describe "the streaming handler protocol" $ pure ()
   describe "the memory stream between a writer and a reader" $ do
     it "delivers 0, 1, 2 then the end after close" $ do
@@ -114,6 +178,7 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       memoryDrain m >>= (`shouldBe` [])
   describe "monotonic time-ordered run identifiers" $ do
     it "starts the 1704067200123456789 identifier with 018cc251-f47b-7 and an RFC 9562 variant" $ do
+      setUuid7State 0 0
       u <- uuid7FromNanos 1704067200123456789
       T.take 15 u `shouldBe` "018cc251-f47b-7"
       T.length u `shouldBe` 36

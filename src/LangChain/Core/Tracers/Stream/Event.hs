@@ -18,12 +18,20 @@ module LangChain.Core.Tracers.Stream.Event
   , StreamError (..)
   , EventStreamHandler (..)
   , newEventStreamHandler
+  , RunnableConfig (..)
+  , addConfigHandler
+  , configWithRunId
+  , EventStreamOptions (..)
+  , streamEvents
   , handleEvent
   , parentIds
   ) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar, readMVar)
-import Control.Exception (Exception, throwIO)
+import Control.Exception (Exception, SomeException, throwIO, try)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import qualified Data.Text as T
+import LangChain.Core.Tracers.Stream.Uuid (uuid7)
 import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Map.Strict (Map)
@@ -34,6 +42,7 @@ import Data.Text (Text)
 import LangChain.Core.Tracers.Stream.Filter (EventFilter, includeEvent)
 import LangChain.Core.Tracers.Stream.Memory
   ( memoryClose
+  , memoryDrain
   , memoryReceive
   , memorySend
   , newMemoryStream
@@ -155,10 +164,16 @@ data StreamError
 instance Exception StreamError
 
 -- | The event handler: its callback handler, the stream of events it
--- produces and the idempotent close of that stream.
+-- produces, the drain of the events queued so far, the tap of a run's output
+-- chunk and the idempotent close of that stream.
 data EventStreamHandler = EventStreamHandler
   { eventStreamCallbacks :: CallbackHandler
   , eventStreamEvents :: Stream StreamEvent
+  , eventStreamDrain :: IO [StreamEvent]
+  -- ^ Take every queued event without waiting.
+  , eventStreamTap :: RunId -> Value -> IO ()
+  -- ^ Tap one output chunk of a run: the first tap of a live run emits one
+  -- stream event; a later tap, or a finished or unknown run, emits none.
   , eventStreamClose :: IO ()
   }
 
@@ -174,12 +189,142 @@ newEventStreamHandler flt = do
         case result of
           Left err -> throwIO err
           Right evs -> mapM_ (memorySend queue) evs
+      tap rid chunk = do
+        st <- readMVar var
+        case Map.lookup rid (eventRuns st) of
+          Just info
+            | not (rid `Set.member` eventTappedRuns st) -> do
+                modifyMVar_ var (const (pure st {eventTappedRuns = Set.insert rid (eventTappedRuns st)}))
+                case tapEvents flt st info rid chunk of
+                  Left err -> throwIO err
+                  Right evs -> mapM_ (memorySend queue) evs
+          _ -> pure ()
   pure
     EventStreamHandler
       { eventStreamCallbacks = CallbackHandler "event stream" onEvent
       , eventStreamEvents = Stream (memoryReceive queue)
+      , eventStreamDrain = memoryDrain queue
+      , eventStreamTap = tap
       , eventStreamClose = memoryClose queue
       }
+
+-- | The stream event of a tapped chunk of a live run.
+tapEvents
+  :: EventFilter -> EventStreamState -> RunInfo -> RunId -> Value -> Either StreamError [StreamEvent]
+tapEvents flt st info rid chunk = do
+  pids <- parentIds st rid
+  let typ = runInfoType info
+      name = runInfoName info
+      tags = runInfoTags info
+  pure
+    [ StandardEvent
+        { seEvent = "on_" <> typ <> "_stream"
+        , seName = name
+        , seRunId = unRunId rid
+        , seParentIds = pids
+        , seTags = tags
+        , seMetadata = runInfoMetadata info
+        , seData = emptyEventData {edChunk = Just (EventJson chunk)}
+        }
+    | includeEvent flt name typ tags
+    ]
+
+-- | The part of a run configuration the event stream reads: the callback
+-- handlers and the root run identifier.
+data RunnableConfig = RunnableConfig
+  { rcCallbacks :: [CallbackHandler]
+  , rcRunId :: Maybe RunId
+  }
+
+-- | Append a handler to the callbacks of a configuration, keeping the others.
+addConfigHandler :: CallbackHandler -> RunnableConfig -> RunnableConfig
+addConfigHandler h cfg = cfg {rcCallbacks = rcCallbacks cfg ++ [h]}
+
+-- | Keep an explicit run identifier, or give the configuration a fresh UUIDv7.
+configWithRunId :: RunnableConfig -> IO RunnableConfig
+configWithRunId cfg = case rcRunId cfg of
+  Just _ -> pure cfg
+  Nothing -> do
+    u <- uuid7
+    pure cfg {rcRunId = Just (RunId u)}
+
+-- | The options of 'streamEvents'.
+newtype EventStreamOptions = EventStreamOptions
+  { eventStreamFilter :: EventFilter
+  -- ^ The filter of the events.
+  }
+
+-- | The state of one event stream read loop.
+data DriverState = DriverState
+  { dsPending :: [StreamEvent]
+  , dsSource :: Maybe (Stream Value)
+  , dsFirstDone :: Bool
+  , dsEnded :: Bool
+  , dsError :: Maybe SomeException
+  }
+
+-- | Turn a call into its event stream. The call runs only when the stream is
+-- read, one output chunk per read: the queued events are delivered before the
+-- next chunk is pulled, the end is sticky and the call's error is raised once,
+-- after the events produced before it.
+streamEvents
+  :: EventStreamOptions
+  -> Value
+  -- ^ The top-level input of the call.
+  -> (RunnableConfig -> IO (Stream Value))
+  -- ^ The call, in streaming mode.
+  -> RunnableConfig
+  -> IO (Stream StreamEvent)
+streamEvents opts input call config0 = do
+  h <- newEventStreamHandler (eventStreamFilter opts)
+  cfg <- addConfigHandler (eventStreamCallbacks h) <$> configWithRunId config0
+  let root = maybe (RunId "") id (rcRunId cfg)
+  ref <- newIORef (DriverState [] Nothing False False Nothing)
+  let adjust ev = case ev of
+        StandardEvent {} -> ev {seData = fixData ev (seData ev)}
+        _ -> ev
+      fixData ev dat
+        | seRunId ev == unRunId root && "_end" `T.isSuffixOf` seEvent ev = dat {edInput = Nothing}
+        | otherwise = dat
+      deliver ev = do
+        st <- readIORef ref
+        let ev'
+              | dsFirstDone st = adjust ev
+              | otherwise = case adjust ev of
+                  e@StandardEvent {} -> e {seData = (seData e) {edInput = Just (EventJson input)}}
+                  e -> e
+        writeIORef ref st {dsFirstDone = True}
+        pure (Just ev')
+      finish merr = do
+        eventStreamClose h
+        rest <- eventStreamDrain h
+        modifyIORef' ref $ \s ->
+          s {dsEnded = True, dsError = merr, dsPending = dsPending s ++ rest}
+      step = do
+        st <- readIORef ref
+        case dsPending st of
+          (e : es) -> writeIORef ref st {dsPending = es} >> deliver e
+          []
+            | dsEnded st -> case dsError st of
+                Just err -> writeIORef ref st {dsError = Nothing} >> throwIO err
+                Nothing -> pure Nothing
+            | otherwise -> do
+                queued <- eventStreamDrain h
+                if not (null queued)
+                  then modifyIORef' ref (\s -> s {dsPending = queued}) >> step
+                  else pull st >> step
+      pull st = do
+        r <- try $ case dsSource st of
+          Just s -> streamNext s
+          Nothing -> do
+            s <- call cfg
+            modifyIORef' ref (\x -> x {dsSource = Just s})
+            streamNext s
+        case r of
+          Left err -> finish (Just err)
+          Right Nothing -> finish Nothing
+          Right (Just chunk) -> eventStreamTap h root chunk
+  pure (Stream step)
 
 -- | One transition of the handler. The state is updated even when the result
 -- is an error, as the Python tables are written before the parent walk.
