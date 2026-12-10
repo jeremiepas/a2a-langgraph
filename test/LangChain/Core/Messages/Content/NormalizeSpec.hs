@@ -7,6 +7,8 @@ import LangChain.Core.Messages.Content
     ( AudioContentBlock (..)
     , ContentBlock (..)
     , FileContentBlock (..)
+    , ImageContentBlock (..)
+    , PlainTextContentBlock (..)
     , TextContentBlock (..)
     , blocksFromValue
     , blocksToValue
@@ -211,3 +213,77 @@ spec =
       let content = toJSON [String "plain text"]
           message = NormalizeTestMessage content Map.empty
       normalizableContent (normalizeMessage message) `shouldBe` content
+
+    it "converts a v0 image block by URL into an image block" $ do
+      let block = object
+            [ "type" .= ("image" :: Text)
+            , "source_type" .= ("url" :: Text)
+            , "url" .= ("http://example.com/cat.jpg" :: Text)
+            ]
+          content = toJSON [block]
+          message = NormalizeTestMessage content Map.empty
+          blocks = blocksFromValue (normalizableContent (normalizeMessage message))
+      length blocks `shouldBe` 1
+      case blocks of
+        ImageBlock image : _ -> do
+          imageBlockUrl image `shouldBe` Just ("http://example.com/cat.jpg" :: Text)
+          imageBlockMimeType image `shouldBe` Nothing
+          imageBlockBase64 image `shouldBe` Nothing
+          imageBlockFileId image `shouldBe` Nothing
+        _ ->
+          expectationFailure "expected an image block"
+
+    it "converts a v0 image block by base64 into an image block with its MIME type" $ do
+      let block = object
+            [ "type" .= ("image" :: Text)
+            , "source_type" .= ("base64" :: Text)
+            , "data" .= ("iVBORw0KGgo=" :: Text)
+            , "mime_type" .= ("image/png" :: Text)
+            ]
+          content = toJSON [block]
+          message = NormalizeTestMessage content Map.empty
+          blocks = blocksFromValue (normalizableContent (normalizeMessage message))
+      length blocks `shouldBe` 1
+      case blocks of
+        ImageBlock image : _ -> do
+          imageBlockBase64 image `shouldBe` Just ("iVBORw0KGgo=" :: Text)
+          imageBlockMimeType image `shouldBe` Just ("image/png" :: Text)
+          imageBlockUrl image `shouldBe` Nothing
+        _ ->
+          expectationFailure "expected an image block"
+
+    it "converts a v0 image block by identifier into an image block with a file_id" $ do
+      let block = object
+            [ "type" .= ("image" :: Text)
+            , "source_type" .= ("id" :: Text)
+            , "id" .= ("file_123" :: Text)
+            ]
+          content = toJSON [block]
+          message = NormalizeTestMessage content Map.empty
+          blocks = blocksFromValue (normalizableContent (normalizeMessage message))
+      length blocks `shouldBe` 1
+      case blocks of
+        ImageBlock image : _ -> do
+          imageBlockFileId image `shouldBe` Just ("file_123" :: Text)
+          imageBlockUrl image `shouldBe` Nothing
+          imageBlockBase64 image `shouldBe` Nothing
+        _ ->
+          expectationFailure "expected an image block"
+
+    it "converts a v0 file block with a text source into a plain-text block" $ do
+      let block = object
+            [ "type" .= ("file" :: Text)
+            , "source_type" .= ("text" :: Text)
+            , "url" .= ("https://docs.example.com/guide" :: Text)
+            ]
+          content = toJSON [block]
+          message = NormalizeTestMessage content Map.empty
+          blocks = blocksFromValue (normalizableContent (normalizeMessage message))
+      length blocks `shouldBe` 1
+      case blocks of
+        TextPlainBlock text : _ -> do
+          plainTextBlockText text `shouldBe` Just ("https://docs.example.com/guide" :: Text)
+          plainTextBlockTitle text `shouldBe` Nothing
+          plainTextBlockContext text `shouldBe` Nothing
+        _ ->
+          expectationFailure "expected a plain-text block"

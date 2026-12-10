@@ -39,6 +39,9 @@ import LangChain.Core.Messages.Content
     , blocksToValue
     , contentBlockToValue
     )
+import LangChain.Core.Messages.Content.LangChainV0
+  ( convertLegacyV0ContentBlockToV1
+  )
 
 -- | A message whose content and response metadata can be read and rebuilt.
 --
@@ -157,14 +160,16 @@ fileMimeType filename
         , ("gif", "image/gif")
         ]
 
--- | Normalise one message's content, converting its OpenAI data blocks.
+-- | Normalise one message's content, converting its OpenAI and LangChain v0 blocks.
 --
 -- A content array is walked element by element: an OpenAI data block
 -- (@input_audio@ or @file@) is converted with 'convertOpenAIFormatToDataBlock'
--- and a conversion failure leaves the element unchanged, while every other
--- element passes through. Any other content passes through unchanged. When no
--- element changed the same message value is returned because
--- 'withNormalizableContent' is not called.
+-- and a conversion failure leaves the element unchanged, while a LangChain v0
+-- block (@image@, @audio@ or @file@ carrying a @source_type@) is converted with
+-- 'convertLegacyV0ContentBlockToV1', and a v0 block the converter does not
+-- recognise leaves the element unchanged. Every other element passes through.
+-- Any other content passes through unchanged. When no element changed the same
+-- message value is returned because 'withNormalizableContent' is not called.
 normalizeMessage :: ContentNormalizable m => m -> m
 normalizeMessage message =
   let content = normalizableContent message
@@ -181,15 +186,42 @@ walkContent :: Value -> Value
 walkContent (Array elements) = Array (Vector.map convertDataBlock elements)
 walkContent other = other
 
--- | Convert an OpenAI data block element, or leave it when it is not one or
--- the conversion fails.
+-- | Convert a content block element into a standard block, or leave it when it
+-- is not one or the conversion fails.
+--
+-- A LangChain v0 block (@image@, @audio@ or @file@ carrying a @source_type@) is
+-- converted first with 'convertLegacyV0ContentBlockToV1', whose guard matches
+-- the same @source_type@ gate, so an already standard block is not re-read and
+-- its JSON keys are not reordered. An OpenAI data block (@input_audio@ or
+-- @file@) is then converted with 'convertOpenAIFormatToDataBlock', and a
+-- conversion failure leaves the element unchanged. Every other element passes
+-- through.
 convertDataBlock :: Value -> Value
 convertDataBlock element
+  | isV0Block element = blockToValue (convertLegacyV0ContentBlockToV1 element)
   | isOpenAIDataBlock Nothing element =
       case convertOpenAIFormatToDataBlock element of
         Right block -> blockToValue block
         Left _ -> element
   | otherwise = element
+
+-- | Whether a JSON object carries a member.
+hasKey :: Text -> Value -> Bool
+hasKey key (Object fields) = KeyMap.member (Key.fromText key) fields
+hasKey _ _ = False
+
+-- | Whether a content block carries the LangChain v0 shape.
+--
+-- A block is v0 when its @type@ names @image@, @audio@ or @file@ and it carries
+-- a @source_type@ key. This matches the gate of
+-- 'LangChain.Core.Messages.Content.LangChainV0.legacyV0ContentBlock', so the v0
+-- converter is applied only to genuine v0 blocks and never to an already
+-- standard block.
+isV0Block :: Value -> Bool
+isV0Block block =
+  case fieldText "type" block of
+    Just kind -> kind `elem` ["image", "audio", "file"] && hasKey "source_type" block
+    Nothing -> False
 
 -- | Convert a single standard block back to its JSON value.
 blockToValue :: ContentBlock -> Value
