@@ -5,6 +5,19 @@
 -- the MIT permission text.
 --
 -- | The event stream handler and its driver.
+--
+-- The handler turns callback events into stream events: one start, one stream
+-- event per chunk, one end per run, plus tool errors and custom events. The
+-- driver 'streamEvents' returns a pull stream: the call advances only when the
+-- caller reads, and the driver pulls one chunk of the call per read, draining
+-- the events the callbacks queued before it pulls again. A consumer that stops
+-- reading therefore stops the call; no thread produces events meanwhile. When
+-- the call fails, the events produced before the failure are delivered and the
+-- same error is then raised.
+--
+-- This 'Stream' is separate from the engine stream of
+-- @a2a-langgraph-streaming@: that one carries typed graph parts, this one
+-- carries events; both are read with the same one-item read.
 module LangChain.Core.Tracers.Stream.Event
   ( RunId (..)
   , EventMeta (..)

@@ -5,6 +5,13 @@
 -- the MIT permission text.
 --
 -- | Monotonic time-ordered UUIDv7 run identifiers.
+--
+-- The first 48 bits hold the Unix time in milliseconds, then the version
+-- nibble @7@, a 42-bit counter, the RFC 9562 variant bits and 32 random bits.
+-- Within one millisecond the counter increments by one per call, so successive
+-- identifiers are strictly increasing; on overflow the timestamp advances by
+-- one millisecond and the counter restarts at a random value with a zero top
+-- bit. The text is the canonical lowercase @8-4-4-4-12@ form.
 module LangChain.Core.Tracers.Stream.Uuid
   ( uuid7
   , uuid7FromNanos

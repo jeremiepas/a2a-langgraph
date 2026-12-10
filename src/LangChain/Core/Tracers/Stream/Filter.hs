@@ -7,6 +7,13 @@
 -- the MIT permission text.
 --
 -- | Filters of events and run log entries by run name, type and tag.
+--
+-- One filter serves the event handler and the log handler, so the two Python
+-- spellings of the rule (@_RootEventFilter@ and @include_run@) cannot drift
+-- apart. With no include list every run passes; otherwise a run passes when its
+-- name, type or one of its tags is included, and an exclusion then removes a
+-- run that matches by name, type or tag. A custom event is tested with its own
+-- name as its type.
 module LangChain.Core.Tracers.Stream.Filter
   ( EventFilter (..)
   , defaultEventFilter

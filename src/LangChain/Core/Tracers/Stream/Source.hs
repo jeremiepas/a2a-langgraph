@@ -5,6 +5,17 @@
 -- the MIT permission text.
 --
 -- | The pull stream: one read returns the next item in 'IO'.
+--
+-- A pull stream has one operation, 'streamNext', and no other way to advance
+-- it. Nothing is produced before a read, and a consumer that stops reading
+-- stops the call behind the stream, because the read is the only thing that
+-- drives it: no thread runs ahead of the reader.
+--
+-- This 'Stream' is separate from the engine stream of
+-- @a2a-langgraph-streaming@. That one carries typed graph parts; this one
+-- carries events or run log patches. They have the same shape (one read, a
+-- sticky end), so a caller reads both the same way, but the two changes do not
+-- import each other.
 module LangChain.Core.Tracers.Stream.Source
   ( Stream (..)
   , streamOfList

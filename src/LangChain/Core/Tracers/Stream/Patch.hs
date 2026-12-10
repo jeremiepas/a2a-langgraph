@@ -7,6 +7,13 @@
 -- the MIT permission text.
 --
 -- | JSON patch operations of the run log.
+--
+-- Each operation is @add@, @replace@ or @remove@ at a JSON pointer path. The
+-- module implements the subset of JSON patch the run log needs and returns a
+-- 'Left' for a patch that does not fit the state, instead of a partial state.
+-- Patches combine into a log by applying their operations in order; two logs
+-- are equal when their states and operations are, two patches when their
+-- operations are.
 module LangChain.Core.Tracers.Stream.Patch
   ( PatchOp (..)
   , LogOperation (..)

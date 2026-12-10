@@ -9,6 +9,15 @@
 -- This module is the one place later changes import the stream names from; they
 -- reuse these names and do not define a second 'Stream' or a second
 -- 'EventFilter'.
+--
+-- A pull stream has one operation, a read that returns the next item in 'IO'.
+-- The drivers pull one chunk of the call per read, so nothing runs ahead of the
+-- reader and a consumer that stops reading stops the call. The run log keeps
+-- the @original@ format only: the root state and one entry per sub-run, rebuilt
+-- by JSON patch operations. The 'Stream' here is separate from the engine
+-- stream of @a2a-langgraph-streaming@: that one carries typed graph parts, this
+-- one carries events or run log patches, and both are read with the same
+-- one-item read.
 module LangChain.Core.Tracers.Stream
   ( -- * Pull stream
     Stream (..)

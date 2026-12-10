@@ -7,6 +7,16 @@
 -- the MIT permission text.
 --
 -- | The run log handler, its state and its driver.
+--
+-- The run log is one state document (root output plus one entry per sub-run)
+-- streamed as JSON patch operations. Only the @original@ log format is kept: it
+-- holds the root identifier, streamed output, final output, name and type, and
+-- under @logs@ one entry per sub-run with its identifier, name, type, tags,
+-- metadata, start time, streamed output, streamed tokens, final output and end
+-- time; the root never appears among the entries. The @original+chat@ format is
+-- not ported. 'streamRunLog' is a pull stream: it pulls one chunk of the call
+-- per read and yields the handler's patches before the chunk's own, so a
+-- consumer that stops reading stops the call.
 module LangChain.Core.Tracers.Stream.Log
   ( LogRun (..)
   , LogEntry (..)

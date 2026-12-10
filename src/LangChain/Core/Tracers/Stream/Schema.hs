@@ -7,6 +7,13 @@
 -- the MIT permission text.
 --
 -- | The record of a stream event and its data.
+--
+-- A standard event carries its event name, run name, run identifier, parent
+-- identifiers (root to immediate parent), tags, metadata and a data value; a
+-- custom event carries @on_custom_event@ and free-form data. A field that is
+-- absent from the data is absent from the JSON record, not null; only a
+-- tool-call identifier that is explicitly absent is written as null. The chunk
+-- is a message chunk, a text or a JSON value.
 module LangChain.Core.Tracers.Stream.Schema
   ( EventValue (..)
   , ToolCallRef (..)

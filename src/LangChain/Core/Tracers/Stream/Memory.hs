@@ -5,6 +5,11 @@
 -- the MIT permission text.
 --
 -- | The memory channel between one writer and one reader.
+--
+-- An unbounded first-in first-out channel usable when the writer and the reader
+-- run in two threads. The reader receives every item sent, in order, then the
+-- end; closing is idempotent and a send after the close is ignored without
+-- raising. Two writers or two readers are outside the contract.
 module LangChain.Core.Tracers.Stream.Memory
   ( MemoryStream
   , newMemoryStream

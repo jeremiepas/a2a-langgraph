@@ -5,6 +5,10 @@
 -- the MIT permission text.
 --
 -- | UUIDv7 generation, re-exported from the stream modules.
+--
+-- This is the name @langchain_core.utils.uuid@ has in Python; the tracers and
+-- callbacks modules import 'uuid7' from here. The layout and the monotonic
+-- counter are documented in "LangChain.Core.Tracers.Stream.Uuid".
 module LangChain.Core.Utils.Uuid
   ( uuid7
   , uuid7FromNanos
