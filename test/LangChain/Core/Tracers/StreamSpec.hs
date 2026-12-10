@@ -65,6 +65,14 @@ import LangChain.Core.Tracers.Stream.Patch
   , runLogPatchJSON
   )
 import LangChain.Core.Tracers.Stream.Schema
+import LangChain.Core.Tracers.Stream.Log
+  ( LogRun (..)
+  , LogStreamHandler (..)
+  , defaultLogStreamOptions
+  , formatLogTime
+  , newLogStreamHandler
+  )
+import Data.Time (UTCTime (..), fromGregorian)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | One group per requirement of the event-stream spec; the examples are added by the later tasks.
@@ -759,7 +767,74 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       fmap seEvent second `shouldBe` Just "on_chain_stream"
       r <- try (streamNext s)
       r `shouldBe` Left (ErrorCall "ERR")
-  describe "the run log entry and the run state" $ pure ()
+  describe "the run log entry and the run state" $ do
+    let t0 = UTCTime (fromGregorian 2023 1 1) 0
+        mkRun rid name typ tags =
+          LogRun
+            { lrId = rid, lrName = name, lrType = typ, lrTags = tags, lrMetadata = Map.empty
+            , lrStartTime = t0, lrEndTime = Nothing, lrOutputs = Nothing }
+        patchesOf h = concatMap rlpOps <$> logStreamDrain h
+        newHandler = newLogStreamHandler (defaultLogStreamOptions defaultEventFilter)
+    it "formats a UTC start time as 2023-01-01T00:00:00.000+00:00" $
+      formatLogTime t0 `shouldBe` "2023-01-01T00:00:00.000+00:00"
+    it "replaces the document with the empty list_producer state" $ do
+      h <- newHandler
+      onRunCreate h (mkRun "root" "list_producer" "chain" [])
+      ops <- patchesOf h
+      ops
+        `shouldBe` [ LogOperation PatchReplace "" . Just $
+                       object
+                         [ "id" .= ("root" :: Text), "name" .= ("list_producer" :: Text)
+                         , "type" .= ("chain" :: Text), "streamed_output" .= ([] :: [Value])
+                         , "final_output" .= Null, "logs" .= object [] ]
+                   ]
+    it "adds the ChatPromptTemplate prompt entry with seq:step:1" $ do
+      h <- newHandler
+      onRunCreate h (mkRun "root" "RunnableSequence" "chain" [])
+      _ <- logStreamDrain h
+      onRunCreate h (mkRun "p" "ChatPromptTemplate" "prompt" ["seq:step:1"])
+      ops <- patchesOf h
+      ops
+        `shouldBe` [ LogOperation PatchAdd "/logs/ChatPromptTemplate" . Just $
+                       object
+                         [ "id" .= ("p" :: Text), "name" .= ("ChatPromptTemplate" :: Text)
+                         , "type" .= ("prompt" :: Text), "tags" .= (["seq:step:1"] :: [Text])
+                         , "metadata" .= object [], "start_time" .= ("2023-01-01T00:00:00.000+00:00" :: Text)
+                         , "streamed_output" .= ([] :: [Value]), "streamed_output_str" .= ([] :: [Value])
+                         , "final_output" .= Null, "end_time" .= Null ]
+                   ]
+    it "keys three FakeListLLM runs FakeListLLM, :2 and :3" $ do
+      h <- newHandler
+      onRunCreate h (mkRun "root" "seq" "chain" [])
+      _ <- logStreamDrain h
+      forM_ ["a", "b", "c"] $ \i -> onRunCreate h (mkRun i "FakeListLLM" "llm" [])
+      ops <- patchesOf h
+      map loPath ops
+        `shouldBe` ["/logs/FakeListLLM", "/logs/FakeListLLM:2", "/logs/FakeListLLM:3"]
+    it "never puts the root run among the entries and counts only kept runs" $ do
+      h <-
+        newLogStreamHandler
+          (defaultLogStreamOptions defaultEventFilter {efIncludeNames = Just ["keep"]})
+      onRunCreate h (mkRun "root" "keep" "chain" [])
+      onRunCreate h (mkRun "a" "skip" "llm" [])
+      onRunCreate h (mkRun "b" "keep" "llm" [])
+      ops <- patchesOf h
+      map loPath ops `shouldBe` ["", "/logs/keep"]
+    it "adds the end of a run, a token and ignores an unkept run" $ do
+      h <- newHandler
+      onRunCreate h (mkRun "root" "seq" "chain" [])
+      onRunCreate h (mkRun "l" "FakeListLLM" "llm" [])
+      _ <- logStreamDrain h
+      onLlmNewToken h (mkRun "l" "FakeListLLM" "llm" []) "foo" Nothing
+      onRunUpdate h (mkRun "l" "FakeListLLM" "llm" []) {lrEndTime = Just t0, lrOutputs = Just (String "x")}
+      onRunUpdate h (mkRun "zz" "other" "llm" [])
+      ops <- patchesOf h
+      ops
+        `shouldBe` [ LogOperation PatchAdd "/logs/FakeListLLM/streamed_output_str/-" (Just (String "foo"))
+                   , LogOperation PatchAdd "/logs/FakeListLLM/streamed_output/-" (Just (String "foo"))
+                   , LogOperation PatchAdd "/logs/FakeListLLM/final_output" (Just (String "x"))
+                   , LogOperation PatchAdd "/logs/FakeListLLM/end_time" (Just (String "2023-01-01T00:00:00.000+00:00"))
+                   ]
   describe "the JSON patch operations of the run log" $ pure ()
   describe "rebuilding the run log and its state" $ do
     let alist xs = object ["alist" .= (xs :: [Text])]
