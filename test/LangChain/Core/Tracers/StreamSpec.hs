@@ -17,6 +17,8 @@ import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
+import qualified Data.Text as T
+import LangChain.Core.Tracers.Stream.Uuid (uuid7FromNanos)
 import LangChain.Core.Tracers.Stream.Filter
   ( EventFilter (..)
   , defaultEventFilter
@@ -92,7 +94,12 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
     it "drains an empty channel to []" $ do
       m <- newMemoryStream :: IO (MemoryStream Int)
       memoryDrain m >>= (`shouldBe` [])
-  describe "monotonic time-ordered run identifiers" $ pure ()
+  describe "monotonic time-ordered run identifiers" $ do
+    it "starts the 1704067200123456789 identifier with 018cc251-f47b-7 and an RFC 9562 variant" $ do
+      u <- uuid7FromNanos 1704067200123456789
+      T.take 15 u `shouldBe` "018cc251-f47b-7"
+      T.length u `shouldBe` 36
+      (T.index u 19 `elem` ("89ab" :: String)) `shouldBe` True
   describe "the record of a stream event" $ do
     it "round-trips a standard event's name, run name, identifier, parents, tags, metadata and data" $ do
       let d = emptyEventData {edInput = Just (EventJson (String "hello")), edOutput = Just (EventText "olleh")}
