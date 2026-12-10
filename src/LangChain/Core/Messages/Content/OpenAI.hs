@@ -18,9 +18,14 @@
 module LangChain.Core.Messages.Content.OpenAI
   ( openAITranslator
   , convertFromOpenAIInput
+  , splitResponsesReasoning
+  , reasoningSummaryIndex
   ) where
 
 import Data.Aeson (Value (..), fromJSON)
+import qualified Data.ByteString as ByteString
+import qualified Data.Text.Encoding as Text.Encoding
+import Data.Word (Word8)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Aeson.Types (Result (..))
@@ -36,6 +41,7 @@ import LangChain.Core.Messages.Content
   , FileContentBlock (..)
   , ImageContentBlock (..)
   , InvalidToolCallContentBlock (..)
+  , ReasoningContentBlock (..)
   , RefusalContentBlock (..)
   , TextContentBlock (..)
   , ToolCallChunkContentBlock (..)
@@ -244,6 +250,67 @@ inputBlock value
                 _ -> [nonStandardBlock value]
         Nothing -> [nonStandardBlock value]
   | otherwise = [contentBlockFromValue value]
+
+-- | Split one Responses reasoning item into one reasoning block per summary part.
+--
+-- Follows the Python @_explode_reasoning@: an item with no @summary@ field
+-- passes through as a block of its own; an item with an empty summary gives
+-- one block without text; otherwise each summary part gives a block carrying
+-- the part's @text@. The fields other than @type@, @reasoning@, @id@, @index@
+-- and @summary@ go to the extras of the first block. When the item has an
+-- @index@, the block index is 'reasoningSummaryIndex' of that index and the
+-- position of the summary part.
+splitResponsesReasoning :: Value -> [ContentBlock]
+splitResponsesReasoning item = case fieldOf "summary" item of
+  Nothing -> [contentBlockFromValue item]
+  Just summary -> case summaryParts summary of
+    [] -> [reasoningFor Nothing 0 firstExtras]
+    parts ->
+      [ reasoningFor (Just (partText part)) position (if position == 0 then firstExtras else Map.empty)
+      | (position, part) <- zip [0 ..] parts
+      ]
+  where
+    summaryParts (Array parts) = toList parts
+    summaryParts _ = []
+    partText part = fromMaybe "" (fieldText "text" part)
+    firstExtras = case item of
+      Object fields ->
+        Map.fromList
+          [ (Key.toText key, value)
+          | (key, value) <- KeyMap.toList fields
+          , Key.toText key `notElem` ["type", "reasoning", "id", "index", "summary"]
+          ]
+      _ -> Map.empty
+    reasoningFor text position extras =
+      ReasoningBlock
+        ReasoningContentBlock
+          { reasoningBlockReasoning = text
+          , reasoningBlockId = fieldText "id" item
+          , reasoningBlockIndex = fmap (BlockIndexText . (`reasoningSummaryIndex` position)) (indexField item)
+          , reasoningBlockExtras = extras
+          , reasoningBlockUnknownFields = Map.empty
+          }
+
+-- | The stable index of a reasoning block split from a Responses item.
+--
+-- The result is @lc_rs_@ followed by the lowercase hex of the UTF-8 bytes of
+-- @"<index>_<summary index>"@, so index 1 with summary part 0 gives
+-- @lc_rs_315f30@.
+reasoningSummaryIndex :: BlockIndex -> Int -> Text
+reasoningSummaryIndex index summaryIndex =
+  "lc_rs_" <> Text.concat (map hexByte (ByteString.unpack (Text.Encoding.encodeUtf8 label)))
+  where
+    label = indexText <> "_" <> Text.pack (show summaryIndex)
+    indexText = case index of
+      BlockIndexInt n -> Text.pack (show n)
+      BlockIndexText t -> t
+
+-- | Two lowercase hexadecimal digits of a byte.
+hexByte :: Word8 -> Text
+hexByte byte = Text.pack [digit (fromIntegral byte `div` 16), digit (fromIntegral byte `mod` 16)]
+  where
+    digit :: Int -> Char
+    digit n = "0123456789abcdef" !! n
 
 -- | Build an image block from its file identifier or its URL.
 imageBlock :: Maybe Text -> Maybe Text -> ContentBlock

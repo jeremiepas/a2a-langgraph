@@ -5,12 +5,18 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import LangChain.Core.Messages.Content
-  ( ContentBlock (..)
+  ( BlockIndex (..)
+  , ContentBlock (..)
+  , ReasoningContentBlock (..)
   , RefusalContentBlock (..)
   , TextContentBlock (..)
   , ToolCallContentBlock (..)
   )
-import LangChain.Core.Messages.Content.OpenAI (openAITranslator)
+import LangChain.Core.Messages.Content.OpenAI
+  ( openAITranslator
+  , reasoningSummaryIndex
+  , splitResponsesReasoning
+  )
 import LangChain.Core.Messages.Content.Translate
   ( ChunkPosition (..)
   , MessageView (..)
@@ -88,6 +94,36 @@ spec =
                   Map.empty
               )
           ]
+
+    it "splits a reasoning item into one block per summary part" $ do
+      let item =
+            object
+              [ "type" .= ("reasoning" :: Text)
+              , "id" .= ("rs_1" :: Text)
+              , "index" .= (1 :: Int)
+              , "summary"
+                  .= [ object ["type" .= ("summary_text" :: Text), "text" .= ("foo bar" :: Text)]
+                     , object ["type" .= ("summary_text" :: Text), "text" .= ("baz" :: Text)]
+                     ]
+              ]
+          texts = [reasoningBlockReasoning r | ReasoningBlock r <- splitResponsesReasoning item]
+      texts `shouldBe` [Just "foo bar", Just "baz"]
+
+    it "yields one block for an empty summary" $ do
+      let item = object ["type" .= ("reasoning" :: Text), "id" .= ("rs_1" :: Text), "summary" .= ([] :: [Value])]
+      length (splitResponsesReasoning item) `shouldBe` 1
+
+    it "mints lc_rs_315f30 for index 1 with summary part 0 and lc_rs_305f30 for index 0" $ do
+      reasoningSummaryIndex (BlockIndexInt 1) 0 `shouldBe` "lc_rs_315f30"
+      reasoningSummaryIndex (BlockIndexInt 0) 0 `shouldBe` "lc_rs_305f30"
+      let item =
+            object
+              [ "type" .= ("reasoning" :: Text)
+              , "index" .= (1 :: Int)
+              , "summary" .= [object ["text" .= ("a" :: Text), "index" .= (0 :: Int)]]
+              ]
+      [reasoningBlockIndex r | ReasoningBlock r <- splitResponsesReasoning item]
+        `shouldBe` [Just (BlockIndexText "lc_rs_315f30")]
 
     it "chunk translation yields the same blocks as whole message translation" $ do
       let view =
