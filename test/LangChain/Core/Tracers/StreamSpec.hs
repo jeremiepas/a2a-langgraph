@@ -1,3 +1,5 @@
+{-# LANGUAGE OverloadedStrings #-}
+
 module LangChain.Core.Tracers.StreamSpec (spec) where
 
 import Control.Concurrent (forkIO, threadDelay)
@@ -11,6 +13,10 @@ import LangChain.Core.Tracers.Stream.Memory
   , newMemoryStream
   )
 import LangChain.Core.Tracers.Stream.Source (Stream (..), streamOfList)
+import Data.Aeson (Value (..), object, (.=))
+import qualified Data.Map.Strict as Map
+import Data.Text (Text)
+import LangChain.Core.Tracers.Stream.Schema
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | One group per requirement of the event-stream spec; the examples are added by the later tasks.
@@ -65,7 +71,48 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       m <- newMemoryStream :: IO (MemoryStream Int)
       memoryDrain m >>= (`shouldBe` [])
   describe "monotonic time-ordered run identifiers" $ pure ()
-  describe "the record of a stream event" $ pure ()
+  describe "the record of a stream event" $ do
+    it "round-trips a standard event's name, run name, identifier, parents, tags, metadata and data" $ do
+      let d = emptyEventData {edInput = Just (EventJson (String "hello")), edOutput = Just (EventText "olleh")}
+          ev =
+            StandardEvent
+              { seEvent = "on_chain_end"
+              , seName = "reverse"
+              , seRunId = "r2"
+              , seParentIds = ["r0", "r1"]
+              , seTags = ["t"]
+              , seMetadata = Map.fromList [("a", String "b")]
+              , seData = d
+              }
+      (seEvent ev, seName ev, seRunId ev, seParentIds ev, seTags ev) `shouldBe` ("on_chain_end", "reverse", "r2", ["r0", "r1"], ["t"])
+      seMetadata ev `shouldBe` Map.fromList [("a", String "b")]
+      seData ev `shouldBe` d
+      streamEventJSON ev
+        `shouldBe` object
+          [ "event" .= ("on_chain_end" :: Text)
+          , "name" .= ("reverse" :: Text)
+          , "run_id" .= ("r2" :: Text)
+          , "parent_ids" .= (["r0", "r1"] :: [Text])
+          , "tags" .= (["t"] :: [Text])
+          , "metadata" .= object ["a" .= ("b" :: Text)]
+          , "data" .= object ["input" .= ("hello" :: Text), "output" .= ("olleh" :: Text)]
+          ]
+    it "keeps a JSON, text, message and message-chunk chunk apart" $ do
+      let vs = [EventJson Null, EventText "x", EventMessage Null, EventMessageChunk Null]
+      length [() | (a, i) <- zip vs [0 :: Int ..], (b, j) <- zip vs [0 ..], a == b, i /= j] `shouldBe` 0
+    it "carries event1 {x: 1} with empty parents, tags and metadata" $ do
+      let ev = CustomEvent "event1" "r" [] [] Map.empty (object ["x" .= (1 :: Int)])
+      ceData ev `shouldBe` object ["x" .= (1 :: Int)]
+      streamEventJSON ev
+        `shouldBe` object
+          [ "event" .= ("on_custom_event" :: Text)
+          , "name" .= ("event1" :: Text)
+          , "run_id" .= ("r" :: Text)
+          , "parent_ids" .= ([] :: [Text])
+          , "tags" .= ([] :: [Text])
+          , "metadata" .= object []
+          , "data" .= object ["x" .= (1 :: Int)]
+          ]
   describe "start events and the inputs they carry" $ pure ()
   describe "stream events and the chunks they carry" $ pure ()
   describe "end events and the outputs they carry" $ pure ()
