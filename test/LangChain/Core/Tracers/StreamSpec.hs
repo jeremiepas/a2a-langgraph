@@ -17,6 +17,12 @@ import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
+import LangChain.Core.Tracers.Stream.Filter
+  ( EventFilter (..)
+  , defaultEventFilter
+  , includeEvent
+  , includeRun
+  )
 import LangChain.Core.Tracers.Stream.Schema
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -140,7 +146,23 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
   describe "tool errors" $ pure ()
   describe "custom events" $ pure ()
   describe "the name and the parent identifiers of a run" $ pure ()
-  describe "filters by name, type and tag" $ pure ()
+  describe "filters by name, type and tag" $ do
+    let run n = (n, "chain" :: Text, ["my_tag" | n `elem` ["2", "3"]] :: [Text])
+        kept f = [n | n <- ["seq", "1", "2", "3"], let (nm, ty, tg) = run n, includeEvent f nm ty tg]
+    it "keeps only run 1 for include_names [1]" $
+      kept defaultEventFilter {efIncludeNames = Just ["1"]} `shouldBe` ["1"]
+    it "keeps only run 3 for include_tags [my_tag] and exclude_names [2]" $
+      kept defaultEventFilter {efIncludeTags = Just ["my_tag"], efExcludeNames = Just ["2"]}
+        `shouldBe` ["3"]
+    it "matches the custom event event1 in the type filter and not the chain start" $ do
+      let f = defaultEventFilter {efIncludeTypes = Just ["event1"]}
+      includeEvent f "foo" "event1" [] `shouldBe` True
+      includeEvent f "foo" "chain" [] `shouldBe` False
+    it "includes nobody for an empty include list" $
+      includeEvent defaultEventFilter {efIncludeNames = Just []} "a" "chain" [] `shouldBe` False
+    it "never includes the root in a run-log entry" $ do
+      includeRun defaultEventFilter True "a" "chain" [] `shouldBe` False
+      includeRun defaultEventFilter False "a" "chain" [] `shouldBe` True
   describe "the order of nested events" $ pure ()
   describe "the event stream driver" $ pure ()
   describe "the run log entry and the run state" $ pure ()
