@@ -11,6 +11,14 @@
 -- events it raised and its child runs are the runs it spawned. @newRun@ builds a
 -- run with its defaults; @runMetadata@ and @runElapsed@ derive the run's
 -- metadata and its duration from the recorded fields.
+--
+-- == What a run is
+--
+-- A run is one unit of traced work: a model call, a chain, a tool call or a
+-- retrieval. Runs form a tree through their parent identifier and their child
+-- list, and every run of a tree shares the trace identifier of its root. The
+-- tracers build this tree from callback events; this module only defines the
+-- record they fill.
 module LangChain.Core.Tracers.Schemas
   ( RunType (..)
   , runTypeName

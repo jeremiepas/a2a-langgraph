@@ -8,7 +8,8 @@
 -- It follows @langchain_core/tracers/evaluation.py@ as a hook, without any
 -- client of the LangSmith service: a 'RunEvaluator' receives a completed root run
 -- and its reference example, and returns 'EvaluationResult' values that the
--- tracer hands, with the run, to a result sink.
+-- tracer hands, with the run, to a result sink. The LangSmith client is not part
+-- of the library: the example lookup and the sink are supplied by the caller.
 module LangChain.Core.Tracers.Evaluation
   ( EvaluationResult (..)
   , RunEvaluator

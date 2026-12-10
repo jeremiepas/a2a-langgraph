@@ -7,6 +7,10 @@
 --
 -- It prints the name of each run and the child runs of an agent to standard
 -- output.
+--
+-- Each start, end or error of a run prints its kind and its breadcrumbs (the
+-- parent runs, oldest first, then the run itself, each @type:name@) with the
+-- inputs, outputs or error as indented JSON.
 module LangChain.Core.Tracers.StdOut
   ( functionCallbackHandler
   , consoleCallbackHandler

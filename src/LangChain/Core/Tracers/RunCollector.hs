@@ -7,7 +7,9 @@
 -- It persists every completed root run into an ordered list, in completion
 -- order, and sets the reference example identifier of each collected run to the
 -- example identifier the collector was built with. The child runs of a
--- collected run are kept inside it.
+-- collected run are kept inside it. Use it through
+-- 'LangChain.Core.Tracers.Context.withRunCollector', which hands the action a
+-- new configuration carrying the collector and leaves the caller's unchanged.
 module LangChain.Core.Tracers.RunCollector
   ( RunCollector (..)
   , newRunCollector

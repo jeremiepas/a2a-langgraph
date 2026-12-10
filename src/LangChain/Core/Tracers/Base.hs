@@ -16,6 +16,10 @@
 -- completed root run. 'defaultTracerHooks' makes every hook except persist do
 -- nothing. A 'Tracer' pairs a name, a core and its hooks, and 'tracerHandler'
 -- turns it into a 'CallbackHandler' that a run manager can dispatch events to.
+--
+-- A run is one unit of traced work (see "LangChain.Core.Tracers.Schemas"); the
+-- tracer turns each start event into a run, attaches it to its parent and
+-- hands each completed root run, with its children, to the persist hook.
 module LangChain.Core.Tracers.Base
   ( module LangChain.Core.Tracers.Core
   , TracerHooks (..)

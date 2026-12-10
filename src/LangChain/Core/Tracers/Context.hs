@@ -9,6 +9,13 @@
 -- tracing on for a block and one collects the runs of a block. Each block adds
 -- its handler to the configuration it is given and passes the result to the
 -- action; the caller's configuration is a value and stays unchanged.
+--
+-- Python keeps the active handler in a context variable that the block sets and
+-- resets. Haskell has no such ambient state, so a block takes a configuration
+-- and returns a new one to the action: the handler reaches only the calls made
+-- with the configuration the block gives, and a later call made with the
+-- caller's configuration cannot reach it. The LangSmith client is not part of
+-- the library; the blocks work with any 'Tracer'.
 module LangChain.Core.Tracers.Context
   ( withHandler
   , withTracing

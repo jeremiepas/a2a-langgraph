@@ -9,6 +9,10 @@
 -- the first generation of the first batch and, when that generation is an AI
 -- message with usage metadata and a text @model_name@ in its response metadata,
 -- adds the usage under that model name.
+--
+-- 'withUsageMetadata' takes a configuration and gives the action a new one that
+-- carries the handler; the handler stops accumulating when the block ends, and
+-- the totals stay readable.
 module LangChain.Core.Tracers.Usage
   ( UsageMetadataHandler
   , newUsageMetadataHandler

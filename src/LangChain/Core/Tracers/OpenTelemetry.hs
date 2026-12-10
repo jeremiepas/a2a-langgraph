@@ -8,7 +8,8 @@
 -- a 'SpanSink' (one operation to start a span, one to end it) rather than to a
 -- network client. A run becomes one span: the exporter starts it when the run
 -- starts and ends it, with the end time, the status and the final attributes,
--- when the run ends or fails.
+-- when the run ends or fails. The OpenTelemetry SDK and the LangSmith client are
+-- not part of the library; the caller connects the sink to the backend.
 module LangChain.Core.Tracers.OpenTelemetry
   ( SpanKind (..)
   , SpanStatus (..)

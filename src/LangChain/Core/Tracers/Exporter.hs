@@ -12,6 +12,9 @@
 -- operation is reported to the log of the tracer and never aborts the traced
 -- call, and the last completed root run is kept, without its children, as the
 -- latest run view.
+--
+-- The LangSmith client and its hosted service are not part of this library: a
+-- caller who wants LangSmith writes an 'Exporter' over a client of their own.
 module LangChain.Core.Tracers.Exporter
   ( Exporter (..)
   , ExporterSettings (..)
