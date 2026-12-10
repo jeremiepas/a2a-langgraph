@@ -13,9 +13,10 @@ module LangChain.Core.Messages.Content.Normalize
     , NormalizeTestMessage (..)
     , isOpenAIDataBlock
     , parseDataUri
+    , filterInvocationParamsForTracing
    ) where
 
-import Data.Aeson (Value (..))
+import Data.Aeson (Value (..), object)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Map.Strict (Map)
@@ -84,6 +85,29 @@ parseDataUri url = do
   if Text.null mime || Text.null payload
     then Nothing
     else Just (mime, payload)
+
+-- | The invocation-parameter keys that carry redundant or sensitive data.
+--
+-- These are dropped from the parameters before tracing, because they describe
+-- the call setup rather than the request the tracer cares about.
+tracingRedundantKeys :: [Text]
+tracingRedundantKeys = ["tools", "functions", "messages", "response_format"]
+
+-- | The invocation parameters a model call carries, with the tracing-redundant keys removed.
+--
+-- Drops the @tools@, @functions@, @messages@ and @response_format@ keys from a
+-- JSON object, keeping every other key such as @temperature@. A value that is
+-- not a JSON object is returned unchanged.
+filterInvocationParamsForTracing :: Value -> Value
+filterInvocationParamsForTracing params =
+  case params of
+    Object fields ->
+      object
+        [ (key, value)
+        | (key, value) <- KeyMap.toList fields
+        , Key.toText key `notElem` tracingRedundantKeys
+        ]
+    _ -> params
 
 -- | Whether the request block of the given kind passes the strict shape check.
 blockShapeValid :: Text -> Value -> Bool

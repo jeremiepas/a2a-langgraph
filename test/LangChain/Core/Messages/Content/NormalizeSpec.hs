@@ -8,6 +8,7 @@ import LangChain.Core.Messages.Content.Normalize
     , NormalizeTestMessage (..)
     , isOpenAIDataBlock
     , parseDataUri
+    , filterInvocationParamsForTracing
     )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -130,3 +131,15 @@ spec =
 
     it "returns Nothing for a data URI with no MIME type" $ do
       parseDataUri "data:;base64,/9j/4AAQSkZJRg" `shouldBe` Nothing
+
+    it "drops tools, functions, messages and response_format but keeps temperature" $ do
+      let params =
+            object
+              [ "tools" .= object ["foo" .= ("bar" :: Text)]
+              , "functions" .= object ["foo" .= ("bar" :: Text)]
+              , "messages" .= object ["foo" .= ("bar" :: Text)]
+              , "response_format" .= object ["type" .= ("text" :: Text)]
+              , "temperature" .= (0.5 :: Double)
+              ]
+          filtered = filterInvocationParamsForTracing params
+      filtered `shouldBe` object ["temperature" .= (0.5 :: Double)]
