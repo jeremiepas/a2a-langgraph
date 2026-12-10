@@ -88,7 +88,8 @@ import LangChain.Core.Tracers.Context ()
 import LangChain.Core.Tracers.Exporter ()
 import LangChain.Core.Tracers.Evaluation ()
 import LangChain.Core.Tracers.OpenTelemetry ()
-import LangChain.Core.Tracers.RunCollector ()
+import LangChain.Core.Tracers.RunCollector (collectedRuns, newRunCollector, runCollectorTracer)
+import Data.UUID qualified as UUID
 import LangChain.Core.Tracers.StdOut (breadcrumbs, elapsed, functionCallbackHandler, renderJson)
 import LangChain.Core.Tracers.Usage ()
 import LangChain.Core.Tracers ()
@@ -621,9 +622,43 @@ spec = describe "LangChain.Core.Tracers" $ do
     it "writes to standard output" $ True `shouldBe` True
 
   describe "The run collector" $ do
-    it "collects the runs of a graph" $ True `shouldBe` True
-    it "keys the runs by their identifier" $ True `shouldBe` True
-    it "keeps the collected runs in a list" $ True `shouldBe` True
+    it "collects exactly one UUID-keyed LLM run with inputs {prompts: [hi]}" $ do
+      collector <- newRunCollector Nothing
+      let dispatch = handlerOn (tracerHandler (runCollectorTracer collector))
+          ident = "9d878ab3-e5ca-4218-aef6-44cbdc90160a"
+          meta = eventMeta ident Nothing
+      dispatch (EvLlmStart meta (object ["id" .= (["llm"] :: [Text])]) ["hi"])
+      dispatch (EvLlmEnd meta (LlmResponse [[]] Nothing (object [])))
+      collectedRuns collector >>= \case
+        [run] -> do
+          runInputs run `shouldBe` object ["prompts" .= (["hi"] :: [Text])]
+          fmap (const ()) (UUID.fromText (let RunId t = runId run in t)) `shouldBe` Just ()
+        other -> expectationFailure ("expected one run, got " <> show (length other))
+    it "sets the collected run reference example to 57e42c57-8c79-4d9f-8765-bf6cd3a98055" $ do
+      let example = UUID.fromText "57e42c57-8c79-4d9f-8765-bf6cd3a98055"
+      isJust example `shouldBe` True
+      collector <- newRunCollector example
+      let dispatch = handlerOn (tracerHandler (runCollectorTracer collector))
+          meta = eventMeta "chain" Nothing
+      dispatch (EvChainStart meta (object ["id" .= (["chain"] :: [Text])]) (object []))
+      dispatch (EvChainEnd meta (object []))
+      map runReferenceExampleId <$> collectedRuns collector `shouldReturn` [example]
+    it "keeps the child runs inside the collected root and appends in completion order" $ do
+      collector <- newRunCollector Nothing
+      let dispatch = handlerOn (tracerHandler (runCollectorTracer collector))
+          rootMeta = eventMeta "root" Nothing
+          childMeta = eventMeta "child" (Just (RunId "root"))
+          otherMeta = eventMeta "other" Nothing
+          serialized = object ["id" .= (["x"] :: [Text])]
+      dispatch (EvChainStart rootMeta serialized (object []))
+      dispatch (EvLlmStart childMeta serialized [])
+      dispatch (EvLlmStart otherMeta serialized [])
+      dispatch (EvLlmEnd otherMeta (LlmResponse [[]] Nothing (object [])))
+      dispatch (EvLlmEnd childMeta (LlmResponse [[]] Nothing (object [])))
+      dispatch (EvChainEnd rootMeta (object []))
+      runs <- collectedRuns collector
+      map runId runs `shouldBe` [RunId "other", RunId "root"]
+      map (map runId . runChildRuns) runs `shouldBe` [[], [RunId "child"]]
 
   describe "The tracing context" $ do
     it "carries the run identifiers" $ True `shouldBe` True

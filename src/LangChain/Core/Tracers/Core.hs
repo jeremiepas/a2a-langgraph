@@ -210,8 +210,8 @@ startTrace core run = do
                           runs
                     incrementedExternal =
                       if Map.member parentRunId runs
-                        then Map.insertWith (+) parentRunId 1 external
-                        else external
+                        then external
+                        else Map.insertWith (+) parentRunId 1 external
                  in (Just parentRunId, parentTraceId, childDotted, runs', incrementedExternal)
       attachedRun =
         run
