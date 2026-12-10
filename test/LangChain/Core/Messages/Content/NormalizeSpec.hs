@@ -214,6 +214,33 @@ spec =
           message = NormalizeTestMessage content Map.empty
       normalizableContent (normalizeMessage message) `shouldBe` content
 
+    it "returns the same image_url message, unchanged" $ do
+      let block = object
+            [ "type" .= ("image_url" :: Text)
+            , "image_url" .= object ["url" .= ("http://example.com/a.png" :: Text)]
+            ]
+          content = toJSON [block]
+          message = NormalizeTestMessage content Map.empty
+      normalizeMessage message == message
+
+    it "returns the same standard block message, unchanged" $ do
+      let block = object ["type" .= ("text" :: Text), "text" .= ("hello" :: Text)]
+          content = toJSON [block]
+          message = NormalizeTestMessage content Map.empty
+      normalizeMessage message == message
+
+    it "returns the same block array message, unchanged and not a copy" $ do
+      let content = toJSON [String "one", String "two"]
+          message = NormalizeTestMessage content Map.empty
+      normalizeMessage message == message
+
+    it "leaves a malformed input_image and file block message unchanged" $ do
+      let inputImage = object ["type" .= ("input_image" :: Text)]
+          file = object ["type" .= ("file" :: Text)]
+          content = toJSON [inputImage, file]
+          message = NormalizeTestMessage content Map.empty
+      normalizeMessage message == message
+
     it "converts a v0 image block by URL into an image block" $ do
       let block = object
             [ "type" .= ("image" :: Text)
