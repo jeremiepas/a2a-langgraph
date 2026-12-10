@@ -8,9 +8,10 @@
 module LangChain.Core.Tracers.Stream.Uuid
   ( uuid7
   , uuid7FromNanos
+  , setUuid7State
   ) where
 
-import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, swapMVar)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -23,6 +24,12 @@ import System.Random (randomRIO)
 {-# NOINLINE uuid7State #-}
 uuid7State :: MVar (Integer, Integer)
 uuid7State = unsafePerformIO (newMVar (0, 0))
+
+-- | Force the generator state: the last millisecond issued and the 42-bit
+-- counter within it. It exists so that a test can drive the counter to its
+-- overflow without issuing 2^42 identifiers.
+setUuid7State :: Integer -> Integer -> IO ()
+setUuid7State ms counter = () <$ swapMVar uuid7State (ms, counter)
 
 -- | A random counter seed of 42 bits whose top bit is zero.
 randomSeed :: IO Integer

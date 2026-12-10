@@ -18,7 +18,7 @@ import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
-import LangChain.Core.Tracers.Stream.Uuid (uuid7FromNanos)
+import LangChain.Core.Tracers.Stream.Uuid (setUuid7State, uuid7, uuid7FromNanos)
 import LangChain.Core.Tracers.Stream.Filter
   ( EventFilter (..)
   , defaultEventFilter
@@ -100,6 +100,18 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       T.take 15 u `shouldBe` "018cc251-f47b-7"
       T.length u `shouldBe` 36
       (T.index u 19 `elem` ("89ab" :: String)) `shouldBe` True
+    it "generates 100000 strictly increasing identifiers from the clock" $ do
+      us <- mapM (const uuid7) [1 .. 100000 :: Int]
+      and (zipWith (<) us (drop 1 us)) `shouldBe` True
+    it "advances one millisecond and restarts the counter on overflow" $ do
+      setUuid7State 1704067200123 (2 ^ (42 :: Int) - 1)
+      u <- uuid7FromNanos 1704067200123456789
+      T.take 15 u `shouldBe` "018cc251-f47c-7"
+      -- the first counter nibble holds the top counter bits, whose top bit is zero
+      (T.index u 15 `elem` ("01234567" :: String)) `shouldBe` True
+      u2 <- uuid7FromNanos 1704067200123456789
+      T.take 15 u2 `shouldBe` "018cc251-f47c-7"
+      (u2 > u) `shouldBe` True
   describe "the record of a stream event" $ do
     it "round-trips a standard event's name, run name, identifier, parents, tags, metadata and data" $ do
       let d = emptyEventData {edInput = Just (EventJson (String "hello")), edOutput = Just (EventText "olleh")}
