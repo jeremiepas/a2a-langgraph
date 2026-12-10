@@ -14,6 +14,7 @@ import LangChain.Core.Tracers.Stream.Memory
   )
 import LangChain.Core.Tracers.Stream.Source (Stream (..), streamOfList)
 import Data.Aeson (Value (..), object, (.=))
+import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import LangChain.Core.Tracers.Stream.Schema
@@ -113,6 +114,26 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
           , "metadata" .= object []
           , "data" .= object ["x" .= (1 :: Int)]
           ]
+    it "omits the input key of a chain start with no input and writes tool_call_id null on a tool error" $ do
+      let start = StandardEvent "on_chain_start" "c" "r" [] [] Map.empty emptyEventData
+          failing =
+            StandardEvent
+              "on_tool_error"
+              "t"
+              "r2"
+              []
+              []
+              Map.empty
+              emptyEventData {edError = Just (EventText "boom"), edToolCallId = ToolCallNull}
+          dataOf ev = case streamEventJSON ev of
+            Object o -> KeyMap.lookup "data" o
+            _ -> Nothing
+      dataOf start `shouldBe` Just (object [])
+      dataOf failing `shouldBe` Just (object ["error" .= ("boom" :: Text), "tool_call_id" .= Null])
+    it "encodes a message and a message chunk through their serialized form" $ do
+      let m = object ["lc" .= (1 :: Int), "type" .= ("constructor" :: Text)]
+          d = emptyEventData {edInput = Just (EventMessage m), edChunk = Just (EventMessageChunk m)}
+      eventDataJSON d `shouldBe` object ["input" .= m, "chunk" .= m]
   describe "start events and the inputs they carry" $ pure ()
   describe "stream events and the chunks they carry" $ pure ()
   describe "end events and the outputs they carry" $ pure ()
