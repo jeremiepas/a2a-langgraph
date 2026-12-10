@@ -89,7 +89,7 @@ import LangChain.Core.Tracers.Exporter ()
 import LangChain.Core.Tracers.Evaluation ()
 import LangChain.Core.Tracers.OpenTelemetry ()
 import LangChain.Core.Tracers.RunCollector ()
-import LangChain.Core.Tracers.StdOut ()
+import LangChain.Core.Tracers.StdOut (breadcrumbs, elapsed, renderJson)
 import LangChain.Core.Tracers.Usage ()
 import LangChain.Core.Tracers ()
 
@@ -575,6 +575,18 @@ spec = describe "LangChain.Core.Tracers" $ do
         other -> expectationFailure ("expected one run, got " <> show (length other))
 
   describe "The console tracer" $ do
+    it "renders 250ms and 1.50s" $ do
+      run <- newRun (RunId "0190a3c4-0000-7000-8000-000000000005") "llm" RunTypeLlm (object [])
+      let start = runStartTime run
+      elapsed run {runEndTime = Just (addUTCTime 0.25 start)} `shouldBe` "250ms"
+      elapsed run {runEndTime = Just (addUTCTime 1.5 start)} `shouldBe` "1.50s"
+    it "shows a one-key object with two-space indentation" $
+      renderJson (object ["x" .= (1 :: Int)]) `shouldBe` "{\n  \"x\": 1\n}"
+    it "joins chain:outer > tool:search > llm:model as breadcrumbs" $ do
+      outer <- newRun (RunId "a") "outer" RunTypeChain (object [])
+      search <- newRun (RunId "b") "search" RunTypeTool (object [])
+      model <- newRun (RunId "c") "model" RunTypeLlm (object [])
+      breadcrumbs [outer, search] model `shouldBe` "chain:outer > tool:search > llm:model"
     it "prints the name of each run" $ True `shouldBe` True
     it "prints the child runs of an agent" $ True `shouldBe` True
     it "writes to standard output" $ True `shouldBe` True
