@@ -24,7 +24,7 @@ module LangChain.Core.Tracers.Stream.Log
 import Control.Exception (finally)
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson.KeyMap as KeyMap
-import Data.IORef (atomicModifyIORef', newIORef)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -169,6 +169,11 @@ data LogStreamHandler = LogStreamHandler
   -- ^ The patches, in the order they were produced.
   , logStreamDrain :: IO [RunLogPatch]
   -- ^ Take every queued patch without waiting.
+  , logStreamTap :: Text -> Value -> IO Bool
+  -- ^ Tap one output chunk of the run with this identifier: a kept sub-run
+  -- queues an @add@ at @/logs/<key>/streamed_output/-@; the root and an
+  -- unkept or unknown run queue nothing. The result is 'False' when the
+  -- stream is closed, and the caller then stops yielding chunks.
   , logStreamSend :: [LogOperation] -> IO ()
   -- ^ Queue one patch of operations; ignored once the stream is closed.
   , logStreamClose :: IO ()
@@ -235,7 +240,20 @@ newLogStreamHandler :: LogStreamOptions -> IO LogStreamHandler
 newLogStreamHandler opts = do
   queue <- newMemoryStream
   ref <- newIORef emptyLogState
-  let send [] = pure ()
+  closedRef <- newIORef False
+  let closeQueue = writeIORef closedRef True >> memoryClose queue
+      tap rid chunk = do
+        closed <- readIORef closedRef
+        if closed
+          then pure False
+          else do
+            st <- readIORef ref
+            case Map.lookup rid (lsKeys st) of
+              Just key | lsRoot st /= Just rid ->
+                send [LogOperation PatchAdd ("/logs/" <> key <> "/streamed_output/-") (Just chunk)]
+              _ -> pure ()
+            pure True
+      send [] = pure ()
       send ops = memorySend queue (RunLogPatch ops)
       keyOf run = atomicModifyIORef' ref (\s -> (s, Map.lookup (lrId run) (lsKeys s)))
       create run = do
@@ -254,7 +272,7 @@ newLogStreamHandler opts = do
         )
           `finally` do
             root <- atomicModifyIORef' ref (\s -> (s, lsRoot s))
-            if root == Just (lrId run) && lsoAutoClose opts then memoryClose queue else pure ()
+            if root == Just (lrId run) && lsoAutoClose opts then closeQueue else pure ()
       token run tok mchunk = do
         mkey <- keyOf run
         case mkey of
@@ -271,6 +289,7 @@ newLogStreamHandler opts = do
       , onLlmNewToken = token
       , logStreamPatches = Stream (memoryReceive queue)
       , logStreamDrain = memoryDrain queue
+      , logStreamTap = tap
       , logStreamSend = send
-      , logStreamClose = memoryClose queue
+      , logStreamClose = closeQueue
       }

@@ -882,6 +882,35 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       b `shouldBe` Nothing
       c <- streamNext (logStreamPatches h)
       c `shouldBe` Nothing
+    it "adds the sub-run output chunk at /logs/<key>/streamed_output/-" $ do
+      h <- newHandler
+      onRunCreate h (mkRun "root" "seq" "chain")
+      onRunCreate h (mkRun "s" "sub" "chain")
+      _ <- logStreamDrain h
+      r1 <- logStreamTap h "s" (String "a")
+      r2 <- logStreamTap h "s" (String "b")
+      (r1, r2) `shouldBe` (True, True)
+      ops <- patchesOf h
+      ops
+        `shouldBe` [ LogOperation PatchAdd "/logs/sub/streamed_output/-" (Just (String "a"))
+                   , LogOperation PatchAdd "/logs/sub/streamed_output/-" (Just (String "b"))
+                   ]
+    it "produces no log tap patch for the root or an unknown run" $ do
+      h <- newHandler
+      onRunCreate h (mkRun "root" "seq" "chain")
+      _ <- logStreamDrain h
+      r1 <- logStreamTap h "root" (String "a")
+      r2 <- logStreamTap h "nobody" (String "b")
+      (r1, r2) `shouldBe` (True, True)
+      ops <- patchesOf h
+      ops `shouldBe` []
+    it "stops the tap on a closed queue" $ do
+      h <- newHandler
+      onRunCreate h (mkRun "root" "seq" "chain")
+      onRunCreate h (mkRun "s" "sub" "chain")
+      logStreamClose h
+      r <- logStreamTap h "s" (String "a")
+      r `shouldBe` False
   describe "rebuilding the run log and its state" $ do
     let alist xs = object ["alist" .= (xs :: [Text])]
     it "adds /final_output/alist/1 for the growing list" $ do
