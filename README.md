@@ -1844,3 +1844,36 @@ vulnerability, see [SECURITY.md](SECURITY.md).
 ## License
 
 [MIT](LICENSE)
+
+## LangChain Chat Model Streaming
+
+The `LangChain.Core.LanguageModels.Stream` module provides an event-driven streaming
+model for chat interactions. It defines the event types, finish fields, the
+stream handling logic, compatibility bridging, and gateway configuration
+support. The API is designed to emulate the behaviour of the upstream
+Python library while maintaining type safety and a consistent public
+interface.
+
+*Modules and main concepts*:
+- `LangChain.Core.LanguageModels.Stream.Types`: defines `StreamEvent` and event
+  payloads.
+- `LangChain.Core.LanguageModels.Stream.Finish`: defines finish-related
+  structures and normalisation logic.
+- `LangChain.Core.LanguageModels.Stream`: re-exports submodules and
+  exposes the top‑level streaming functionality.
+- `LangChain.Core.LanguageModels.Stream.Bridge`: provides
+  compatibility logic for providers that only expose a chunk stream.
+- `LangChain.Core.LanguageModels.Stream.Gateway`: configures a request
+  gateway, key resolution, and metadata handling.
+
+### Example
+
+```haskell
+import LangChain.Core.LanguageModels.Stream (streamChatModelEvents)
+
+manager <- newManager defaultManagerSettings
+chatModel <- buildChatModel "gpt-4"
+stream <- streamChatModelEvents manager chatModel input options
+```
+
+(An example with actual types omitted for brevity.)
