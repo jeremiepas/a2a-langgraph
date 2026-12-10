@@ -226,6 +226,7 @@ test-suite spec
                   , LangChain.Core.Messages.ChatSpec
                   , LangChain.Core.Messages.ContentSpec
                   , LangChain.Core.Messages.Content.BedrockConverseSpec
+                  , LangChain.Core.Messages.Content.GoogleGenAISpec
                   , LangChain.Core.Messages.Content.GroqSpec
                   , LangChain.Core.Messages.Content.LangChainV0Spec
                   , LangChain.Core.Messages.Content.OpenAISpec
