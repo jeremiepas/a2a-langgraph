@@ -30,6 +30,8 @@ import LangChain.Core.LoadSpec qualified as LoadSpec
 import LangChain.Core.Messages.AISpec qualified as MessagesAISpec
 import LangChain.Core.Messages.BaseSpec qualified as MessagesBaseSpec
 import LangChain.Core.Messages.ChatSpec qualified as MessagesChatSpec
+import LangChain.Core.Messages.Content.BedrockConverseSpec qualified as BedrockConverseSpec
+import LangChain.Core.Messages.Content.GroqSpec qualified as GroqSpec
 import LangChain.Core.Messages.ContentSpec qualified as MessagesContentSpec
 import LangChain.Core.Messages.FunctionSpec qualified as MessagesFunctionSpec
 import LangChain.Core.Messages.HumanSpec qualified as MessagesHumanSpec
@@ -140,6 +142,8 @@ main = hspec $ do
   MessagesBaseSpec.spec
   MessagesChatSpec.spec
   MessagesContentSpec.spec
+  BedrockConverseSpec.spec
+  GroqSpec.spec
   MessagesFunctionSpec.spec
   MessagesHumanSpec.spec
   MessagesLicenseSpec.spec
@@ -211,6 +215,7 @@ main = hspec $ do
   JsonSpec.spec
   SseSpec.spec
   JsonRpcSpec.spec
+  BedrockConverseSpec.spec
   ServerSpec.spec
   TaskStoreSpec.spec
   TypesSpec.spec

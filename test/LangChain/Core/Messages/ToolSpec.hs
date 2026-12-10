@@ -456,6 +456,7 @@ blockTexts (BlockContent blocks) = map blockText blocks
 blockText :: ContentBlock -> Text
 blockText (TextBlock block) = textBlockText block
 blockText (NonStandardBlock _) = "<non-standard>"
+blockText _ = ""
 
 -- | Read the type marker of a JSON object.
 marker :: Value -> Maybe Text

@@ -5,4 +5,5 @@
 -- | The Google Vertex AI content-block translator.
 --
 -- Re-exports the Google GenAI translation under the Vertex AI provider name.
+-- EDIT-ROUNDTRIP-TEST-MARKER
 module LangChain.Core.Messages.Content.GoogleVertexAI () where

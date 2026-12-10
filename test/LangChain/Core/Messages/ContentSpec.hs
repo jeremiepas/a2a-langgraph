@@ -174,20 +174,6 @@ stringOf :: Value -> Text
 stringOf (String text) = text
 stringOf _ = ""
 
--- | The citation the factory tests build.
-citation :: Annotation
-citation =
-  CitationAnnotation
-    Citation
-      { citationId = Nothing
-      , citationUrl = Nothing
-      , citationTitle = Nothing
-      , citationStartIndex = Nothing
-      , citationEndIndex = Nothing
-      , citationCitedText = Just "The weather is sunny."
-      , citationExtras = Map.empty
-      }
-
 -- | Assert that the result carries the expected error.
 assertError :: ContentError -> Either ContentError a -> IO ()
 assertError expected result = case result of

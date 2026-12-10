@@ -19,7 +19,6 @@ module LangChain.Core.Messages.Content.Bedrock
   ) where
 
 import Data.Aeson (Value (..))
-import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text (Text)
@@ -83,10 +82,6 @@ isClaudeModel view = maybe False (Text.isInfixOf "claude" . Text.toLower) modelN
         (String name : _) -> Just name
         _ -> Nothing
     keys = ["model_name", "model_id", "model" :: Text]
-
--- | The Anthropic translation of a whole message.
-anthropicBlocks :: MessageView -> [ContentBlock]
-anthropicBlocks view = fromMaybe [] (translateMessage anthropicTranslator view)
 
 -- | The identifiers of the tool-call-like blocks of a block list.
 builtToolCallIds :: [ContentBlock] -> [Text]
