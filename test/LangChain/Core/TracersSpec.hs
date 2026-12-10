@@ -19,6 +19,7 @@
 -- while their exports are exercised once they are implemented.
 module LangChain.Core.TracersSpec (spec) where
 
+import Control.Concurrent (threadDelay)
 import Control.Exception (ErrorCall (..), toException, try)
 import Data.Aeson (Value (..), object, (.=))
 import Data.Aeson.KeyMap qualified as KeyMap
@@ -111,6 +112,7 @@ import LangChain.Core.Tracers.Evaluation
   , defaultEvaluationSettings
   , evaluationLog
   , newEvaluatorTracer
+  , waitForEvaluators
   )
 import LangChain.Core.Tracers.OpenTelemetry
   ( Attribute (..)
@@ -1116,3 +1118,25 @@ spec = describe "LangChain.Core.Tracers" $ do
         run {runOutputs = Just (object ["ok" .= True]), runReferenceExampleId = exampleId}
       readIORef calls `shouldReturn` [(Just (object ["ok" .= True]), Just answer)]
       map fst <$> evaluationLog tracer `shouldReturn` [(RunId "r", exampleId)]
+    it "runs Just 0 inline in evaluator order" $ do
+      order <- newIORef []
+      let ordered key = \_ _ -> modifyIORef' order (key :) >> pure [result key]
+      tracer <-
+        newEvaluatorTracer
+          defaultEvaluationSettings {evaluatorMaxConcurrency = Just 0}
+          [ordered "a", ordered "b", ordered "c"]
+      completeChain (object ["ok" .= True]) tracer
+      readIORef order `shouldReturn` ["c", "b", "a"]
+      map snd <$> evaluationLog tracer `shouldReturn` [[result "a", result "b", result "c"]]
+    it "waits for a delayed evaluator under Just n" $ do
+      calls <- newIORef []
+      sunk <- newIORef []
+      let delayed = \run example -> threadDelay 100000 >> recording calls "slow" run example
+      tracer <-
+        newEvaluatorTracer
+          defaultEvaluationSettings {evaluatorMaxConcurrency = Just 2, evaluationSink = sinkInto sunk}
+          [delayed, recording calls "fast"]
+      completeChain (object ["ok" .= True]) tracer
+      waitForEvaluators tracer
+      (length <$> readIORef calls) `shouldReturn` 2
+      readIORef sunk `shouldReturn` [[result "slow", result "fast"]]

@@ -17,8 +17,13 @@ module LangChain.Core.Tracers.Evaluation
   , EvaluatorTracer (..)
   , newEvaluatorTracer
   , evaluationLog
+  , waitForEvaluators
   ) where
 
+import Control.Concurrent (forkIO)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar)
+import Control.Concurrent.QSem (newQSem, signalQSem, waitQSem)
+import Control.Exception (SomeException, bracket_, try)
 import Control.Monad (forM, unless)
 import Data.Aeson (Value (..))
 import qualified Data.Aeson.KeyMap as KeyMap
@@ -63,6 +68,9 @@ data EvaluationSettings = EvaluationSettings
   -- ^ Read a reference example by its identifier.
   , evaluationSink :: Run -> [EvaluationResult] -> IO ()
   -- ^ Receives each evaluated run with the results of every evaluator.
+  , evaluatorMaxConcurrency :: !(Maybe Int)
+  -- ^ 'Nothing' or @'Just' 0@ run the evaluators inline, in order; @'Just' n@
+  -- with @n > 0@ forks the evaluations, at most @n@ at once.
   }
 
 -- | Settings that skip unfinished runs, find no example and drop the results.
@@ -72,6 +80,7 @@ defaultEvaluationSettings =
     { evaluationSkipUnfinished = True
     , evaluationLookupExample = const (pure Nothing)
     , evaluationSink = \_ _ -> pure ()
+    , evaluatorMaxConcurrency = Nothing
     }
 
 -- | A tracer that applies evaluators to every completed root run.
@@ -80,27 +89,65 @@ data EvaluatorTracer = EvaluatorTracer
   -- ^ The tracer to add to a callback configuration.
   , evaluatorLog :: !(IORef [((RunId, Maybe UUID), [EvaluationResult])])
   -- ^ The results of each evaluated @(run, example)@ pair, newest first.
+  , evaluatorPending :: !(IORef [MVar ()])
+  -- ^ The completion signal of each forked evaluation.
   }
 
 -- | Build an evaluator tracer.
 --
 -- On every completed root run, an unfinished run is skipped when the setting is
--- on; otherwise the example is looked up, every evaluator is applied inline in
--- order, the results are logged under the @(run, example)@ pair and handed to the
--- sink.
+-- on; otherwise the example is looked up, every evaluator is applied, the results
+-- are logged under the @(run, example)@ pair and handed to the sink.
+--
+-- With 'evaluatorMaxConcurrency' at 'Nothing' or @'Just' 0@ the evaluators run
+-- inline, in order. With @'Just' n@ the evaluators of a run are forked, at most
+-- @n@ evaluations at once across the tracer, and the persist call returns
+-- without waiting; use 'waitForEvaluators' to wait for them. A failing forked
+-- evaluator contributes no result.
 newEvaluatorTracer :: EvaluationSettings -> [RunEvaluator] -> IO EvaluatorTracer
 newEvaluatorTracer settings evaluators = do
   logRef <- newIORef []
-  let persist run = unless (evaluationSkipUnfinished settings && unfinished run) $ do
+  pendingRef <- newIORef []
+  limit <- case evaluatorMaxConcurrency settings of
+    Just n | n > 0 -> Just <$> newQSem n
+    _ -> pure Nothing
+  let finish run allResults = do
+        modifyIORef' logRef (((runId run, runReferenceExampleId run), allResults) :)
+        evaluationSink settings run allResults
+      persist run = unless (evaluationSkipUnfinished settings && unfinished run) $ do
         example <- case runReferenceExampleId run of
           Nothing -> pure Nothing
           Just exampleId -> evaluationLookupExample settings exampleId
-        results <- forM evaluators (\evaluator -> evaluator run example)
-        let allResults = concat results
-        modifyIORef' logRef (((runId run, runReferenceExampleId run), allResults) :)
-        evaluationSink settings run allResults
+        case limit of
+          Nothing -> do
+            results <- forM evaluators (\evaluator -> evaluator run example)
+            finish run (concat results)
+          Just sem -> do
+            done <- newEmptyMVar
+            modifyIORef' pendingRef (done :)
+            let runOne evaluator = do
+                  slot <- newEmptyMVar
+                  _ <- forkIO $ do
+                    outcome <-
+                      try (bracket_ (waitQSem sem) (signalQSem sem) (evaluator run example))
+                    putMVar slot (either (\(_ :: SomeException) -> []) id outcome)
+                  pure slot
+            _ <- forkIO $ do
+              slots <- mapM runOne evaluators
+              results <- mapM readMVar slots
+              outcome <- try (finish run (concat results))
+              putMVar done ()
+              either (\(_ :: SomeException) -> pure ()) pure outcome
+            pure ()
   tracer <- newTracer "evaluator" (defaultTracerHooks persist)
-  pure (EvaluatorTracer tracer logRef)
+  pure (EvaluatorTracer tracer logRef pendingRef)
+
+-- | Wait until every forked evaluation started so far has finished and reached
+-- the sink. It returns at once when the evaluators run inline.
+waitForEvaluators :: EvaluatorTracer -> IO ()
+waitForEvaluators tracer = do
+  pending <- readIORef (evaluatorPending tracer)
+  mapM_ readMVar pending
 
 -- | The @(run, example)@ log of a tracer, in evaluation order.
 evaluationLog :: EvaluatorTracer -> IO [((RunId, Maybe UUID), [EvaluationResult])]
