@@ -5,15 +5,23 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import LangChain.Core.Messages.Content
-  ( BlockIndex (..)
+  ( Annotation (..)
+  , BlockIndex (..)
+  , Citation (..)
   , ContentBlock (..)
+  , ImageContentBlock (..)
+  , NonStandardContentBlock (..)
   , ReasoningContentBlock (..)
   , RefusalContentBlock (..)
+  , ServerToolCallContentBlock (..)
+  , ServerToolResultContentBlock (..)
+  , ServerToolStatus (..)
   , TextContentBlock (..)
   , ToolCallContentBlock (..)
   )
 import LangChain.Core.Messages.Content.OpenAI
   ( openAITranslator
+  , convertFromResponses
   , reasoningSummaryIndex
   , splitResponsesReasoning
   )
@@ -22,7 +30,12 @@ import LangChain.Core.Messages.Content.Translate
   , MessageView (..)
   , Translator (..)
   )
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
+
+-- | The JSON type name of an annotation.
+annotationKind :: Annotation -> Text
+annotationKind (CitationAnnotation _) = "citation"
+annotationKind (NonStandardAnnotation _) = "non_standard_annotation"
 
 -- | The MessageView of the test with the given fields. This is the view
 -- passed to the translator for the tests.
@@ -124,6 +137,72 @@ spec =
               ]
       [reasoningBlockIndex r | ReasoningBlock r <- splitResponsesReasoning item]
         `shouldBe` [Just (BlockIndexText "lc_rs_315f30")]
+
+    it "translates a Responses list with reasoning, annotated text and an image" $ do
+      let items =
+            [ object ["type" .= ("reasoning" :: Text), "id" .= ("rs_1" :: Text), "summary" .= ([] :: [Value])]
+            , object
+                [ "type" .= ("text" :: Text)
+                , "text" .= ("world" :: Text)
+                , "index" .= (2 :: Int)
+                , "annotations"
+                    .= [ object ["type" .= ("url_citation" :: Text), "url" .= ("https://x.test" :: Text), "title" .= ("T" :: Text), "start_index" .= (0 :: Int), "end_index" .= (5 :: Int), "extra" .= (1 :: Int)]
+                       , object ["type" .= ("file_citation" :: Text), "filename" .= ("a.pdf" :: Text)]
+                       , object ["type" .= ("container_file_citation" :: Text), "x" .= (1 :: Int)]
+                       ]
+                ]
+            , object ["type" .= ("image_generation_call" :: Text), "id" .= ("ig_1" :: Text), "result" .= ("b64" :: Text), "output_format" .= ("png" :: Text), "status" .= ("completed" :: Text)]
+            ]
+          blocks = convertFromResponses items
+      length blocks `shouldBe` 3
+      case blocks of
+        [ReasoningBlock _, TextBlock t, ImageBlock i] -> do
+          textBlockIndex t `shouldBe` Just (BlockIndexText "lc_txt_2")
+          map annotationKind (textBlockAnnotations t) `shouldBe` ["citation", "citation", "non_standard_annotation"]
+          case textBlockAnnotations t of
+            CitationAnnotation c : _ -> do
+              citationUrl c `shouldBe` Just "https://x.test"
+              citationStartIndex c `shouldBe` Just 0
+              citationEndIndex c `shouldBe` Just 5
+              citationExtras c `shouldBe` Map.fromList [("extra", Number 1)]
+            _ -> expectationFailure "expected a citation"
+          imageBlockBase64 i `shouldBe` Just "b64"
+          imageBlockMimeType i `shouldBe` Just "image/png"
+          imageBlockId i `shouldBe` Just "ig_1"
+        _ -> expectationFailure "unexpected block shapes"
+
+    it "translates server tool calls and results" $ do
+      let ws = object ["type" .= ("web_search_call" :: Text), "id" .= ("ws_1" :: Text), "index" .= (3 :: Int), "status" .= ("completed" :: Text), "action" .= object ["type" .= ("search" :: Text), "query" .= ("q" :: Text), "sources" .= [object ["url" .= ("u" :: Text)]]]]
+          mcp = object ["type" .= ("mcp_call" :: Text), "id" .= ("m_1" :: Text), "name" .= ("tool" :: Text), "server_label" .= ("srv" :: Text), "arguments" .= ("{\"a\":1}" :: Text), "error" .= ("boom" :: Text)]
+          ts = object ["type" .= ("tool_search_output" :: Text), "id" .= ("t_1" :: Text), "execution" .= ("server" :: Text), "tools" .= ([] :: [Value])]
+      case convertFromResponses [ws] of
+        [ServerToolCallBlock c, ServerToolResultBlock r] -> do
+          serverToolCallBlockName c `shouldBe` "web_search"
+          serverToolCallBlockIndex c `shouldBe` Just (BlockIndexText "lc_wsc_3")
+          serverToolCallBlockArgs c `shouldBe` object ["type" .= ("search" :: Text), "query" .= ("q" :: Text)]
+          serverToolResultBlockToolCallId r `shouldBe` "ws_1"
+          serverToolResultBlockStatus r `shouldBe` ServerToolStatusSuccess
+          serverToolResultBlockIndex r `shouldBe` Just (BlockIndexText "lc_wsr_4")
+          serverToolResultBlockOutput r `shouldBe` Just (object ["sources" .= [object ["url" .= ("u" :: Text)]]])
+        _ -> expectationFailure "unexpected web search blocks"
+      case convertFromResponses [mcp] of
+        [ServerToolCallBlock c, ServerToolResultBlock r] -> do
+          serverToolCallBlockName c `shouldBe` "remote_mcp"
+          serverToolCallBlockArgs c `shouldBe` object ["a" .= (1 :: Int)]
+          Map.lookup "tool_name" (serverToolCallBlockExtras c) `shouldBe` Just (String "tool")
+          serverToolResultBlockStatus r `shouldBe` ServerToolStatusError
+        _ -> expectationFailure "unexpected mcp blocks"
+      case convertFromResponses [ts] of
+        [ServerToolResultBlock r] -> Map.lookup "name" (serverToolResultBlockExtras r) `shouldBe` Just (String "tool_search")
+        _ -> expectationFailure "unexpected tool search blocks"
+
+    it "wraps an unknown item as non-standard with an lc_ns_ index" $ do
+      let item = object ["type" .= ("something_else" :: Text), "foo" .= ("bar" :: Text), "index" .= (3 :: Int)]
+      case convertFromResponses [item] of
+        [NonStandardBlock b] -> do
+          nonStandardBlockIndex b `shouldBe` Just (BlockIndexText "lc_ns_3")
+          nonStandardBlockValue b `shouldBe` object ["type" .= ("something_else" :: Text), "foo" .= ("bar" :: Text)]
+        _ -> expectationFailure "expected one non-standard block"
 
     it "chunk translation yields the same blocks as whole message translation" $ do
       let view =

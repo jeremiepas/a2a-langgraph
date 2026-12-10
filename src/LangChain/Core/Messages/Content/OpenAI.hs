@@ -20,9 +20,11 @@ module LangChain.Core.Messages.Content.OpenAI
   , convertFromOpenAIInput
   , splitResponsesReasoning
   , reasoningSummaryIndex
+  , convertFromResponses
+  , convertResponsesAnnotation
   ) where
 
-import Data.Aeson (Value (..), fromJSON)
+import Data.Aeson (Value (..), decodeStrict, fromJSON, object, (.=))
 import qualified Data.ByteString as ByteString
 import qualified Data.Text.Encoding as Text.Encoding
 import Data.Word (Word8)
@@ -31,18 +33,25 @@ import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Aeson.Types (Result (..))
 import Data.Foldable (toList)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import LangChain.Core.Messages.Content
-  ( AudioContentBlock (..)
+  ( Annotation (..)
+  , AudioContentBlock (..)
   , BlockIndex (..)
+  , Citation (..)
   , ContentBlock (..)
   , FileContentBlock (..)
   , ImageContentBlock (..)
   , InvalidToolCallContentBlock (..)
+  , NonStandardAnnotation (..)
+  , NonStandardContentBlock (..)
   , ReasoningContentBlock (..)
   , RefusalContentBlock (..)
+  , ServerToolCallContentBlock (..)
+  , ServerToolResultContentBlock (..)
+  , ServerToolStatus (..)
   , TextContentBlock (..)
   , ToolCallChunkContentBlock (..)
   , ToolCallContentBlock (..)
@@ -311,6 +320,371 @@ hexByte byte = Text.pack [digit (fromIntegral byte `div` 16), digit (fromIntegra
   where
     digit :: Int -> Char
     digit n = "0123456789abcdef" !! n
+
+-- | Convert the items of a Responses content list to standard blocks.
+--
+-- Follows the Python @_convert_to_v1_from_responses@ for the kinds of this
+-- function: a @text@ item keeps its converted annotations and its index
+-- prefixed @lc_txt_@; a @reasoning@ item is split by
+-- 'splitResponsesReasoning'; an @image_generation_call@ with a result becomes
+-- an image; a web search, file search, code interpreter, MCP call, MCP tool
+-- listing and server tool search item becomes a server tool call and its
+-- result; a block of a known kind passes through; and anything else becomes a
+-- non-standard block whose index is prefixed @lc_ns_@ and lifted onto the
+-- wrapper. A @function_call@ item is not read here, because it takes its
+-- arguments from the message tool calls. The items are never changed.
+convertFromResponses :: [Value] -> [ContentBlock]
+convertFromResponses items = concatMap (responsesBlock items) items
+
+-- | Convert one Responses item, given all the items for the sibling lookup.
+responsesBlock :: [Value] -> Value -> [ContentBlock]
+responsesBlock siblings item = case fieldText "type" item of
+  Just "text" -> [responsesText item]
+  Just "reasoning" -> splitResponsesReasoning item
+  Just "image_generation_call"
+    | Just (String result) <- fieldOf "result" item
+    , not (Text.null result) ->
+        [responsesImage result item]
+  Just "function_call" -> []
+  Just "web_search_call" -> webSearch siblings item
+  Just "file_search_call" -> fileSearch item
+  Just "code_interpreter_call" -> codeInterpreter item
+  Just "mcp_call" -> mcpCall item
+  Just "mcp_list_tools" -> mcpListTools item
+  Just "tool_search_call"
+    | fieldText "execution" item == Just "server" -> toolSearchCall item
+  Just "tool_search_output"
+    | fieldText "execution" item == Just "server" -> toolSearchOutput item
+  Just kind
+    | kind `elem` knownBlockTypes -> [contentBlockFromValue item]
+  _ -> [responsesNonStandard item]
+
+-- | The fifteen block kinds of the Python @KNOWN_BLOCK_TYPES@.
+knownBlockTypes :: [Text]
+knownBlockTypes =
+  [ "text", "reasoning", "refusal", "tool_call", "invalid_tool_call"
+  , "tool_call_chunk", "image", "audio", "file", "text-plain", "video"
+  , "server_tool_call", "server_tool_call_chunk", "server_tool_result"
+  , "non_standard"
+  ]
+
+-- | Wrap an unknown item as non-standard, lifting its index with @lc_ns_@.
+responsesNonStandard :: Value -> ContentBlock
+responsesNonStandard item =
+  NonStandardBlock
+    NonStandardContentBlock
+      { nonStandardBlockTyped = True
+      , nonStandardBlockValue = case item of
+          Object fields -> Object (KeyMap.delete (Key.fromText "index") fields)
+          other -> other
+      , nonStandardBlockId = Nothing
+      , nonStandardBlockIndex = prefixedIndex "lc_ns_" item
+      }
+
+-- | A text item as a text block with converted annotations.
+responsesText :: Value -> ContentBlock
+responsesText item =
+  TextBlock
+    TextContentBlock
+      { textBlockText = fromMaybe "" (fieldText "text" item)
+      , textBlockAnnotations = case fieldOf "annotations" item of
+          Just (Array annotations) -> map convertResponsesAnnotation (toList annotations)
+          _ -> []
+      , textBlockId = fieldText "id" item
+      , textBlockIndex = prefixedIndex "lc_txt_" item
+      , textBlockExtras = Map.empty
+      }
+
+-- | Convert one Responses annotation.
+--
+-- A @url_citation@ and a @file_citation@ become citations, the fields they do
+-- not name going to the extras; any other annotation is kept whole as a
+-- non-standard annotation.
+convertResponsesAnnotation :: Value -> Annotation
+convertResponsesAnnotation annotation = case fieldText "type" annotation of
+  Just "url_citation" ->
+    CitationAnnotation
+      Citation
+        { citationId = Nothing
+        , citationUrl = fieldText "url" annotation
+        , citationTitle = fieldText "title" annotation
+        , citationStartIndex = intField "start_index" annotation
+        , citationEndIndex = intField "end_index" annotation
+        , citationCitedText = Nothing
+        , citationExtras = extrasExcept ["type", "url", "title", "cited_text", "start_index", "end_index"] annotation
+        }
+  Just "file_citation" ->
+    CitationAnnotation
+      Citation
+        { citationId = Nothing
+        , citationUrl = Nothing
+        , citationTitle = fieldText "filename" annotation
+        , citationStartIndex = Nothing
+        , citationEndIndex = Nothing
+        , citationCitedText = Nothing
+        , citationExtras = extrasExcept ["type", "title", "cited_text", "start_index", "end_index", "filename"] annotation
+        }
+  _ ->
+    NonStandardAnnotation
+      NonStandardAnnotationData
+        { nonStandardAnnotationId = Nothing
+        , nonStandardAnnotationValue = annotation
+        }
+
+-- | An image-generation call as an image block of its base64 result.
+responsesImage :: Text -> Value -> ContentBlock
+responsesImage result item =
+  ImageBlock
+    ImageContentBlock
+      { imageBlockFileId = Nothing
+      , imageBlockMimeType = case fieldText "output_format" item of
+          Just format | not (Text.null format) -> Just ("image/" <> format)
+          _ -> Nothing
+      , imageBlockUrl = Nothing
+      , imageBlockBase64 = Just result
+      , imageBlockId = fieldText "id" item
+      , imageBlockIndex = prefixedIndex "lc_img_" item
+      , imageBlockExtras =
+          Map.filterWithKey
+            (\key _ -> key `elem` ["status", "background", "output_format", "quality", "revised_prompt", "size"])
+            (objectMap item)
+      , imageBlockUnknownFields = Map.empty
+      }
+
+-- | A web search call and, unless the list holds one already, its result.
+webSearch :: [Value] -> Value -> [ContentBlock]
+webSearch siblings item = call : [result | not alreadyThere]
+  where
+    ident = fromMaybe "" (fieldText "id" item)
+    action = case fieldOf "action" item of
+      Just a@(Object _) -> Just a
+      _ -> Nothing
+    sources = action >>= fieldOf "sources"
+    args = maybe (object []) (objectValue . Map.delete "sources" . objectMap) action
+    call =
+      serverCall
+        ident
+        "web_search"
+        args
+        (prefixedIndex "lc_wsc_" item)
+        Map.empty
+        (extrasExcept ["type", "id", "action", "status", "index"] item)
+    alreadyThere =
+      any
+        (\other -> fieldText "type" other == Just "web_search_result" && fieldText "id" other == Just ident)
+        siblings
+    (status, statusExtras) = statusParts (fieldText "status" item)
+    result =
+      serverResult
+        ident
+        status
+        (case sources of
+           Just s | truthy s -> Just (object ["sources" .= s])
+           _ -> Nothing)
+        (resultIndex "lc_wsr_" 1 item)
+        statusExtras
+
+-- | A file search call and its result.
+fileSearch :: Value -> [ContentBlock]
+fileSearch item =
+  [ serverCall
+      ident
+      "file_search"
+      (object ["queries" .= fromMaybe (Array mempty) (fieldOf "queries" item)])
+      (prefixedIndex "lc_fsc_" item)
+      Map.empty
+      (extrasExcept ["type", "id", "queries", "results", "status", "index"] item)
+  , serverResult
+      ident
+      status
+      (truthyField "results" item)
+      (resultIndex "lc_fsr_" 1 item)
+      statusExtras
+  ]
+  where
+    ident = fromMaybe "" (fieldText "id" item)
+    (status, statusExtras) = statusParts (fieldText "status" item)
+
+-- | A code interpreter call and its result.
+codeInterpreter :: Value -> [ContentBlock]
+codeInterpreter item =
+  [ serverCall
+      ident
+      "code_interpreter"
+      (maybe (object []) (\code -> object ["code" .= code]) (fieldOf "code" item))
+      (prefixedIndex "lc_cic_" item)
+      (extrasExcept ["type", "id", "outputs", "status", "code", "extras", "index"] item)
+      Map.empty
+  , serverResult
+      ident
+      status
+      (fieldOf "outputs" item)
+      (resultIndex "lc_cir_" 1 item)
+      statusExtras
+  ]
+  where
+    ident = fromMaybe "" (fieldText "id" item)
+    (status, statusExtras) = statusParts (fieldText "status" item)
+
+-- | An MCP call and its result.
+mcpCall :: Value -> [ContentBlock]
+mcpCall item =
+  [ serverCall
+      ident
+      "remote_mcp"
+      args
+      (prefixedIndex "lc_mcp_" item)
+      ( Map.unions
+          [ argumentsExtras
+          , maybe Map.empty (Map.singleton "tool_name") (fieldOf "name" item)
+          , maybe Map.empty (Map.singleton "server_label") (fieldOf "server_label" item)
+          , extrasExcept ["type", "id", "arguments", "name", "server_label", "output", "error", "extras", "index"] item
+          ]
+      )
+      Map.empty
+  , serverResult
+      ident
+      (if failed then ServerToolStatusError else ServerToolStatusSuccess)
+      (truthyField "output" item)
+      (resultIndex "lc_mcpr_" 1 item)
+      (maybe Map.empty (Map.singleton "error") errorValue)
+  ]
+  where
+    ident = fromMaybe "" (fieldText "id" item)
+    (args, argumentsExtras) = case fieldText "arguments" item of
+      Just arguments
+        | not (Text.null arguments) ->
+            case decodeStrict (Text.Encoding.encodeUtf8 arguments) of
+              Just parsed -> (parsed, Map.empty)
+              Nothing -> (object [], Map.singleton "arguments" (String arguments))
+      _ -> (object [], Map.empty)
+    errorValue = truthyField "error" item
+    failed = isJust errorValue
+
+-- | An MCP tool listing as a server call and its result.
+mcpListTools :: Value -> [ContentBlock]
+mcpListTools item =
+  [ serverCall
+      ident
+      "mcp_list_tools"
+      (object [])
+      (prefixedIndex "lc_mlt_" item)
+      ( Map.union
+          (maybe Map.empty (Map.singleton "server_label") (fieldOf "server_label" item))
+          (extrasExcept ["type", "id", "name", "server_label", "tools", "error", "extras", "index"] item)
+      )
+      Map.empty
+  , serverResult
+      ident
+      (if failed then ServerToolStatusError else ServerToolStatusSuccess)
+      (truthyField "tools" item)
+      (resultIndex "lc_mltr_" 1 item)
+      (maybe Map.empty (Map.singleton "error") errorValue)
+  ]
+  where
+    ident = fromMaybe "" (fieldText "id" item)
+    errorValue = truthyField "error" item
+    failed = isJust errorValue
+
+-- | A server-side tool search call.
+toolSearchCall :: Value -> [ContentBlock]
+toolSearchCall item =
+  [ serverCall
+      (fromMaybe "" (fieldText "id" item))
+      "tool_search"
+      (fromMaybe (object []) (fieldOf "arguments" item))
+      (prefixedIndex "lc_tsc_" item)
+      (extrasExcept ["type", "id", "arguments", "index"] item)
+      Map.empty
+  ]
+
+-- | A server-side tool search output as a server tool result.
+toolSearchOutput :: Value -> [ContentBlock]
+toolSearchOutput item =
+  [ serverResult
+      (fromMaybe "" (fieldText "id" item))
+      status
+      (Just (object ["tools" .= fromMaybe (Array mempty) (fieldOf "tools" item)]))
+      (resultIndex "lc_tso_" 0 item)
+      (Map.insert "name" (String "tool_search") (extrasExcept ["type", "id", "status", "tools", "index"] item))
+  ]
+  where
+    status = case fieldText "status" item of
+      Just "failed" -> ServerToolStatusError
+      _ -> ServerToolStatusSuccess
+
+-- | Build a server tool call block.
+serverCall :: Text -> Text -> Value -> Maybe BlockIndex -> Map.Map Text Value -> Map.Map Text Value -> ContentBlock
+serverCall ident name args index extras unknown =
+  ServerToolCallBlock (ServerToolCallContentBlock ident name args index extras unknown)
+
+-- | Build a server tool result block.
+serverResult :: Text -> ServerToolStatus -> Maybe Value -> Maybe BlockIndex -> Map.Map Text Value -> ContentBlock
+serverResult ident status output index extras =
+  ServerToolResultBlock
+    (ServerToolResultContentBlock Nothing ident status output index extras Map.empty)
+
+-- | The status of a server tool result and the extras it adds.
+--
+-- @failed@ is an error and @completed@ a success; any other status keeps its
+-- text in the extras.
+statusParts :: Maybe Text -> (ServerToolStatus, Map.Map Text Value)
+statusParts (Just "failed") = (ServerToolStatusError, Map.empty)
+statusParts (Just "completed") = (ServerToolStatusSuccess, Map.empty)
+statusParts (Just other)
+  | not (Text.null other) = (ServerToolStatusSuccess, Map.singleton "status" (String other))
+statusParts _ = (ServerToolStatusSuccess, Map.empty)
+
+-- | The text of the index of an item.
+indexLabel :: BlockIndex -> Text
+indexLabel (BlockIndexInt n) = Text.pack (show n)
+indexLabel (BlockIndexText t) = t
+
+-- | The index of an item prefixed by the given text, when it has one.
+prefixedIndex :: Text -> Value -> Maybe BlockIndex
+prefixedIndex prefix item = fmap (BlockIndexText . (prefix <>) . indexLabel) (indexField item)
+
+-- | The index of a result: the integer index plus an offset, prefixed.
+resultIndex :: Text -> Int -> Value -> Maybe BlockIndex
+resultIndex prefix offset item = case indexField item of
+  Just (BlockIndexInt n) -> Just (BlockIndexText (prefix <> Text.pack (show (n + offset))))
+  _ -> Nothing
+
+-- | Whether a JSON value is truthy in the Python sense.
+truthy :: Value -> Bool
+truthy Null = False
+truthy (Bool b) = b
+truthy (String s) = not (Text.null s)
+truthy (Array a) = not (null a)
+truthy (Object o) = not (KeyMap.null o)
+truthy (Number n) = n /= 0
+
+-- | A field of an item, when present and truthy.
+truthyField :: Text -> Value -> Maybe Value
+truthyField key item = case fieldOf key item of
+  Just v | truthy v -> Just v
+  _ -> Nothing
+
+-- | The members of a JSON object as a map.
+objectMap :: Value -> Map.Map Text Value
+objectMap (Object fields) = Map.fromList [(Key.toText k, v) | (k, v) <- KeyMap.toList fields]
+objectMap _ = Map.empty
+
+-- | A map as a JSON object.
+objectValue :: Map.Map Text Value -> Value
+objectValue = Object . KeyMap.fromList . map (\(k, v) -> (Key.fromText k, v)) . Map.toList
+
+-- | The members of an object whose key is not in the list.
+extrasExcept :: [Text] -> Value -> Map.Map Text Value
+extrasExcept known = Map.filterWithKey (\key _ -> key `notElem` known) . objectMap
+
+-- | Read an integer field of a JSON object.
+intField :: Text -> Value -> Maybe Int
+intField key value = case fieldOf key value of
+  Just number@Number {} -> case fromJSON number of
+    Success n -> Just n
+    Error _ -> Nothing
+  _ -> Nothing
 
 -- | Build an image block from its file identifier or its URL.
 imageBlock :: Maybe Text -> Maybe Text -> ContentBlock
