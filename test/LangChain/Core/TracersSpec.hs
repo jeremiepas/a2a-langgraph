@@ -105,7 +105,15 @@ import LangChain.Core.Tracers.Exporter
   , waitForExporter
   )
 import LangChain.Core.Tracers.Evaluation ()
-import LangChain.Core.Tracers.OpenTelemetry ()
+import LangChain.Core.Tracers.OpenTelemetry
+  ( Attribute (..)
+  , AttributeValue (..)
+  , Span (..)
+  , SpanKind (..)
+  , SpanSink (..)
+  , SpanStatus (..)
+  , otelExporter
+  )
 import LangChain.Core.Tracers.RunCollector (collectedRuns, newRunCollector, runCollectorTracer)
 import Data.UUID qualified as UUID
 import LangChain.Core.Tracers.StdOut (breadcrumbs, elapsed, functionCallbackHandler, renderJson)
@@ -941,9 +949,57 @@ spec = describe "LangChain.Core.Tracers" $ do
       Map.member (RunId "live") copiedOrder `shouldBe` True
 
   describe "The OpenTelemetry exporter" $ do
-    it "reports the runs it observes" $ True `shouldBe` True
-    it "creates OpenTelemetry spans" $ True `shouldBe` True
-    it "carries the span attributes" $ True `shouldBe` True
+    let chainId = "0190a3c4-0000-7000-8000-0000000000a1"
+        toolId = "0190a3c4-0000-7000-8000-0000000000b2"
+        capture = do
+          started <- newIORef []
+          ended <- newIORef []
+          let sink =
+                SpanSink
+                  { spanSinkStart = \s -> modifyIORef' started (s :)
+                  , spanSinkEnd = \s -> modifyIORef' ended (s :)
+                  }
+          exporter <- newExporterTracer defaultExporterSettings (otelExporter sink)
+          pure (started, ended, handlerOn (tracerHandler (exporterTracer exporter)))
+        textAttr s key = [v | Attribute k (AttributeText v) <- spanAttributes s, k == key]
+    it "starts and ends an Internal agent span with chain attributes and a 32-hex-digit trace id" $ do
+      (started, ended, dispatch) <- capture
+      let meta = eventMeta chainId Nothing
+      dispatch (EvChainStart meta (object ["name" .= ("agent" :: Text)]) (object ["x" .= (1 :: Int)]))
+      dispatch (EvChainEnd meta (object ["y" .= (2 :: Int)]))
+      readIORef started >>= \case
+        [s] -> do
+          spanName s `shouldBe` "agent"
+          spanKind s `shouldBe` SpanKindInternal
+          spanEndTime s `shouldBe` Nothing
+          spanStatus s `shouldBe` StatusUnset
+        other -> expectationFailure ("expected one start, got " <> show (length other))
+      readIORef ended >>= \case
+        [s] -> do
+          spanKind s `shouldBe` SpanKindInternal
+          spanEndTime s `shouldSatisfy` isJust
+          spanStatus s `shouldBe` StatusOk
+          spanTraceId s `shouldBe` "0190a3c40000700080000000000000a1"
+          Text.length (spanTraceId s) `shouldBe` 32
+          spanId s `shouldBe` "0190a3c400007000"
+          spanParentId s `shouldBe` Nothing
+          textAttr s "langchain.run.type" `shouldBe` ["chain"]
+          textAttr s "langchain.run.inputs" `shouldBe` ["{\"x\":1}"]
+          textAttr s "langchain.run.outputs" `shouldBe` ["{\"y\":2}"]
+        other -> expectationFailure ("expected one end, got " <> show (length other))
+    it "ends a tool span with status Error boom and langchain.run.type tool" $ do
+      (_, ended, dispatch) <- capture
+      let meta = eventMeta toolId Nothing
+      dispatch (EvToolStart meta (object []) "in" Nothing)
+      dispatch (EvToolError meta (toException (ErrorCall "boom")))
+      readIORef ended >>= \case
+        [s] -> do
+          spanStatus s `shouldBe` StatusError "boom"
+          spanKind s `shouldBe` SpanKindInternal
+          textAttr s "langchain.run.error" `shouldBe` ["boom"]
+          textAttr s "langchain.run.type" `shouldBe` ["tool"]
+          textAttr s "gen_ai.operation.name" `shouldBe` ["execute_tool"]
+        other -> expectationFailure ("expected one end, got " <> show (length other))
 
   describe "The evaluator interface" $ do
     it "evaluates the runs it observes" $ True `shouldBe` True
