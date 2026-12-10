@@ -89,7 +89,7 @@ import LangChain.Core.Tracers.Exporter ()
 import LangChain.Core.Tracers.Evaluation ()
 import LangChain.Core.Tracers.OpenTelemetry ()
 import LangChain.Core.Tracers.RunCollector ()
-import LangChain.Core.Tracers.StdOut (breadcrumbs, elapsed, renderJson)
+import LangChain.Core.Tracers.StdOut (breadcrumbs, elapsed, functionCallbackHandler, renderJson)
 import LangChain.Core.Tracers.Usage ()
 import LangChain.Core.Tracers ()
 
@@ -587,6 +587,35 @@ spec = describe "LangChain.Core.Tracers" $ do
       search <- newRun (RunId "b") "search" RunTypeTool (object [])
       model <- newRun (RunId "c") "model" RunTypeLlm (object [])
       breadcrumbs [outer, search] model `shouldBe` "chain:outer > tool:search > llm:model"
+    it "prints chain/start, the chain:outer breadcrumb, Entering Chain run with input: and the two-space object" $ do
+      out <- newIORef []
+      tracer <- functionCallbackHandler "fn" (\t -> modifyIORef' out (t :))
+      handlerOn (tracerHandler tracer)
+        (EvChainStart (eventMeta "outer" Nothing) (object ["name" .= ("outer" :: Text)]) (object ["x" .= (1 :: Int)]))
+      readIORef out >>= \case
+        [text] -> do
+          mapM_ (\part -> text `shouldSatisfy` Text.isInfixOf part)
+            ["[chain/start]", "chain:outer", "Entering Chain run with input:", "{", "  \"x\": 1", "}"]
+          text `shouldSatisfy` Text.isInfixOf "\ESC[32;1m"
+        other -> expectationFailure ("expected one text, got " <> show (length other))
+    it "prints nothing for a tool end without outputs and ok for {output: ok}" $ do
+      out <- newIORef []
+      tracer <- functionCallbackHandler "fn" (\t -> modifyIORef' out (t :))
+      run <- newRun (RunId "t") "search" RunTypeTool (object [])
+      onToolEndRun (tracerHooks tracer) run
+      readIORef out >>= (`shouldBe` [])
+      onToolEndRun (tracerHooks tracer) run {runOutputs = Just (object ["output" .= ("ok" :: Text)])}
+      readIORef out >>= \case
+        [text] -> text `shouldSatisfy` Text.isInfixOf "ok"
+        other -> expectationFailure ("expected one text, got " <> show (length other))
+    it "strips the whitespace around every LLM prompt" $ do
+      out <- newIORef []
+      tracer <- functionCallbackHandler "fn" (\t -> modifyIORef' out (t :))
+      handlerOn (tracerHandler tracer)
+        (EvLlmStart (eventMeta "l" Nothing) (object ["id" .= (["llm"] :: [Text])]) ["  hi \n"])
+      readIORef out >>= \case
+        [text] -> text `shouldSatisfy` Text.isInfixOf "\"hi\""
+        other -> expectationFailure ("expected one text, got " <> show (length other))
     it "prints the name of each run" $ True `shouldBe` True
     it "prints the child runs of an agent" $ True `shouldBe` True
     it "writes to standard output" $ True `shouldBe` True
