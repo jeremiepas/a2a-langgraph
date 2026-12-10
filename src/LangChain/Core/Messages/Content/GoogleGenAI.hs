@@ -66,15 +66,20 @@ import LangChain.Core.Messages.Content.Translate
 -- type @audio/wav@; the entry is the raw bytes, which a JSON view carries as a
 -- text of one character per byte, and a missing or empty entry gives no block.
 -- The grounding metadata of the response metadata gives citations, attached to
--- the first text block only. A list content gives 'Nothing' here, because only
+-- the first text block only. A refusal block ends the list when the finish
+-- reason is @SAFETY@, @PROHIBITED_CONTENT@ or @BLOCKLIST@ or the prompt
+-- feedback names a block reason. A list content gives 'Nothing' here, because only
 -- the string content path is translated by this function.
 translateGenAIStringContent :: MessageView -> Maybe [ContentBlock]
 translateGenAIStringContent view = case viewContent view of
   String content ->
     Just
-      ( withCitations
+      ( withRefusal
           view
-          (textBlocks content <> missingToolCalls view [] <> audioBlocks view)
+          ( withCitations
+              view
+              (textBlocks content <> missingToolCalls view [] <> audioBlocks view)
+          )
       )
   _ -> Nothing
   where
@@ -95,7 +100,8 @@ translateGenAIStringContent view = case viewContent view of
 -- of an item is copied onto its block when the block has none, and no index is
 -- ever invented. The grounding citations go on the first text block, then the
 -- audio block of the additional arguments and the tool calls of the message
--- that no block of the content already carries follow. A string content gives
+-- that no block of the content already carries follow, then a refusal block
+-- when the response metadata reports a blocked answer. A string content gives
 -- 'Nothing' here; 'translateGenAIStringContent' translates it.
 translateGenAIListContent :: MessageView -> Maybe [ContentBlock]
 translateGenAIListContent view = case viewContent view of
@@ -104,9 +110,12 @@ translateGenAIListContent view = case viewContent view of
         presentIds =
           [callId | ToolCallBlock call <- blocks, Just callId <- [toolCallBlockId call]]
      in Just
-          ( withCitations
+          ( withRefusal
               view
-              (blocks <> audioBlocks view <> missingToolCalls view presentIds)
+              ( withCitations
+                  view
+                  (blocks <> audioBlocks view <> missingToolCalls view presentIds)
+              )
           )
   _ -> Nothing
 
@@ -328,6 +337,40 @@ audioBlocks view = case Map.lookup "audio" (viewAdditionalKwargs view) of
           }
     ]
   _ -> []
+
+-- | Append a refusal block when the response metadata reports a blocked answer.
+--
+-- The answer is blocked when the finish reason is @SAFETY@,
+-- @PROHIBITED_CONTENT@ or @BLOCKLIST@, or when the prompt feedback names a
+-- block reason other than @BLOCK_REASON_UNSPECIFIED@. The refusal text is the
+-- finish message (empty when absent); the finish reason and the block reason,
+-- when present, go in the extras of the block.
+withRefusal :: MessageView -> [ContentBlock] -> [ContentBlock]
+withRefusal view blocks
+  | blocked = blocks <> [RefusalBlock refusal]
+  | otherwise = blocks
+  where
+    metadata = Object (KeyMap.fromList [(Key.fromText k, v) | (k, v) <- Map.toList (viewResponseMetadata view)])
+    finishReason = truthyText "finish_reason" metadata
+    blockReason = case fieldOf "prompt_feedback" metadata of
+      Just feedback -> case truthyText "block_reason" feedback of
+        Just reason | reason /= "BLOCK_REASON_UNSPECIFIED" -> Just reason
+        _ -> Nothing
+      Nothing -> Nothing
+    finishBlocked = maybe False (`elem` ["SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST"]) finishReason
+    blocked = finishBlocked || blockReason /= Nothing
+    refusal =
+      RefusalContentBlock
+        { refusalBlockRefusal = fromMaybe "" (truthyText "finish_message" metadata)
+        , refusalBlockId = Nothing
+        , refusalBlockIndex = Nothing
+        , refusalBlockExtras =
+            Map.fromList
+              ( [("finish_reason", String reason) | Just reason <- [finishReason]]
+                  <> [("block_reason", String reason) | Just reason <- [blockReason]]
+              )
+        , refusalBlockUnknownFields = Map.empty
+        }
 
 -- | Put the grounding citations of the response metadata on the first text block.
 withCitations :: MessageView -> [ContentBlock] -> [ContentBlock]

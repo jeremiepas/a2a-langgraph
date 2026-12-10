@@ -12,6 +12,7 @@ import LangChain.Core.Messages.Content
   , ImageContentBlock (..)
   , NonStandardContentBlock (..)
   , ReasoningContentBlock (..)
+  , RefusalContentBlock (..)
   , ServerToolCallContentBlock (..)
   , ServerToolResultContentBlock (..)
   , ServerToolStatus (..)
@@ -53,7 +54,10 @@ listView items = MessageView (toJSON items) [] [] [] Map.empty Map.empty Nothing
 imagesOf :: [ContentBlock] -> [ImageContentBlock]
 imagesOf blocks = [b | ImageBlock b <- blocks]
 
-callsOf :: [ContentBlock] -> [ToolCallContentBlock]
+refusalsOf :: [ContentBlock] -> [RefusalContentBlock]
+refusalsOf blocks = [b | RefusalBlock b <- blocks]
+
+callsOf ::[ContentBlock] -> [ToolCallContentBlock]
 callsOf blocks = [b | ToolCallBlock b <- blocks]
 
 spec :: Spec
@@ -216,6 +220,33 @@ spec =
           serverToolResultBlockOutput ok `shouldBe` Just (String "1")
           serverToolResultBlockStatus bad `shouldBe` ServerToolStatusError
         other -> expectationFailure ("unexpected blocks: " <> show other)
+
+    it "appends a refusal for finish_reason SAFETY" $ do
+      let view =
+            (listView [])
+              { viewContent = String ""
+              , viewResponseMetadata = Map.singleton "finish_reason" (String "SAFETY")
+              }
+      fmap (map refusalBlockRefusal . refusalsOf) (translateGenAIStringContent view)
+        `shouldBe` Just [""]
+      fmap (map refusalBlockExtras . refusalsOf) (translateGenAIStringContent view)
+        `shouldBe` Just [Map.singleton "finish_reason" (String "SAFETY")]
+      fmap length (translateGenAIStringContent view) `shouldBe` Just 1
+
+    it "appends a refusal for a prompt-feedback block reason and ignores the unspecified one" $ do
+      let feedback reason =
+            (listView [String "x"])
+              { viewResponseMetadata =
+                  Map.fromList
+                    [ ("prompt_feedback", object ["block_reason" .= (reason :: String)])
+                    , ("finish_message", String "nope")
+                    ]
+              }
+      fmap (map refusalBlockRefusal . refusalsOf) (translateGenAIListContent (feedback "OTHER"))
+        `shouldBe` Just ["nope"]
+      fmap (map refusalBlockRefusal . refusalsOf)
+        (translateGenAIListContent (feedback "BLOCK_REASON_UNSPECIFIED"))
+        `shouldBe` Just []
 
     it "gives no text block for empty string content" $ do
       let view =
