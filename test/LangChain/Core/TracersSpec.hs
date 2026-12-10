@@ -43,11 +43,14 @@ import LangChain.Core.Callbacks.Base
   )
 import LangChain.Core.Messages
   ( Content (TextContent)
+  , HumanMessage (..)
   , Message (..)
   , ToolCall (..)
+  , UsageMetadata (..)
   , emptyBaseMessage
   , newAIMessage
   )
+import LangChain.Core.Messages.Base (setMessageResponseMetadata)
 import LangChain.Core.Tracers.Core
   ( TracerError
   , completeChainRun
@@ -95,7 +98,7 @@ import LangChain.Core.Tracers.OpenTelemetry ()
 import LangChain.Core.Tracers.RunCollector (collectedRuns, newRunCollector, runCollectorTracer)
 import Data.UUID qualified as UUID
 import LangChain.Core.Tracers.StdOut (breadcrumbs, elapsed, functionCallbackHandler, renderJson)
-import LangChain.Core.Tracers.Usage ()
+import LangChain.Core.Tracers.Usage (newUsageMetadataHandler, usageHandler, usageMetadata)
 import LangChain.Core.Tracers ()
 
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldReturn, shouldSatisfy)
@@ -705,9 +708,48 @@ spec = describe "LangChain.Core.Tracers" $ do
         _ -> expectationFailure "expected a manager"
 
   describe "The usage handler" $ do
-    it "accumulates the input and output tokens" $ True `shouldBe` True
-    it "accumulates the input and output costs" $ True `shouldBe` True
-    it "reports the usage of the runs it observes" $ True `shouldBe` True
+    let usageOf i o t = UsageMetadata i o t Map.empty Map.empty Nothing
+        usageMessage model usage =
+          let base = emptyBaseMessage (TextContent "")
+              withModel = setMessageResponseMetadata (maybe Map.empty (\m -> Map.fromList [("model_name", String m)]) model) base
+           in MessageAI (newAIMessage withModel [] [] usage)
+        endWith messages =
+          EvLlmEnd (eventMeta "u" Nothing) (LlmResponse messages Nothing (object []))
+        feed handler = mapM_ (handlerOn (usageHandler handler))
+    it "adds two test_model usages to 5 input, 7 output and 12 total tokens" $ do
+      handler <- newUsageMetadataHandler
+      feed handler
+        [ endWith [[usageMessage (Just "test_model") (Just (usageOf 1 2 3))]]
+        , endWith [[usageMessage (Just "test_model") (Just (usageOf 4 5 9))]]
+        ]
+      usageMetadata handler `shouldReturn` Map.fromList [("test_model", usageOf 5 7 12)]
+    it "keeps test_model_1 at 1/2/3 and test_model_2 at 10/20/30" $ do
+      handler <- newUsageMetadataHandler
+      feed handler
+        [ endWith [[usageMessage (Just "test_model_1") (Just (usageOf 1 2 3))]]
+        , endWith [[usageMessage (Just "test_model_2") (Just (usageOf 10 20 30))]]
+        ]
+      usageMetadata handler
+        `shouldReturn` Map.fromList
+          [("test_model_1", usageOf 1 2 3), ("test_model_2", usageOf 10 20 30)]
+    it "adds no entry when the first message has no usage metadata" $ do
+      handler <- newUsageMetadataHandler
+      feed handler [endWith [[usageMessage (Just "test_model") Nothing]]]
+      usageMetadata handler `shouldReturn` Map.empty
+    it "uses only the first generation of the first batch" $ do
+      handler <- newUsageMetadataHandler
+      let first = usageMessage (Just "m") (Just (usageOf 1 1 2))
+          second = usageMessage (Just "m") (Just (usageOf 100 100 200))
+      feed handler [endWith [[first, second], [second]]]
+      usageMetadata handler `shouldReturn` Map.fromList [("m", usageOf 1 1 2)]
+    it "adds no entry without a model name or for a non-AI message" $ do
+      handler <- newUsageMetadataHandler
+      feed handler
+        [ endWith [[usageMessage Nothing (Just (usageOf 1 1 2))]]
+        , endWith [[MessageHuman (HumanMessage (emptyBaseMessage (TextContent "hi")))]]
+        , endWith []
+        ]
+      usageMetadata handler `shouldReturn` Map.empty
 
   describe "The usage block" $ do
     it "records the input tokens" $ True `shouldBe` True
