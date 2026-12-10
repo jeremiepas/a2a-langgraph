@@ -22,6 +22,8 @@ import LangChain.Core.Messages.Content
 import LangChain.Core.Messages.Content.OpenAI
   ( openAITranslator
   , convertFromResponses
+  , convertFromResponsesMessage
+  , convertFromV03
   , reasoningSummaryIndex
   , splitResponsesReasoning
   )
@@ -203,6 +205,60 @@ spec =
           nonStandardBlockIndex b `shouldBe` Just (BlockIndexText "lc_ns_3")
           nonStandardBlockValue b `shouldBe` object ["type" .= ("something_else" :: Text), "foo" .= ("bar" :: Text)]
         _ -> expectationFailure "expected one non-standard block"
+
+    it "reorders a v0.3 message into reasoning, text, refusal, tool call and web search" $ do
+      let reasoning =
+            object
+              [ "type" .= ("reasoning" :: Text)
+              , "id" .= ("rs_123" :: Text)
+              , "summary"
+                  .= [ object ["type" .= ("summary_text" :: Text), "text" .= ("summary 1" :: Text)]
+                     , object ["type" .= ("summary_text" :: Text), "text" .= ("summary 2" :: Text)]
+                     ]
+              ]
+          webSearchOutput = object ["type" .= ("web_search_call" :: Text), "id" .= ("websearch_123" :: Text), "status" .= ("completed" :: Text)]
+          call =
+            object
+              [ "name" .= ("my_tool" :: Text)
+              , "id" .= ("call_abc" :: Text)
+              , "args" .= object ["x" .= (3 :: Int)]
+              ]
+          kwargs =
+            Map.fromList
+              [ ("reasoning", reasoning)
+              , ("tool_outputs", Array (pure webSearchOutput))
+              , ("refusal", String "I cannot assist with that.")
+              , ("__openai_function_call_ids__", object ["call_abc" .= ("fc_abc" :: Text)])
+              ]
+          content = Array (pure (object ["type" .= ("text" :: Text), "text" .= ("Hello, world!" :: Text)]))
+          view = mkView content [call] [] kwargs
+          converted = convertFromV03 (Just "msg_123") view
+      Map.keys (viewAdditionalKwargs converted) `shouldBe` ["__openai_function_call_ids__"]
+      case convertFromResponsesMessage converted of
+        [ ReasoningBlock r1
+          , ReasoningBlock r2
+          , TextBlock t
+          , RefusalBlock f
+          , ToolCallBlock c
+          , ServerToolCallBlock s
+          , ServerToolResultBlock sr
+          ] -> do
+            map reasoningBlockReasoning [r1, r2] `shouldBe` [Just "summary 1", Just "summary 2"]
+            textBlockText t `shouldBe` "Hello, world!"
+            textBlockId t `shouldBe` Just "msg_123"
+            refusalBlockRefusal f `shouldBe` "I cannot assist with that."
+            toolCallBlockId c `shouldBe` Just "call_abc"
+            toolCallBlockName c `shouldBe` "my_tool"
+            toolCallBlockExtras c `shouldBe` Map.fromList [("item_id", String "fc_abc")]
+            serverToolCallBlockName s `shouldBe` "web_search"
+            serverToolResultBlockToolCallId sr `shouldBe` "websearch_123"
+        other -> expectationFailure ("unexpected blocks: " <> show other)
+
+    it "leaves a message that is not v0.3 unchanged" $ do
+      let view = mkView (Array (pure (object ["type" .= ("text" :: Text), "text" .= ("hi" :: Text)]))) [] [] Map.empty
+      convertFromV03 (Just "abc") view `shouldBe` view
+      convertFromV03 Nothing (mkView (String "hi") [] [] (Map.fromList [("refusal", String "x")]))
+        `shouldBe` mkView (String "hi") [] [] (Map.fromList [("refusal", String "x")])
 
     it "chunk translation yields the same blocks as whole message translation" $ do
       let view =
