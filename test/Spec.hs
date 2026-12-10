@@ -34,6 +34,7 @@ import LangChain.Core.Messages.Content.BedrockConverseSpec qualified as BedrockC
 import LangChain.Core.Messages.Content.GoogleGenAISpec qualified as GoogleGenAISpec
 import LangChain.Core.Messages.Content.GroqSpec qualified as GroqSpec
 import LangChain.Core.Messages.Content.LangChainV0Spec qualified as LangChainV0Spec
+import LangChain.Core.Messages.Content.NormalizeSpec qualified as NormalizeSpec
 import LangChain.Core.Messages.Content.OpenAISpec qualified as OpenAISpec
 import LangChain.Core.Messages.Content.RegistrySpec qualified as RegistrySpec
 import LangChain.Core.Messages.ContentSpec qualified as MessagesContentSpec
@@ -150,6 +151,7 @@ main = hspec $ do
   GoogleGenAISpec.spec
   GroqSpec.spec
   LangChainV0Spec.spec
+  NormalizeSpec.spec
   OpenAISpec.spec
   RegistrySpec.spec
   MessagesFunctionSpec.spec
