@@ -28,7 +28,13 @@ import LangChain.Core.Tracers.Stream.Patch
   , PatchError (..)
   , PatchOp (..)
   , applyOperation
+  , RunLog (..)
+  , RunLogPatch (..)
   , applyPatch
+  , combineLog
+  , combinePatches
+  , logOperationJSON
+  , runLogPatchJSON
   )
 import LangChain.Core.Tracers.Stream.Schema
 import Test.Hspec (Spec, describe, it, shouldBe)
@@ -199,4 +205,60 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
         `shouldBe` Left (PatchIndexOutOfRange "/l/3")
       applyOperation Null (LogOperation PatchAdd "a" (Just Null))
         `shouldBe` Left (PatchInvalidPath "a")
+    let one o = RunLogPatch [o]
+        chunk xs = object ["alist" .= (xs :: [Text])]
+        initial =
+          one (LogOperation PatchReplace "" (Just (object
+            [ "final_output" .= Null, "logs" .= object [], "name" .= ("list_producer" :: Text)
+            , "streamed_output" .= ([] :: [Value]), "type" .= ("chain" :: Text) ])))
+        chunkPatch t =
+          RunLogPatch
+            [ LogOperation PatchAdd "/streamed_output/-" (Just (chunk [t]))
+            , if t == "0"
+                then LogOperation PatchReplace "/final_output" (Just (chunk ["0"]))
+                else LogOperation PatchAdd ("/final_output/alist/" <> t) (Just (String t))
+            ]
+    it "rebuilds the list_producer state from five patches" $ do
+      let patches = initial : map chunkPatch ["0", "1", "2", "3"]
+          rebuilt = foldl (\acc p -> acc >>= (`combineLog` p)) (Right (RunLog [] Null)) patches
+      length patches `shouldBe` 5
+      fmap rlState rebuilt
+        `shouldBe` Right
+          ( object
+              [ "final_output" .= chunk ["0", "1", "2", "3"]
+              , "logs" .= object []
+              , "name" .= ("list_producer" :: Text)
+              , "streamed_output" .= map (chunk . (: [])) ["0", "1", "2", "3"]
+              , "type" .= ("chain" :: Text)
+              ]
+          )
+      fmap (length . rlOps) rebuilt `shouldBe` Right 9
+    it "updates a log with add /final_output/alist/1" $ do
+      let base = RunLog [LogOperation PatchReplace "" (Just (object ["final_output" .= chunk ["0"]]))]
+                   (object ["final_output" .= chunk ["0"]])
+          new = LogOperation PatchAdd "/final_output/alist/1" (Just (String "1"))
+      combineLog base (one new)
+        `shouldBe` Right (RunLog (rlOps base ++ [new]) (object ["final_output" .= chunk ["0", "1"]]))
+    it "returns Left from combineLog for a patch that does not fit" $
+      combineLog (RunLog [] (object ["logs" .= object []]))
+        (one (LogOperation PatchAdd "/logs/missing/final_output" (Just Null)))
+        `shouldBe` Left (PatchParentMissing "/logs/missing/final_output")
+    it "starts combinePatches from the empty document" $
+      combinePatches (one (LogOperation PatchReplace "" (Just (object []))))
+        (one (LogOperation PatchAdd "/a" (Just (Number 1))))
+        `shouldBe` Right (RunLog
+          [ LogOperation PatchReplace "" (Just (object []))
+          , LogOperation PatchAdd "/a" (Just (Number 1)) ]
+          (object ["a" .= (1 :: Int)]))
+    it "compares two logs by state and ops and two patches by ops" $ do
+      one (LogOperation PatchRemove "/a" Nothing) `shouldBe` one (LogOperation PatchRemove "/a" Nothing)
+      RunLog [] Null `shouldBe` RunLog [] Null
+      (RunLog [] Null == RunLog [] (object [])) `shouldBe` False
+    it "writes an operation with op, path and value and no value for a remove" $ do
+      logOperationJSON (LogOperation PatchAdd "/a" (Just (Number 1)))
+        `shouldBe` object ["op" .= ("add" :: Text), "path" .= ("/a" :: Text), "value" .= (1 :: Int)]
+      logOperationJSON (LogOperation PatchRemove "/a" Nothing)
+        `shouldBe` object ["op" .= ("remove" :: Text), "path" .= ("/a" :: Text)]
+      runLogPatchJSON (one (LogOperation PatchRemove "/a" Nothing))
+        `shouldBe` object ["ops" .= [object ["op" .= ("remove" :: Text), "path" .= ("/a" :: Text)]]]
   describe "the run log driver" $ pure ()

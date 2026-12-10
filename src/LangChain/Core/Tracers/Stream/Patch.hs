@@ -13,9 +13,15 @@ module LangChain.Core.Tracers.Stream.Patch
   , PatchError (..)
   , applyOperation
   , applyPatch
+  , RunLogPatch (..)
+  , RunLog (..)
+  , combinePatches
+  , combineLog
+  , logOperationJSON
+  , runLogPatchJSON
   ) where
 
-import Data.Aeson (Value (..))
+import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Char (isDigit)
@@ -123,3 +129,53 @@ applyOperation doc (LogOperation op path mval)
 -- input document is the only state left.
 applyPatch :: Value -> [LogOperation] -> Either PatchError Value
 applyPatch = foldl (\acc o -> acc >>= (`applyOperation` o)) . Right
+
+-- | A batch of operations streamed by the run log; two patches are equal when
+-- their operations are equal.
+newtype RunLogPatch = RunLogPatch
+  { rlpOps :: [LogOperation]
+  -- ^ The operations, in order.
+  }
+  deriving (Eq, Show)
+
+-- | The run log rebuilt so far: the state document and every operation that
+-- produced it; two logs are equal when their states and operations are equal.
+data RunLog = RunLog
+  { rlOps :: [LogOperation]
+  -- ^ Every operation applied so far, in order.
+  , rlState :: Value
+  -- ^ The state document.
+  }
+  deriving (Eq, Show)
+
+-- | Combine two patches: both operation lists are applied from the empty
+-- document ('Null').
+combinePatches :: RunLogPatch -> RunLogPatch -> Either PatchError RunLog
+combinePatches (RunLogPatch a) (RunLogPatch b) =
+  RunLog ops <$> applyPatch Null ops
+  where
+    ops = a ++ b
+
+-- | Add a patch to a log: the patch's operations are applied to the log's
+-- state and appended to its operations. A refusal leaves the log unchanged.
+combineLog :: RunLog -> RunLogPatch -> Either PatchError RunLog
+combineLog (RunLog ops st) (RunLogPatch new) =
+  RunLog (ops ++ new) <$> applyPatch st new
+
+-- | The JSON form of an operation: @op@, @path@ and, except for a removal,
+-- @value@.
+logOperationJSON :: LogOperation -> Value
+logOperationJSON (LogOperation op path mval) =
+  object $
+    ["op" .= opName, "path" .= path]
+      ++ maybe [] (\v -> ["value" .= v]) mval
+  where
+    opName :: Text
+    opName = case op of
+      PatchAdd -> "add"
+      PatchReplace -> "replace"
+      PatchRemove -> "remove"
+
+-- | The JSON form of a patch: an object whose @ops@ entry lists its operations.
+runLogPatchJSON :: RunLogPatch -> Value
+runLogPatchJSON (RunLogPatch ops) = object ["ops" .= map logOperationJSON ops]
