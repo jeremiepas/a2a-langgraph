@@ -7,6 +7,7 @@ breaks, `C` when something is added and `D` for a fix.
 ## Unreleased
 
 - First version, extracted from two applications that each had their own copy of this code.
+- Add `LangChain.Core.Runnables`.
 - Add the checkpoint model, the saver interface and the in-memory saver.
 - Add the long-term store, its in-memory implementation and its SQLite implementation.
 - Add the A2A 1.0 protocol over JSON-RPC: the data model, the client, the WAI server and the in-memory task store.
