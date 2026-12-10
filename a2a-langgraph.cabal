@@ -36,7 +36,18 @@ common shared
 library
   import:           shared
   hs-source-dirs:   src
-  exposed-modules:  LangGraph
+  exposed-modules:  LangChain.Core.Tracers.Stream
+                  , LangChain.Core.Tracers.Stream.Event
+                  , LangChain.Core.Tracers.Stream.Filter
+                  , LangChain.Core.Tracers.Stream.Log
+                  , LangChain.Core.Tracers.Stream.Memory
+                  , LangChain.Core.Tracers.Stream.Patch
+                  , LangChain.Core.Tracers.Stream.Protocol
+                  , LangChain.Core.Tracers.Stream.Schema
+                  , LangChain.Core.Tracers.Stream.Source
+                  , LangChain.Core.Tracers.Stream.Uuid
+                  , LangChain.Core.Utils.Uuid
+                  , LangGraph
                   , LangGraph.Cache.Base
                   , LangGraph.Cache.Memory
                   , LangGraph.Cache.Sqlite
