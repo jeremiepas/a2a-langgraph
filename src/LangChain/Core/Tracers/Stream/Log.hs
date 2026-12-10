@@ -19,18 +19,29 @@ module LangChain.Core.Tracers.Stream.Log
   , defaultLogStreamOptions
   , LogStreamHandler (..)
   , newLogStreamHandler
+  , RunLogOptions (..)
+  , defaultRunLogOptions
+  , RunLogError (..)
+  , streamRunLog
+  , streamRunLogs
   ) where
 
-import Control.Exception (finally)
+import Control.Exception (Exception, SomeException, finally, throwIO, try)
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson.KeyMap as KeyMap
-import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time (UTCTime, defaultTimeLocale, formatTime)
-import LangChain.Core.Tracers.Stream.Filter (EventFilter, includeRun)
+import LangChain.Core.Tracers.Stream.Event
+  ( CallbackHandler
+  , RunnableConfig
+  , addConfigHandler
+  )
+import LangChain.Core.Tracers.Stream.Filter (EventFilter, defaultEventFilter, includeRun)
 import LangChain.Core.Tracers.Stream.Memory
   ( memoryClose
   , memoryDrain
@@ -40,8 +51,13 @@ import LangChain.Core.Tracers.Stream.Memory
   )
 import LangChain.Core.Tracers.Stream.Patch
   ( LogOperation (..)
+  , PatchError
   , PatchOp (..)
+  , RunLog (..)
   , RunLogPatch (..)
+  , addJsonValues
+  , combineLog
+  , diffValues
   )
 import LangChain.Core.Tracers.Stream.Source (Stream (..))
 
@@ -293,3 +309,117 @@ newLogStreamHandler opts = do
       , logStreamSend = send
       , logStreamClose = closeQueue
       }
+
+-- | The options of the run log drivers.
+data RunLogOptions = RunLogOptions
+  { runLogFilter :: EventFilter
+  -- ^ The filter of the entries; the root is never one.
+  , runLogWithStreamedOutput :: Bool
+  -- ^ Add each root chunk at @/streamed_output/-@.
+  , runLogAdd :: Value -> Value -> Maybe Value
+  -- ^ The @+@ of two root chunks; 'Nothing' restarts the final output at the
+  -- new chunk. The runnables layer passes its own addition.
+  , runLogCallbacks :: LogStreamHandler -> CallbackHandler
+  -- ^ The bridge from the callback events of a call to the hooks of the log
+  -- handler; the driver adds the handler it returns to the configuration.
+  }
+
+-- | No filter, the streamed output list on, the structural 'addJsonValues',
+-- and a bridge given by the caller.
+defaultRunLogOptions :: (LogStreamHandler -> CallbackHandler) -> RunLogOptions
+defaultRunLogOptions = RunLogOptions defaultEventFilter True addJsonValues
+
+-- | A patch that did not fit the state while a whole log was being rebuilt.
+newtype RunLogError = RunLogError PatchError
+  deriving (Eq, Show)
+
+instance Exception RunLogError
+
+-- | The state of one run log read loop.
+data LogDriver = LogDriver
+  { ldPending :: [RunLogPatch]
+  , ldSource :: Maybe (Stream Value)
+  , ldFinal :: Maybe Value
+  , ldEnded :: Bool
+  , ldError :: Maybe SomeException
+  }
+
+-- | Turn a call into its stream of run log patches. The call runs only when
+-- the stream is read, one chunk per read: the queued patches come first, then
+-- one chunk is pulled, whose callback patches are queued before the chunk's own
+-- patches (the @/streamed_output/-@ add and the @/final_output@ diff). The end
+-- is sticky and the call's error follows the patches produced before it.
+streamRunLog
+  :: RunLogOptions
+  -> RunnableConfig
+  -> (RunnableConfig -> IO (Stream Value))
+  -- ^ The call, in streaming mode.
+  -> IO (Stream RunLogPatch)
+streamRunLog opts config call = do
+  h <- newLogStreamHandler (LogStreamOptions (runLogFilter opts) True)
+  let cfg = addConfigHandler (runLogCallbacks opts h) config
+  ref <- newIORef (LogDriver [] Nothing Nothing False Nothing)
+  let finish merr = do
+        logStreamClose h
+        rest <- logStreamDrain h
+        modifyIORef' ref $ \s -> s {ldEnded = True, ldError = merr, ldPending = ldPending s ++ rest}
+      chunkPatch st chunk =
+        let old = ldFinal st
+            added = old >>= \o -> runLogAdd opts o chunk
+            new = fromMaybe chunk added
+            base = maybe Nothing (const old) added
+            streamedOps =
+              [ LogOperation PatchAdd "/streamed_output/-" (Just chunk)
+              | runLogWithStreamedOutput opts
+              ]
+            diffOps = [o {loPath = "/final_output" <> loPath o} | o <- diffValues base new]
+         in (new, RunLogPatch (streamedOps ++ diffOps))
+      pull st = do
+        r <- try $ case ldSource st of
+          Just s -> streamNext s
+          Nothing -> do
+            s <- call cfg
+            modifyIORef' ref (\x -> x {ldSource = Just s})
+            streamNext s
+        case r of
+          Left err -> finish (Just (err :: SomeException))
+          Right Nothing -> finish Nothing
+          Right (Just chunk) -> do
+            queued <- logStreamDrain h
+            let (new, patch) = chunkPatch st chunk
+            modifyIORef' ref $ \s ->
+              s {ldFinal = Just new, ldPending = queued ++ [patch | not (null (rlpOps patch))]}
+      step = do
+        st <- readIORef ref
+        case ldPending st of
+          (p : ps) -> writeIORef ref st {ldPending = ps} >> pure (Just p)
+          []
+            | ldEnded st -> case ldError st of
+                Just err -> writeIORef ref st {ldError = Nothing} >> throwIO err
+                Nothing -> pure Nothing
+            | otherwise -> do
+                queued <- logStreamDrain h
+                if not (null queued)
+                  then modifyIORef' ref (\s -> s {ldPending = queued}) >> step
+                  else pull st >> step
+  pure (Stream step)
+
+-- | Like 'streamRunLog', but each read returns the whole log rebuilt from every
+-- patch so far. A patch that does not fit raises 'RunLogError'.
+streamRunLogs
+  :: RunLogOptions
+  -> RunnableConfig
+  -> (RunnableConfig -> IO (Stream Value))
+  -> IO (Stream RunLog)
+streamRunLogs opts config call = do
+  patches <- streamRunLog opts config call
+  logRef <- newIORef (RunLog [] Null)
+  pure . Stream $ do
+    mp <- streamNext patches
+    case mp of
+      Nothing -> pure Nothing
+      Just p -> do
+        lg <- readIORef logRef
+        case combineLog lg p of
+          Left err -> throwIO (RunLogError err)
+          Right lg' -> writeIORef logRef lg' >> pure (Just lg')

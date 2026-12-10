@@ -69,8 +69,12 @@ import LangChain.Core.Tracers.Stream.Log
   ( LogRun (..)
   , LogStreamHandler (..)
   , defaultLogStreamOptions
+  , RunLogOptions (..)
+  , defaultRunLogOptions
   , formatLogTime
   , newLogStreamHandler
+  , streamRunLog
+  , streamRunLogs
   )
 import Data.Time (UTCTime (..), fromGregorian)
 import Test.Hspec (Spec, describe, it, shouldBe)
@@ -1014,4 +1018,119 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
         `shouldBe` object ["op" .= ("remove" :: Text), "path" .= ("/a" :: Text)]
       runLogPatchJSON (one (LogOperation PatchRemove "/a" Nothing))
         `shouldBe` object ["ops" .= [object ["op" .= ("remove" :: Text), "path" .= ("/a" :: Text)]]]
-  describe "the run log driver" $ pure ()
+  describe "the run log driver" $ do
+    let t0 = UTCTime (fromGregorian 2023 1 1) 0
+        root =
+          LogRun
+            { lrId = "root", lrName = "list_producer", lrType = "chain", lrTags = []
+            , lrMetadata = Map.empty, lrStartTime = t0, lrEndTime = Nothing, lrOutputs = Nothing }
+        -- The bridge: a chain start creates the root run, a chain end updates it.
+        bridge h =
+          CallbackHandler "log" $ \ev -> case ev of
+            EvChainStart {} -> onRunCreate h root
+            EvChainEnd {} -> onRunUpdate h root {lrEndTime = Just t0, lrOutputs = Just Null}
+            _ -> pure ()
+        meta = EventMeta (RunId "root") Nothing [] Map.empty (Just "list_producer")
+        fire cfg ev = forM_ (rcCallbacks cfg) (\h -> handlerOnEvent h ev)
+        -- A call that starts the root run on its first pull, yields the chunks
+        -- one per read and ends the root run with the stream.
+        callOf chunks cfg = do
+          rest <- newIORef (Nothing :: Maybe [Value])
+          pure . Stream $ do
+            st <- readIORef rest
+            case st of
+              Nothing -> do
+                fire cfg (EvChainStart meta Nothing Null Null)
+                writeIORef rest (Just chunks)
+                step rest
+              Just _ -> step rest
+        step rest = do
+          st <- readIORef rest
+          case st of
+            Just (c : cs) -> writeIORef rest (Just cs) >> pure (Just c)
+            _ -> pure Nothing
+        readAll s = do
+          r <- streamNext s
+          case r of
+            Nothing -> pure []
+            Just e -> (e :) <$> readAll s
+        opts = defaultRunLogOptions bridge
+        chunk t = object ["alist" .= ([t] :: [Text])]
+        cfg0 = RunnableConfig [] Nothing
+        rootState =
+          object
+            [ "id" .= ("root" :: Text), "streamed_output" .= ([] :: [Value])
+            , "final_output" .= Null, "logs" .= object []
+            , "name" .= ("list_producer" :: Text), "type" .= ("chain" :: Text) ]
+    it "yields callback patches, then /streamed_output/-, then replace /final_output" $ do
+      s <- streamRunLog opts cfg0 (callOf [chunk "0"])
+      ps <- readAll s
+      ps
+        `shouldBe` [ RunLogPatch [LogOperation PatchReplace "" (Just rootState)]
+                   , RunLogPatch
+                       [ LogOperation PatchAdd "/streamed_output/-" (Just (chunk "0"))
+                       , LogOperation PatchReplace "/final_output" (Just (chunk "0"))
+                       ]
+                   ]
+    it "adds /final_output/alist/1 for the second chunk of the driver" $ do
+      s <- streamRunLog opts cfg0 (callOf [chunk "0", object ["alist" .= (["1"] :: [Text])]])
+      ps <- readAll s
+      map rlpOps (drop 2 ps)
+        `shouldBe` [ [ LogOperation PatchAdd "/streamed_output/-" (Just (object ["alist" .= (["1"] :: [Text])]))
+                     , LogOperation PatchAdd "/final_output/alist/1" (Just (String "1"))
+                     ] ]
+    it "emits no /streamed_output/- patch when the list is off" $ do
+      s <- streamRunLog opts {runLogWithStreamedOutput = False} cfg0 (callOf [String "foo"])
+      ps <- readAll s
+      concatMap (map loPath . rlpOps) ps `shouldBe` ["", "/final_output"]
+    it "returns a log with both chunks and their sum at the second read" $ do
+      s <- streamRunLogs opts cfg0 (callOf [chunk "0", object ["alist" .= (["1"] :: [Text])]])
+      _ <- streamNext s
+      _ <- streamNext s
+      Just lg <- streamNext s
+      rlState lg
+        `shouldBe` object
+          [ "id" .= ("root" :: Text)
+          , "streamed_output" .= [chunk "0", object ["alist" .= (["1"] :: [Text])]]
+          , "final_output" .= object ["alist" .= (["0", "1"] :: [Text])]
+          , "logs" .= object [], "name" .= ("list_producer" :: Text), "type" .= ("chain" :: Text) ]
+    it "rebuilds the list_producer state from the patches of the driver" $ do
+      s <- streamRunLogs opts cfg0 (callOf (map chunk ["0"] ++ [object ["alist" .= (["1"] :: [Text])]]))
+      logs <- readAll s
+      fmap (lookupKey "final_output" . rlState) (lastMay logs)
+        `shouldBe` Just (Just (object ["alist" .= (["0", "1"] :: [Text])]))
+    it "restarts the final output at the chunk when the addition fails" $ do
+      s <- streamRunLog opts cfg0 (callOf [String "a", Number 1])
+      ps <- readAll s
+      map rlpOps (drop 2 ps)
+        `shouldBe` [ [ LogOperation PatchAdd "/streamed_output/-" (Just (Number 1))
+                     , LogOperation PatchReplace "/final_output" (Just (Number 1)) ] ]
+    it "ends after the handler is closed and keeps the end sticky" $ do
+      s <- streamRunLog opts cfg0 (callOf [String "a"])
+      _ <- readAll s
+      a <- streamNext s
+      b <- streamNext s
+      (fmap rlpOps a, fmap rlpOps b) `shouldBe` (Nothing, Nothing)
+    it "raises the call's error after the patches produced before it" $ do
+      let failing cfg = do
+            n <- newIORef (0 :: Int)
+            pure . Stream $ do
+              i <- readIORef n
+              writeIORef n (i + 1)
+              if i == 0
+                then fire cfg (EvChainStart meta Nothing Null Null) >> pure (Just (String "one"))
+                else throwIO (ErrorCall "ERR")
+      s <- streamRunLog opts cfg0 failing
+      p1 <- streamNext s
+      p2 <- streamNext s
+      fmap (map loPath . rlpOps) p1 `shouldBe` Just [""]
+      fmap (map loPath . rlpOps) p2 `shouldBe` Just ["/streamed_output/-", "/final_output"]
+      r <- try (streamNext s)
+      r `shouldBe` Left (ErrorCall "ERR")
+      end <- streamNext s
+      fmap rlpOps end `shouldBe` Nothing
+  where
+    lastMay [] = Nothing
+    lastMay xs = Just (last xs)
+    lookupKey k (Object o) = KeyMap.lookup k o
+    lookupKey _ _ = Nothing
