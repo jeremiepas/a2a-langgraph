@@ -19,6 +19,7 @@ import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import LangChain.Core.Tracers.Stream.Uuid (setUuid7State, uuid7, uuid7FromNanos)
+import qualified LangChain.Core.Utils.Uuid as UtilsUuid
 import LangChain.Core.Tracers.Stream.Filter
   ( EventFilter (..)
   , defaultEventFilter
@@ -112,6 +113,13 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       u2 <- uuid7FromNanos 1704067200123456789
       T.take 15 u2 `shouldBe` "018cc251-f47c-7"
       (u2 > u) `shouldBe` True
+    it "exports uuid7 unchanged from LangChain.Core.Utils.Uuid" $ do
+      u <- UtilsUuid.uuid7
+      T.length u `shouldBe` 36
+      T.index u 14 `shouldBe` '7'
+      setUuid7State 0 0
+      v <- UtilsUuid.uuid7FromNanos 1704067200123456789
+      T.take 15 v `shouldBe` "018cc251-f47b-7"
   describe "the record of a stream event" $ do
     it "round-trips a standard event's name, run name, identifier, parents, tags, metadata and data" $ do
       let d = emptyEventData {edInput = Just (EventJson (String "hello")), edOutput = Just (EventText "olleh")}

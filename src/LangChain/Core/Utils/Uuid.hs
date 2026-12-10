@@ -5,4 +5,9 @@
 -- the MIT permission text.
 --
 -- | UUIDv7 generation, re-exported from the stream modules.
-module LangChain.Core.Utils.Uuid () where
+module LangChain.Core.Utils.Uuid
+  ( uuid7
+  , uuid7FromNanos
+  ) where
+
+import LangChain.Core.Tracers.Stream.Uuid (uuid7, uuid7FromNanos)
