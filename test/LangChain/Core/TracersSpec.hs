@@ -92,7 +92,15 @@ import LangChain.Core.Tracers.Base
   )
 import LangChain.Core.Callbacks.Config (RunnableConfig (..), defaultRunnableConfig)
 import LangChain.Core.Tracers.Context (withHandler, withRunCollector, withTracing)
-import LangChain.Core.Tracers.Exporter ()
+import LangChain.Core.Tracers.Exporter
+  ( Exporter (..)
+  , ExporterSettings (..)
+  , ExporterTracer (..)
+  , defaultExporterSettings
+  , latestRun
+  , newExporterTracer
+  , waitForExporter
+  )
 import LangChain.Core.Tracers.Evaluation ()
 import LangChain.Core.Tracers.OpenTelemetry ()
 import LangChain.Core.Tracers.RunCollector (collectedRuns, newRunCollector, runCollectorTracer)
@@ -787,9 +795,80 @@ spec = describe "LangChain.Core.Tracers" $ do
         _ -> expectationFailure "the caller configuration gained callbacks"
 
   describe "The exporter interface" $ do
-    it "serializes the runs it observes" $ True `shouldBe` True
-    it "produces a stream of JSON values" $ True `shouldBe` True
-    it "encodes the runs as JSON" $ True `shouldBe` True
+    let exampleUuid = UUID.fromString "57e42c57-8c79-4d9f-8765-bf6cd3a98055"
+        capture = do
+          created <- newIORef []
+          updated <- newIORef []
+          let backend =
+                Exporter
+                  { exporterCreate = \run -> modifyIORef' created (run :)
+                  , exporterUpdate = \run -> modifyIORef' updated (run :)
+                  , exporterFlush = pure ()
+                  }
+          pure (created, updated, backend)
+        chainEvents = do
+          let meta = eventMeta "chain" Nothing
+          [ EvChainStart meta (object ["name" .= ("agent" :: Text)]) (object ["x" .= (1 :: Int)])
+            , EvChainEnd meta (object ["y" .= (2 :: Int)])
+            ]
+    it "calls create with no outputs and update with {y: 2} and an end time" $ do
+      (created, updated, backend) <- capture
+      exporter <- newExporterTracer defaultExporterSettings backend
+      mapM_ (handlerOn (tracerHandler (exporterTracer exporter))) chainEvents
+      waitForExporter exporter
+      readIORef created >>= \case
+        [run] -> runOutputs run `shouldBe` Nothing
+        other -> expectationFailure ("expected one create, got " <> show (length other))
+      readIORef updated >>= \case
+        [run] -> do
+          runOutputs run `shouldBe` Just (object ["y" .= (2 :: Int)])
+          runEndTime run `shouldSatisfy` isJust
+        other -> expectationFailure ("expected one update, got " <> show (length other))
+    it "calls neither create nor update when the exporter is disabled" $ do
+      (created, updated, backend) <- capture
+      exporter <- newExporterTracer defaultExporterSettings {exporterEnabled = False} backend
+      mapM_ (handlerOn (tracerHandler (exporterTracer exporter))) chainEvents
+      (length <$> readIORef created) `shouldReturn` 0
+      (length <$> readIORef updated) `shouldReturn` 0
+    it "sets the example on the root and leaves the child reference example absent" $ do
+      (created, _, backend) <- capture
+      exporter <- newExporterTracer defaultExporterSettings {exporterExampleId = exampleUuid} backend
+      let dispatch = handlerOn (tracerHandler (exporterTracer exporter))
+      dispatch (EvChainStart (eventMeta "root" Nothing) (object []) (object []))
+      dispatch (EvChainStart (eventMeta "child" (Just (RunId "root"))) (object []) (object []))
+      readIORef created >>= \runs ->
+        map (\run -> (runId run, runReferenceExampleId run)) (reverse runs)
+          `shouldBe` [(RunId "root", exampleUuid), (RunId "child", Nothing)]
+    it "keeps the last completed root run without its children as the latest view" $ do
+      (_, _, backend) <- capture
+      exporter <- newExporterTracer defaultExporterSettings backend
+      let dispatch = handlerOn (tracerHandler (exporterTracer exporter))
+      latestRun exporter `shouldReturn` Nothing
+      dispatch (EvChainStart (eventMeta "root" Nothing) (object []) (object []))
+      dispatch (EvChainStart (eventMeta "child" (Just (RunId "root"))) (object []) (object []))
+      dispatch (EvChainEnd (eventMeta "child" (Just (RunId "root"))) (object []))
+      dispatch (EvChainEnd (eventMeta "root" Nothing) (object []))
+      latestRun exporter >>= \case
+        Just run -> do
+          runId run `shouldBe` RunId "root"
+          runChildRuns run `shouldBe` []
+        Nothing -> expectationFailure "expected a latest run"
+    it "logs a failed create or update once per operation and exception type and does not abort the call" $ do
+      logs <- newIORef []
+      let failing =
+            Exporter
+              { exporterCreate = \_ -> ioError (userError "down")
+              , exporterUpdate = \_ -> ioError (userError "down")
+              , exporterFlush = pure ()
+              }
+      exporter <-
+        newExporterTracer
+          defaultExporterSettings {exporterLog = \message -> modifyIORef' logs (message :)}
+          failing
+      let dispatch = handlerOn (tracerHandler (exporterTracer exporter))
+      mapM_ dispatch chainEvents
+      mapM_ dispatch chainEvents
+      (length <$> readIORef logs) `shouldReturn` 2
 
   describe "The exporter tags and metadata" $ do
     it "serializes the tags of the runs it observes" $ True `shouldBe` True
