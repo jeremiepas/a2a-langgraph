@@ -607,7 +607,84 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
     it "never includes the root in a run-log entry" $ do
       includeRun defaultEventFilter True "a" "chain" [] `shouldBe` False
       includeRun defaultEventFilter False "a" "chain" [] `shouldBe` True
-  describe "the order of nested events" $ pure ()
+  describe "the order of nested events" $ do
+    let rid :: Text -> RunId
+        rid = RunId
+        meta r parent name = EventMeta (rid r) (rid <$> parent) [] Map.empty (Just name)
+        start r parent name = EvChainStart (meta r parent name) Nothing Null (String "in")
+        end r parent name = EvChainEnd (meta r parent name) (String "out")
+        readAll s = do
+          r <- streamNext s
+          case r of
+            Nothing -> pure []
+            Just e -> (e :) <$> readAll s
+        -- Run a script of callback events and taps, then read every event.
+        script steps = do
+          h <- newEventStreamHandler defaultEventFilter
+          forM_ steps $ \step -> case step of
+            Left ev -> handlerOnEvent (eventStreamCallbacks h) ev
+            Right (r, chunk) -> eventStreamTap h (rid r) chunk
+          eventStreamClose h
+          readAll (eventStreamEvents h)
+        label e = case e of
+          StandardEvent {} -> (seEvent e, seName e)
+          CustomEvent {} -> ("on_custom_event", ceName e)
+        sequenceSteps =
+          [ Left (start "s" Nothing "seq")
+          , Left (start "f" (Just "s") "foo")
+          , Right ("f", String "foo")
+          , Left (end "f" (Just "s") "foo")
+          , Left (start "b" (Just "s") "bar")
+          , Right ("b", String "bar")
+          , Right ("s", String "bar")
+          , Left (end "b" (Just "s") "bar")
+          , Left (end "s" Nothing "seq")
+          ]
+    it "reads the nine events of foo then bar in order" $ do
+      evs <- script sequenceSteps
+      map label evs
+        `shouldBe` [ ("on_chain_start", "seq")
+                   , ("on_chain_start", "foo")
+                   , ("on_chain_stream", "foo")
+                   , ("on_chain_end", "foo")
+                   , ("on_chain_start", "bar")
+                   , ("on_chain_stream", "bar")
+                   , ("on_chain_stream", "seq")
+                   , ("on_chain_end", "bar")
+                   , ("on_chain_end", "seq")
+                   ]
+    it "keeps every child event after the parent start and before the parent end" $ do
+      evs <-
+        script
+          [ Left (start "p" Nothing "parent")
+          , Left (start "a" (Just "p") "a")
+          , Left (end "a" (Just "p") "a")
+          , Left (start "c" (Just "p") "c")
+          , Left (end "c" (Just "p") "c")
+          , Left (end "p" Nothing "parent")
+          ]
+      map label evs
+        `shouldBe` [ ("on_chain_start", "parent")
+                   , ("on_chain_start", "a")
+                   , ("on_chain_end", "a")
+                   , ("on_chain_start", "c")
+                   , ("on_chain_end", "c")
+                   , ("on_chain_end", "parent")
+                   ]
+    it "lets a parent stream event precede the end of the child that produced the chunk" $ do
+      evs <- script sequenceSteps
+      let names = map label evs
+          idx x = length (takeWhile (/= x) names)
+      (idx ("on_chain_stream", "seq") < idx ("on_chain_end", "bar")) `shouldBe` True
+    it "puts a custom event between the start and the end of the run that dispatches it" $ do
+      evs <-
+        script
+          [ Left (start "f" Nothing "foo")
+          , Left (EvCustom (meta "f" Nothing "foo") "event1" (String "x"))
+          , Left (end "f" Nothing "foo")
+          ]
+      map label evs
+        `shouldBe` [("on_chain_start", "foo"), ("on_custom_event", "event1"), ("on_chain_end", "foo")]
   describe "the event stream driver" $ do
     let rid :: Int -> RunId
         rid n = RunId ("00000000-0000-0000-0000-00000000000" <> T.pack (show n))
