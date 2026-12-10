@@ -2,6 +2,7 @@
 module LangChain.Core.Runnables.GraphSpec (spec) where
 
 import qualified Data.Map.Strict as Map
+import Data.Text (Text)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 import LangChain.Core.Runnables.Graph.Types
@@ -15,7 +16,11 @@ import LangChain.Core.Runnables.Graph.Types
   , defaultNodeStyles
   , emptyGraph
   , extend
+  , firstNode
+  , lastNode
   , reid
+  , trimFirst
+  , trimLast
   )
 
 -- | A graph of two nodes and one edge.
@@ -74,3 +79,45 @@ spec = describe "the drawable graph types" $ do
         r = reid g
     Map.keys (graphNodes r) `shouldBe` ["end", "keep", "step_1", "step_2"]
     graphEdges r `shouldBe` [Edge "step_1" "step_2" Nothing False, Edge "step_2" "end" Nothing False]
+  it "finds __start__ as first and __end__ as last in the cyclic ask/answer graph" $ do
+    fmap nodeId (firstNode askGraph) `shouldBe` Just "__start__"
+    fmap nodeId (lastNode askGraph) `shouldBe` Just "__end__"
+  it "leaves the graph unchanged when the only first candidate has one outgoing edge" $ do
+    trimFirst askGraph `shouldBe` askGraph
+    trimLast askGraph `shouldBe` askGraph
+  it "trims the first and last nodes of a chain with its edges" $ do
+    let chain = mkGraph ["s", "a", "b", "e"] [("s", "a"), ("a", "b"), ("b", "e")]
+    Map.keys (graphNodes (trimFirst chain)) `shouldBe` ["a", "b", "e"]
+    map edgeSource (graphEdges (trimFirst chain)) `shouldBe` ["a", "b"]
+    Map.keys (graphNodes (trimLast chain)) `shouldBe` ["a", "b", "s"]
+    graphEdges (trimLast chain) `shouldBe` [Edge "s" "a" Nothing False, Edge "a" "b" Nothing False]
+  it "does not trim a first node with two outgoing edges" $ do
+    let g = mkGraph ["s", "a", "b"] [("s", "a"), ("s", "b")]
+    trimFirst g `shouldBe` g
+  it "returns no first and no last node for a cycle" $ do
+    let cyc = mkGraph ["a", "b"] [("a", "b"), ("b", "a")]
+    firstNode cyc `shouldBe` Nothing
+    lastNode cyc `shouldBe` Nothing
+    trimFirst cyc `shouldBe` cyc
+    trimLast cyc `shouldBe` cyc
+
+-- | A graph of bare nodes and unlabelled, unconditional edges.
+mkGraph :: [Text] -> [(Text, Text)] -> Graph
+mkGraph ids es = emptyGraph
+  { graphNodes = Map.fromList [(i, Node i i Nothing Nothing) | i <- ids]
+  , graphEdges = [Edge s t Nothing False | (s, t) <- es]
+  }
+
+-- | @__start__ -> ask_question -> answer_question -> __end__@ with two conditional
+-- edges out of @answer_question@.
+askGraph :: Graph
+askGraph = (mkGraph ["__start__", "ask_question", "answer_question", "__end__"]
+  [("__start__", "ask_question"), ("ask_question", "answer_question"), ("answer_question", "__end__")])
+  { graphEdges =
+      [ Edge "__start__" "ask_question" Nothing False
+      , Edge "ask_question" "answer_question" Nothing False
+      , Edge "answer_question" "__end__" Nothing False
+      , Edge "answer_question" "ask_question" Nothing True
+      , Edge "answer_question" "__end__" Nothing True
+      ]
+  }

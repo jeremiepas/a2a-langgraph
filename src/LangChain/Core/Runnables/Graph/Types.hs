@@ -17,6 +17,10 @@ module LangChain.Core.Runnables.Graph.Types
   , addEdge
   , extend
   , reid
+  , firstNode
+  , lastNode
+  , trimFirst
+  , trimLast
   , -- * A node
     Node (..)
   , NodeData (..)
@@ -135,6 +139,59 @@ reid g = g {graphNodes = Map.fromList [(nodeId n, n) | n <- renamed], graphEdges
       | otherwise = i
     renamed = [n {nodeId = newId (nodeId n)} | n <- Map.elems (graphNodes g)]
     renameEdge e = e {edgeSource = newId (edgeSource e), edgeTarget = newId (edgeTarget e)}
+
+-- | The single node that no edge targets, or 'Nothing' when there is none or
+-- more than one (@Graph.first_node@).
+firstNode :: Graph -> Maybe Node
+firstNode = soleCandidate edgeTarget edgeSource []
+
+-- | The single node that no edge starts from, or 'Nothing' when there is none or
+-- more than one (@Graph.last_node@).
+lastNode :: Graph -> Maybe Node
+lastNode = soleCandidate edgeSource edgeTarget []
+
+-- | Remove the first node when another first candidate would exist without it
+-- and it has exactly one outgoing edge; the connected edges go with it
+-- (@Graph.trim_first_node@). Otherwise the graph is unchanged.
+trimFirst :: Graph -> Graph
+trimFirst g = case firstNode g of
+  Just n
+    | Just _ <- soleCandidate edgeTarget edgeSource [nodeId n] g
+    , length (filter ((== nodeId n) . edgeSource) (graphEdges g)) == 1 ->
+        removeNode n g
+  _ -> g
+
+-- | Remove the last node when another last candidate would exist without it
+-- and it has exactly one incoming edge; the connected edges go with it
+-- (@Graph.trim_last_node@). Otherwise the graph is unchanged.
+trimLast :: Graph -> Graph
+trimLast g = case lastNode g of
+  Just n
+    | Just _ <- soleCandidate edgeSource edgeTarget [nodeId n] g
+    , length (filter ((== nodeId n) . edgeTarget) (graphEdges g)) == 1 ->
+        removeNode n g
+  _ -> g
+
+-- | The only node, outside the excluded identifiers, that is not the @hit@ end
+-- of an edge whose @other@ end is not excluded.
+soleCandidate :: (Edge -> Text) -> (Edge -> Text) -> [Text] -> Graph -> Maybe Node
+soleCandidate hit other excluded g =
+  case [ n
+       | n <- Map.elems (graphNodes g)
+       , nodeId n `notElem` excluded
+       , nodeId n `notElem` hits
+       ] of
+    [n] -> Just n
+    _ -> Nothing
+  where
+    hits = [hit e | e <- graphEdges g, other e `notElem` excluded]
+
+-- | Remove a node and every edge connected to it.
+removeNode :: Node -> Graph -> Graph
+removeNode n g = g
+  { graphNodes = Map.delete (nodeId n) (graphNodes g)
+  , graphEdges = [e | e <- graphEdges g, edgeSource e /= nodeId n, edgeTarget e /= nodeId n]
+  }
 
 -- | Whether a text has the shape of a UUID: 8-4-4-4-12 hexadecimal digits.
 isUuid :: Text -> Bool
