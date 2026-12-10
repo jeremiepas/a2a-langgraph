@@ -1,11 +1,19 @@
 module LangChain.Core.Tracers.StreamSpec (spec) where
 
-import Test.Hspec (Spec, describe)
+import LangChain.Core.Tracers.Stream.Source (Stream (..), streamOfList)
+import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | One group per requirement of the event-stream spec; the examples are added by the later tasks.
 spec :: Spec
 spec = describe "LangChain.Core.Tracers.Stream" $ do
-  describe "a stream is read one item at a time" $ pure ()
+  describe "a stream is read one item at a time" $ do
+    it "returns the end on the first read of an empty stream" $ do
+      s <- streamOfList ([] :: [Int])
+      streamNext s >>= (`shouldBe` Nothing)
+    it "reads a two-item list and then the end three times" $ do
+      s <- streamOfList [1, 2 :: Int]
+      r <- sequence (replicate 5 (streamNext s))
+      r `shouldBe` [Just 1, Just 2, Nothing, Nothing, Nothing]
   describe "the streaming handler protocol" $ pure ()
   describe "the memory stream between a writer and a reader" $ pure ()
   describe "monotonic time-ordered run identifiers" $ pure ()
