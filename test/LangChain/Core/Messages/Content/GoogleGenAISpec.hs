@@ -1,12 +1,22 @@
 module LangChain.Core.Messages.Content.GoogleGenAISpec (spec) where
 
-import Data.Aeson (Value, object, toJSON, (.=))
+import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.Map.Strict as Map
-import LangChain.Core.Messages.Content (Citation (..))
-import LangChain.Core.Messages.Content.GoogleGenAI
-  ( translateGroundingMetadataToCitations
+import LangChain.Core.Messages.Content
+  ( Annotation (..)
+  , AudioContentBlock (..)
+  , BlockIndex (..)
+  , Citation (..)
+  , ContentBlock (..)
+  , TextContentBlock (..)
+  , ToolCallContentBlock (..)
   )
-import Test.Hspec (Spec, describe, it, shouldBe)
+import LangChain.Core.Messages.Content.GoogleGenAI
+  ( translateGenAIStringContent
+  , translateGroundingMetadataToCitations
+  )
+import LangChain.Core.Messages.Content.Translate (MessageView (..))
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
 
 -- | The grounding metadata of a single support over one chunk.
 metadataOf :: Value -> [Value] -> Value -> Value
@@ -86,6 +96,41 @@ spec =
                    ]
       map citationUrl (translateGroundingMetadataToCitations metadata)
         `shouldBe` [Just "https://maps.google.com/?cid=1"]
+
+    it "translates string content with a missing tool call, WAV audio and citations" $ do
+      let view =
+            MessageView
+              { viewContent = String "Test response"
+              , viewToolCalls =
+                  [object ["id" .= ("call_1" :: String), "name" .= ("f" :: String), "args" .= object []]]
+              , viewToolCallChunks =
+                  [object ["id" .= ("call_1" :: String), "index" .= (0 :: Int)]]
+              , viewInvalidToolCalls = []
+              , viewAdditionalKwargs = Map.singleton "audio" (String "abc")
+              , viewResponseMetadata =
+                  Map.singleton
+                    "grounding_metadata"
+                    ( metadataOf
+                        (object ["web" .= object ["uri" .= ("https://example.com" :: String)]])
+                        []
+                        (toJSON ([] :: [String]))
+                    )
+              , viewChunkPosition = Nothing
+              , viewIsChunk = False
+              }
+      case translateGenAIStringContent view of
+        Just [TextBlock text, ToolCallBlock call, AudioBlock audio] -> do
+          map citationUrl [c | CitationAnnotation c <- textBlockAnnotations text]
+            `shouldBe` [Just "https://example.com"]
+          toolCallBlockIndex call `shouldBe` Just (BlockIndexText "lc_tc_0")
+          audioBlockMimeType audio `shouldBe` Just "audio/wav"
+          audioBlockBase64 audio `shouldBe` Just "YWJj"
+        other -> expectationFailure ("unexpected blocks: " <> show other)
+
+    it "gives no text block for empty string content" $ do
+      let view =
+            MessageView (String "") [] [] [] Map.empty Map.empty Nothing False
+      translateGenAIStringContent view `shouldBe` Just []
 
     it "yields no citation for empty metadata or an out-of-range chunk" $ do
       translateGroundingMetadataToCitations (object []) `shouldBe` []
