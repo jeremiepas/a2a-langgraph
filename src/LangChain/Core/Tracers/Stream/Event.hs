@@ -91,6 +91,9 @@ data CallbackEvent
   | -- | A tool error: the meta, the rendered error and the tool-call
     -- identifier carried by the error event, when there is one.
     EvToolError EventMeta Text (Maybe Text)
+  | -- | A custom event dispatched by a run: the meta of the dispatching run
+    -- (its tags and metadata), the caller's name and the free-form data.
+    EvCustom EventMeta Text Value
   deriving (Eq, Show)
 
 -- | The result of a model call, as the end events read it.
@@ -244,6 +247,24 @@ handleEvent flt st ev = case ev of
                 _ -> (st, Left (ToolRunInputsMissing rid))
             | otherwise -> (st, Left (UnexpectedEventRunType rid (runInfoType info)))
           Nothing -> (st, Left (EventRunNotFound rid))
+  EvCustom meta name payload ->
+    -- The caller's name is also the type tested by the filter.
+    let rid = emRunId meta
+     in ( st
+        , do
+            pids <- parentIds st rid
+            pure
+              [ CustomEvent
+                  { ceName = name
+                  , ceRunId = unRunId rid
+                  , ceParentIds = pids
+                  , ceTags = emTags meta
+                  , ceMetadata = emMetadata meta
+                  , ceData = payload
+                  }
+              | includeEvent flt name name (emTags meta)
+              ]
+        )
   EvLlmNewToken meta token mchunk ->
     let rid = emRunId meta
      in case Map.lookup rid (eventRuns st) of

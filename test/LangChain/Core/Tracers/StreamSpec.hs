@@ -402,7 +402,87 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       let f ev = fmap (const ()) (snd (handleEvent defaultEventFilter emptyEventStreamState ev))
       f (EvToolError meta "e" Nothing) `shouldBe` Left (EventRunNotFound (RunId "r"))
       f (EvToolEnd meta Null) `shouldBe` Left (EventRunNotFound (RunId "r"))
-  describe "custom events" $ pure ()
+  describe "custom events" $ do
+    let rid :: Text -> RunId
+        rid = RunId
+        metaOf r parent name = EventMeta (rid r) (rid <$> parent) [] Map.empty (Just name)
+        chainStart r parent name =
+          EvChainStart (metaOf r parent name) Nothing Null (object ["x" .= (1 :: Int)])
+        feed flt evs = do
+          h <- newEventStreamHandler flt
+          mapM_ (handlerOnEvent (eventStreamCallbacks h)) evs
+          eventStreamClose h
+          let readAll s = do
+                r <- streamNext s
+                case r of
+                  Nothing -> pure []
+                  Just e -> (e :) <$> readAll s
+          readAll (eventStreamEvents h)
+        customOf e = case e of
+          CustomEvent {} -> Just (ceName e, ceData e, ceRunId e, ceParentIds e)
+          _ -> Nothing
+        x1 = object ["x" .= (1 :: Int)]
+        seEventName e = case e of
+          CustomEvent {} -> "on_custom_event" :: Text
+          StandardEvent {} -> seEvent e
+    it "carries event1 {x: 1} with empty parents, tags and metadata" $ do
+      evs <- feed defaultEventFilter [chainStart "foo" Nothing "foo", EvCustom (metaOf "foo" Nothing "foo") "event1" x1]
+      [(ceTags e, ceMetadata e) | e@CustomEvent {} <- evs] `shouldBe` [([], Map.empty)]
+      map customOf evs `shouldBe` [Nothing, Just ("event1", x1, "foo", [])]
+    it "delivers event1 then event2 of foo in order" $ do
+      evs <-
+        feed
+          defaultEventFilter
+          [ chainStart "foo" Nothing "foo"
+          , EvCustom (metaOf "foo" Nothing "foo") "event1" x1
+          , EvCustom (metaOf "foo" Nothing "foo") "event2" (String "foo")
+          , EvChainEnd (metaOf "foo" Nothing "foo") Null
+          ]
+      map seEventName evs `shouldBe` ["on_chain_start", "on_custom_event", "on_custom_event", "on_chain_end"]
+      [(n, d) | Just (n, d, _, _) <- map customOf evs]
+        `shouldBe` [("event1", x1), ("event2", String "foo")]
+    it "gives event1 of foo the parent [bar]" $ do
+      evs <-
+        feed
+          defaultEventFilter
+          [ chainStart "bar" Nothing "bar"
+          , chainStart "foo" (Just "bar") "foo"
+          , EvCustom (metaOf "foo" (Just "bar") "foo") "event1" x1
+          ]
+      [(r, p) | Just (_, _, r, p) <- map customOf evs] `shouldBe` [("foo", ["bar"])]
+    it "gives a root custom event empty parents" $ do
+      evs <- feed defaultEventFilter [EvCustom (metaOf "root" Nothing "root") "event1" x1]
+      [p | Just (_, _, _, p) <- map customOf evs] `shouldBe` [[]]
+    it "gives a custom event dispatched in a tool that tool's parents" $ do
+      evs <-
+        feed
+          defaultEventFilter
+          [ chainStart "bar" Nothing "bar"
+          , EvToolStart (metaOf "t" (Just "bar") "t") Null Nothing Nothing
+          , EvCustom (metaOf "t" (Just "bar") "t") "event1" x1
+          ]
+      [(r, p) | Just (_, _, r, p) <- map customOf evs] `shouldBe` [("t", ["bar"])]
+    it "matches the custom event event1 in the type filter through the handler" $ do
+      let f = defaultEventFilter {efIncludeTypes = Just ["event1"]}
+      evs <-
+        feed
+          f
+          [ chainStart "foo" Nothing "foo"
+          , EvCustom (metaOf "foo" Nothing "foo") "event1" x1
+          ]
+      map seEventName evs `shouldBe` ["on_custom_event"]
+    it "applies the include and exclude filters of task 3.3 through the handler" $ do
+      let tagged t r parent = EvChainStart (EventMeta (rid r) (rid <$> parent) t Map.empty (Just r)) Nothing Null x1
+          script =
+            [ tagged [] "seq" Nothing
+            , tagged [] "1" (Just "seq")
+            , tagged ["my_tag"] "2" (Just "seq")
+            , tagged ["my_tag"] "3" (Just "seq")
+            ]
+      byName <- feed defaultEventFilter {efIncludeNames = Just ["1"]} script
+      map seName byName `shouldBe` ["1"]
+      byTag <- feed defaultEventFilter {efIncludeTags = Just ["my_tag"], efExcludeNames = Just ["2"]} script
+      map seName byTag `shouldBe` ["3"]
   describe "the name and the parent identifiers of a run" $ do
     let rid :: Int -> RunId
         rid n = RunId ("00000000-0000-0000-0000-00000000000" <> T.pack (show n))
