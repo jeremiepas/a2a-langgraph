@@ -227,6 +227,7 @@ test-suite spec
                   , LangChain.Core.Messages.ContentSpec
                   , LangChain.Core.Messages.Content.BedrockConverseSpec
                   , LangChain.Core.Messages.Content.GroqSpec
+                  , LangChain.Core.Messages.Content.LangChainV0Spec
                   , LangChain.Core.Messages.FunctionSpec
                   , LangChain.Core.Messages.HumanSpec
                   , LangChain.Core.Messages.LicenseSpec
