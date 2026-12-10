@@ -27,10 +27,13 @@ import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (NominalDiffTime, UTCTime (..), addUTCTime)
 import LangChain.Core.Callbacks.Base
-  ( EventMeta (..)
+  ( CallbackEvent (..)
+  , CallbackHandler (..)
+  , EventMeta (..)
   , LlmResponse (..)
   , RetryState (..)
   , RunId (..)
@@ -72,7 +75,15 @@ import LangChain.Core.Tracers.Schemas
   , runTypeFromName
   , runTypeName
   )
-import LangChain.Core.Tracers.Base ()
+import LangChain.Core.Tracers.Base
+  ( TracerHooks (..)
+  , Tracer (..)
+  , defaultTracerHooks
+  , newTracer
+  , orderMap
+  , runMap
+  , tracerHandler
+  )
 import LangChain.Core.Tracers.Context ()
 import LangChain.Core.Tracers.Exporter ()
 import LangChain.Core.Tracers.Evaluation ()
@@ -505,6 +516,40 @@ spec = describe "LangChain.Core.Tracers" $ do
               KeyMap.lookup "exception_type" payload `shouldBe` Just (String "ErrorCall")
             _ -> expectationFailure "the retry event should carry a payload object"
         [] -> expectationFailure "the retry event should be appended"
+    it "uses the tracer name as the handler name" $ do
+      tracer <- newTracer "NamedTracer" (defaultTracerHooks (const (pure ())))
+      tracerName tracer `shouldBe` "NamedTracer"
+      handlerName (tracerHandler tracer) `shouldBe` "NamedTracer"
+    it "reads the run map before and after a run completes" $ do
+      persisted <- newIORef []
+      tracer <- newTracer "map" (defaultTracerHooks (\run -> modifyIORef' persisted (runId run :)))
+      let dispatch = handlerOn (tracerHandler tracer)
+          meta = eventMeta "llm" Nothing
+      dispatch (EvLlmStart meta (object ["id" .= (["llm"] :: [Text])]) [])
+      liveBefore <- Map.size <$> runMap tracer
+      dispatch (EvLlmEnd meta (LlmResponse [[]] Nothing (object [])))
+      liveAfter <- Map.size <$> runMap tracer
+      ordered <- Map.size <$> orderMap tracer
+      liveBefore `shouldBe` 1
+      liveAfter `shouldBe` 0
+      ordered `shouldBe` 1
+      readIORef persisted `shouldReturn` [RunId "llm"]
+    it "calls the overridden LLM error hook once with the failed run" $ do
+      seen <- newIORef []
+      let hooks =
+            (defaultTracerHooks (const (pure ())))
+              { onLlmErrorRun = \run -> modifyIORef' seen (run :)
+              }
+      tracer <- newTracer "hook" hooks
+      let dispatch = handlerOn (tracerHandler tracer)
+          meta = eventMeta "llm" Nothing
+      dispatch (EvLlmStart meta (object ["id" .= (["llm"] :: [Text])]) [])
+      dispatch (EvLlmError meta (toException (ErrorCall "boom")) Nothing)
+      readIORef seen >>= \case
+        [run] -> do
+          runError run `shouldBe` Just "boom"
+          map runEventName (runEvents run) `shouldBe` ["start", "error"]
+        other -> expectationFailure ("expected one run, got " <> show (length other))
 
   describe "The console tracer" $ do
     it "prints the name of each run" $ True `shouldBe` True

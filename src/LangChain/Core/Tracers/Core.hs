@@ -22,6 +22,7 @@ module LangChain.Core.Tracers.Core
   , coreExternalRunIds
   , startTrace
   , endTrace
+  , finishRun
   , TracerError (..)
   , tracerErrorMessage
   , getRun
@@ -495,6 +496,17 @@ erroredRetrievalRun core identifier failure = do
           }
   storeRun core failed
   pure failed
+
+-- | Finish a stored run: expose its fresh copy to every live ancestor, then
+-- remove it from the run map with 'endTrace'.
+--
+-- The completers and the error paths store the run first, so the copy of the
+-- run in the map is the one to embed in its parent's child list.
+finishRun :: TracerCore -> Run -> IO Run
+finishRun core run = do
+  modifyIORef' (coreRuns core) refreshChildren
+  runs <- readIORef (coreRuns core)
+  endTrace core (fromMaybe run (Map.lookup (runId run) runs))
 
 -- | Fail a run with the rendered exception.
 --
