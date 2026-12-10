@@ -3,9 +3,9 @@
 module LangChain.Core.Tracers.StreamSpec (spec) where
 
 import Control.Concurrent (forkIO, threadDelay)
-import Control.Exception (try)
+import Control.Exception (ErrorCall (..), throwIO, try)
 import Control.Monad (forM_)
-import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import LangChain.Core.Tracers.Stream.Event
   ( CallbackEvent (..)
   , CallbackHandler (..)
@@ -740,6 +740,25 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
                    , (unRunId (rid 8), Just (EventJson inp))
                    , (unRunId (rid 7), Nothing)
                    ]
+    it "yields the events before ERR and raises ERR on the next read" $ do
+      let meta n = EventMeta (rid n) Nothing [] Map.empty (Just "step")
+          call cfg = do
+            n <- newIORef (0 :: Int)
+            pure . Stream $ do
+              i <- readIORef n
+              writeIORef n (i + 1)
+              case i of
+                0 -> do
+                  fire cfg (EvChainStart (meta 1) Nothing Null (String "in"))
+                  pure (Just (String "one"))
+                _ -> throwIO (ErrorCall "ERR")
+      s <- streamEvents opts (String "in") call (RunnableConfig [] (Just (rid 1)))
+      first <- streamNext s
+      fmap seEvent first `shouldBe` Just "on_chain_start"
+      second <- streamNext s
+      fmap seEvent second `shouldBe` Just "on_chain_stream"
+      r <- try (streamNext s)
+      r `shouldBe` Left (ErrorCall "ERR")
   describe "the run log entry and the run state" $ pure ()
   describe "the JSON patch operations of the run log" $ pure ()
   describe "rebuilding the run log and its state" $ do
