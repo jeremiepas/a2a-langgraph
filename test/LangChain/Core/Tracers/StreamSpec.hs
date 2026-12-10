@@ -10,8 +10,13 @@ import LangChain.Core.Tracers.Stream.Event
   , CallbackHandler (..)
   , EventMeta (..)
   , EventStreamHandler (..)
+  , EventStreamState (..)
+  , InputState (..)
   , RunId (..)
+  , RunInfo (..)
   , StreamError (..)
+  , emptyEventStreamState
+  , handleEvent
   , newEventStreamHandler
   )
 import LangChain.Core.Tracers.Stream.Memory
@@ -192,7 +197,68 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       let m = object ["lc" .= (1 :: Int), "type" .= ("constructor" :: Text)]
           d = emptyEventData {edInput = Just (EventMessage m), edChunk = Just (EventMessageChunk m)}
       eventDataJSON d `shouldBe` object ["input" .= m, "chunk" .= m]
-  describe "start events and the inputs they carry" $ pure ()
+  describe "start events and the inputs they carry" $ do
+    let meta name tags md =
+          EventMeta (RunId "r") Nothing tags md name
+        run ev = case handleEvent defaultEventFilter emptyEventStreamState ev of
+          (st, Right [e]) -> (st, e)
+          _ -> error "expected exactly one event"
+        dataOf e = case e of
+          StandardEvent {} -> seData e
+          _ -> emptyEventData
+        hello = object ["type" .= ("human" :: Text), "content" .= ("hello" :: Text)]
+    it "starts my_model on [[HumanMessage hello]] with tags and metadata" $ do
+      let md = Map.fromList [("a", String "b")]
+          (_, e) = run (EvChatModelStart (meta (Just "my_model") ["my_model"] md) Null [[hello]])
+      (seEvent e, seName e, seTags e, seMetadata e) `shouldBe` ("on_chat_model_start", "my_model", ["my_model"], md)
+      edInput (dataOf e)
+        `shouldBe` Just (EventJson (object ["messages" .= [[hello]]]))
+    it "starts my_lambda with {question: hello}" $ do
+      let q = object ["question" .= ("hello" :: Text)]
+          (_, e) = run (EvChainStart (meta (Just "my_lambda") [] Map.empty) Nothing Null q)
+      (seEvent e, seName e) `shouldBe` ("on_chain_start", "my_lambda")
+      edInput (dataOf e) `shouldBe` Just (EventJson q)
+    it "starts a tool with {x: 5} and with {} when no structured inputs" $ do
+      let x = object ["x" .= (5 :: Int)]
+          (_, e1) = run (EvToolStart (meta (Just "t") [] Map.empty) Null (Just x) Nothing)
+          (_, e2) = run (EvToolStart (meta (Just "t") [] Map.empty) Null Nothing Nothing)
+      seEvent e1 `shouldBe` "on_tool_start"
+      edInput (dataOf e1) `shouldBe` Just (EventJson x)
+      edInput (dataOf e2) `shouldBe` Just (EventJson (object []))
+    it "starts HardCodedRetriever with {query: hello}" $ do
+      let (_, e) = run (EvRetrieverStart (meta (Just "HardCodedRetriever") [] Map.empty) Null "hello")
+      (seEvent e, seName e) `shouldBe` ("on_retriever_start", "HardCodedRetriever")
+      edInput (dataOf e) `shouldBe` Just (EventJson (object ["query" .= ("hello" :: Text)]))
+    it "starts an LLM with {prompts: [...]}" $ do
+      let (_, e) = run (EvLlmStart (meta (Just "l") [] Map.empty) Null "hi")
+      seEvent e `shouldBe` "on_llm_start"
+      edInput (dataOf e) `shouldBe` Just (EventJson (object ["prompts" .= ["hi" :: Text]]))
+    it "omits the chain input for the {input: ''} placeholder" $ do
+      let (_, e) = run (EvChainStart (meta (Just "c") [] Map.empty) Nothing Null (object ["input" .= ("" :: Text)]))
+      edInput (dataOf e) `shouldBe` Nothing
+    it "uses the chain run type for the event name" $ do
+      let (_, e) = run (EvChainStart (meta (Just "c") [] Map.empty) (Just "prompt") Null Null)
+      seEvent e `shouldBe` "on_prompt_start"
+    it "stores the run name, type, tags, metadata, parent and input for the later events" $ do
+      let m = (meta (Just "t") ["g"] Map.empty) {emParentRunId = Just (RunId "p")}
+          (st, _) = run (EvToolStart m Null (Just (object [])) (Just "call-1"))
+      Map.lookup (RunId "r") (eventRuns st)
+        `shouldBe` Just
+          RunInfo
+            { runInfoName = "t"
+            , runInfoType = "tool"
+            , runInfoTags = ["g"]
+            , runInfoMetadata = Map.empty
+            , runInfoInputs = InputValue (object [])
+            , runInfoParentId = Just (RunId "p")
+            , runInfoToolCallId = ToolCallId "call-1"
+            }
+    it "names from the serialized id MyModel and Unnamed when nothing exists" $ do
+      let ser = object ["id" .= (["langchain", "llm", "MyModel"] :: [Text])]
+          (_, e1) = run (EvLlmStart (meta Nothing [] Map.empty) ser "p")
+          (_, e2) = run (EvLlmStart (meta Nothing [] Map.empty) Null "p")
+          (_, e3) = run (EvLlmStart (meta Nothing [] Map.empty) (object ["name" .= ("N" :: Text), "id" .= (["x"] :: [Text])]) "p")
+      (seName e1, seName e2, seName e3) `shouldBe` ("MyModel", "Unnamed", "N")
   describe "stream events and the chunks they carry" $ pure ()
   describe "end events and the outputs they carry" $ pure ()
   describe "tool errors" $ pure ()

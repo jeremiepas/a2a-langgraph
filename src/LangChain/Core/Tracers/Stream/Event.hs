@@ -66,6 +66,16 @@ data CallbackEvent
   = -- | A chain start: the meta, the run type (default @chain@), the
     -- serialized form and the inputs.
     EvChainStart EventMeta (Maybe Text) Value Value
+  | -- | An LLM start: the meta, the serialized form and the prompt.
+    EvLlmStart EventMeta Value Text
+  | -- | A chat model start: the meta, the serialized form and the message
+    -- batches, each message in its JSON form.
+    EvChatModelStart EventMeta Value [[Value]]
+  | -- | A tool start: the meta, the serialized form, the structured inputs
+    -- and the tool-call identifier.
+    EvToolStart EventMeta Value (Maybe Value) (Maybe Text)
+  | -- | A retriever start: the meta, the serialized form and the query.
+    EvRetrieverStart EventMeta Value Text
   | -- | A chain end: the meta and the output.
     EvChainEnd EventMeta Value
   deriving (Eq, Show)
@@ -153,31 +163,23 @@ handleEvent
   -> (EventStreamState, Either StreamError [StreamEvent])
 handleEvent flt st ev = case ev of
   EvChainStart meta mtyp serialized inputs ->
-    let typ = maybe "chain" id mtyp
-        name = assignName meta serialized
-        stored
+    let stored
           | inputs == object ["input" .= ("" :: Text)] = InputAbsent
           | otherwise = InputValue inputs
-        info =
-          RunInfo
-            { runInfoName = name
-            , runInfoType = typ
-            , runInfoTags = emTags meta
-            , runInfoMetadata = emMetadata meta
-            , runInfoInputs = stored
-            , runInfoParentId = emParentRunId meta
-            , runInfoToolCallId = ToolCallAbsent
-            }
-        rid = emRunId meta
-        st' =
-          st
-            { eventRuns = Map.insert rid info (eventRuns st)
-            , eventParents = Map.insert rid (emParentRunId meta) (eventParents st)
-            }
-        dat = case stored of
-          InputValue v -> emptyEventData {edInput = Just (EventJson v)}
-          _ -> emptyEventData
-     in (st', send info rid "start" dat st')
+     in start meta (maybe "chain" id mtyp) serialized stored ToolCallAbsent
+  EvLlmStart meta serialized prompt ->
+    start meta "llm" serialized (InputValue (object ["prompts" .= [prompt]])) ToolCallAbsent
+  EvChatModelStart meta serialized messages ->
+    start meta "chat_model" serialized (InputValue (object ["messages" .= messages])) ToolCallAbsent
+  EvToolStart meta serialized inputs toolCallId ->
+    start
+      meta
+      "tool"
+      serialized
+      (InputValue (maybe (object []) id inputs))
+      (maybe ToolCallAbsent ToolCallId toolCallId)
+  EvRetrieverStart meta serialized query ->
+    start meta "retriever" serialized (InputValue (object ["query" .= query])) ToolCallAbsent
   EvChainEnd meta output ->
     let rid = emRunId meta
      in case Map.lookup rid (eventRuns st) of
@@ -194,6 +196,27 @@ handleEvent flt st ev = case ev of
                     }
              in (st', send info rid "end" dat st')
   where
+    start meta typ serialized stored toolCallId =
+      let info =
+            RunInfo
+              { runInfoName = assignName meta serialized
+              , runInfoType = typ
+              , runInfoTags = emTags meta
+              , runInfoMetadata = emMetadata meta
+              , runInfoInputs = stored
+              , runInfoParentId = emParentRunId meta
+              , runInfoToolCallId = toolCallId
+              }
+          rid = emRunId meta
+          st' =
+            st
+              { eventRuns = Map.insert rid info (eventRuns st)
+              , eventParents = Map.insert rid (emParentRunId meta) (eventParents st)
+              }
+          dat = case stored of
+            InputValue v -> emptyEventData {edInput = Just (EventJson v)}
+            _ -> emptyEventData
+       in (st', send info rid "start" dat st')
     send info rid phase dat s = do
       pids <- parentIds s rid
       let typ = runInfoType info
