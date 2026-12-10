@@ -20,6 +20,13 @@ module LangChain.Core.Messages.Content.Registry
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
+import LangChain.Core.Messages.Content.Anthropic (anthropicTranslator)
+import LangChain.Core.Messages.Content.Bedrock (bedrockTranslator)
+import LangChain.Core.Messages.Content.BedrockConverse (bedrockConverseTranslator)
+import LangChain.Core.Messages.Content.GoogleGenAI (genAITranslator)
+import LangChain.Core.Messages.Content.GoogleVertexAI (googleVertexAITranslator)
+import LangChain.Core.Messages.Content.Groq (groqTranslator)
+import LangChain.Core.Messages.Content.OpenAI (openAITranslator)
 import LangChain.Core.Messages.Content.Translate (Translator)
 
 -- | The registered provider translators, keyed by model provider name.
@@ -27,12 +34,23 @@ newtype TranslatorRegistry = TranslatorRegistry (Map Text Translator)
 
 -- | The registry of provider translators.
 --
--- The provider modules register their translators here; until then the
--- registry is empty, and every provider lookup falls back to the best-effort
--- parse of the message code, which is how the Python registry reads before its
--- own registrations fill it.
+-- It holds the seven shipped providers: @openai@, @anthropic@, @bedrock@,
+-- @bedrock_converse@, @google_genai@, @google_vertexai@ and @groq@. The
+-- LangChain v0 converter is not a provider and is not registered. A lookup for
+-- any other name answers 'Nothing', and the message code then falls back to its
+-- best-effort parse.
 defaultRegistry :: TranslatorRegistry
-defaultRegistry = TranslatorRegistry Map.empty
+defaultRegistry =
+  TranslatorRegistry $
+    Map.fromList
+      [ ("openai", openAITranslator)
+      , ("anthropic", anthropicTranslator)
+      , ("bedrock", bedrockTranslator)
+      , ("bedrock_converse", bedrockConverseTranslator)
+      , ("google_genai", genAITranslator)
+      , ("google_vertexai", googleVertexAITranslator)
+      , ("groq", groqTranslator)
+      ]
 
 -- | Look up the translator named by a model provider.
 lookupTranslator :: Text -> TranslatorRegistry -> Maybe Translator

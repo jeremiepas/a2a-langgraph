@@ -230,6 +230,7 @@ test-suite spec
                   , LangChain.Core.Messages.Content.GroqSpec
                   , LangChain.Core.Messages.Content.LangChainV0Spec
                   , LangChain.Core.Messages.Content.OpenAISpec
+                  , LangChain.Core.Messages.Content.RegistrySpec
                   , LangChain.Core.Messages.FunctionSpec
                   , LangChain.Core.Messages.HumanSpec
                   , LangChain.Core.Messages.LicenseSpec

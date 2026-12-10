@@ -35,6 +35,7 @@ import LangChain.Core.Messages.Content.GoogleGenAISpec qualified as GoogleGenAIS
 import LangChain.Core.Messages.Content.GroqSpec qualified as GroqSpec
 import LangChain.Core.Messages.Content.LangChainV0Spec qualified as LangChainV0Spec
 import LangChain.Core.Messages.Content.OpenAISpec qualified as OpenAISpec
+import LangChain.Core.Messages.Content.RegistrySpec qualified as RegistrySpec
 import LangChain.Core.Messages.ContentSpec qualified as MessagesContentSpec
 import LangChain.Core.Messages.FunctionSpec qualified as MessagesFunctionSpec
 import LangChain.Core.Messages.HumanSpec qualified as MessagesHumanSpec
@@ -150,6 +151,7 @@ main = hspec $ do
   GroqSpec.spec
   LangChainV0Spec.spec
   OpenAISpec.spec
+  RegistrySpec.spec
   MessagesFunctionSpec.spec
   MessagesHumanSpec.spec
   MessagesLicenseSpec.spec
