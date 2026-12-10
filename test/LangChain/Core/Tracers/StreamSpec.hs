@@ -1,5 +1,14 @@
 module LangChain.Core.Tracers.StreamSpec (spec) where
 
+import Control.Concurrent (forkIO, threadDelay)
+import Control.Monad (forM_)
+import LangChain.Core.Tracers.Stream.Memory
+  ( MemoryStream
+  , memoryClose
+  , memoryReceive
+  , memorySend
+  , newMemoryStream
+  )
 import LangChain.Core.Tracers.Stream.Source (Stream (..), streamOfList)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -15,7 +24,33 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       r <- sequence (replicate 5 (streamNext s))
       r `shouldBe` [Just 1, Just 2, Nothing, Nothing, Nothing]
   describe "the streaming handler protocol" $ pure ()
-  describe "the memory stream between a writer and a reader" $ pure ()
+  describe "the memory stream between a writer and a reader" $ do
+    it "delivers 0, 1, 2 then the end after close" $ do
+      m <- newMemoryStream
+      mapM_ (memorySend m) [0, 1, 2 :: Int]
+      memoryClose m
+      r <- sequence (replicate 4 (memoryReceive m))
+      r `shouldBe` [Just 0, Just 1, Just 2, Nothing]
+    it "ignores a send after close without raising" $ do
+      m <- newMemoryStream
+      memorySend m (1 :: Int)
+      memoryClose m
+      memorySend m 2
+      r <- sequence (replicate 2 (memoryReceive m))
+      r `shouldBe` [Just 1, Nothing]
+    it "closes twice without raising and returns the end to every later read" $ do
+      m <- newMemoryStream :: IO (MemoryStream Int)
+      memoryClose m
+      memoryClose m
+      r <- sequence (replicate 3 (memoryReceive m))
+      r `shouldBe` [Nothing, Nothing, Nothing]
+    it "delivers from a writer on a second thread while the reader drains" $ do
+      m <- newMemoryStream
+      _ <- forkIO $ do
+        forM_ [0, 1, 2 :: Int] $ \i -> threadDelay 10000 >> memorySend m i
+        memoryClose m
+      r <- sequence (replicate 4 (memoryReceive m))
+      r `shouldBe` [Just 0, Just 1, Just 2, Nothing]
   describe "monotonic time-ordered run identifiers" $ pure ()
   describe "the record of a stream event" $ pure ()
   describe "start events and the inputs they carry" $ pure ()
