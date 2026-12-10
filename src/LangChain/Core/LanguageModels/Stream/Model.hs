@@ -44,6 +44,7 @@ import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Aeson.Types (Result (..), fromJSON)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
+import qualified Data.List as List
 import qualified Data.Map.Strict as Map
 import Data.Sequence (Seq, (|>))
 import qualified Data.Sequence as Seq
@@ -928,7 +929,7 @@ assembleMessage constructorId events =
 -- the message finish. A finish stores the authoritative block and replaces the
 -- text it carries.
 accumulateBlocks :: [StreamEvent] -> Map BlockIndex BlockSlot
-accumulateBlocks = foldl' step Map.empty
+accumulateBlocks = List.foldl' step Map.empty
   where
     step slots event = case event of
       ContentBlockStart index block ->

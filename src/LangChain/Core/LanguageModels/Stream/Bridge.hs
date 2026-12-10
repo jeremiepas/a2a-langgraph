@@ -45,6 +45,7 @@ import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
+import qualified Data.List as List
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -787,7 +788,7 @@ isToolCallBlock block =
 stepChunkEvents :: BridgeState -> MessageChunk -> ([StreamEvent], BridgeState)
 stepChunkEvents state chunk =
   let (events, ledger) =
-        foldl'
+        List.foldl'
           stepBlock
           ([], bridgeLedger state)
           (zip [0 ..] (messageChunkContent chunk))
