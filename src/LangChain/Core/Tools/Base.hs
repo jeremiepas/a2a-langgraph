@@ -67,10 +67,10 @@ import Data.Text.Encoding (decodeUtf8)
 import LangChain.Core.Callbacks
   ( CallbackManager
   , RunManager
-  , StartOptions
+  , StartOptions (..)
   , onToolStart
   , toolEnd
-  , toolError
+  , toolErrorWith
   )
 
 -- | The declaration of one argument and its JSON schema.
@@ -628,7 +628,7 @@ runToolText tool value run = do
   outcome <- try (runToolTextCore tool value run)
   case outcome of
     Left exception -> do
-      reportToolError started exception
+      reportToolError run started exception
       throwIO exception
     Right result -> do
       reportToolEnd started result
@@ -675,7 +675,7 @@ runTool tool arguments run = do
   outcome <- try (runToolCore tool resolved run)
   case outcome of
     Left exception -> do
-      reportToolError started exception
+      reportToolError run started exception
       throwIO exception
     Right result -> do
       reportToolEnd started result
@@ -703,10 +703,11 @@ startToolRun tool run input =
   case toolRunManager run of
     Nothing -> pure Nothing
     Just manager -> do
+      let options = toolRunStart run
       runManager <-
         onToolStart
           manager
-          (toolRunStart run)
+          options {startToolCallId = maybe (toolRunCallId run) Just (startToolCallId options)}
           ( Object
               ( KeyMap.fromList
                   [ ("name", String (baseToolName tool))
@@ -730,10 +731,12 @@ reportToolEnd (Just manager) result =
 -- | Report the failure of a run to its callback manager.
 --
 -- A run without a run manager reports nothing; the caller re-raises the
--- exception after this report.
-reportToolError :: Maybe RunManager -> SomeException -> IO ()
-reportToolError Nothing _ = pure ()
-reportToolError (Just manager) exception = toolError manager exception
+-- exception after this report. The event carries the tool-call identifier of
+-- the run, when there is one.
+reportToolError :: ToolRun -> Maybe RunManager -> SomeException -> IO ()
+reportToolError _ Nothing _ = pure ()
+reportToolError run (Just manager) exception =
+  toolErrorWith manager exception (toolRunCallId run)
 
 -- | The value a result contributes to the end event.
 toolResultContent :: ToolResult -> Value

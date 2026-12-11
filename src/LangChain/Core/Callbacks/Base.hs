@@ -25,6 +25,7 @@ module LangChain.Core.Callbacks.Base
   , defaultHandlerIgnore
   , RetryState (..)
   , EventMeta (..)
+  , eventMetaFor
   , CallbackEvent (..)
   , CallbackHandler (..)
   , noopHandler
@@ -119,8 +120,30 @@ data EventMeta = EventMeta
   -- ^ The tags of the run.
   , eventMetadata :: !(Map Text Value)
   -- ^ The metadata of the run.
+  , eventName :: !(Maybe Text)
+  -- ^ The name the caller gave the run, which wins over the name of the
+  -- serialized form. Set on a start event.
+  , eventRunType :: !(Maybe Text)
+  -- ^ The run type of a chain start when it is not @chain@, such as
+  -- @prompt@ or @parser@.
+  , eventToolCallId :: !(Maybe Text)
+  -- ^ The tool-call identifier of a tool start or a tool error.
   }
   deriving stock (Eq, Show)
+
+-- | The metadata of a run with no parent, tags, metadata, name, run type or
+-- tool-call identifier.
+eventMetaFor :: RunId -> EventMeta
+eventMetaFor identifier =
+  EventMeta
+    { eventRunId = identifier
+    , eventParentRunId = Nothing
+    , eventTags = []
+    , eventMetadata = Map.empty
+    , eventName = Nothing
+    , eventRunType = Nothing
+    , eventToolCallId = Nothing
+    }
 
 -- | The response an end event carries.
 --

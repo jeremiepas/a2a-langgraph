@@ -15,23 +15,24 @@
 -- the call fails, the events produced before the failure are delivered and the
 -- same error is then raised.
 --
+-- The handler is an ordinary 'CallbackHandler' of "LangChain.Core.Callbacks.Base":
+-- a callback manager dispatches the library's own events to it, and reports an
+-- internal error of the handler instead of raising it to the caller. It is also
+-- a 'StreamingHandler': its tap observes the output chunks of a run as they are
+-- read, and the first tap of a live run emits one stream event per chunk.
+--
 -- This 'Stream' is separate from the engine stream of
 -- @a2a-langgraph-streaming@: that one carries typed graph parts, this one
 -- carries events; both are read with the same one-item read.
 module LangChain.Core.Tracers.Stream.Event
-  ( RunId (..)
-  , EventMeta (..)
-  , CallbackEvent (..)
-  , CallbackHandler (..)
-  , LlmResponse (..)
-  , InputState (..)
+  ( InputState (..)
   , RunInfo (..)
   , EventStreamState (..)
   , emptyEventStreamState
   , StreamError (..)
   , EventStreamHandler (..)
   , newEventStreamHandler
-  , RunnableConfig (..)
+  , eventStreamingHandler
   , addConfigHandler
   , configWithRunId
   , EventStreamOptions (..)
@@ -40,18 +41,34 @@ module LangChain.Core.Tracers.Stream.Event
   , parentIds
   ) where
 
-import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar, readMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
 import Control.Exception (Exception, SomeException, throwIO, try)
-import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
-import qualified Data.Text as T
-import LangChain.Core.Tracers.Stream.Uuid (uuid7)
+import Control.Monad (forM_)
 import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.Aeson.KeyMap as KeyMap
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
+import qualified Data.Text as T
+import LangChain.Core.Callbacks.Base
+  ( CallbackEvent (..)
+  , CallbackHandler (..)
+  , CallbackSpec (..)
+  , EventMeta (..)
+  , LlmResponse (..)
+  , RunId (..)
+  , addHandler
+  , copyManager
+  , defaultHandlerIgnore
+  )
+import LangChain.Core.Callbacks.Config (RunnableConfig (..))
+import LangChain.Core.Messages (MessageChunk (..), aiMessageChunk)
+import LangChain.Core.Messages.Base (Content (..))
+import LangChain.Core.Tracers.Core (errorText, messageChunkDump, messageDump)
 import LangChain.Core.Tracers.Stream.Filter (EventFilter, includeEvent)
 import LangChain.Core.Tracers.Stream.Memory
   ( memoryClose
@@ -60,6 +77,7 @@ import LangChain.Core.Tracers.Stream.Memory
   , memorySend
   , newMemoryStream
   )
+import LangChain.Core.Tracers.Stream.Protocol (StreamingHandler (..))
 import LangChain.Core.Tracers.Stream.Schema
   ( EventData (..)
   , EventValue (..)
@@ -68,73 +86,7 @@ import LangChain.Core.Tracers.Stream.Schema
   , emptyEventData
   )
 import LangChain.Core.Tracers.Stream.Source (Stream (..))
-
--- | The identifier of a run.
-newtype RunId = RunId {unRunId :: Text}
-  deriving (Eq, Ord, Show)
-
--- | What every callback event says about its run.
-data EventMeta = EventMeta
-  { emRunId :: RunId
-  , emParentRunId :: Maybe RunId
-  , emTags :: [Text]
-  , emMetadata :: Map Text Value
-  , emName :: Maybe Text
-  -- ^ The name carried by the event, which wins over the serialized form.
-  }
-  deriving (Eq, Show)
-
--- | The callback events the event handler reacts to.
-data CallbackEvent
-  = -- | A chain start: the meta, the run type (default @chain@), the
-    -- serialized form and the inputs.
-    EvChainStart EventMeta (Maybe Text) Value Value
-  | -- | An LLM start: the meta, the serialized form and the prompt.
-    EvLlmStart EventMeta Value Text
-  | -- | A chat model start: the meta, the serialized form and the message
-    -- batches, each message in its JSON form.
-    EvChatModelStart EventMeta Value [[Value]]
-  | -- | A tool start: the meta, the serialized form, the structured inputs
-    -- and the tool-call identifier.
-    EvToolStart EventMeta Value (Maybe Value) (Maybe Text)
-  | -- | A retriever start: the meta, the serialized form and the query.
-    EvRetrieverStart EventMeta Value Text
-  | -- | A chain end: the meta and the output.
-    EvChainEnd EventMeta Value
-  | -- | A new token of an LLM or chat model run: the meta, the token and the
-    -- message chunk (in its JSON form) when the callback supplies one.
-    EvLlmNewToken EventMeta Text (Maybe Value)
-  | -- | An LLM or chat model end: the meta and the model result.
-    EvLlmEnd EventMeta LlmResponse
-  | -- | A tool end: the meta and the tool's output.
-    EvToolEnd EventMeta Value
-  | -- | A retriever end: the meta and the documents in their JSON form.
-    EvRetrieverEnd EventMeta [Value]
-  | -- | A tool error: the meta, the rendered error and the tool-call
-    -- identifier carried by the error event, when there is one.
-    EvToolError EventMeta Text (Maybe Text)
-  | -- | A custom event dispatched by a run: the meta of the dispatching run
-    -- (its tags and metadata), the caller's name and the free-form data.
-    EvCustom EventMeta Text Value
-  deriving (Eq, Show)
-
--- | The result of a model call, as the end events read it.
-data LlmResponse = LlmResponse
-  { llmResponseGenerations :: [[Value]]
-  -- ^ The batches of generations, each message in its JSON form.
-  , llmResponseGenerationInfo :: [[Value]]
-  -- ^ The @generation_info@ of the matching generation; null when absent.
-  , llmResponseOutput :: Value
-  -- ^ The model output (@llm_output@); null when absent.
-  }
-  deriving (Eq, Show)
-
--- | A callback handler: a name and the action run for every event. An
--- exception raised by the action is reported by the callback manager.
-data CallbackHandler = CallbackHandler
-  { handlerName :: Text
-  , handlerOnEvent :: CallbackEvent -> IO ()
-  }
+import LangChain.Core.Tracers.Stream.Uuid (uuid7)
 
 -- | The input recorded at a run's start.
 data InputState = InputAbsent | InputNull | InputValue Value
@@ -154,6 +106,7 @@ data RunInfo = RunInfo
 
 -- | The three tables of the handler. 'eventRuns' is pruned at every end;
 -- 'eventParents' never is, so a late child still finds its ancestors.
+-- 'eventTappedRuns' holds every run whose output has been tapped once.
 data EventStreamState = EventStreamState
   { eventRuns :: Map RunId RunInfo
   , eventParents :: Map RunId (Maybe RunId)
@@ -166,7 +119,8 @@ emptyEventStreamState :: EventStreamState
 emptyEventStreamState = EventStreamState Map.empty Map.empty Set.empty
 
 -- | The internal errors of the event handler. The callback manager reports
--- them; they never reach the caller of the stream.
+-- them and they never reach the caller of the stream, because the handler does
+-- not ask for its failures to be raised.
 data StreamError
   = EventRunNotFound RunId
   | UnexpectedEventRunType RunId Text
@@ -177,81 +131,116 @@ data StreamError
 instance Exception StreamError
 
 -- | The event handler: its callback handler, the stream of events it
--- produces, the drain of the events queued so far, the tap of a run's output
--- chunk and the idempotent close of that stream.
+-- produces, the drain of the events queued so far, the output tap and the
+-- idempotent close of that stream.
 data EventStreamHandler = EventStreamHandler
   { eventStreamCallbacks :: CallbackHandler
   , eventStreamEvents :: Stream StreamEvent
   , eventStreamDrain :: IO [StreamEvent]
   -- ^ Take every queued event without waiting.
-  , eventStreamTap :: RunId -> Value -> IO ()
-  -- ^ Tap one output chunk of a run: the first tap of a live run emits one
-  -- stream event; a later tap, or a finished or unknown run, emits none.
+  , eventStreamTap :: RunId -> Stream Value -> IO (Stream Value)
+  -- ^ Tap the output of a run. Whether the tap emits is decided once, when it
+  -- is created: the first tap of a run emits one stream event per chunk, at
+  -- the moment the chunk is read; a later tap of the same run passes its
+  -- chunks through without an event. A run that is unknown or has already
+  -- ended when the first chunk is read gets no event either.
   , eventStreamClose :: IO ()
   }
 
+-- | The handler as a 'StreamingHandler'.
+eventStreamingHandler :: EventStreamHandler -> StreamingHandler
+eventStreamingHandler h =
+  StreamingHandler
+    { streamingCallbacks = eventStreamCallbacks h
+    , streamingTapOutput = eventStreamTap h
+    }
+
 -- | Create a handler whose events pass the filter.
+--
+-- Every transition reads and writes the state under one lock and queues its
+-- events before releasing it, so callbacks fired from several threads neither
+-- lose a run nor reorder the events of one run.
 newEventStreamHandler :: EventFilter -> IO EventStreamHandler
 newEventStreamHandler flt = do
   queue <- newMemoryStream
   var <- newMVar emptyEventStreamState :: IO (MVar EventStreamState)
   let onEvent ev = do
-        st <- readMVar var
-        let (st', result) = handleEvent flt st ev
-        modifyMVar_ var (const (pure st'))
-        case result of
-          Left err -> throwIO err
-          Right evs -> mapM_ (memorySend queue) evs
-      tap rid chunk = do
-        st <- readMVar var
-        case Map.lookup rid (eventRuns st) of
-          Just info
-            | not (rid `Set.member` eventTappedRuns st) -> do
-                modifyMVar_ var (const (pure st {eventTappedRuns = Set.insert rid (eventTappedRuns st)}))
-                case tapEvents flt st info rid chunk of
-                  Left err -> throwIO err
-                  Right evs -> mapM_ (memorySend queue) evs
-          _ -> pure ()
+        result <- modifyMVar var $ \st -> do
+          let (st', r) = handleEvent flt st ev
+          forM_ r (mapM_ (memorySend queue))
+          pure (st', r)
+        either throwIO (const (pure ())) result
+      tap rid src = do
+        firstTap <- modifyMVar var $ \st ->
+          pure $
+            if rid `Set.member` eventTappedRuns st
+              then (st, False)
+              else (st {eventTappedRuns = Set.insert rid (eventTappedRuns st)}, True)
+        modeRef <- newIORef Nothing
+        pure . Stream $ do
+          next <- streamNext src
+          case next of
+            Nothing -> pure Nothing
+            Just chunk -> do
+              mode <- readIORef modeRef
+              template <- case mode of
+                Just t -> pure t
+                Nothing -> do
+                  t <-
+                    if not firstTap
+                      then pure Nothing
+                      else withMVar var $ \st -> case Map.lookup rid (eventRuns st) of
+                        Nothing -> pure Nothing
+                        Just info -> either throwIO (\pids -> pure (Just (info, pids))) (parentIds st rid)
+                  writeIORef modeRef (Just t)
+                  pure t
+              forM_ template $ \(info, pids) ->
+                mapM_ (memorySend queue) (runEvent flt info rid pids "stream" (emptyEventData {edChunk = Just (EventJson chunk)}))
+              pure (Just chunk)
   pure
     EventStreamHandler
-      { eventStreamCallbacks = CallbackHandler "event stream" onEvent
+      { eventStreamCallbacks =
+          CallbackHandler
+            { handlerName = "event stream"
+            , handlerIgnore = defaultHandlerIgnore
+            , handlerRaiseError = False
+            , handlerOn = onEvent
+            }
       , eventStreamEvents = Stream (memoryReceive queue)
       , eventStreamDrain = memoryDrain queue
       , eventStreamTap = tap
       , eventStreamClose = memoryClose queue
       }
 
--- | The stream event of a tapped chunk of a live run.
-tapEvents
-  :: EventFilter -> EventStreamState -> RunInfo -> RunId -> Value -> Either StreamError [StreamEvent]
-tapEvents flt st info rid chunk = do
-  pids <- parentIds st rid
-  let typ = runInfoType info
-      name = runInfoName info
-      tags = runInfoTags info
-  pure
-    [ StandardEvent
-        { seEvent = "on_" <> typ <> "_stream"
-        , seName = name
-        , seRunId = unRunId rid
-        , seParentIds = pids
-        , seTags = tags
-        , seMetadata = runInfoMetadata info
-        , seData = emptyEventData {edChunk = Just (EventJson chunk)}
-        }
-    | includeEvent flt name typ tags
-    ]
+-- | The standard event of one phase of a run, when the filter keeps it.
+runEvent :: EventFilter -> RunInfo -> RunId -> [Text] -> Text -> EventData -> [StreamEvent]
+runEvent flt info rid pids phase dat =
+  [ StandardEvent
+      { seEvent = "on_" <> typ <> "_" <> phase
+      , seName = name
+      , seRunId = unRunId rid
+      , seParentIds = pids
+      , seTags = tags
+      , seMetadata = runInfoMetadata info
+      , seData = dat
+      }
+  | includeEvent flt name typ tags
+  ]
+  where
+    typ = runInfoType info
+    name = runInfoName info
+    tags = runInfoTags info
 
--- | The part of a run configuration the event stream reads: the callback
--- handlers and the root run identifier.
-data RunnableConfig = RunnableConfig
-  { rcCallbacks :: [CallbackHandler]
-  , rcRunId :: Maybe RunId
-  }
-
--- | Append a handler to the callbacks of a configuration, keeping the others.
+-- | Append a handler to the callbacks of a configuration, keeping the others:
+-- an absent list becomes a list of one, a list gets the handler at its end,
+-- and a manager is copied and gets it as an inheritable handler.
 addConfigHandler :: CallbackHandler -> RunnableConfig -> RunnableConfig
-addConfigHandler h cfg = cfg {rcCallbacks = rcCallbacks cfg ++ [h]}
+addConfigHandler h cfg = cfg {rcCallbacks = added}
+  where
+    added = case rcCallbacks cfg of
+      NoCallbacks -> HandlerList [h]
+      HandlerList hs -> HandlerList (hs ++ [h])
+      ManagerCallbacks m -> ManagerCallbacks (addHandler True h (copyManager m))
 
 -- | Keep an explicit run identifier, or give the configuration a fresh UUIDv7.
 configWithRunId :: RunnableConfig -> IO RunnableConfig
@@ -279,7 +268,8 @@ data DriverState = DriverState
 -- | Turn a call into its event stream. The call runs only when the stream is
 -- read, one output chunk per read: the queued events are delivered before the
 -- next chunk is pulled, the end is sticky and the call's error is raised once,
--- after the events produced before it.
+-- after the events produced before it. The output of the call is tapped as the
+-- root run, so every chunk of the root becomes one stream event.
 streamEvents
   :: EventStreamOptions
   -> Value
@@ -291,7 +281,7 @@ streamEvents
 streamEvents opts input call config0 = do
   h <- newEventStreamHandler (eventStreamFilter opts)
   cfg <- addConfigHandler (eventStreamCallbacks h) <$> configWithRunId config0
-  let root = maybe (RunId "") id (rcRunId cfg)
+  let root = fromMaybe (RunId "") (rcRunId cfg)
   ref <- newIORef (DriverState [] Nothing False False Nothing)
   let adjust ev = case ev of
         StandardEvent {} -> ev {seData = fixData ev (seData ev)}
@@ -330,13 +320,13 @@ streamEvents opts input call config0 = do
         r <- try $ case dsSource st of
           Just s -> streamNext s
           Nothing -> do
-            s <- call cfg
+            s <- call cfg >>= eventStreamTap h root
             modifyIORef' ref (\x -> x {dsSource = Just s})
             streamNext s
         case r of
           Left err -> finish (Just err)
           Right Nothing -> finish Nothing
-          Right (Just chunk) -> eventStreamTap h root chunk
+          Right (Just _) -> pure ()
   pure (Stream step)
 
 -- | One transition of the handler. The state is updated even when the result
@@ -347,22 +337,27 @@ handleEvent
   -> CallbackEvent
   -> (EventStreamState, Either StreamError [StreamEvent])
 handleEvent flt st ev = case ev of
-  EvChainStart meta mtyp serialized inputs ->
+  EvChainStart meta serialized inputs ->
     let stored
           | inputs == object ["input" .= ("" :: Text)] = InputAbsent
           | otherwise = InputValue inputs
-     in start meta (maybe "chain" id mtyp) serialized stored ToolCallAbsent
-  EvLlmStart meta serialized prompt ->
-    start meta "llm" serialized (InputValue (object ["prompts" .= [prompt]])) ToolCallAbsent
-  EvChatModelStart meta serialized messages ->
-    start meta "chat_model" serialized (InputValue (object ["messages" .= messages])) ToolCallAbsent
-  EvToolStart meta serialized inputs toolCallId ->
+     in start meta (fromMaybe "chain" (eventRunType meta)) serialized stored ToolCallAbsent
+  EvLlmStart meta serialized prompts ->
+    start meta "llm" serialized (InputValue (object ["prompts" .= prompts])) ToolCallAbsent
+  EvChatModelStart meta serialized messages _ _ _ _ ->
+    start
+      meta
+      "chat_model"
+      serialized
+      (InputValue (object ["messages" .= map (map messageDump) messages]))
+      ToolCallAbsent
+  EvToolStart meta serialized _ inputs ->
     start
       meta
       "tool"
       serialized
-      (InputValue (maybe (object []) id inputs))
-      (maybe ToolCallAbsent ToolCallId toolCallId)
+      (InputValue (fromMaybe (object []) inputs))
+      (maybe ToolCallAbsent ToolCallId (eventToolCallId meta))
   EvRetrieverStart meta serialized query ->
     start meta "retriever" serialized (InputValue (object ["query" .= query])) ToolCallAbsent
   EvChainEnd meta output ->
@@ -372,25 +367,28 @@ handleEvent flt st ev = case ev of
     endRun meta (`elem` ["llm", "chat_model"]) $ \info ->
       if runInfoType info == "chat_model"
         then
+          -- The first message of the first prompt that has one; @{}@ when no
+          -- prompt has a generation, as the Python handler starts from @{}@.
           let firstMessage = case concat (take 1 (filter (not . null) (llmResponseGenerations response))) of
-                (m : _) -> m
-                [] -> Null
+                (m : _) -> messageDump m
+                [] -> object []
            in Right (EventMessage firstMessage, inputOf info)
-        else Right (EventJson (llmResult response), inputOf info)
+        else Right (EventJson (llmResponseRaw response), inputOf info)
   EvToolEnd meta output ->
     endRun meta (== "tool") $ \info ->
       Right (EventJson output, inputOf info)
   EvRetrieverEnd meta documents ->
     endRun meta (== "retriever") $ \info ->
       Right (EventJson (toJSON documents), inputOf info)
-  EvToolError meta err errToolCallId ->
-    let rid = emRunId meta
+  EvToolError meta failure ->
+    let rid = eventRunId meta
+        err = errorText failure
      in case Map.lookup rid (eventRuns st) of
           Just info
             | runInfoType info == "tool" -> case runInfoInputs info of
                 InputValue input ->
                   let st' = st {eventRuns = Map.delete rid (eventRuns st)}
-                      toolCallId = case errToolCallId of
+                      toolCallId = case eventToolCallId meta of
                         Just i -> ToolCallId i
                         Nothing -> case runInfoToolCallId info of
                           ToolCallAbsent -> ToolCallNull
@@ -407,7 +405,7 @@ handleEvent flt st ev = case ev of
           Nothing -> (st, Left (EventRunNotFound rid))
   EvCustom meta name payload ->
     -- The caller's name is also the type tested by the filter.
-    let rid = emRunId meta
+    let rid = eventRunId meta
      in ( st
         , do
             pids <- parentIds st rid
@@ -416,34 +414,31 @@ handleEvent flt st ev = case ev of
                   { ceName = name
                   , ceRunId = unRunId rid
                   , ceParentIds = pids
-                  , ceTags = emTags meta
-                  , ceMetadata = emMetadata meta
+                  , ceTags = eventTags meta
+                  , ceMetadata = eventMetadata meta
                   , ceData = payload
                   }
-              | includeEvent flt name name (emTags meta)
+              | includeEvent flt name name (eventTags meta)
               ]
         )
   EvLlmNewToken meta token mchunk ->
-    let rid = emRunId meta
+    let rid = eventRunId meta
      in case Map.lookup rid (eventRuns st) of
           Nothing -> (st, Left (EventRunNotFound rid))
           Just info
             | rid `Set.member` eventTappedRuns st -> (st, Right [])
             | otherwise -> case runInfoType info of
                 "chat_model" ->
-                  let chunk = case mchunk of
-                        Just j -> EventMessageChunk j
-                        Nothing ->
-                          EventMessageChunk
-                            ( object
-                                [ "type" .= ("AIMessageChunk" :: Text)
-                                , "content" .= token
-                                ]
-                            )
+                  let chunk =
+                        EventMessageChunk . messageChunkDump $
+                          fromMaybe (AIChunk (aiMessageChunk (TextContent token))) mchunk
                    in (st, send info rid "stream" (emptyEventData {edChunk = Just chunk}) st)
                 "llm" ->
                   (st, send info rid "stream" (emptyEventData {edChunk = Just (EventText token)}) st)
                 other -> (st, Left (UnexpectedEventRunType rid other))
+  -- The errors of a chain, a model and a retriever, the retries, the texts and
+  -- the agent events produce no stream event, as in the Python handler.
+  _ -> (st, Right [])
   where
     inputOf info = case runInfoInputs info of
       InputValue v -> v
@@ -452,7 +447,7 @@ handleEvent flt st ev = case ev of
     -- output the builder gives with the input recorded at the start. A tool
     -- end requires the recorded input, as the Python helper does.
     endRun meta okType build =
-      let rid = emRunId meta
+      let rid = eventRunId meta
        in case Map.lookup rid (eventRuns st) of
             Nothing -> (st, Left (EventRunNotFound rid))
             Just info
@@ -470,39 +465,22 @@ handleEvent flt st ev = case ev of
                             , edInput = Just (EventJson input)
                             }
                      in (st', send info rid "end" dat st')
-    llmResult response =
-      object
-        [ "generations"
-            .= [ [ object
-                     [ "text" .= messageText g
-                     , "generation_info" .= info
-                     , "type" .= ("Generation" :: Text)
-                     ]
-                 | (g, info) <- zip batch (infos ++ repeat Null)
-                 ]
-               | (batch, infos) <- zip (llmResponseGenerations response) (llmResponseGenerationInfo response ++ repeat [])
-               ]
-        , "llm_output" .= llmResponseOutput response
-        ]
-    messageText m = case m of
-      Object o | Just (String t) <- KeyMap.lookup "content" o -> t
-      _ -> ""
     start meta typ serialized stored toolCallId =
       let info =
             RunInfo
               { runInfoName = assignName meta serialized
               , runInfoType = typ
-              , runInfoTags = emTags meta
-              , runInfoMetadata = emMetadata meta
+              , runInfoTags = eventTags meta
+              , runInfoMetadata = eventMetadata meta
               , runInfoInputs = stored
-              , runInfoParentId = emParentRunId meta
+              , runInfoParentId = eventParentRunId meta
               , runInfoToolCallId = toolCallId
               }
-          rid = emRunId meta
+          rid = eventRunId meta
           st' =
             st
               { eventRuns = Map.insert rid info (eventRuns st)
-              , eventParents = Map.insert rid (emParentRunId meta) (eventParents st)
+              , eventParents = Map.insert rid (eventParentRunId meta) (eventParents st)
               }
           dat = case stored of
             InputValue v -> emptyEventData {edInput = Just (EventJson v)}
@@ -510,26 +488,12 @@ handleEvent flt st ev = case ev of
        in (st', send info rid "start" dat st')
     send info rid phase dat s = do
       pids <- parentIds s rid
-      let typ = runInfoType info
-          name = runInfoName info
-          tags = runInfoTags info
-      pure
-        [ StandardEvent
-            { seEvent = "on_" <> typ <> "_" <> phase
-            , seName = name
-            , seRunId = unRunId rid
-            , seParentIds = pids
-            , seTags = tags
-            , seMetadata = runInfoMetadata info
-            , seData = dat
-            }
-        | includeEvent flt name typ tags
-        ]
+      pure (runEvent flt info rid pids phase dat)
 
 -- | The name of a run: the event's name, then the @name@ entry of the
 -- serialized form, then the last segment of its @id@, then @Unnamed@.
 assignName :: EventMeta -> Value -> Text
-assignName meta serialized = case emName meta of
+assignName meta serialized = case eventName meta of
   Just n -> n
   Nothing -> case serialized of
     Object o

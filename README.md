@@ -2045,8 +2045,14 @@ each module gives the exact signatures and guarantees.
   document step by step. `streamRunLogs` yields the accumulated `RunLog` after each patch.
   `applyPatch` and `combinePatches` rebuild the state from the patches.
 
+Both handlers are ordinary `CallbackHandler`s of `LangChain.Core.Callbacks.Base`, so a callback
+manager feeds them the library's own events and logs their internal errors instead of raising
+them to the caller. Both are also a `StreamingHandler`: a tap that takes a run's output stream
+and returns the same chunks, observing each one as it is read. The first tap of a run emits one
+`on_<type>_stream` event per chunk; a later tap passes its chunks through.
+
 The module also provides in-memory streams (`streamOfList`, `newMemoryStream`), the handler
 plumbing for attaching a stream to a run configuration (`addConfigHandler`, `configWithRunId`),
 and time-ordered UUID v7 identifiers (`uuid7`, `uuid7FromNanos`, also exported by
-`LangChain.Core.Utils.Uuid`).
+`LangChain.Core.Utils.Uuid`). Run identifiers issued by the callback manager are UUID v7 too.
 

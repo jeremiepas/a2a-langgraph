@@ -50,6 +50,9 @@ emptyEventMeta =
     , eventParentRunId = Nothing
     , eventTags = []
     , eventMetadata = Map.empty
+    , eventName = Nothing
+    , eventRunType = Nothing
+    , eventToolCallId = Nothing
     }
 
 -- | The metadata of a sample event with the scenario identifier, its parent,
@@ -61,6 +64,9 @@ sampleEventMeta =
     , eventParentRunId = Just scenarioParentRunId
     , eventTags = ["alpha"]
     , eventMetadata = Map.fromList [("user_id", String "U1")]
+    , eventName = Nothing
+    , eventRunType = Nothing
+    , eventToolCallId = Nothing
     }
 
 -- | A handler that appends every event it receives to a reference.

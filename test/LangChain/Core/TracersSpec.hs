@@ -201,6 +201,9 @@ eventMeta identifier parent =
     , eventParentRunId = parent
     , eventTags = []
     , eventMetadata = Map.empty
+    , eventName = Nothing
+    , eventRunType = Nothing
+    , eventToolCallId = Nothing
     }
 
 -- | Move a freshly created run to the fixed start time, keeping one start event.

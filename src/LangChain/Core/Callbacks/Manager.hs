@@ -47,6 +47,7 @@ module LangChain.Core.Callbacks.Manager
   , agentFinish
   , toolEnd
   , toolError
+  , toolErrorWith
   , retrieverEnd
   , retrieverError
   , sendText
@@ -56,7 +57,7 @@ module LangChain.Core.Callbacks.Manager
 import Control.Exception (SomeException, catch, fromException, mask, throwIO, try)
 import Control.Monad (forM, forM_, replicateM, unless)
 import Data.Aeson (Value, object, (.=))
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -79,7 +80,7 @@ import LangChain.Core.Callbacks.Base
   , emptyManager
   )
 import LangChain.Core.Messages (Message, MessageChunk)
-import System.IO.Unsafe (unsafePerformIO)
+import LangChain.Core.Utils.Uuid (uuid7)
 
 -- | The inheritable and local values a manager is configured from.
 --
@@ -146,7 +147,9 @@ configureManager options =
 --
 -- The optional run identifier is used for the first run; the other runs of a
 -- batch receive a fresh identifier. The invocation parameters, the call
--- options and the batch size are reported to the handler.
+-- options and the batch size are reported to the handler. The run name, the
+-- chain run type and the tool-call identifier travel in the 'EventMeta' of the
+-- start event.
 data StartOptions = StartOptions
   { startRunId :: !(Maybe RunId)
   -- ^ The identifier of the first run, when the caller supplied one.
@@ -156,6 +159,12 @@ data StartOptions = StartOptions
   -- ^ The options of the call.
   , startBatchSize :: !Int
   -- ^ The number of prompts the start event covers.
+  , startRunName :: !(Maybe Text)
+  -- ^ The name of the run, which wins over the name of the serialized form.
+  , startRunType :: !(Maybe Text)
+  -- ^ The run type of a chain start when it is not @chain@.
+  , startToolCallId :: !(Maybe Text)
+  -- ^ The tool-call identifier of a tool start.
   }
   deriving stock (Eq, Show)
 
@@ -168,6 +177,9 @@ defaultStartOptions =
     , startInvocationParams = mempty
     , startOptions = mempty
     , startBatchSize = 1
+    , startRunName = Nothing
+    , startRunType = Nothing
+    , startToolCallId = Nothing
     }
 
 -- | One run manager of a model call.
@@ -195,20 +207,10 @@ data RunManager = RunManager
   -- ^ The sink for a handler failure.
   }
 
--- | The counter behind the generated run identifiers.
-runCounter :: IORef Int
-runCounter = unsafePerformIO (newIORef 0)
-{-# NOINLINE runCounter #-}
-
--- | Generate a fresh run identifier.
---
--- Identifiers are a monotonic counter until @LangChain.Core.Utils.Uuid.uuid7@
--- from the event-stream change is wired in; the specification only requires
--- them to be unique.
+-- | Generate a fresh run identifier: a time-ordered UUIDv7 from
+-- "LangChain.Core.Utils.Uuid", so successive identifiers increase.
 freshRunId :: IO RunId
-freshRunId = do
-  number <- atomicModifyIORef' runCounter (\current -> (current + 1, current + 1))
-  pure (RunId (Text.pack (show number)))
+freshRunId = RunId <$> uuid7
 
 -- | The run manager of one run opened by a start dispatcher.
 --
@@ -268,7 +270,7 @@ onLlmStart manager options serialized prompts = do
     dispatchEvent
       (managerLog manager)
       (managerHandlers manager)
-      (EvLlmStart (runMeta runManager) serialized [prompt])
+      (EvLlmStart (startMeta options runManager) serialized [prompt])
     pure runManager
 
 -- | Open one run per prompt and report the chat-model start event.
@@ -291,7 +293,7 @@ onChatModelStart manager options serialized messages prompts = do
         -- @on_chat_model_start@ does with @[message_list]@.
         event =
           EvChatModelStart
-            (runMeta runManager)
+            (startMeta options runManager)
             serialized
             [promptMessages]
             [promptTexts]
@@ -316,7 +318,7 @@ onChainStart manager options serialized inputs = do
   dispatchEvent
     (managerLog manager)
     (managerHandlers manager)
-    (EvChainStart (runMeta runManager) serialized inputs)
+    (EvChainStart (startMeta options runManager) serialized inputs)
   pure runManager
 
 -- | Open one tool run and report the tool start event.
@@ -335,7 +337,7 @@ onToolStart manager options serialized inputText inputData = do
   dispatchEvent
     (managerLog manager)
     (managerHandlers manager)
-    (EvToolStart (runMeta runManager) serialized inputText inputData)
+    (EvToolStart (startMeta options runManager) serialized inputText inputData)
   pure runManager
 
 -- | Open one retriever run and report the retriever start event.
@@ -352,7 +354,7 @@ onRetrieverStart manager options serialized query = do
   dispatchEvent
     (managerLog manager)
     (managerHandlers manager)
-    (EvRetrieverStart (runMeta runManager) serialized query)
+    (EvRetrieverStart (startMeta options runManager) serialized query)
   pure runManager
 
 -- | Dispatch a custom event from inside a run.
@@ -375,6 +377,9 @@ onCustomEvent manager name value =
               , eventParentRunId = Nothing
               , eventTags = managerTags manager
               , eventMetadata = managerMetadata manager
+              , eventName = Nothing
+              , eventRunType = Nothing
+              , eventToolCallId = Nothing
               }
             name
             value
@@ -540,6 +545,14 @@ toolError :: RunManager -> SomeException -> IO ()
 toolError manager failure =
   dispatchRunEvent manager (EvToolError (runMeta manager) failure)
 
+-- | Report the failure of a tool run with the identifier of the tool call
+-- that invoked it, when there is one.
+toolErrorWith :: RunManager -> SomeException -> Maybe Text -> IO ()
+toolErrorWith manager failure callId =
+  dispatchRunEvent
+    manager
+    (EvToolError (runMeta manager) {eventToolCallId = callId} failure)
+
 -- | Report the end of a retriever run with its documents.
 retrieverEnd :: RunManager -> [Value] -> IO ()
 retrieverEnd manager documents =
@@ -568,6 +581,19 @@ runMeta manager =
     , eventParentRunId = runManagerParentId manager
     , eventTags = runManagerTags manager
     , eventMetadata = runManagerMetadata manager
+    , eventName = Nothing
+    , eventRunType = Nothing
+    , eventToolCallId = Nothing
+    }
+
+-- | The event metadata of a start event: the run's metadata with the run
+-- name, the chain run type and the tool-call identifier of the options.
+startMeta :: StartOptions -> RunManager -> EventMeta
+startMeta options manager =
+  (runMeta manager)
+    { eventName = startRunName options
+    , eventRunType = startRunType options
+    , eventToolCallId = startToolCallId options
     }
 
 -- | Dispatch one event to the handlers of a run manager.

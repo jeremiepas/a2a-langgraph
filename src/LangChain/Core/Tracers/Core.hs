@@ -44,6 +44,9 @@ module LangChain.Core.Tracers.Core
   , onRetrieverError
   , llmRunWithTokenEvent
   , llmRunWithRetryEvent
+  , messageDump
+  , messageChunkDump
+  , errorText
   ) where
 
 import Control.Exception
@@ -579,7 +582,7 @@ baseRun :: EventMeta -> RunType -> Text -> UTCTime -> Value -> Run
 baseRun meta kind name startTime inputs =
   Run
     { runId = eventRunId meta
-    , runName = name
+    , runName = fromMaybe name (eventName meta)
     , runType = kind
     , runStartTime = startTime
     , runEndTime = Nothing
