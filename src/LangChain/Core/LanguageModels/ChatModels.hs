@@ -54,6 +54,9 @@ module LangChain.Core.LanguageModels.ChatModels
   , cacheModelKey
   , shouldStream
   , streamChatModel
+  , streamChatModelWithManager
+  , chunksLlmResponse
+  , messageOfChunk
   , bindTools
   , requireStructuredStrategy
   , formatForTracing
@@ -109,7 +112,7 @@ module LangChain.Core.LanguageModels.ChatModels
   ) where
 
 import Control.Applicative ((<|>))
-import Control.Exception (Exception, SomeException, evaluate, throw, throwIO, toException, try)
+import Control.Exception (Exception, SomeException, evaluate, onException, throw, throwIO, toException, try)
 import Control.Monad (forM, forM_)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), encode, toJSON)
 import Data.Aeson.Key (Key)
@@ -117,6 +120,7 @@ import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Aeson.Types (Parser, parseMaybe)
 import Data.Foldable (toList)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
@@ -707,6 +711,145 @@ streamChatModel model input options =
       case message of
         MessageAI assistant -> pure [AIChunk (chunkOfMessage assistant)]
         _ -> throwIO StreamChunkNotAssistant
+
+-- | Stream one chat model call under a run manager the caller owns.
+--
+-- The call opens no run and reports no callback: the caller keeps the run and
+-- decides when to report its end or its failure, so a typed event stream can
+-- report them exactly once. The run manager only names the run: a chunk
+-- without a provider identifier receives the identifier derived from it, as
+-- 'streamChatModel' does. The chunks are the chunks of 'streamChatModel': the
+-- provider identifier is carried to the later chunks, the generation info is
+-- copied into the response metadata, the output version rewrites the content
+-- and a final empty chunk marked 'ChunkLast' follows a provider that did not
+-- mark one. A model without a usable stream operation yields one chunk built
+-- from the generated result and fails with 'StreamChunkNotAssistant' when that
+-- result is not an assistant message.
+--
+-- The result is a pull action: every call returns the next chunk, and
+-- 'Nothing' once the chunks are exhausted, so the provider is asked for a
+-- chunk only when the consumer pulls one. A provider that yields no chunk
+-- gives 'Nothing' on the first pull; the caller reports 'NoGenerationChunks'.
+-- A provider failure is raised by the pull that meets it, or by this call when
+-- the provider cannot start.
+streamChatModelWithManager ::
+  RunManager ->
+  ChatModel ->
+  ModelInput ->
+  CallOptions ->
+  IO (IO (Maybe MessageChunk))
+streamChatModelWithManager runManager model input options =
+  case chatModelStream model of
+    Just stream
+      | shouldStream model options -> do
+          providerChunks <- stream (streamRequest model input options)
+          stateRef <-
+            newIORef
+              PullState
+                { pullRemaining = providerChunks
+                , pullProviderIdentifier = Nothing
+                , pullIndexState = (-1, "")
+                , pullLastChunk = Nothing
+                , pullFinished = False
+                }
+          pure (pullProviderChunk model runIdentifier stateRef)
+    _ -> do
+      chunk <- generatedChunk
+      doneRef <- newIORef False
+      pure $ do
+        done <- readIORef doneRef
+        if done
+          then pure Nothing
+          else do
+            writeIORef doneRef True
+            pure (Just chunk)
+  where
+    runIdentifier = deriveRunMessageId (runManagerId runManager)
+    generatedChunk = do
+      result <-
+        generateWithCache
+          model
+          (modelInputMessages input)
+          options
+      let rewritten = rewriteChatResult (outputVersionOf model) result
+      case chatResultGenerations rewritten of
+        generation : _ ->
+          case chatGenerationMessage generation of
+            MessageAI assistant -> pure (AIChunk (chunkOfMessage assistant))
+            _ -> throwIO StreamChunkNotAssistant
+        [] -> throwIO (userError "streamChatModelWithManager: the model returned no generation")
+
+-- | The state of a pull over the provider chunks of a stream.
+data PullState = PullState
+  { pullRemaining :: [ChatGenerationChunk]
+  -- ^ The provider chunks not pulled yet.
+  , pullProviderIdentifier :: !(Maybe Text)
+  -- ^ The provider identifier carried to the later chunks.
+  , pullIndexState :: !(Int, Text)
+  -- ^ The running block index and block type of the standard output version.
+  , pullLastChunk :: !(Maybe ChatGenerationChunk)
+  -- ^ The last processed chunk, which decides the appended final chunk.
+  , pullFinished :: !Bool
+  -- ^ Whether the stream ended or failed.
+  }
+
+-- | Pull the next processed chunk of a provider stream.
+--
+-- After the provider chunks the final empty chunk of 'appendLastChunk' is
+-- yielded when it applies. A failure ends the pull, so a later pull does not
+-- ask the provider again.
+pullProviderChunk ::
+  ChatModel ->
+  Text ->
+  IORef PullState ->
+  IO (Maybe MessageChunk)
+pullProviderChunk model runIdentifier stateRef = do
+  state <- readIORef stateRef
+  if pullFinished state
+    then pure Nothing
+    else do
+      next <-
+        nextProcessedChunk
+          runIdentifier
+          (outputVersionOf model)
+          (pullProviderIdentifier state)
+          (pullIndexState state)
+          (pullRemaining state)
+          `onException` writeIORef stateRef state {pullFinished = True}
+      case next of
+        Just (processed, providerIdentifier, indexState, rest) -> do
+          writeIORef
+            stateRef
+            state
+              { pullRemaining = rest
+              , pullProviderIdentifier = providerIdentifier
+              , pullIndexState = indexState
+              , pullLastChunk = Just processed
+              }
+          pure (Just (chatGenerationChunkMessage processed))
+        Nothing -> do
+          writeIORef stateRef state {pullFinished = True}
+          pure $ case pullLastChunk state of
+            Nothing -> Nothing
+            Just lastChunk ->
+              case drop
+                1
+                ( appendLastChunk
+                    (pullProviderIdentifier state)
+                    runIdentifier
+                    [lastChunk]
+                ) of
+                appended : _ -> Just (chatGenerationChunkMessage appended)
+                [] -> Nothing
+
+-- | The end response of a call from its message chunks.
+--
+-- The chunks merge into one generation, which is the single candidate of the
+-- single prompt, as the end response of 'streamChatModel'. No chunk gives a
+-- response without generation.
+chunksLlmResponse :: [MessageChunk] -> LlmResponse
+chunksLlmResponse chunks =
+  streamLlmResponse (map (`ChatGenerationChunk` Nothing) chunks)
 
 -- | Bind a list of tool definitions and a tool choice to a model.
 --

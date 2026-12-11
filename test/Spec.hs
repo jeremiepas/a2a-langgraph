@@ -1,5 +1,6 @@
 module Main (main) where
 
+import LangChain.Core.CachesSpec qualified as CachesSpec
 import LangChain.Core.Callbacks.AgentsSpec qualified as CallbacksAgentsSpec
 import LangChain.Core.Callbacks.BaseSpec qualified as CallbacksBaseSpec
 import LangChain.Core.Callbacks.ConfigSpec qualified as CallbacksConfigSpec
@@ -13,7 +14,6 @@ import LangChain.Core.Callbacks.RetrySpec qualified as CallbacksRetrySpec
 import LangChain.Core.Callbacks.RootListenersSpec qualified as CallbacksRootListenersSpec
 import LangChain.Core.Callbacks.StdOutSpec qualified as CallbacksStdOutSpec
 import LangChain.Core.Callbacks.StreamingStdOutSpec qualified as CallbacksStreamingStdOutSpec
-import LangChain.Core.CachesSpec qualified as CachesSpec
 import LangChain.Core.Embeddings.FakeSpec qualified as EmbeddingsFakeSpec
 import LangChain.Core.Embeddings.LicenseSpec qualified as EmbeddingsLicenseSpec
 import LangChain.Core.Embeddings.VectorStore.InMemorySpec qualified as EmbeddingsInMemorySpec
@@ -24,6 +24,13 @@ import LangChain.Core.LanguageModels.BaseSpec qualified as LanguageModelsBaseSpe
 import LangChain.Core.LanguageModels.ChatModelsSpec qualified as LanguageModelsChatModelsSpec
 import LangChain.Core.LanguageModels.FakeSpec qualified as LanguageModelsFakeSpec
 import LangChain.Core.LanguageModels.ModelProfileSpec qualified as LanguageModelsModelProfileSpec
+import LangChain.Core.LanguageModels.Stream.BridgeSpec qualified as BridgeSpec
+import LangChain.Core.LanguageModels.Stream.FinishSpec qualified as FinishSpec
+import LangChain.Core.LanguageModels.Stream.GatewaySpec qualified as GatewaySpec
+import LangChain.Core.LanguageModels.Stream.LicenseSpec qualified as StreamLicenseSpec
+import LangChain.Core.LanguageModels.Stream.ModelSpec qualified as StreamModelSpec
+import LangChain.Core.LanguageModels.Stream.TypesSpec qualified as StreamTypesSpec
+import LangChain.Core.LanguageModels.StreamSpec qualified as StreamUmbrellaSpec
 import LangChain.Core.LanguageModels.StructuredSpec qualified as LanguageModelsStructuredSpec
 import LangChain.Core.LanguageModelsSpec qualified as LanguageModelsSpec
 import LangChain.Core.LoadSpec qualified as LoadSpec
@@ -52,6 +59,7 @@ import LangChain.Core.Messages.UsageSpec qualified as MessagesUsageSpec
 import LangChain.Core.Messages.UtilsSpec qualified as MessagesUtilsSpec
 import LangChain.Core.OutputsSpec qualified as OutputsSpec
 import LangChain.Core.RateLimitersSpec qualified as RateLimitersSpec
+import LangChain.Core.TracersSpec qualified as TracersSpec
 import LangChain.Core.Tools.BaseSpec qualified as ToolsBaseSpec
 import LangChain.Core.Tools.ConvertSpec qualified as ToolsConvertSpec
 import LangChain.Core.Tools.LicenseSpec qualified as ToolsLicenseSpec
@@ -61,6 +69,7 @@ import LangChain.Core.Tools.StructuredSpec qualified as ToolsStructuredSpec
 import LangChain.Core.ToolsSpec qualified as ToolsSpec
 import LangChain.Core.Utils.FunctionCallingSpec qualified as FunctionCallingSpec
 import LangChain.Core.Utils.JsonSchemaSpec qualified as JsonSchemaSpec
+
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
 import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
@@ -169,6 +178,7 @@ main = hspec $ do
   MessagesUtilsSpec.spec
   OutputsSpec.spec
   RateLimitersSpec.spec
+  TracersSpec.spec
   ToolsBaseSpec.spec
   ToolsConvertSpec.spec
   ToolsLicenseSpec.spec
@@ -178,6 +188,13 @@ main = hspec $ do
   ToolsSpec.spec
   FunctionCallingSpec.spec
   JsonSchemaSpec.spec
+  BridgeSpec.spec
+  FinishSpec.spec
+  GatewaySpec.spec
+  StreamLicenseSpec.spec
+  StreamTypesSpec.spec
+  StreamModelSpec.spec
+  StreamUmbrellaSpec.spec
   MemoryCacheSpec.spec
   SqliteCacheSpec.spec
   BaseSpec.spec
