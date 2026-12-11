@@ -49,6 +49,7 @@ import LangChain.Core.Messages.UsageSpec qualified as MessagesUsageSpec
 import LangChain.Core.Messages.UtilsSpec qualified as MessagesUtilsSpec
 import LangChain.Core.OutputsSpec qualified as OutputsSpec
 import LangChain.Core.RateLimitersSpec qualified as RateLimitersSpec
+import LangChain.Core.TracersSpec qualified as TracersSpec
 import LangChain.Core.Tools.BaseSpec qualified as ToolsBaseSpec
 import LangChain.Core.Tools.ConvertSpec qualified as ToolsConvertSpec
 import LangChain.Core.Tools.LicenseSpec qualified as ToolsLicenseSpec
@@ -157,6 +158,7 @@ main = hspec $ do
   MessagesUtilsSpec.spec
   OutputsSpec.spec
   RateLimitersSpec.spec
+  TracersSpec.spec
   ToolsBaseSpec.spec
   ToolsConvertSpec.spec
   ToolsLicenseSpec.spec
