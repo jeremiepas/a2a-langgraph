@@ -147,6 +147,9 @@ spec = describe "LangChain.Core.Callbacks.Base" $ do
               , eventParentRunId = Nothing
               , eventTags = ["alpha"]
               , eventMetadata = Map.fromList [("user_id", String "U1")]
+              , eventName = Nothing
+              , eventRunType = Nothing
+              , eventToolCallId = Nothing
               }
           event =
             EvChatModelStart

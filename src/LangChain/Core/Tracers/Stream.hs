@@ -33,6 +33,8 @@ module LangChain.Core.Tracers.Stream
   , defaultEventFilter
   , includeEvent
   , includeRun
+    -- * Streaming handler protocol
+  , StreamingHandler (..)
     -- * Configuration
   , addConfigHandler
   , configWithRunId
@@ -60,6 +62,7 @@ module LangChain.Core.Tracers.Stream
   , EventStreamHandler (..)
   , EventStreamOptions (..)
   , newEventStreamHandler
+  , eventStreamingHandler
   , streamEvents
   , StreamError (..)
     -- * Run log driver
@@ -68,7 +71,9 @@ module LangChain.Core.Tracers.Stream
   , LogStreamOptions (..)
   , LogStreamHandler (..)
   , RunLogOptions (..)
+  , defaultRunLogOptions
   , newLogStreamHandler
+  , logStreamingHandler
   , streamRunLog
   , streamRunLogs
     -- * Identifiers
@@ -82,6 +87,7 @@ import LangChain.Core.Tracers.Stream.Event
   , StreamError (..)
   , addConfigHandler
   , configWithRunId
+  , eventStreamingHandler
   , newEventStreamHandler
   , streamEvents
   )
@@ -96,7 +102,9 @@ import LangChain.Core.Tracers.Stream.Log
   , LogStreamHandler (..)
   , LogStreamOptions (..)
   , RunLogOptions (..)
+  , defaultRunLogOptions
   , logEntryJSON
+  , logStreamingHandler
   , newLogStreamHandler
   , streamRunLog
   , streamRunLogs
@@ -130,5 +138,6 @@ import LangChain.Core.Tracers.Stream.Schema
   , ToolCallRef (..)
   , streamEventJSON
   )
+import LangChain.Core.Tracers.Stream.Protocol (StreamingHandler (..))
 import LangChain.Core.Tracers.Stream.Source (Stream (..), streamOfList)
 import LangChain.Core.Tracers.Stream.Uuid (uuid7, uuid7FromNanos)

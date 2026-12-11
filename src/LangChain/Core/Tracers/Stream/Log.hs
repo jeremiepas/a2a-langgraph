@@ -17,6 +17,11 @@
 -- not ported. 'streamRunLog' is a pull stream: it pulls one chunk of the call
 -- per read and yields the handler's patches before the chunk's own, so a
 -- consumer that stops reading stops the call.
+--
+-- The handler is a tracer of "LangChain.Core.Tracers.Base": its callback
+-- handler builds the runs from the library's callback events and feeds the run
+-- create, run update and token hooks below. It is also a 'StreamingHandler'
+-- whose tap adds each output chunk of a kept sub-run to its entry.
 module LangChain.Core.Tracers.Stream.Log
   ( LogRun (..)
   , LogEntry (..)
@@ -29,6 +34,8 @@ module LangChain.Core.Tracers.Stream.Log
   , defaultLogStreamOptions
   , LogStreamHandler (..)
   , newLogStreamHandler
+  , logStreamingHandler
+  , logRunOf
   , RunLogOptions (..)
   , defaultRunLogOptions
   , RunLogError (..)
@@ -46,11 +53,18 @@ import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time (UTCTime, defaultTimeLocale, formatTime)
-import LangChain.Core.Tracers.Stream.Event
-  ( CallbackHandler
-  , RunnableConfig
-  , addConfigHandler
+import LangChain.Core.Callbacks.Base
+  ( CallbackEvent (..)
+  , CallbackHandler (..)
+  , EventMeta (..)
+  , RunId (..)
   )
+import LangChain.Core.Callbacks.Config (RunnableConfig)
+import qualified LangChain.Core.Tracers.Base as Tracer
+import LangChain.Core.Tracers.Core (messageChunkDump)
+import LangChain.Core.Tracers.Schemas (Run (..), runMetadata, runTypeName)
+import LangChain.Core.Tracers.Stream.Event (addConfigHandler)
+import LangChain.Core.Tracers.Stream.Protocol (StreamingHandler (..))
 import LangChain.Core.Tracers.Stream.Filter (EventFilter, defaultEventFilter, includeRun)
 import LangChain.Core.Tracers.Stream.Memory
   ( memoryClose
@@ -179,11 +193,29 @@ data LogStreamOptions = LogStreamOptions
 defaultLogStreamOptions :: EventFilter -> LogStreamOptions
 defaultLogStreamOptions f = LogStreamOptions f True
 
--- | The run log handler: the three tracer hooks, the patches it produced, the
--- drain of those queued so far, a way to add operations of the driver and the
--- idempotent close of the stream.
+-- | The part of a tracer run the log handler reads.
+logRunOf :: Run -> LogRun
+logRunOf r =
+  LogRun
+    { lrId = unRunId (runId r)
+    , lrName = runName r
+    , lrType = runTypeName (runType r)
+    , lrTags = runTags r
+    , lrMetadata = runMetadata r
+    , lrStartTime = runStartTime r
+    , lrEndTime = runEndTime r
+    , lrOutputs = runOutputs r
+    }
+
+-- | The run log handler: its callback handler, the three tracer hooks, the
+-- patches it produced, the drain of those queued so far, the output tap, a way
+-- to add operations of the driver and the idempotent close of the stream.
 data LogStreamHandler = LogStreamHandler
-  { onRunCreate :: LogRun -> IO ()
+  { logStreamCallbacks :: CallbackHandler
+  -- ^ The callback handler: a tracer whose run create, run update and token
+  -- events call the three hooks. Its failures are logged by the callback
+  -- manager, not raised to the caller.
+  , onRunCreate :: LogRun -> IO ()
   -- ^ A run starts: the first one replaces the document with the root state,
   -- every kept run adds its entry.
   , onRunUpdate :: LogRun -> IO ()
@@ -195,11 +227,11 @@ data LogStreamHandler = LogStreamHandler
   -- ^ The patches, in the order they were produced.
   , logStreamDrain :: IO [RunLogPatch]
   -- ^ Take every queued patch without waiting.
-  , logStreamTap :: Text -> Value -> IO Bool
-  -- ^ Tap one output chunk of the run with this identifier: a kept sub-run
-  -- queues an @add@ at @/logs/<key>/streamed_output/-@; the root and an
-  -- unkept or unknown run queue nothing. The result is 'False' when the
-  -- stream is closed, and the caller then stops yielding chunks.
+  , logStreamTap :: RunId -> Stream Value -> IO (Stream Value)
+  -- ^ Tap the output of a run: each chunk of a kept sub-run queues an @add@
+  -- at @/logs/<key>/streamed_output/-@ before it is yielded; the root and an
+  -- unkept or unknown run queue nothing. Once the log is closed the tapped
+  -- stream ends.
   , logStreamSend :: [LogOperation] -> IO ()
   -- ^ Queue one patch of operations; ignored once the stream is closed.
   , logStreamClose :: IO ()
@@ -268,7 +300,7 @@ newLogStreamHandler opts = do
   ref <- newIORef emptyLogState
   closedRef <- newIORef False
   let closeQueue = writeIORef closedRef True >> memoryClose queue
-      tap rid chunk = do
+      tapChunk rid chunk = do
         closed <- readIORef closedRef
         if closed
           then pure False
@@ -279,6 +311,21 @@ newLogStreamHandler opts = do
                 send [LogOperation PatchAdd ("/logs/" <> key <> "/streamed_output/-") (Just chunk)]
               _ -> pure ()
             pure True
+      tap rid src = do
+        stopped <- newIORef False
+        pure . Stream $ do
+          done <- readIORef stopped
+          if done
+            then pure Nothing
+            else do
+              next <- streamNext src
+              case next of
+                Nothing -> pure Nothing
+                Just chunk -> do
+                  open <- tapChunk (unRunId rid) chunk
+                  if open
+                    then pure (Just chunk)
+                    else writeIORef stopped True >> pure Nothing
       send [] = pure ()
       send ops = memorySend queue (RunLogPatch ops)
       keyOf run = atomicModifyIORef' ref (\s -> (s, Map.lookup (lrId run) (lsKeys s)))
@@ -308,9 +355,27 @@ newLogStreamHandler opts = do
               [ LogOperation PatchAdd ("/logs/" <> key <> "/streamed_output_str/-") (Just (String tok))
               , LogOperation PatchAdd ("/logs/" <> key <> "/streamed_output/-") (Just (maybe (String tok) id mchunk))
               ]
+  tracer <-
+    Tracer.newTracer
+      "log stream"
+      (Tracer.defaultTracerHooks (const (pure ())))
+        { Tracer.onRunCreate = create . logRunOf
+        , Tracer.onRunUpdate = update . logRunOf
+        }
+  let traced = Tracer.tracerHandler tracer
+      onEvent ev = do
+        handlerOn traced ev
+        case ev of
+          EvLlmNewToken meta tok mchunk -> do
+            runs <- Tracer.runMap tracer
+            case Map.lookup (eventRunId meta) runs of
+              Just r -> token (logRunOf r) tok (messageChunkDump <$> mchunk)
+              Nothing -> pure ()
+          _ -> pure ()
   pure
     LogStreamHandler
-      { onRunCreate = create
+      { logStreamCallbacks = traced {handlerRaiseError = False, handlerOn = onEvent}
+      , onRunCreate = create
       , onRunUpdate = update
       , onLlmNewToken = token
       , logStreamPatches = Stream (memoryReceive queue)
@@ -319,6 +384,14 @@ newLogStreamHandler opts = do
       , logStreamSend = send
       , logStreamClose = closeQueue
       }
+
+-- | The handler as a 'StreamingHandler'.
+logStreamingHandler :: LogStreamHandler -> StreamingHandler
+logStreamingHandler h =
+  StreamingHandler
+    { streamingCallbacks = logStreamCallbacks h
+    , streamingTapOutput = logStreamTap h
+    }
 
 -- | The options of the run log drivers.
 data RunLogOptions = RunLogOptions
@@ -329,14 +402,11 @@ data RunLogOptions = RunLogOptions
   , runLogAdd :: Value -> Value -> Maybe Value
   -- ^ The @+@ of two root chunks; 'Nothing' restarts the final output at the
   -- new chunk. The runnables layer passes its own addition.
-  , runLogCallbacks :: LogStreamHandler -> CallbackHandler
-  -- ^ The bridge from the callback events of a call to the hooks of the log
-  -- handler; the driver adds the handler it returns to the configuration.
   }
 
--- | No filter, the streamed output list on, the structural 'addJsonValues',
--- and a bridge given by the caller.
-defaultRunLogOptions :: (LogStreamHandler -> CallbackHandler) -> RunLogOptions
+-- | No filter, the streamed output list on and the structural
+-- 'addJsonValues'.
+defaultRunLogOptions :: RunLogOptions
 defaultRunLogOptions = RunLogOptions defaultEventFilter True addJsonValues
 
 -- | A patch that did not fit the state while a whole log was being rebuilt.
@@ -367,7 +437,7 @@ streamRunLog
   -> IO (Stream RunLogPatch)
 streamRunLog opts config call = do
   h <- newLogStreamHandler (LogStreamOptions (runLogFilter opts) True)
-  let cfg = addConfigHandler (runLogCallbacks opts h) config
+  let cfg = addConfigHandler (logStreamCallbacks h) config
   ref <- newIORef (LogDriver [] Nothing Nothing False Nothing)
   let finish merr = do
         logStreamClose h
@@ -415,7 +485,8 @@ streamRunLog opts config call = do
   pure (Stream step)
 
 -- | Like 'streamRunLog', but each read returns the whole log rebuilt from every
--- patch so far. A patch that does not fit raises 'RunLogError'.
+-- patch so far. A patch that does not fit raises 'RunLogError' once; the
+-- stream has ended after it, as after the call's error.
 streamRunLogs
   :: RunLogOptions
   -> RunnableConfig
@@ -423,13 +494,15 @@ streamRunLogs
   -> IO (Stream RunLog)
 streamRunLogs opts config call = do
   patches <- streamRunLog opts config call
-  logRef <- newIORef (RunLog [] Null)
+  logRef <- newIORef (Just (RunLog [] Null))
   pure . Stream $ do
-    mp <- streamNext patches
-    case mp of
+    current <- readIORef logRef
+    case current of
       Nothing -> pure Nothing
-      Just p -> do
-        lg <- readIORef logRef
-        case combineLog lg p of
-          Left err -> throwIO (RunLogError err)
-          Right lg' -> writeIORef logRef lg' >> pure (Just lg')
+      Just lg -> do
+        mp <- streamNext patches
+        case mp of
+          Nothing -> pure Nothing
+          Just p -> case combineLog lg p of
+            Left err -> writeIORef logRef Nothing >> throwIO (RunLogError err)
+            Right lg' -> writeIORef logRef (Just lg') >> pure (Just lg')

@@ -6,20 +6,33 @@ import Control.Concurrent (forkIO, threadDelay)
 import Control.Exception (ErrorCall (..), throwIO, try)
 import Control.Monad (forM_)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
-import LangChain.Core.Tracers.Stream.Event
+import Control.Exception (toException)
+import Data.Map.Strict (Map)
+import LangChain.Core.Callbacks.Base
   ( CallbackEvent (..)
   , CallbackHandler (..)
+  , CallbackManager (..)
+  , CallbackSpec (..)
   , EventMeta (..)
-  , EventStreamHandler (..)
+  , LlmResponse (..)
+  , RunId (..)
+  , emptyManager
+  , eventMetaFor
+  , noopHandler
+  )
+import LangChain.Core.Callbacks.Config (RunnableConfig (..), defaultRunnableConfig)
+import LangChain.Core.Callbacks.Manager (StartOptions (..), defaultStartOptions, onChainStart)
+import LangChain.Core.Messages (Message (..), MessageChunk (..), aiMessage, aiMessageChunk, humanMessage)
+import LangChain.Core.Messages.Base (Content (..))
+import LangChain.Core.Tracers.Core (messageChunkDump, messageDump)
+import LangChain.Core.Tracers.Stream.Event
+  ( EventStreamHandler (..)
   , EventStreamOptions (..)
   , EventStreamState (..)
-  , RunnableConfig (..)
   , addConfigHandler
   , configWithRunId
   , streamEvents
   , InputState (..)
-  , LlmResponse (..)
-  , RunId (..)
   , RunInfo (..)
   , StreamError (..)
   , emptyEventStreamState
@@ -41,7 +54,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
-import LangChain.Core.Tracers.Stream.Uuid (setUuid7State, uuid7, uuid7FromNanos)
+import LangChain.Core.Tracers.Stream.Uuid (Uuid7State (..), uuid7, uuid7FromNanos, uuid7Step, uuid7Text)
 import qualified LangChain.Core.Utils.Uuid as UtilsUuid
 import LangChain.Core.Tracers.Stream.Filter
   ( EventFilter (..)
@@ -80,7 +93,7 @@ import Data.List (isPrefixOf, isSuffixOf)
 import Data.Time (UTCTime (..), fromGregorian)
 import qualified LangChain.Core.Tracers.Stream as S
 import System.Directory (doesDirectoryExist, listDirectory)
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldReturn)
 
 -- | One group per requirement of the event-stream spec; the examples are added by the later tasks.
 spec :: Spec
@@ -93,22 +106,22 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       s <- streamOfList [1, 2 :: Int]
       r <- sequence (replicate 5 (streamNext s))
       r `shouldBe` [Just 1, Just 2, Nothing, Nothing, Nothing]
-    let fire cfg ev = forM_ (rcCallbacks cfg) (\h -> handlerOnEvent h ev)
-        metaFor cfg = EventMeta (maybe (RunId "none") id (rcRunId cfg)) Nothing [] Map.empty (Just "reverse")
+    let fire cfg ev = forM_ (handlersOf cfg) (\h -> handlerOn h ev)
+        metaFor cfg = mkMeta (maybe (RunId "none") id (rcRunId cfg)) Nothing [] Map.empty (Just "reverse")
         -- The lambda reverse: start on the first pull, end on the second.
         reverseCall pulls cfg = do
           pure . Stream $ do
             n <- atomicModifyIORef' pulls (\k -> (k + 1, k))
             case n of
               0 -> do
-                fire cfg (EvChainStart (metaFor cfg) Nothing Null (String "hello"))
+                fire cfg (evChainStart (metaFor cfg) Nothing Null (String "hello"))
                 pure (Just (String "olleh"))
               1 -> do
                 fire cfg (EvChainEnd (metaFor cfg) (String "olleh"))
                 pure Nothing
               _ -> pure Nothing
         eventsOf pulls = do
-          s <- streamEvents (EventStreamOptions defaultEventFilter) (String "hello") (reverseCall pulls) (RunnableConfig [] Nothing)
+          s <- streamEvents (EventStreamOptions defaultEventFilter) (String "hello") (reverseCall pulls) (defaultRunnableConfig)
           pure s
         outcome e = case e of
           StandardEvent {} -> (seEvent e, seName e, edInput (seData e), edOutput (seData e), edChunk (seData e))
@@ -139,19 +152,89 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       _ <- streamNext s
       readIORef pulls >>= (`shouldBe` 2)
     it "keeps an existing callback handler and appends the event handler" $ do
-      let h = CallbackHandler "mine" (\_ -> pure ())
-          cfg = addConfigHandler (CallbackHandler "extra" (\_ -> pure ())) (RunnableConfig [h] Nothing)
-      map handlerName (rcCallbacks cfg) `shouldBe` ["mine", "extra"]
+      let cfg = addConfigHandler (noopHandler "extra") defaultRunnableConfig {rcCallbacks = HandlerList [noopHandler "mine"]}
+      map handlerName (handlersOf cfg) `shouldBe` ["mine", "extra"]
+    it "adds the event handler to a copy of a callback manager as an inheritable handler" $ do
+      let manager = emptyManager {managerHandlers = [noopHandler "mine"]}
+          cfg = addConfigHandler (noopHandler "extra") defaultRunnableConfig {rcCallbacks = ManagerCallbacks manager}
+      case rcCallbacks cfg of
+        ManagerCallbacks m -> do
+          map handlerName (managerHandlers m) `shouldBe` ["mine", "extra"]
+          map handlerName (managerInheritableHandlers m) `shouldBe` ["extra"]
+        _ -> expectationFailure "expected a callback manager"
+      map handlerName (managerHandlers manager) `shouldBe` ["mine"]
     it "keeps an explicit rcRunId and fills an absent one with a UUIDv7" $ do
-      kept <- configWithRunId (RunnableConfig [] (Just (RunId "fixed")))
+      kept <- configWithRunId defaultRunnableConfig {rcRunId = Just (RunId "fixed")}
       rcRunId kept `shouldBe` Just (RunId "fixed")
-      filled <- configWithRunId (RunnableConfig [] Nothing)
+      filled <- configWithRunId (defaultRunnableConfig)
       fmap (T.length . unRunId) (rcRunId filled) `shouldBe` Just 36
     it "closes the stream when the call ends" $ do
-      s <- streamEvents (EventStreamOptions defaultEventFilter) Null (\_ -> streamOfList []) (RunnableConfig [] Nothing)
+      s <- streamEvents (EventStreamOptions defaultEventFilter) Null (\_ -> streamOfList []) (defaultRunnableConfig)
       rs <- sequence (replicate 2 (streamNext s))
       map (fmap seEvent) rs `shouldBe` [Nothing, Nothing]
-  describe "the streaming handler protocol" $ pure ()
+  describe "the streaming handler protocol" $ do
+    let r = RunId "r"
+        startR h = handlerOn (eventStreamCallbacks h) (evChainStart (mkMeta r Nothing [] Map.empty (Just "c")) Nothing Null Null)
+        drainAll s = do
+          x <- streamNext s
+          case x of
+            Nothing -> pure []
+            Just c -> (c :) <$> drainAll s
+        streamChunks h = [(seEvent e, edChunk (seData e)) | e@StandardEvent {} <- h, seEvent e == "on_chain_stream"]
+    it "emits one on_chain_stream event for each chunk of the first tap" $ do
+      h <- newEventStreamHandler defaultEventFilter
+      startR h
+      _ <- eventStreamDrain h
+      tapped <- streamOfList [Number 1, Number 2] >>= eventStreamTap h r
+      chunks <- drainAll tapped
+      chunks `shouldBe` [Number 1, Number 2]
+      evs <- eventStreamDrain h
+      streamChunks evs
+        `shouldBe` [("on_chain_stream", Just (EventJson (Number 1))), ("on_chain_stream", Just (EventJson (Number 2)))]
+    it "emits each stream event when its chunk is read, not before" $ do
+      h <- newEventStreamHandler defaultEventFilter
+      startR h
+      _ <- eventStreamDrain h
+      tapped <- streamOfList [Number 1, Number 2] >>= eventStreamTap h r
+      eventStreamDrain h `shouldReturn` []
+      _ <- streamNext tapped
+      fmap length (eventStreamDrain h) `shouldReturn` 1
+    it "passes a second tap through without an event" $ do
+      h <- newEventStreamHandler defaultEventFilter
+      startR h
+      _ <- eventStreamDrain h
+      _ <- streamOfList [Number 1] >>= eventStreamTap h r
+      second <- streamOfList [Number 2, Number 3] >>= eventStreamTap h r
+      drainAll second `shouldReturn` [Number 2, Number 3]
+      eventStreamDrain h `shouldReturn` []
+    it "passes an unknown run through without an event" $ do
+      h <- newEventStreamHandler defaultEventFilter
+      tapped <- streamOfList [Number 1] >>= eventStreamTap h (RunId "nobody")
+      drainAll tapped `shouldReturn` [Number 1]
+      eventStreamDrain h `shouldReturn` []
+    it "passes the chunks of a run that has ended through without an event" $ do
+      h <- newEventStreamHandler defaultEventFilter
+      startR h
+      handlerOn (eventStreamCallbacks h) (EvChainEnd (mkMeta r Nothing [] Map.empty Nothing) Null)
+      _ <- eventStreamDrain h
+      tapped <- streamOfList [Number 1] >>= eventStreamTap h r
+      drainAll tapped `shouldReturn` [Number 1]
+      eventStreamDrain h `shouldReturn` []
+    it "ends an empty tap without an event" $ do
+      h <- newEventStreamHandler defaultEventFilter
+      startR h
+      _ <- eventStreamDrain h
+      tapped <- streamOfList [] >>= eventStreamTap h r
+      streamNext tapped `shouldReturn` Nothing
+      eventStreamDrain h `shouldReturn` []
+    it "silences the tokens of a tapped run" $ do
+      h <- newEventStreamHandler defaultEventFilter
+      let m = mkMeta r Nothing [] Map.empty (Just "l")
+      handlerOn (eventStreamCallbacks h) (evLlmStart m Null "p")
+      _ <- eventStreamDrain h
+      _ <- streamOfList [] >>= eventStreamTap h r
+      handlerOn (eventStreamCallbacks h) (evLlmNewToken m "t" Nothing)
+      eventStreamDrain h `shouldReturn` []
   describe "the memory stream between a writer and a reader" $ do
     it "delivers 0, 1, 2 then the end after close" $ do
       m <- newMemoryStream
@@ -192,8 +275,9 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       m <- newMemoryStream :: IO (MemoryStream Int)
       memoryDrain m >>= (`shouldBe` [])
   describe "monotonic time-ordered run identifiers" $ do
-    it "starts the 1704067200123456789 identifier with 018cc251-f47b-7 and an RFC 9562 variant" $ do
-      setUuid7State 0 0
+    it "starts the 1704067200123456789 identifier with 018cc251-f47b-7 and an RFC 9562 variant, after clock identifiers" $ do
+      _ <- uuid7
+      _ <- uuid7
       u <- uuid7FromNanos 1704067200123456789
       T.take 15 u `shouldBe` "018cc251-f47b-7"
       T.length u `shouldBe` 36
@@ -202,19 +286,27 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       us <- mapM (const uuid7) [1 .. 100000 :: Int]
       and (zipWith (<) us (drop 1 us)) `shouldBe` True
     it "advances one millisecond and restarts the counter on overflow" $ do
-      setUuid7State 1704067200123 (2 ^ (42 :: Int) - 1)
-      u <- uuid7FromNanos 1704067200123456789
+      let full = Uuid7State 1704067200123 (2 ^ (42 :: Int) - 1)
+          ((ms, counter), next) = uuid7Step True 1704067200123 5 full
+          u = uuid7Text ms counter 0
+      (ms, counter, next) `shouldBe` (1704067200124, 5, Uuid7State 1704067200124 5)
       T.take 15 u `shouldBe` "018cc251-f47c-7"
       -- the first counter nibble holds the top counter bits, whose top bit is zero
       (T.index u 15 `elem` ("01234567" :: String)) `shouldBe` True
-      u2 <- uuid7FromNanos 1704067200123456789
-      T.take 15 u2 `shouldBe` "018cc251-f47c-7"
-      (u2 > u) `shouldBe` True
+      let ((ms2, counter2), _) = uuid7Step True 1704067200124 9 next
+      (ms2, counter2) `shouldBe` (1704067200124, 6)
+      (uuid7Text ms2 counter2 0 > u) `shouldBe` True
+    it "keeps an explicit earlier millisecond and the state, and lifts a clock one to the last millisecond" $ do
+      let st = Uuid7State 2000 7
+      uuid7Step True 1000 3 st `shouldBe` ((1000, 3), st)
+      uuid7Step False 1000 3 st `shouldBe` ((2000, 8), Uuid7State 2000 8)
+    it "draws fresh 32 random bits for every identifier" $ do
+      us <- mapM (const (uuid7FromNanos 1704067200123456789)) [1 .. 50 :: Int]
+      length (Set.fromList (map (T.takeEnd 8) us)) > 1 `shouldBe` True
     it "exports uuid7 unchanged from LangChain.Core.Utils.Uuid" $ do
       u <- UtilsUuid.uuid7
       T.length u `shouldBe` 36
       T.index u 14 `shouldBe` '7'
-      setUuid7State 0 0
       v <- UtilsUuid.uuid7FromNanos 1704067200123456789
       T.take 15 v `shouldBe` "018cc251-f47b-7"
   describe "the record of a stream event" $ do
@@ -281,29 +373,29 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       eventDataJSON d `shouldBe` object ["input" .= m, "chunk" .= m]
   describe "start events and the inputs they carry" $ do
     let meta name tags md =
-          EventMeta (RunId "r") Nothing tags md name
+          mkMeta (RunId "r") Nothing tags md name
         run ev = case handleEvent defaultEventFilter emptyEventStreamState ev of
           (st, Right [e]) -> (st, e)
           _ -> error "expected exactly one event"
         dataOf e = case e of
           StandardEvent {} -> seData e
           _ -> emptyEventData
-        hello = object ["type" .= ("human" :: Text), "content" .= ("hello" :: Text)]
+        hello = humanText "hello"
     it "starts my_model on [[HumanMessage hello]] with tags and metadata" $ do
       let md = Map.fromList [("a", String "b")]
-          (_, e) = run (EvChatModelStart (meta (Just "my_model") ["my_model"] md) Null [[hello]])
+          (_, e) = run (evChatModelStart (meta (Just "my_model") ["my_model"] md) Null [[hello]])
       (seEvent e, seName e, seTags e, seMetadata e) `shouldBe` ("on_chat_model_start", "my_model", ["my_model"], md)
       edInput (dataOf e)
-        `shouldBe` Just (EventJson (object ["messages" .= [[hello]]]))
+        `shouldBe` Just (EventJson (object ["messages" .= [[messageDump hello]]]))
     it "starts my_lambda with {question: hello}" $ do
       let q = object ["question" .= ("hello" :: Text)]
-          (_, e) = run (EvChainStart (meta (Just "my_lambda") [] Map.empty) Nothing Null q)
+          (_, e) = run (evChainStart (meta (Just "my_lambda") [] Map.empty) Nothing Null q)
       (seEvent e, seName e) `shouldBe` ("on_chain_start", "my_lambda")
       edInput (dataOf e) `shouldBe` Just (EventJson q)
     it "starts a tool with {x: 5} and with {} when no structured inputs" $ do
       let x = object ["x" .= (5 :: Int)]
-          (_, e1) = run (EvToolStart (meta (Just "t") [] Map.empty) Null (Just x) Nothing)
-          (_, e2) = run (EvToolStart (meta (Just "t") [] Map.empty) Null Nothing Nothing)
+          (_, e1) = run (evToolStart (meta (Just "t") [] Map.empty) Null (Just x) Nothing)
+          (_, e2) = run (evToolStart (meta (Just "t") [] Map.empty) Null Nothing Nothing)
       seEvent e1 `shouldBe` "on_tool_start"
       edInput (dataOf e1) `shouldBe` Just (EventJson x)
       edInput (dataOf e2) `shouldBe` Just (EventJson (object []))
@@ -312,18 +404,18 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       (seEvent e, seName e) `shouldBe` ("on_retriever_start", "HardCodedRetriever")
       edInput (dataOf e) `shouldBe` Just (EventJson (object ["query" .= ("hello" :: Text)]))
     it "starts an LLM with {prompts: [...]}" $ do
-      let (_, e) = run (EvLlmStart (meta (Just "l") [] Map.empty) Null "hi")
+      let (_, e) = run (evLlmStart (meta (Just "l") [] Map.empty) Null "hi")
       seEvent e `shouldBe` "on_llm_start"
       edInput (dataOf e) `shouldBe` Just (EventJson (object ["prompts" .= ["hi" :: Text]]))
     it "omits the chain input for the {input: ''} placeholder" $ do
-      let (_, e) = run (EvChainStart (meta (Just "c") [] Map.empty) Nothing Null (object ["input" .= ("" :: Text)]))
+      let (_, e) = run (evChainStart (meta (Just "c") [] Map.empty) Nothing Null (object ["input" .= ("" :: Text)]))
       edInput (dataOf e) `shouldBe` Nothing
     it "uses the chain run type for the event name" $ do
-      let (_, e) = run (EvChainStart (meta (Just "c") [] Map.empty) (Just "prompt") Null Null)
+      let (_, e) = run (evChainStart (meta (Just "c") [] Map.empty) (Just "prompt") Null Null)
       seEvent e `shouldBe` "on_prompt_start"
     it "stores the run name, type, tags, metadata, parent and input for the later events" $ do
-      let m = (meta (Just "t") ["g"] Map.empty) {emParentRunId = Just (RunId "p")}
-          (st, _) = run (EvToolStart m Null (Just (object [])) (Just "call-1"))
+      let m = (meta (Just "t") ["g"] Map.empty) {eventParentRunId = Just (RunId "p")}
+          (st, _) = run (evToolStart m Null (Just (object [])) (Just "call-1"))
       Map.lookup (RunId "r") (eventRuns st)
         `shouldBe` Just
           RunInfo
@@ -337,46 +429,46 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
             }
     it "names from the serialized id MyModel and Unnamed when nothing exists" $ do
       let ser = object ["id" .= (["langchain", "llm", "MyModel"] :: [Text])]
-          (_, e1) = run (EvLlmStart (meta Nothing [] Map.empty) ser "p")
-          (_, e2) = run (EvLlmStart (meta Nothing [] Map.empty) Null "p")
-          (_, e3) = run (EvLlmStart (meta Nothing [] Map.empty) (object ["name" .= ("N" :: Text), "id" .= (["x"] :: [Text])]) "p")
+          (_, e1) = run (evLlmStart (meta Nothing [] Map.empty) ser "p")
+          (_, e2) = run (evLlmStart (meta Nothing [] Map.empty) Null "p")
+          (_, e3) = run (evLlmStart (meta Nothing [] Map.empty) (object ["name" .= ("N" :: Text), "id" .= (["x"] :: [Text])]) "p")
       (seName e1, seName e2, seName e3) `shouldBe` ("MyModel", "Unnamed", "N")
   describe "stream events and the chunks they carry" $ do
     let md = Map.fromList [("a", String "b")]
-        meta = EventMeta (RunId "r") Nothing ["my_model"] md (Just "my_model")
+        meta = mkMeta (RunId "r") Nothing ["my_model"] md (Just "my_model")
         step st ev = case handleEvent defaultEventFilter st ev of
           (st', Right es) -> (st', es)
           (_, Left err) -> error (show err)
         tokens ev0 toks =
           let (st0, _) = step emptyEventStreamState ev0
-           in concat [snd (step st0 (EvLlmNewToken meta t Nothing)) | t <- toks]
+           in concat [snd (step st0 (evLlmNewToken meta t Nothing)) | t <- toks]
         chunkOf e = case e of
           StandardEvent {} -> edChunk (seData e)
           _ -> Nothing
         aiChunk :: Text -> EventValue
-        aiChunk t =EventMessageChunk (object ["type" .= ("AIMessageChunk" :: Text), "content" .= t])
+        aiChunk t = EventMessageChunk (messageChunkDump (aiChunkText t))
     it "emits three on_chat_model_stream events for hello, space, world!" $ do
-      let es = tokens (EvChatModelStart meta Null [[Null]]) ["hello", " ", "world!"]
+      let es = tokens (evChatModelStart meta Null [[humanText "hi"]]) ["hello", " ", "world!"]
       map seEvent es `shouldBe` replicate 3 "on_chat_model_stream"
       map chunkOf es `shouldBe` map (Just . aiChunk) ["hello", " ", "world!"]
       map seTags es `shouldBe` replicate 3 ["my_model"]
       map seMetadata es `shouldBe` replicate 3 md
       map (edInput . seData) es `shouldBe` replicate 3 Nothing
     it "prefers the message chunk the callback supplies" $ do
-      let (st0, _) = step emptyEventStreamState (EvChatModelStart meta Null [[Null]])
-          c = object ["type" .= ("AIMessageChunk" :: Text), "content" .= ("x" :: Text), "id" .= ("i" :: Text)]
-          (_, es) = step st0 (EvLlmNewToken meta "x" (Just c))
-      map chunkOf es `shouldBe` [Just (EventMessageChunk c)]
+      let (st0, _) = step emptyEventStreamState (evChatModelStart meta Null [[humanText "hi"]])
+          c = aiChunkText "supplied"
+          (_, es) = step st0 (evLlmNewToken meta "x" (Just c))
+      map chunkOf es `shouldBe` [Just (EventMessageChunk (messageChunkDump c))]
     it "puts an LLM token in a text chunk" $ do
-      let es = tokens (EvLlmStart meta Null "p") ["foo"]
+      let es = tokens (evLlmStart meta Null "p") ["foo"]
       map seEvent es `shouldBe` ["on_llm_stream"]
       map chunkOf es `shouldBe` [Just (EventText "foo")]
     it "emits nothing for a token of a tapped run" $ do
-      let (st0, _) = step emptyEventStreamState (EvLlmStart meta Null "p")
+      let (st0, _) = step emptyEventStreamState (evLlmStart meta Null "p")
           st1 = st0 {eventTappedRuns = Set.singleton (RunId "r")}
-      step st1 (EvLlmNewToken meta "foo" Nothing) `shouldBe` (st1, [])
+      step st1 (evLlmNewToken meta "foo" Nothing) `shouldBe` (st1, [])
     it "refuses a token for an unknown run" $ do
-      fmap (const ()) (snd (handleEvent defaultEventFilter emptyEventStreamState (EvLlmNewToken meta "t" Nothing)))
+      fmap (const ()) (snd (handleEvent defaultEventFilter emptyEventStreamState (evLlmNewToken meta "t" Nothing)))
         `shouldBe` Left (EventRunNotFound (RunId "r"))
     it "puts {x: 5} in the on_chain_stream chunk" $ do
       let x = object ["x" .= (5 :: Int)]
@@ -392,7 +484,7 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
               }
       eventDataJSON (seData ev) `shouldBe` object ["chunk" .= x]
   describe "end events and the outputs they carry" $ do
-    let meta name = EventMeta (RunId "r") Nothing [] Map.empty (Just name)
+    let meta name = mkMeta (RunId "r") Nothing [] Map.empty (Just name)
         step st ev = case handleEvent defaultEventFilter st ev of
           (st', Right es) -> (st', es)
           (_, Left err) -> error (show err)
@@ -402,31 +494,30 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
         dataOf e = case e of
           StandardEvent {} -> seData e
           _ -> emptyEventData
-        msg t = object ["type" .= ("ai" :: Text), "content" .= (t :: Text)]
-        hello = object ["type" .= ("human" :: Text), "content" .= ("hello" :: Text)]
+        msg = aiText
+        hello = humanText "hello"
+        response gens raw = LlmResponse gens Nothing raw
         query = object ["query" .= ("hello" :: Text)]
     it "ends my_model with input messages and output hello world!" $ do
-      let resp = LlmResponse [[], [msg "hello world!", msg "other"]] [] Null
-          (st, es) = startEnd (EvChatModelStart (meta "my_model") Null [[hello]]) (EvLlmEnd (meta "my_model") resp)
+      let resp = response [[], [msg "hello world!", msg "other"]] Null
+          (st, es) = startEnd (evChatModelStart (meta "my_model") Null [[hello]]) (EvLlmEnd (meta "my_model") resp)
       map seEvent es `shouldBe` ["on_chat_model_end"]
-      map (edOutput . dataOf) es `shouldBe` [Just (EventMessage (msg "hello world!"))]
-      map (edInput . dataOf) es `shouldBe` [Just (EventJson (object ["messages" .= [[hello]]]))]
+      map (edOutput . dataOf) es `shouldBe` [Just (EventMessage (messageDump (msg "hello world!")))]
+      map (edInput . dataOf) es `shouldBe` [Just (EventJson (object ["messages" .= [[messageDump hello]]]))]
       Map.member (RunId "r") (eventRuns st) `shouldBe` False
+    it "ends a chat model with no generation with the output {}" $ do
+      let (_, es) = startEnd (evChatModelStart (meta "m") Null [[hello]]) (EvLlmEnd (meta "m") (response [[]] Null))
+      map (edOutput . dataOf) es `shouldBe` [Just (EventMessage (object []))]
     it "ends an LLM with the generations object and null llm_output" $ do
-      let resp = LlmResponse [[msg "foo"]] [] Null
-          (_, es) = startEnd (EvLlmStart (meta "l") Null "p") (EvLlmEnd (meta "l") resp)
+      let raw =
+            object
+              [ "generations"
+                  .= [[object ["text" .= ("foo" :: Text), "generation_info" .= Null, "type" .= ("Generation" :: Text)]]]
+              , "llm_output" .= Null
+              ]
+          (_, es) = startEnd (evLlmStart (meta "l") Null "p") (EvLlmEnd (meta "l") (response [[msg "foo"]] raw))
       map seEvent es `shouldBe` ["on_llm_end"]
-      map (edOutput . dataOf) es
-        `shouldBe` [ Just
-                       ( EventJson
-                           ( object
-                               [ "generations"
-                                   .= [[object ["text" .= ("foo" :: Text), "generation_info" .= Null, "type" .= ("Generation" :: Text)]]]
-                               , "llm_output" .= Null
-                               ]
-                           )
-                       )
-                   ]
+      map (edOutput . dataOf) es `shouldBe` [Just (EventJson raw)]
     it "ends HardCodedRetriever with input {query: hello} and two documents" $ do
       let docs = [object ["page_content" .= ("a" :: Text)], object ["page_content" .= ("b" :: Text)]]
           (_, es) = startEnd (EvRetrieverStart (meta "HardCodedRetriever") Null "hello") (EvRetrieverEnd (meta "HardCodedRetriever") docs)
@@ -435,20 +526,20 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       map (edOutput . dataOf) es `shouldBe` [Just (EventJson (toJSON docs))]
     it "ends a chain with its output object as is" $ do
       let out = object ["x" .= (1 :: Int)]
-          (_, es) = startEnd (EvChainStart (meta "c") Nothing Null Null) (EvChainEnd (meta "c") out)
+          (_, es) = startEnd (evChainStart (meta "c") Nothing Null Null) (EvChainEnd (meta "c") out)
       map (edOutput . dataOf) es `shouldBe` [Just (EventJson out)]
     it "ends a tool with its output and recorded inputs" $ do
       let x = object ["x" .= (5 :: Int)]
-          (_, es) = startEnd (EvToolStart (meta "t") Null (Just x) Nothing) (EvToolEnd (meta "t") (String "10"))
+          (_, es) = startEnd (evToolStart (meta "t") Null (Just x) Nothing) (EvToolEnd (meta "t") (String "10"))
       map seEvent es `shouldBe` ["on_tool_end"]
       map (edInput . dataOf) es `shouldBe` [Just (EventJson x)]
       map (edOutput . dataOf) es `shouldBe` [Just (EventJson (String "10"))]
     it "refuses a later event for a run that has ended" $ do
-      let (st, _) = startEnd (EvChainStart (meta "c") Nothing Null Null) (EvChainEnd (meta "c") Null)
+      let (st, _) = startEnd (evChainStart (meta "c") Nothing Null Null) (EvChainEnd (meta "c") Null)
       fmap (const ()) (snd (handleEvent defaultEventFilter st (EvChainEnd (meta "c") Null)))
         `shouldBe` Left (EventRunNotFound (RunId "r"))
   describe "tool errors" $ do
-    let meta = EventMeta (RunId "r") Nothing [] Map.empty (Just "failing_tool")
+    let meta = mkMeta (RunId "r") Nothing [] Map.empty (Just "failing_tool")
         x42 = object ["x" .= (42 :: Int)]
         run start err =
           let (st0, _) = case handleEvent defaultEventFilter emptyEventStreamState start of
@@ -460,7 +551,7 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
           _ -> emptyEventData
         ok (st, r) = either (error . show) (\es -> (st, es)) r
     it "reports failing_tool with Tool execution failed, {x: 42} and test-tool-call-id-123, then raises" $ do
-      let (st, es) = ok (run (EvToolStart meta Null (Just x42) (Just "test-tool-call-id-123")) (EvToolError meta "Tool execution failed" Nothing))
+      let (st, es) = ok (run (evToolStart meta Null (Just x42) (Just "test-tool-call-id-123")) (evToolError meta "Tool execution failed" Nothing))
       map seEvent es `shouldBe` ["on_tool_error"]
       map seName es `shouldBe` ["failing_tool"]
       map (edError . dataOf) es `shouldBe` [Just (EventText "Tool execution failed")]
@@ -468,29 +559,29 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       map (edToolCallId . dataOf) es `shouldBe` [ToolCallId "test-tool-call-id-123"]
       Map.member (RunId "r") (eventRuns st) `shouldBe` False
     it "prefers the identifier of the error event" $ do
-      let (_, es) = ok (run (EvToolStart meta Null (Just x42) (Just "start-id")) (EvToolError meta "e" (Just "err-id")))
+      let (_, es) = ok (run (evToolStart meta Null (Just x42) (Just "start-id")) (evToolError meta "e" (Just "err-id")))
       map (edToolCallId . dataOf) es `shouldBe` [ToolCallId "err-id"]
     it "writes a null tool_call_id for failing_tool_no_id" $ do
-      let (_, es) = ok (run (EvToolStart meta Null (Just x42) Nothing) (EvToolError meta "e" Nothing))
+      let (_, es) = ok (run (evToolStart meta Null (Just x42) Nothing) (evToolError meta "e" Nothing))
       map (edToolCallId . dataOf) es `shouldBe` [ToolCallNull]
       fmap (KeyMap.lookup "tool_call_id" . (\d -> case eventDataJSON d of Object o -> o; _ -> KeyMap.empty) . dataOf) es
         `shouldBe` [Just Null]
     it "raises an internal error for an error event whose run is not a live tool run" $ do
-      let (_, r) = run (EvChainStart meta Nothing Null Null) (EvToolError meta "e" Nothing)
+      let (_, r) = run (evChainStart meta Nothing Null Null) (evToolError meta "e" Nothing)
       fmap (const ()) r `shouldBe` Left (UnexpectedEventRunType (RunId "r") "chain")
     it "refuses an end or an error for a tool that never started" $ do
       let f ev = fmap (const ()) (snd (handleEvent defaultEventFilter emptyEventStreamState ev))
-      f (EvToolError meta "e" Nothing) `shouldBe` Left (EventRunNotFound (RunId "r"))
+      f (evToolError meta "e" Nothing) `shouldBe` Left (EventRunNotFound (RunId "r"))
       f (EvToolEnd meta Null) `shouldBe` Left (EventRunNotFound (RunId "r"))
   describe "custom events" $ do
     let rid :: Text -> RunId
         rid = RunId
-        metaOf r parent name = EventMeta (rid r) (rid <$> parent) [] Map.empty (Just name)
+        metaOf r parent name = mkMeta (rid r) (rid <$> parent) [] Map.empty (Just name)
         chainStart r parent name =
-          EvChainStart (metaOf r parent name) Nothing Null (object ["x" .= (1 :: Int)])
+          evChainStart (metaOf r parent name) Nothing Null (object ["x" .= (1 :: Int)])
         feed flt evs = do
           h <- newEventStreamHandler flt
-          mapM_ (handlerOnEvent (eventStreamCallbacks h)) evs
+          mapM_ (handlerOn (eventStreamCallbacks h)) evs
           eventStreamClose h
           let readAll s = do
                 r <- streamNext s
@@ -538,7 +629,7 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
         feed
           defaultEventFilter
           [ chainStart "bar" Nothing "bar"
-          , EvToolStart (metaOf "t" (Just "bar") "t") Null Nothing Nothing
+          , evToolStart (metaOf "t" (Just "bar") "t") Null Nothing Nothing
           , EvCustom (metaOf "t" (Just "bar") "t") "event1" x1
           ]
       [(r, p) | Just (_, _, r, p) <- map customOf evs] `shouldBe` [("t", ["bar"])]
@@ -552,7 +643,7 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
           ]
       map seEventName evs `shouldBe` ["on_custom_event"]
     it "applies the include and exclude filters of task 3.3 through the handler" $ do
-      let tagged t r parent = EvChainStart (EventMeta (rid r) (rid <$> parent) t Map.empty (Just r)) Nothing Null x1
+      let tagged t r parent = evChainStart (mkMeta (rid r) (rid <$> parent) t Map.empty (Just r)) Nothing Null x1
           script =
             [ tagged [] "seq" Nothing
             , tagged [] "1" (Just "seq")
@@ -567,8 +658,8 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
     let rid :: Int -> RunId
         rid n = RunId ("00000000-0000-0000-0000-00000000000" <> T.pack (show n))
         startOf n parent =
-          EvChainStart
-            (EventMeta (rid n) (rid <$> parent) [] Map.empty (Just "c"))
+          evChainStart
+            (mkMeta (rid n) (rid <$> parent) [] Map.empty (Just "c"))
             Nothing
             Null
             (object ["x" .= (1 :: Int)])
@@ -579,7 +670,7 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
             Just e -> (e :) <$> readAll s
     it "reports parents 7 and 8 for run 9" $ do
       h <- newEventStreamHandler defaultEventFilter
-      let on = handlerOnEvent (eventStreamCallbacks h)
+      let on = handlerOn (eventStreamCallbacks h)
       on (startOf 7 Nothing)
       on (startOf 8 (Just 7))
       on (startOf 9 (Just 8))
@@ -589,18 +680,33 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
         `shouldBe` [[], [unRunId (rid 7)], [unRunId (rid 7), unRunId (rid 8)]]
     it "keeps only the root start when parent and child share run 7" $ do
       h <- newEventStreamHandler defaultEventFilter
-      let on = handlerOnEvent (eventStreamCallbacks h)
+      let on = handlerOn (eventStreamCallbacks h)
       on (startOf 7 Nothing)
       r <- try (on (startOf 7 (Just 7)))
       r `shouldBe` Left (RepeatedParentId (rid 7))
       eventStreamClose h
       evs <- readAll (eventStreamEvents h)
       map seEvent evs `shouldBe` ["on_chain_start"]
+    it "never raises the repeated-identifier error to the caller of a callback manager" $ do
+      h <- newEventStreamHandler defaultEventFilter
+      logged <- newIORef []
+      let manager =
+            emptyManager
+              { managerHandlers = [eventStreamCallbacks h]
+              , managerLog = \t -> atomicModifyIORef' logged (\xs -> (xs ++ [t], ()))
+              }
+          options = defaultStartOptions {startRunId = Just (rid 7), startRunName = Just "c"}
+      _ <- onChainStart manager options Null (object [])
+      _ <- onChainStart manager {managerParentRunId = Just (rid 7)} options Null (object [])
+      eventStreamClose h
+      evs <- readAll (eventStreamEvents h)
+      map seEvent evs `shouldBe` ["on_chain_start"]
+      fmap length (readIORef logged) `shouldReturn` 1
     it "recomputes a late child's parents from a table that survives the parent's end" $ do
       h <- newEventStreamHandler defaultEventFilter
-      let on = handlerOnEvent (eventStreamCallbacks h)
+      let on = handlerOn (eventStreamCallbacks h)
       on (startOf 7 Nothing)
-      on (EvChainEnd (EventMeta (rid 7) Nothing [] Map.empty Nothing) Null)
+      on (EvChainEnd (mkMeta (rid 7) Nothing [] Map.empty Nothing) Null)
       on (startOf 8 (Just 7))
       eventStreamClose h
       evs <- readAll (eventStreamEvents h)
@@ -625,20 +731,37 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
   describe "the order of nested events" $ do
     let rid :: Text -> RunId
         rid = RunId
-        meta r parent name = EventMeta (rid r) (rid <$> parent) [] Map.empty (Just name)
-        start r parent name = EvChainStart (meta r parent name) Nothing Null (String "in")
+        meta r parent name = mkMeta (rid r) (rid <$> parent) [] Map.empty (Just name)
+        start r parent name = evChainStart (meta r parent name) Nothing Null (String "in")
         end r parent name = EvChainEnd (meta r parent name) (String "out")
         readAll s = do
           r <- streamNext s
           case r of
             Nothing -> pure []
             Just e -> (e :) <$> readAll s
-        -- Run a script of callback events and taps, then read every event.
+        -- Run a script of callback events and output chunks, then read every
+        -- event. The chunks of one run go through one tap of that run, read one
+        -- chunk at a time.
         script steps = do
           h <- newEventStreamHandler defaultEventFilter
+          taps <- newIORef Map.empty
           forM_ steps $ \step -> case step of
-            Left ev -> handlerOnEvent (eventStreamCallbacks h) ev
-            Right (r, chunk) -> eventStreamTap h (rid r) chunk
+            Left ev -> handlerOn (eventStreamCallbacks h) ev
+            Right (r, chunk) -> do
+              known <- readIORef taps
+              (box, tapped) <- case Map.lookup r known of
+                Just t -> pure t
+                Nothing -> do
+                  box <- newIORef []
+                  let source = Stream . atomicModifyIORef' box $ \xs -> case xs of
+                        [] -> ([], Nothing)
+                        (y : ys) -> (ys, Just y)
+                  tapped <- eventStreamTap h (rid r) source
+                  atomicModifyIORef' taps (\m -> (Map.insert r (box, tapped) m, ()))
+                  pure (box, tapped)
+              atomicModifyIORef' box (\xs -> (xs ++ [chunk], ()))
+              _ <- streamNext tapped
+              pure ()
           eventStreamClose h
           readAll (eventStreamEvents h)
         label e = case e of
@@ -703,7 +826,7 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
   describe "the event stream driver" $ do
     let rid :: Int -> RunId
         rid n = RunId ("00000000-0000-0000-0000-00000000000" <> T.pack (show n))
-        fire cfg ev = forM_ (rcCallbacks cfg) (\h -> handlerOnEvent h ev)
+        fire cfg ev = forM_ (handlersOf cfg) (\h -> handlerOn h ev)
         readAll s = do
           r <- streamNext s
           case r of
@@ -711,7 +834,7 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
             Just e -> (e :) <$> readAll s
         opts = EventStreamOptions defaultEventFilter
     it "puts hello in the first chat model start even when the handler had no input" $ do
-      let meta = EventMeta (rid 1) Nothing [] Map.empty (Just "my_model")
+      let meta = mkMeta (rid 1) Nothing [] Map.empty (Just "my_model")
           call cfg = do
             done <- newIORef False
             pure . Stream $ do
@@ -720,14 +843,14 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
                 then fire cfg (EvChainEnd meta Null) >> pure Nothing
                 else do
                   atomicModifyIORef' done (const (True, ()))
-                  fire cfg (EvChainStart meta Nothing Null (object ["input" .= ("" :: Text)]))
+                  fire cfg (evChainStart meta Nothing Null (object ["input" .= ("" :: Text)]))
                   pure (Just (String "x"))
-      s <- streamEvents opts (String "hello") call (RunnableConfig [] (Just (rid 1)))
+      s <- streamEvents opts (String "hello") call defaultRunnableConfig {rcRunId = Just (rid 1)}
       evs <- readAll s
       fmap (edInput . seData) (take 1 evs) `shouldBe` [Just (EventJson (String "hello"))]
       map seEvent (take 1 evs) `shouldBe` ["on_chain_start"]
     it "keeps input on the ends of 8 and 9 and drops it from the end of 7" $ do
-      let meta n p = EventMeta (rid n) (rid <$> p) [] Map.empty (Just "c")
+      let meta n p = mkMeta (rid n) (rid <$> p) [] Map.empty (Just "c")
           inp = object ["x" .= (1 :: Int)]
           call cfg = do
             done <- newIORef False
@@ -741,11 +864,11 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
                   pure Nothing
                 else do
                   atomicModifyIORef' done (const (True, ()))
-                  fire cfg (EvChainStart (meta 7 Nothing) Nothing Null inp)
-                  fire cfg (EvChainStart (meta 8 (Just 7)) Nothing Null inp)
-                  fire cfg (EvChainStart (meta 9 (Just 8)) Nothing Null inp)
+                  fire cfg (evChainStart (meta 7 Nothing) Nothing Null inp)
+                  fire cfg (evChainStart (meta 8 (Just 7)) Nothing Null inp)
+                  fire cfg (evChainStart (meta 9 (Just 8)) Nothing Null inp)
                   pure (Just (String "x"))
-      s <- streamEvents opts inp call (RunnableConfig [] (Just (rid 7)))
+      s <- streamEvents opts inp call defaultRunnableConfig {rcRunId = Just (rid 7)}
       evs <- readAll s
       [ (seRunId e, edInput (seData e))
         | e <- evs
@@ -755,8 +878,28 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
                    , (unRunId (rid 8), Just (EventJson inp))
                    , (unRunId (rid 7), Nothing)
                    ]
+    it "emits one on_chain_stream event for each of the root's chunks" $ do
+      let meta = mkMeta (rid 1) Nothing [] Map.empty (Just "abc")
+          call cfg = do
+            n <- newIORef (0 :: Int)
+            pure . Stream $ do
+              i <- atomicModifyIORef' n (\k -> (k + 1, k))
+              case i of
+                0 -> fire cfg (evChainStart meta Nothing Null (String "in")) >> pure (Just (String "a"))
+                1 -> pure (Just (String "b"))
+                2 -> pure (Just (String "c"))
+                _ -> fire cfg (EvChainEnd meta (String "abc")) >> pure Nothing
+      s <- streamEvents opts (String "in") call defaultRunnableConfig {rcRunId = Just (rid 1)}
+      evs <- readAll s
+      [(seEvent e, edChunk (seData e)) | e <- evs]
+        `shouldBe` [ ("on_chain_start", Nothing)
+                   , ("on_chain_stream", Just (EventJson (String "a")))
+                   , ("on_chain_stream", Just (EventJson (String "b")))
+                   , ("on_chain_stream", Just (EventJson (String "c")))
+                   , ("on_chain_end", Nothing)
+                   ]
     it "yields the events before ERR and raises ERR on the next read" $ do
-      let meta n = EventMeta (rid n) Nothing [] Map.empty (Just "step")
+      let meta n = mkMeta (rid n) Nothing [] Map.empty (Just "step")
           call cfg = do
             n <- newIORef (0 :: Int)
             pure . Stream $ do
@@ -764,10 +907,10 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
               writeIORef n (i + 1)
               case i of
                 0 -> do
-                  fire cfg (EvChainStart (meta 1) Nothing Null (String "in"))
+                  fire cfg (evChainStart (meta 1) Nothing Null (String "in"))
                   pure (Just (String "one"))
                 _ -> throwIO (ErrorCall "ERR")
-      s <- streamEvents opts (String "in") call (RunnableConfig [] (Just (rid 1)))
+      s <- streamEvents opts (String "in") call defaultRunnableConfig {rcRunId = Just (rid 1)}
       first <- streamNext s
       fmap seEvent first `shouldBe` Just "on_chain_start"
       second <- streamNext s
@@ -894,9 +1037,9 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       onRunCreate h (mkRun "root" "seq" "chain")
       onRunCreate h (mkRun "s" "sub" "chain")
       _ <- logStreamDrain h
-      r1 <- logStreamTap h "s" (String "a")
-      r2 <- logStreamTap h "s" (String "b")
-      (r1, r2) `shouldBe` (True, True)
+      tapped <- streamOfList [String "a", String "b"] >>= logStreamTap h (RunId "s")
+      sequence [streamNext tapped, streamNext tapped, streamNext tapped]
+        `shouldReturn` [Just (String "a"), Just (String "b"), Nothing]
       ops <- patchesOf h
       ops
         `shouldBe` [ LogOperation PatchAdd "/logs/sub/streamed_output/-" (Just (String "a"))
@@ -906,9 +1049,10 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       h <- newHandler
       onRunCreate h (mkRun "root" "seq" "chain")
       _ <- logStreamDrain h
-      r1 <- logStreamTap h "root" (String "a")
-      r2 <- logStreamTap h "nobody" (String "b")
-      (r1, r2) `shouldBe` (True, True)
+      rootTap <- streamOfList [String "a"] >>= logStreamTap h (RunId "root")
+      otherTap <- streamOfList [String "b"] >>= logStreamTap h (RunId "nobody")
+      streamNext rootTap `shouldReturn` Just (String "a")
+      streamNext otherTap `shouldReturn` Just (String "b")
       ops <- patchesOf h
       ops `shouldBe` []
     it "stops the tap on a closed queue" $ do
@@ -916,8 +1060,8 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       onRunCreate h (mkRun "root" "seq" "chain")
       onRunCreate h (mkRun "s" "sub" "chain")
       logStreamClose h
-      r <- logStreamTap h "s" (String "a")
-      r `shouldBe` False
+      tapped <- streamOfList [String "a"] >>= logStreamTap h (RunId "s")
+      streamNext tapped `shouldReturn` Nothing
   describe "rebuilding the run log and its state" $ do
     let alist xs = object ["alist" .= (xs :: [Text])]
     it "adds /final_output/alist/1 for the growing list" $ do
@@ -1022,19 +1166,8 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       runLogPatchJSON (one (LogOperation PatchRemove "/a" Nothing))
         `shouldBe` object ["ops" .= [object ["op" .= ("remove" :: Text), "path" .= ("/a" :: Text)]]]
   describe "the run log driver" $ do
-    let t0 = UTCTime (fromGregorian 2023 1 1) 0
-        root =
-          LogRun
-            { lrId = "root", lrName = "list_producer", lrType = "chain", lrTags = []
-            , lrMetadata = Map.empty, lrStartTime = t0, lrEndTime = Nothing, lrOutputs = Nothing }
-        -- The bridge: a chain start creates the root run, a chain end updates it.
-        bridge h =
-          CallbackHandler "log" $ \ev -> case ev of
-            EvChainStart {} -> onRunCreate h root
-            EvChainEnd {} -> onRunUpdate h root {lrEndTime = Just t0, lrOutputs = Just Null}
-            _ -> pure ()
-        meta = EventMeta (RunId "root") Nothing [] Map.empty (Just "list_producer")
-        fire cfg ev = forM_ (rcCallbacks cfg) (\h -> handlerOnEvent h ev)
+    let meta = mkMeta (RunId "root") Nothing [] Map.empty (Just "list_producer")
+        fire cfg ev = forM_ (handlersOf cfg) (\h -> handlerOn h ev)
         -- A call that starts the root run on its first pull, yields the chunks
         -- one per read and ends the root run with the stream.
         callOf chunks cfg = do
@@ -1043,7 +1176,7 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
             st <- readIORef rest
             case st of
               Nothing -> do
-                fire cfg (EvChainStart meta Nothing Null Null)
+                fire cfg (evChainStart meta Nothing Null Null)
                 writeIORef rest (Just chunks)
                 step rest
               Just _ -> step rest
@@ -1057,9 +1190,9 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
           case r of
             Nothing -> pure []
             Just e -> (e :) <$> readAll s
-        opts = defaultRunLogOptions bridge
+        opts = defaultRunLogOptions
         chunk t = object ["alist" .= ([t] :: [Text])]
-        cfg0 = RunnableConfig [] Nothing
+        cfg0 = defaultRunnableConfig
         rootState =
           object
             [ "id" .= ("root" :: Text), "streamed_output" .= ([] :: [Value])
@@ -1114,6 +1247,32 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       a <- streamNext s
       b <- streamNext s
       (fmap rlpOps a, fmap rlpOps b) `shouldBe` (Nothing, Nothing)
+    it "builds the entry of a sub-run and its tokens from the callback events" $ do
+      let llm = mkMeta (RunId "l") (Just (RunId "root")) [] Map.empty (Just "FakeListLLM")
+          call cfg = do
+            n <- newIORef (0 :: Int)
+            pure . Stream $ do
+              i <- atomicModifyIORef' n (\k -> (k + 1, k))
+              case i of
+                0 -> do
+                  fire cfg (evChainStart meta Nothing Null Null)
+                  fire cfg (evLlmStart llm Null "p")
+                  fire cfg (evLlmNewToken llm "foo" Nothing)
+                  fire cfg (EvLlmEnd llm (LlmResponse [[aiText "foo"]] Nothing (object [])))
+                  pure (Just (String "foo"))
+                _ -> pure Nothing
+      s <- streamRunLog opts cfg0 call
+      ps <- readAll s
+      concatMap (map loPath . rlpOps) ps
+        `shouldBe` [ ""
+                   , "/logs/FakeListLLM"
+                   , "/logs/FakeListLLM/streamed_output_str/-"
+                   , "/logs/FakeListLLM/streamed_output/-"
+                   , "/logs/FakeListLLM/final_output"
+                   , "/logs/FakeListLLM/end_time"
+                   , "/streamed_output/-"
+                   , "/final_output"
+                   ]
     it "raises the call's error after the patches produced before it" $ do
       let failing cfg = do
             n <- newIORef (0 :: Int)
@@ -1121,7 +1280,7 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
               i <- readIORef n
               writeIORef n (i + 1)
               if i == 0
-                then fire cfg (EvChainStart meta Nothing Null Null) >> pure (Just (String "one"))
+                then fire cfg (evChainStart meta Nothing Null Null) >> pure (Just (String "one"))
                 else throwIO (ErrorCall "ERR")
       s <- streamRunLog opts cfg0 failing
       p1 <- streamNext s
@@ -1187,3 +1346,59 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
     lastMay xs = Just (last xs)
     lookupKey k (Object o) = KeyMap.lookup k o
     lookupKey _ _ = Nothing
+
+-- | The metadata of a run, in the order the stream tests write it.
+mkMeta :: RunId -> Maybe RunId -> [Text] -> Map Text Value -> Maybe Text -> EventMeta
+mkMeta r parent tags md name =
+  (eventMetaFor r)
+    { eventParentRunId = parent
+    , eventTags = tags
+    , eventMetadata = md
+    , eventName = name
+    }
+
+-- | A chain start with an optional run type other than @chain@.
+evChainStart :: EventMeta -> Maybe Text -> Value -> Value -> CallbackEvent
+evChainStart meta runType = EvChainStart meta {eventRunType = runType}
+
+-- | An LLM start with one prompt.
+evLlmStart :: EventMeta -> Value -> Text -> CallbackEvent
+evLlmStart meta serialized prompt = EvLlmStart meta serialized [prompt]
+
+-- | A chat model start with its message batches.
+evChatModelStart :: EventMeta -> Value -> [[Message]] -> CallbackEvent
+evChatModelStart meta serialized messages =
+  EvChatModelStart meta serialized messages [] Map.empty Map.empty 1
+
+-- | A tool start with its structured inputs and its tool-call identifier.
+evToolStart :: EventMeta -> Value -> Maybe Value -> Maybe Text -> CallbackEvent
+evToolStart meta serialized inputs callId =
+  EvToolStart meta {eventToolCallId = callId} serialized "" inputs
+
+-- | A tool error whose rendered text is the given message.
+evToolError :: EventMeta -> Text -> Maybe Text -> CallbackEvent
+evToolError meta message callId =
+  EvToolError meta {eventToolCallId = callId} (toException (ErrorCall (T.unpack message)))
+
+-- | A new token, with an optional message chunk.
+evLlmNewToken :: EventMeta -> Text -> Maybe MessageChunk -> CallbackEvent
+evLlmNewToken = EvLlmNewToken
+
+-- | The handlers of a configuration's callbacks.
+handlersOf :: RunnableConfig -> [CallbackHandler]
+handlersOf cfg = case rcCallbacks cfg of
+  NoCallbacks -> []
+  HandlerList hs -> hs
+  ManagerCallbacks m -> managerHandlers m
+
+-- | A human message with a text content.
+humanText :: Text -> Message
+humanText = MessageHuman . humanMessage . TextContent
+
+-- | An AI message with a text content.
+aiText :: Text -> Message
+aiText = MessageAI . aiMessage . TextContent
+
+-- | An AI message chunk with a text content.
+aiChunkText :: Text -> MessageChunk
+aiChunkText = AIChunk . aiMessageChunk . TextContent

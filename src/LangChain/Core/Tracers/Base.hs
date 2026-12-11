@@ -44,7 +44,7 @@ import LangChain.Core.Callbacks.Base
   , defaultHandlerIgnore
   )
 import LangChain.Core.Tracers.Core
-import LangChain.Core.Tracers.Schemas (Run (..))
+import LangChain.Core.Tracers.Schemas (Run (..), runTypeFromName)
 
 -- | The hooks of a tracer.
 --
@@ -166,7 +166,7 @@ dispatch (Tracer _ core hooks) = \case
   EvLlmError meta failure _ ->
     erroredLlmRun core (eventRunId meta) failure >>= finish (onLlmErrorRun hooks)
   EvChainStart meta serialized inputs ->
-    createChainRun core meta Nothing serialized inputs >>= begin (onChainStartRun hooks)
+    createChainRun core meta (eventRunType meta >>= runTypeFromName) serialized inputs >>= begin (onChainStartRun hooks)
   EvChainEnd meta outputs ->
     completeChainRun core (eventRunId meta) outputs Nothing >>= finish (onChainEndRun hooks)
   EvChainError meta failure ->

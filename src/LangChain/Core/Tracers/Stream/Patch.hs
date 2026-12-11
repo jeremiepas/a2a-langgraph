@@ -33,6 +33,7 @@ module LangChain.Core.Tracers.Stream.Patch
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
+import Data.Maybe (fromMaybe)
 import Data.Char (isDigit)
 import Data.List (nub, sort)
 import Data.Text (Text)
@@ -204,17 +205,19 @@ diffValues (Just old) new = go "" old new
     child path tok = path <> "/" <> tok
     escape = T.replace "/" "~1" . T.replace "~" "~0"
 
--- | The structural @+@ of two output chunks: objects merge key by key (a key on
--- both sides adds recursively, a key on one side is taken), arrays
+-- | The structural @+@ of two output chunks: objects merge key by key, arrays
 -- concatenate, texts append and numbers add; any other pair is 'Nothing', which
 -- tells the driver to restart the final output at the new chunk.
+--
+-- Two objects always add, as the Python @AddableDict@ does: a key on one side
+-- is taken, a null on one side gives the other side, and a key whose two values
+-- cannot be added takes the right value; the other keys are kept.
 addJsonValues :: Value -> Value -> Maybe Value
-addJsonValues (Object a) (Object b) =
-  Object <$> sequenceA (KeyMap.unionWith merge (fmap Just a) (fmap Just b))
+addJsonValues (Object a) (Object b) = Just (Object (KeyMap.unionWith merge a b))
   where
-    merge (Just x) (Just y) = addJsonValues x y
-    merge x Nothing = x
-    merge Nothing y = y
+    merge x Null = x
+    merge Null y = y
+    merge x y = fromMaybe y (addJsonValues x y)
 addJsonValues (Array a) (Array b) = Just (Array (a V.++ b))
 addJsonValues (String a) (String b) = Just (String (a <> b))
 addJsonValues (Number a) (Number b) = Just (Number (a + b))
