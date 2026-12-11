@@ -1,6 +1,6 @@
 module LangChain.Core.Messages.Content.BedrockSpec (spec) where
 
-import Data.Aeson (Value (..), object, (.=))
+import Data.Aeson (Value (..), Array, object, (.=))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
