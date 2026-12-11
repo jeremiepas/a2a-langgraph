@@ -73,6 +73,12 @@ library
                   , LangChain.Core.LanguageModels.ChatModels
                   , LangChain.Core.LanguageModels.Fake
                   , LangChain.Core.LanguageModels.ModelProfile
+                  , LangChain.Core.LanguageModels.Stream
+                  , LangChain.Core.LanguageModels.Stream.Bridge
+                  , LangChain.Core.LanguageModels.Stream.Finish
+                  , LangChain.Core.LanguageModels.Stream.Gateway
+                  , LangChain.Core.LanguageModels.Stream.Model
+                  , LangChain.Core.LanguageModels.Stream.Types
                   , LangChain.Core.LanguageModels.Structured
                   , LangChain.Core.Load
                   , LangChain.Core.Load.Dump
@@ -194,7 +200,8 @@ test-suite spec
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Spec.hs
-  other-modules:    LangChain.Core.Callbacks.AgentsSpec
+  other-modules:    LangChain.Core.CachesSpec
+                  , LangChain.Core.Callbacks.AgentsSpec
                   , LangChain.Core.Callbacks.BaseSpec
                   , LangChain.Core.Callbacks.ConfigSpec
                   , LangChain.Core.Callbacks.FakeModelsSpec
@@ -208,7 +215,6 @@ test-suite spec
                   , LangChain.Core.Callbacks.StdOutSpec
                   , LangChain.Core.Callbacks.StreamingStdOutSpec
                   , LangChain.Core.Callbacks.TestSupport
-                  , LangChain.Core.CachesSpec
                   , LangChain.Core.Embeddings.FakeSpec
                   , LangChain.Core.Embeddings.LicenseSpec
                   , LangChain.Core.Embeddings.VectorStore.InMemorySpec
@@ -219,6 +225,13 @@ test-suite spec
                   , LangChain.Core.LanguageModels.ChatModelsSpec
                   , LangChain.Core.LanguageModels.FakeSpec
                   , LangChain.Core.LanguageModels.ModelProfileSpec
+                  , LangChain.Core.LanguageModels.Stream.BridgeSpec
+                  , LangChain.Core.LanguageModels.Stream.FinishSpec
+                  , LangChain.Core.LanguageModels.Stream.GatewaySpec
+                  , LangChain.Core.LanguageModels.Stream.LicenseSpec
+                  , LangChain.Core.LanguageModels.Stream.ModelSpec
+                  , LangChain.Core.LanguageModels.Stream.TypesSpec
+                  , LangChain.Core.LanguageModels.StreamSpec
                   , LangChain.Core.LanguageModels.StructuredSpec
                   , LangChain.Core.LanguageModelsSpec
                   , LangChain.Core.LoadSpec
