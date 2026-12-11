@@ -6,6 +6,7 @@ breaks, `C` when something is added and `D` for a fix.
 
 ## Unreleased
 
+- Add the event-stream and run-log streaming APIs in `LangChain.Core.Tracers.Stream` and `LangChain.Core.Utils.Uuid`.
 - First version, extracted from two applications that each had their own copy of this code.
 - Add the checkpoint model, the saver interface and the in-memory saver.
 - Add the long-term store, its in-memory implementation and its SQLite implementation.

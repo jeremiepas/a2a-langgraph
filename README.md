@@ -2028,3 +2028,25 @@ stream <- streamChatModelEvents manager chatModel input options
 ```
 
 (An example with actual types omitted for brevity.)
+
+## Event Streams and Run Logs
+
+`LangChain.Core.Tracers.Stream` lets a caller watch a run while it executes, in two forms. Both
+return a pull stream (`Stream`): `streamNext` returns the next item, or `Nothing` once the stream
+has ended, and the end is sticky. Nothing runs ahead of the reader. The Haddock documentation of
+each module gives the exact signatures and guarantees.
+
+- **Event stream**: `streamEvents` yields `StreamEvent` values for the start, the chunks and the
+  end of every run of a call, in the order the call produces them. An `EventFilter` (by name,
+  run type or tag) selects which runs are reported.
+
+- **Run log stream**: `streamRunLog` yields `RunLogPatch` values, each a list of JSON patch
+  operations (`LogOperation`, with `PatchOp` add, replace or remove) that build the run state
+  document step by step. `streamRunLogs` yields the accumulated `RunLog` after each patch.
+  `applyPatch` and `combinePatches` rebuild the state from the patches.
+
+The module also provides in-memory streams (`streamOfList`, `newMemoryStream`), the handler
+plumbing for attaching a stream to a run configuration (`addConfigHandler`, `configWithRunId`),
+and time-ordered UUID v7 identifiers (`uuid7`, `uuid7FromNanos`, also exported by
+`LangChain.Core.Utils.Uuid`).
+

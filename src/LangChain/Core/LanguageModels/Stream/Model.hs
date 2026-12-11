@@ -52,6 +52,7 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (encodeUtf8)
 import LangChain.Core.LanguageModels.Stream.Finish (FinishFields (..))
+import LangChain.Core.Tracers.Stream.Source (Stream (..))
 import LangChain.Core.LanguageModels.Stream.Types
   ( BlockIndex
   , ContentBlock (..)
@@ -61,17 +62,6 @@ import LangChain.Core.LanguageModels.Stream.Types
   , TextContentBlock (..)
   , UsageMetadata
   )
-
--- | A pull stream of values.
---
--- A cursor is a value with one operation: 'streamNext' returns the next value,
--- or 'Nothing' when the stream has ended. The type is local to this module
--- because the event-stream change supplies the library-wide one; the shape is
--- the same so a cursor can be consumed by either.
-newtype Stream a = Stream
-  { streamNext :: IO (Maybe a)
-  -- ^ Read the next value, or 'Nothing' at the end of the stream.
-  }
 
 -- | The producer of the events of a call.
 --

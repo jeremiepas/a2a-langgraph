@@ -1,0 +1,18 @@
+-- Copyright (c) 2024 LangChain, Inc.
+--
+-- Adapted from langchain-core (https://github.com/langchain-ai/langchain,
+-- commit b76f7c3), distributed under the MIT License. See the LICENSE file for
+-- the MIT permission text.
+--
+-- | The streaming callback handler protocol and its output tap.
+--
+-- The protocol of @_streaming.py@ is a callback handler that also carries one
+-- operation taking a run identifier and a stream of output chunks and returning
+-- a stream of the same chunks. The first tap of a run emits one stream event
+-- per chunk before yielding it; a second tap, or a tap of a finished run,
+-- passes the chunks through without an event, so a chunk is never counted
+-- twice. The tap is a pull: a chunk is requested only when the reader reads, so
+-- the driver pulls one chunk per read. The handler and its tap live in
+-- "LangChain.Core.Tracers.Stream.Event", which owns the run table the tap
+-- needs; this module exposes no name of its own.
+module LangChain.Core.Tracers.Stream.Protocol () where
