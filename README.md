@@ -2031,24 +2031,22 @@ stream <- streamChatModelEvents manager chatModel input options
 
 ## Event Streams and Run Logs
 
-This change describes two new streaming APIs that let callers observe the execution of
-LangChain runs and their outputs in real time. They live in `LangChain.Core.Tracers.Stream` and
-`LangChain.Core.Utils.Uuid`, which do not exist in this checkout yet and are added in a later code
-step. Their Haddock documentation carries the precise type signatures, semantic guarantees and
-usage examples described below.
+`LangChain.Core.Tracers.Stream` lets a caller watch a run while it executes, in two forms. Both
+return a pull stream (`Stream`): `streamNext` returns the next item, or `Nothing` once the stream
+has ended, and the end is sticky. Nothing runs ahead of the reader. The Haddock documentation of
+each module gives the exact signatures and guarantees.
 
-- **Event stream**: `LangChain.Core.Tracers.Stream.eventStream` yields `StreamEvent` objects
-  describing the start, intermediate chunk and end events of every run. Each read returns the
-  next event in the order produced by the underlying run. Once all queued events have been read,
-  the stream stays closed: further reads return an `End` value and block accordingly.
+- **Event stream**: `streamEvents` yields `StreamEvent` values for the start, the chunks and the
+  end of every run of a call, in the order the call produces them. An `EventFilter` (by name,
+  run type or tag) selects which runs are reported.
 
-- **Run‑log stream**: `LangChain.Core.Tracers.Stream.runLogStream` yields JSON patch
-  operations (`PatchOp`) that reconstruct the run‑state document while a run runs. Each patch
-  is one atomic modification (add, replace, remove) to the JSON representation of the root or
-  sub‑run state. After the run ends, the stream yields the patches that build the final state,
-  and further reads return an `End` token.
+- **Run log stream**: `streamRunLog` yields `RunLogPatch` values, each a list of JSON patch
+  operations (`LogOperation`, with `PatchOp` add, replace or remove) that build the run state
+  document step by step. `streamRunLogs` yields the accumulated `RunLog` after each patch.
+  `applyPatch` and `combinePatches` rebuild the state from the patches.
 
-The APIs expose helper functions for creating in‑memory streams (`streamOfList`, `newMemoryStream`),
-for taking part in the streaming handler via `streamingHandler` and `addConfigHandler`, and for
-generating monotonic UUID‑v7 identifiers (`uuid7`, `uuid7FromNanos`).
+The module also provides in-memory streams (`streamOfList`, `newMemoryStream`), the handler
+plumbing for attaching a stream to a run configuration (`addConfigHandler`, `configWithRunId`),
+and time-ordered UUID v7 identifiers (`uuid7`, `uuid7FromNanos`, also exported by
+`LangChain.Core.Utils.Uuid`).
 
