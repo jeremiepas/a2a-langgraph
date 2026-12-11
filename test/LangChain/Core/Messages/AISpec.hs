@@ -133,7 +133,8 @@ spec = describe "LangChain.Core.Messages.AI" $ do
       let block =
             NonStandardBlock
               NonStandardContentBlock
-                { nonStandardBlockValue =
+                { nonStandardBlockTyped = False
+                , nonStandardBlockValue =
                     object
                       [ "type" .= ("tool_call" :: String)
                       , "name" .= ("foo" :: String)
@@ -462,7 +463,8 @@ spec = describe "LangChain.Core.Messages.AI" $ do
           expectedCallBlock =
             NonStandardBlock
               NonStandardContentBlock
-                { nonStandardBlockValue =
+                { nonStandardBlockTyped = False
+                , nonStandardBlockValue =
                     object
                       [ "name" .= ("foo" :: Text)
                       , "args" .= object ["a" .= (1 :: Int)]
@@ -489,7 +491,8 @@ spec = describe "LangChain.Core.Messages.AI" $ do
           expectedReasoning =
             NonStandardBlock
               NonStandardContentBlock
-                { nonStandardBlockValue =
+                { nonStandardBlockTyped = False
+                , nonStandardBlockValue =
                     object
                       [ "type" .= ("reasoning" :: Text)
                       , "reasoning" .= ("thinking" :: Text)

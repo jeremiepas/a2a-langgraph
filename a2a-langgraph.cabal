@@ -91,6 +91,17 @@ library
                   , LangChain.Core.Messages.Base
                   , LangChain.Core.Messages.Chat
                   , LangChain.Core.Messages.Content
+                  , LangChain.Core.Messages.Content.Anthropic
+                  , LangChain.Core.Messages.Content.Bedrock
+                  , LangChain.Core.Messages.Content.BedrockConverse
+                  , LangChain.Core.Messages.Content.GoogleGenAI
+                  , LangChain.Core.Messages.Content.GoogleVertexAI
+                  , LangChain.Core.Messages.Content.Groq
+                  , LangChain.Core.Messages.Content.LangChainV0
+                  , LangChain.Core.Messages.Content.Normalize
+                  , LangChain.Core.Messages.Content.OpenAI
+                  , LangChain.Core.Messages.Content.Registry
+                  , LangChain.Core.Messages.Content.Translate
                   , LangChain.Core.Messages.Function
                   , LangChain.Core.Messages.Human
                   , LangChain.Core.Messages.Merge
@@ -238,8 +249,20 @@ test-suite spec
                   , LangChain.Core.Messages.AISpec
                   , LangChain.Core.Messages.BaseSpec
                   , LangChain.Core.Messages.ChatSpec
+                  , LangChain.Core.Messages.ContentSpec
+                   , LangChain.Core.Messages.Content.AbsenceSpec
+                   , LangChain.Core.Messages.Content.AnthropicSpec
+                  , LangChain.Core.Messages.Content.BedrockConverseSpec
+                   , LangChain.Core.Messages.Content.BedrockSpec
+                  , LangChain.Core.Messages.Content.GoogleGenAISpec
+                  , LangChain.Core.Messages.Content.GroqSpec
+                  , LangChain.Core.Messages.Content.LangChainV0Spec
+                  , LangChain.Core.Messages.Content.NormalizeSpec
+                  , LangChain.Core.Messages.Content.OpenAISpec
+                  , LangChain.Core.Messages.Content.RegistrySpec
                   , LangChain.Core.Messages.FunctionSpec
                   , LangChain.Core.Messages.HumanSpec
+                  , LangChain.Core.Messages.LicenseSpec
                   , LangChain.Core.Messages.MergeSpec
                   , LangChain.Core.Messages.ModifierSpec
                   , LangChain.Core.Messages.NotificationSpec

@@ -37,8 +37,18 @@ import LangChain.Core.LoadSpec qualified as LoadSpec
 import LangChain.Core.Messages.AISpec qualified as MessagesAISpec
 import LangChain.Core.Messages.BaseSpec qualified as MessagesBaseSpec
 import LangChain.Core.Messages.ChatSpec qualified as MessagesChatSpec
+import LangChain.Core.Messages.Content.BedrockConverseSpec qualified as BedrockConverseSpec
+import LangChain.Core.Messages.Content.GoogleGenAISpec qualified as GoogleGenAISpec
+import LangChain.Core.Messages.Content.GroqSpec qualified as GroqSpec
+import LangChain.Core.Messages.Content.LangChainV0Spec qualified as LangChainV0Spec
+import LangChain.Core.Messages.Content.NormalizeSpec qualified as NormalizeSpec
+import LangChain.Core.Messages.Content.OpenAISpec qualified as OpenAISpec
+import LangChain.Core.Messages.Content.AbsenceSpec qualified as ContentAbsenceSpec
+import LangChain.Core.Messages.Content.RegistrySpec qualified as RegistrySpec
+import LangChain.Core.Messages.ContentSpec qualified as MessagesContentSpec
 import LangChain.Core.Messages.FunctionSpec qualified as MessagesFunctionSpec
 import LangChain.Core.Messages.HumanSpec qualified as MessagesHumanSpec
+import LangChain.Core.Messages.LicenseSpec qualified as MessagesLicenseSpec
 import LangChain.Core.Messages.MergeSpec qualified as MessagesMergeSpec
 import LangChain.Core.Messages.ModifierSpec qualified as MessagesModifierSpec
 import LangChain.Core.Messages.NotificationSpec qualified as MessagesNotificationSpec
@@ -146,8 +156,18 @@ main = hspec $ do
   MessagesAISpec.spec
   MessagesBaseSpec.spec
   MessagesChatSpec.spec
+  MessagesContentSpec.spec
+  BedrockConverseSpec.spec
+  GoogleGenAISpec.spec
+  GroqSpec.spec
+  LangChainV0Spec.spec
+  NormalizeSpec.spec
+  OpenAISpec.spec
+  RegistrySpec.spec
+  ContentAbsenceSpec.spec
   MessagesFunctionSpec.spec
   MessagesHumanSpec.spec
+  MessagesLicenseSpec.spec
   MessagesMergeSpec.spec
   MessagesModifierSpec.spec
   MessagesNotificationSpec.spec
@@ -224,6 +244,7 @@ main = hspec $ do
   JsonSpec.spec
   SseSpec.spec
   JsonRpcSpec.spec
+  BedrockConverseSpec.spec
   ServerSpec.spec
   TaskStoreSpec.spec
   TypesSpec.spec
