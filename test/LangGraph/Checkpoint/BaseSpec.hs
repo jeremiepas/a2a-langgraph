@@ -185,7 +185,7 @@ spec = describe "LangGraph.Checkpoint.Base" $ do
       configExtra named `shouldBe` Map.empty
 
   describe "getCheckpointMetadata" $ do
-    it "merges run_id from the configuration and skips __super_private_key" $ do
+    it "Configuration metadata is merged into the stored JSON" $ do
       let config =
             (rootConfig (ThreadId "t1"))
               { configMetadata = Map.fromList [("run_id", MetaText "my_run_id")]
