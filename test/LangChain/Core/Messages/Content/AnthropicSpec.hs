@@ -1,6 +1,7 @@
 module LangChain.Core.Messages.Content.AnthropicSpec (spec) where
 
-import Data.Aeson (Value (..), Array, object, toJSON, (.=))
+import Data.Aeson (Value (..), object, (.=), decode, encode, ToJSON)
+import Data.Aeson.KeyMap (KeyMap, fromList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -30,7 +31,15 @@ import LangChain.Core.Messages.Content.Translate
   , MessageView (..)
   , Translator (..)
   )
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
+
+-- | A JSON array value built from a Haskell list. Avoids the `Array`
+-- type/constructor clash in this module, where `Array [..]` otherwise
+-- resolves to the `Data.Aeson` type synonym instead of the constructor.
+arr :: ToJSON a => a -> Value
+arr x = case decode (encode x) of
+  Just v -> v
+  Nothing -> error "arr: expected valid JSON"
 
 -- | The whole-message view of an array of blocks.
 wholeView :: Value -> [Value] -> [Value] -> Map Text Value -> MessageView
@@ -41,18 +50,28 @@ wholeView content toolCalls chunks metadata =
       , viewToolCallChunks = chunks
       , viewInvalidToolCalls = []
       , viewAdditionalKwargs = Map.empty
-      , viewResponseMetadata = metadata
+      , viewResponseMetadata = Map.empty
       , viewChunkPosition = Nothing
       , viewIsChunk = False
+      }
+      { viewResponseMetadata = metadata
       }
 
 -- | The chunk view of a content and its tool-call fragments.
 chunkView :: Value -> [Value] -> [Value] -> Map Text Value -> MessageView
-chunkView content chunks metadata =
-  (wholeView content [] chunks metadata)
-    { viewIsChunk = True
-    , viewChunkPosition = Just ChunkPositionFirst
-    }
+chunkView content toolCalls chunks metadata =
+  MessageView
+      { viewContent = content
+      , viewToolCalls = toolCalls
+      , viewToolCallChunks = chunks
+      , viewInvalidToolCalls = []
+      , viewAdditionalKwargs = Map.empty
+      , viewResponseMetadata = Map.empty
+      , viewChunkPosition = Just ChunkPositionFirst
+      , viewIsChunk = True
+      }
+      { viewResponseMetadata = metadata
+      }
 
 spec :: Spec
 spec =
@@ -90,13 +109,13 @@ spec =
                 ]
             view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("text" :: Text)
                     , "text" .= ("Main header" :: Text)
-                    , "citations" .= toJSON [citation]
+                    , "citations" .= arr [citation]
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -128,12 +147,12 @@ spec =
       it "keeps a text item without citations no annotations" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("text" :: Text)
                     , "text" .= ("Plain" :: Text)
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -154,13 +173,13 @@ spec =
       it "gives a thinking item a reasoning block with the signature extra" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("thinking" :: Text)
                     , "thinking" .= ("reasoning text" :: Text)
                     , "signature" .= ("sig_1" :: Text)
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -181,12 +200,12 @@ spec =
       it "gives a refusal item a refusal block of its text" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("refusal" :: Text)
                     , "refusal" .= ("I cannot help with that." :: Text)
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -207,14 +226,14 @@ spec =
       it "gives a tool_use item a tool-call block with its arguments" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("tool_use" :: Text)
                     , "id" .= ("call_1" :: Text)
                     , "name" .= ("get_weather" :: Text)
                     , "input" .= object ["city" .= ("Nassau" :: Text)]
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -235,14 +254,14 @@ spec =
       it "renames the code_execution server tool to code_interpreter" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("server_tool_use" :: Text)
                     , "id" .= ("call_s1" :: Text)
                     , "name" .= ("code_execution" :: Text)
                     , "input" .= object ["code" .= ("print(\"hi\")" :: Text)]
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -264,14 +283,14 @@ spec =
       it "keeps the name of a non-code_execution server tool" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("server_tool_use" :: Text)
                     , "id" .= ("call_s2" :: Text)
                     , "name" .= ("web_search" :: Text)
                     , "input" .= object []
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -292,7 +311,7 @@ spec =
       it "gives an mcp_tool_use item a remote_mcp call with the tool name extra" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("mcp_tool_use" :: Text)
                     , "id" .= ("call_m1" :: Text)
@@ -300,7 +319,7 @@ spec =
                     , "input" .= object ["arg" .= ("x" :: Text)]
                     , "index" .= (0 :: Int)
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -372,14 +391,14 @@ spec =
       it "gives an anthropic tool result an error status from is_error" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("anthropic.tool_result" :: Text)
                     , "tool_use_id" .= ("call_1" :: Text)
                     , "content" .= object ["text" .= ("result text" :: Text)]
                     , "is_error" .= (True :: Bool)
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -392,7 +411,7 @@ spec =
                   , serverToolResultBlockToolCallId = "call_1"
                   , serverToolResultBlockStatus = ServerToolStatusError
                   , serverToolResultBlockOutput =
-                      object ["text" .= ("result text" :: Text)]
+                      Just (object ["text" .= ("result text" :: Text)])
                   , serverToolResultBlockIndex = Nothing
                   , serverToolResultBlockExtras =
                       Map.fromList [("block_type", String "anthropic.tool_result")]
@@ -403,14 +422,14 @@ spec =
       it "gives a tool result an error status from the error code" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("bedrock.tool_result" :: Text)
                     , "tool_use_id" .= ("call_2" :: Text)
                     , "content" .= String ""
                     , "error_code" .= ("bad_request" :: Text)
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -433,13 +452,13 @@ spec =
       it "gives a successful tool result the success status" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("anthropic.tool_result" :: Text)
                     , "tool_use_id" .= ("call_3" :: Text)
                     , "content" .= String "ok"
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -451,7 +470,7 @@ spec =
                   { serverToolResultBlockId = Nothing
                   , serverToolResultBlockToolCallId = "call_3"
                   , serverToolResultBlockStatus = ServerToolStatusSuccess
-                  , serverToolResultBlockOutput = String "ok"
+                  , serverToolResultBlockOutput = Just (String "ok")
                   , serverToolResultBlockIndex = Nothing
                   , serverToolResultBlockExtras =
                       Map.fromList [("block_type", String "anthropic.tool_result")]
@@ -463,7 +482,7 @@ spec =
       it "gives a base64 document a file block" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("document" :: Text)
                     , "source"
@@ -472,7 +491,7 @@ spec =
                           , "media_type" .= ("text/plain" :: Text)
                           ]
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -495,12 +514,12 @@ spec =
       it "gives a url document a file block of the url" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("document" :: Text)
                     , "source" .= object ["url" .= ("https://example.com/doc.pdf" :: Text)]
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -523,12 +542,12 @@ spec =
       it "gives a file_id document a file block of the file identifier" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("document" :: Text)
                     , "source" .= object ["file_id" .= ("abc123" :: Text)]
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -551,13 +570,13 @@ spec =
       it "gives a text document a plain-text block" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("document" :: Text)
                     , "source" .= object ["data" .= ("Doc content" :: Text)]
                     , "title" .= ("My Doc" :: Text)
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -583,7 +602,7 @@ spec =
       it "gives a base64 image an image block of the base64 data" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("image" :: Text)
                     , "source"
@@ -592,7 +611,7 @@ spec =
                           , "media_type" .= ("image/png" :: Text)
                           ]
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -615,12 +634,12 @@ spec =
       it "gives a url image an image block of the url" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("image" :: Text)
                     , "source" .= object ["url" .= ("https://example.com/img.png" :: Text)]
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -643,12 +662,12 @@ spec =
       it "gives a file_id image an image block of the file identifier" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("image" :: Text)
                     , "source" .= object ["file_id" .= ("img_ref" :: Text)]
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -672,12 +691,12 @@ spec =
       it "keeps an unknown block typed non-standard" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("weird_block" :: Text)
                     , "foo" .= ("bar" :: Text)
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -697,13 +716,13 @@ spec =
       it "lifts the item index of a non-standard block" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("weird_block" :: Text)
                     , "foo" .= ("bar" :: Text)
                     , "index" .= (3 :: Int)
                     ]
-                ]
+                ])
                 []
                 []
                 Map.empty
@@ -718,11 +737,13 @@ spec =
         let view =
               wholeView (String "") [] []
                 ( Map.fromList
-                    [("stop_reason", String "refusal")
-                    , "stop_details" .= object
-                        [ "explanation" .= ("I'm sorry." :: Text)
-                        , "category" .= ("severe" :: Text)
-                        ]
+                    [ ("stop_reason", String "refusal")
+                    , ("stop_details", Object
+                        ( fromList
+                            [ ("explanation", String "I'm sorry.")
+                            , ("category", String "severe")
+                            ]
+                            :: KeyMap Value))
                     ]
                 )
             result = translateMessage anthropicTranslator view
@@ -742,12 +763,12 @@ spec =
       it "does not append a refusal block when the content already has one" $ do
         let view =
               wholeView
-                Array
+                (arr
                   [ object
                     [ "type" .= ("refusal" :: Text)
                     , "refusal" .= ("Already refused." :: Text)
                     ]
-                ]
+                ])
                 []
                 []
                 ( Map.fromList [("stop_reason", String "refusal")] )

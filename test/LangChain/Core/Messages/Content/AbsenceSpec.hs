@@ -1,9 +1,9 @@
 module LangChain.Core.Messages.Content.AbsenceSpec (spec) where
 
-import Control.Monad (forM_)
-import Data.Text (Text)
+import Control.Monad (forM_, when)
+import Data.Text (isInfixOf, Text, unpack)
 import qualified Data.Text.IO as TIO
-import Test.Hspec (Spec, describe, it, shouldNotContain)
+import Test.Hspec (Spec, describe, expectationFailure, it)
 
 -- | The tests that the content-block modules carry no artifact of the upstream
 -- Python implementation they were adapted from.
@@ -12,7 +12,9 @@ spec = describe "LangChain.Core.Messages.Content portability" $ do
   forM_ contentModules $ \path ->
     it (path <> " carries no upstream-only artifact") $ do
       source <- TIO.readFile path
-      mapM_ (\pattern -> source `shouldNotContain` pattern) forbiddenPatterns
+      forM_ forbiddenPatterns $ \pattern -> do
+        when (source `isInfixOf` pattern) $
+          expectationFailure (path <> " contains forbidden pattern " <> unpack pattern)
 
 -- | The content-block modules, excluding the aggregator @Content.hs@.
 contentModules :: [FilePath]

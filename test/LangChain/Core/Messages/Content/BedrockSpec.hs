@@ -1,6 +1,6 @@
 module LangChain.Core.Messages.Content.BedrockSpec (spec) where
 
-import Data.Aeson (Value (..), Array, object, (.=))
+import Data.Aeson (Value (..), object, (.=), decode, encode, ToJSON)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -17,6 +17,14 @@ import LangChain.Core.Messages.Content.Translate
   , Translator (..)
   )
 import Test.Hspec (Spec, describe, it, shouldBe)
+
+-- | A JSON array value built from a Haskell list. Avoids the `Array`
+-- type/constructor clash in this module, where `Array [..]` otherwise
+-- resolves to the `Data.Aeson` type synonym instead of the constructor.
+arr :: ToJSON a => a -> Value
+arr x = case decode (encode x) of
+  Just v -> v
+  Nothing -> error "arr: expected valid JSON"
 
 -- | The view of a whole Bedrock message with the given fields.
 mkView :: Value -> [Value] -> [Value] -> Map Text Value -> MessageView
@@ -58,7 +66,7 @@ spec =
               , "args" .= object ["x" .= ("1" :: Text)]
               , "type" .= ("tool_call" :: Text)
               ]
-      translateMessage bedrockTranslator (claudeView (Array [toolUse]) [outerCall] [])
+      translateMessage bedrockTranslator (claudeView (arr [toolUse]) [outerCall] [])
         `shouldBe` Just
           [ ToolCallBlock
               ( ToolCallContentBlock
