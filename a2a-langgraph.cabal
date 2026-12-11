@@ -225,6 +225,7 @@ test-suite spec
                   , LangChain.Core.Messages.BaseSpec
                   , LangChain.Core.Messages.ChatSpec
                   , LangChain.Core.Messages.ContentSpec
+                   , LangChain.Core.Messages.Content.AbsenceSpec
                    , LangChain.Core.Messages.Content.AnthropicSpec
                   , LangChain.Core.Messages.Content.BedrockConverseSpec
                    , LangChain.Core.Messages.Content.BedrockSpec

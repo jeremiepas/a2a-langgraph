@@ -36,6 +36,7 @@ import LangChain.Core.Messages.Content.GroqSpec qualified as GroqSpec
 import LangChain.Core.Messages.Content.LangChainV0Spec qualified as LangChainV0Spec
 import LangChain.Core.Messages.Content.NormalizeSpec qualified as NormalizeSpec
 import LangChain.Core.Messages.Content.OpenAISpec qualified as OpenAISpec
+import LangChain.Core.Messages.Content.AbsenceSpec qualified as ContentAbsenceSpec
 import LangChain.Core.Messages.Content.RegistrySpec qualified as RegistrySpec
 import LangChain.Core.Messages.ContentSpec qualified as MessagesContentSpec
 import LangChain.Core.Messages.FunctionSpec qualified as MessagesFunctionSpec
@@ -154,6 +155,7 @@ main = hspec $ do
   NormalizeSpec.spec
   OpenAISpec.spec
   RegistrySpec.spec
+  ContentAbsenceSpec.spec
   MessagesFunctionSpec.spec
   MessagesHumanSpec.spec
   MessagesLicenseSpec.spec
