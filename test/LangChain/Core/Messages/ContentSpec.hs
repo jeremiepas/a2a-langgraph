@@ -308,6 +308,10 @@ spec = describe "LangChain.Core.Messages.Content" $ do
     it "reads and writes an object of every kind back unchanged" $
       map (roundTrips . snd) blockObjects `shouldBe` map snd blockObjects
 
+    it "round-trips a mixed array of blocks through the state-graph messageContent shape" $ do
+      let messageContent = blocksToValue blocks
+      blocksFromValue messageContent `shouldBe` blocks
+
   describe "an unknown provider block" $
     it "is kept as a non-standard block whose value is the same object" $ do
       let value = object ["type" .= ("thinking" :: Text), "thinking" .= ("hm" :: Text)]
