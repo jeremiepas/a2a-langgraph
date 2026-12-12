@@ -9,7 +9,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Test.Hspec (Spec, describe, it, shouldBe)
 
-import LangChain.Core.Runnables.Base (ValueRunnable, fromFunction, invoke)
+import LangChain.Core.Runnables.Base (Runnable (..), ValueRunnable, fromFunction, invoke)
 import LangChain.Core.Runnables.Config (Error (..), RunnableConfig (..), defaultRunnableConfig)
 import LangChain.Core.Runnables.History
   ( HistoryOptions (..)
@@ -39,6 +39,10 @@ echoHuman :: ValueRunnable
 echoHuman = fromFunction $ \v -> case v of
   Array items -> String ("you said: " <> T.intercalate "\n" (contents "human" (toList items)))
   _ -> String "unexpected"
+
+-- | A runnable that always fails.
+failingRunnable :: ValueRunnable
+failingRunnable = Runnable Nothing (\_ _ -> Left (Error "boom")) Nothing Nothing
 
 -- | A hand-written 'MessageHistory' over an in-memory list of messages.
 newMemoryHistory :: [a] -> IO (MessageHistory a)
@@ -120,12 +124,21 @@ spec = describe "MessageHistory" $ do
         `shouldBe` Right (object ["answer" .= ("yes" :: Text), "other" .= (1 :: Int)])
       stored <- historyMessages store
       stored `shouldBe` [humanMessage "hi", aiMessage "yes"]
-    it "fails a missing session_id naming the missing keys" $ do
+    it "fails a missing session_id with the exact error message" $ do
       store <- newMemoryHistory []
       let wrapped = runnableWithMessageHistory defaultHistoryOptions (const (pure store)) echoHuman
       case invoke wrapped defaultRunnableConfig (String "hi") of
-        Left (Error msg) -> T.isInfixOf "session_id" msg `shouldBe` True
+        Left (Error msg) ->
+          msg
+            `shouldBe`
+            "Missing keys ['session_id'] in config['configurable'] Expected keys are ['session_id'].When using via .invoke() or .stream(), pass in a config; e.g., chain.invoke({None: 'foo'}, {'configurable': {'session_id': '[your-value-here]'}})"
         Right _ -> fail "expected a failure"
+    it "does not write to the store when the wrapped runnable fails" $ do
+      store <- newMemoryHistory []
+      let wrapped = runnableWithMessageHistory defaultHistoryOptions (const (pure store)) failingRunnable
+      invoke wrapped sessionConfig (String "hello") `shouldBe` Left (Error "boom")
+      stored <- historyMessages store
+      stored `shouldBe` []
   describe "HistoryOptions" $ do
     it "builds with its fields and reads them back" $ do
       let opts =

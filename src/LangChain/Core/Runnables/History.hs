@@ -27,6 +27,7 @@ import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Foldable (toList)
+import Data.List (sort)
 import Data.Text (Text)
 import qualified Data.Text as T
 import LangChain.Core.Runnables.Base (Runnable (..), ValueRunnable, invoke)
@@ -145,20 +146,47 @@ runnableWithMessageHistory opts factory inner =
       let fields = historyFields opts
           found = [(f, v) | f <- fields, Just v <- [lookup f (metadata config)]]
           missing = [f | f <- fields, f `notElem` map fst found]
+          exampleInput = case historyInputKey opts of
+            Nothing -> "{None: " <> pyString "foo" <> "}"
+            Just key -> pyDict [(key, "foo")]
+          exampleConfigurable = pyDict [(f, "[your-value-here]") | f <- sort missing]
       in if null missing
            then Right found
            else
              Left
                ( Error
                    ( "Missing keys "
-                       <> T.pack (show missing)
-                       <> " in config['configurable']. Expected keys are "
-                       <> T.pack (show fields)
-                       <> ". Pass them by e.g. config={'configurable': {"
-                       <> T.intercalate ", " [T.pack (show f) <> ": '[your-value]'" | f <- missing]
-                       <> "}}"
+                       <> pyList (sort missing)
+                       <> " in config['configurable'] "
+                       <> "Expected keys are "
+                       <> pyList (sort fields)
+                       <> ".When using via .invoke() or .stream(), pass in a config; "
+                       <> "e.g., chain.invoke("
+                       <> exampleInput
+                       <> ", "
+                       <> "{"
+                       <> pyString "configurable"
+                       <> ": "
+                       <> exampleConfigurable
+                       <> "}"
+                       <> ")"
                    )
                )
+
+-- | The Python representation of a string: single-quoted.
+pyString :: Text -> Text
+pyString s = "'" <> s <> "'"
+
+-- | The Python representation of a list of strings.
+pyList :: [Text] -> Text
+pyList xs = "[" <> T.intercalate ", " (map pyString xs) <> "]"
+
+-- | The Python representation of a dict of strings to strings.
+pyDict :: [(Text, Text)] -> Text
+pyDict pairs =
+  "{"
+  <> T.intercalate ", " (map (\(k, v) -> pyString k <> ": " <> pyString v) pairs)
+  <> "}"
 
 -- | The messages of a value: a string is a human message, a message object a
 -- one-element list, and an array itself. The text of a string is wrapped with
