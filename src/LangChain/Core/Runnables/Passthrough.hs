@@ -9,17 +9,29 @@
 -- input and then returns the input; 'runnableAssign', which merges the output of
 -- a parallel map of runnables into a dictionary input; and 'runnablePick', which
 -- picks the values of one or more keys from a dictionary input.
+-- 'RunnablePick' is the serializable identity of a pick (serialization change):
+-- the writer records the picked keys and the reader builds the value back.
 module LangChain.Core.Runnables.Passthrough
   ( runnablePassthrough
   , passthroughTap
   , runnableAssign
   , runnablePick
+  , RunnablePick (..)
   ) where
 
 import Data.Aeson (Value (..), object)
+import qualified Data.Map.Strict as Map
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Text (Text)
+import LangChain.Core.Load.Serializable
+  ( LCField (..)
+  , LCValue (..)
+  , LCSerializable (..)
+  , LoadError (..)
+  , Loaded (..)
+  , objectFields
+  )
 import LangChain.Core.Runnables.Base
   (Runnable (..), ValueRunnable, fromFunction, invoke, runnableParallel)
 import LangChain.Core.Runnables.Config (Error (..))
@@ -105,3 +117,40 @@ runnablePick keys =
             [] -> Right Null
             _ -> Right (object picked)
       _ -> Left (Error "The input to RunnablePassthrough.assign() must be a dict.")
+
+-- | A runnable that picks keys from a dictionary input.
+--
+-- The keys are kept in the order the caller declared them. A single key picks
+-- the value of that key; several keys pick the subset of the input that holds
+-- them, following the Python @RunnablePick@.
+newtype RunnablePick = RunnablePick
+  { -- | The keys the runnable picks, in order.
+    runnablePickKeys :: [Text]
+  }
+  deriving stock (Eq, Show)
+
+-- | The LangChain identifier and constructor arguments of a runnable pick.
+--
+-- The identifier is the current @passthrough@ module path, so an identifier
+-- written by the JavaScript package or by the old schema is translated to it
+-- before this decoder is called. The @keys@ argument is required and is always
+-- written as a JSON array.
+instance LCSerializable RunnablePick where
+  lcId _ = ["langchain_core", "runnables", "passthrough", "RunnablePick"]
+  lcIsSerializable _ = True
+  lcToKwargs pick =
+    objectFields
+      [ LCField
+          { lcFieldName = "keys"
+          , lcFieldRequired = True
+          , lcFieldDefault = Nothing
+          , lcFieldValue = LCList (map (LCPlain . String) (runnablePickKeys pick))
+          }
+      ]
+  lcFromKwargs kwargs = case Map.lookup "keys" kwargs of
+    Just (LoadedArray values) -> RunnablePick <$> traverse textOf values
+    _ -> Left (LCInvalidShape "keys")
+    where
+      textOf = \case
+        LoadedString key -> Right key
+        _ -> Left (LCInvalidShape "keys")

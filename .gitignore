@@ -9,3 +9,9 @@ dist-release/
 cabal.project.local
 cabal.project.local~
 .ghc.environment.*
+# working files of the build agents; never part of the library
+.opencode/
+libci-*.log
+
+# agent runner state
+.opencode/

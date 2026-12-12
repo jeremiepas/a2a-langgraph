@@ -102,6 +102,49 @@ namespaces, its pending writes and its parent link; listing with filters, cursor
 deleting a thread or a run; copying a thread; pruning with `keep_latest` or `delete`; and replaying
 the channel history up to a checkpoint.
 
+## Using the SQLite checkpoint saver
+
+Run the checkpoint conformance suite against the SQLite Saver:
+
+```haskell
+{-# LANGUAGE OverloadedStrings #-}
+
+import Data.Text (Text)
+import LangGraph.Checkpoint.Base (CheckpointSaver, checkpointSerdeConfig)
+import LangGraph.Checkpoint.Conformance (conformanceSpec)
+import LangGraph.Checkpoint.Conformance.Capabilities
+  ( Capability
+      ( CapDeleteThread
+      , CapDeltaChannelHistory
+      , CapGetTuple
+      , CapList
+      , CapPut
+      , CapPutWrites
+      )
+  )
+import LangGraph.Checkpoint.Conformance.Initializer (checkpointerTest, declaring)
+import LangGraph.Checkpoint.Sqlite (newSqliteSaver, sqliteCheckpointSaver)
+import Test.Hspec (hspec)
+
+main :: IO ()
+main = hspec $ conformanceSpec $
+  declaring
+    [ CapPut
+    , CapPutWrites
+    , CapGetTuple
+    , CapList
+    , CapDeleteThread
+    , CapDeltaChannelHistory
+    ]
+    (checkpointerTest "SqliteSaver" newSaver)
+  where
+    newSaver :: IO (CheckpointSaver Text)
+    newSaver =
+      sqliteCheckpointSaver <$> newSqliteSaver checkpointSerdeConfig "checkpoints.db"
+```
+
+`newSqliteSaver` creates a saver backed by a SQLite file. The `SqliteSaver` module also exports `newSqliteSaverFromConnection` and `withSqliteSaver`, which can be used when an existing connection is already available.  The SQLite saver implements all standard checkpoint capabilities – `put`, `put_writes`, `get_tuple`, `list`, `delete_thread`, and `delta_channel_history`.  Operations that finish on a write commit the transaction before returning.  Unsupported operations such as `delete_for_runs`, `copy_thread` and `prune` will return a `SaverUnsupported` error.
+
 ### Run the suite
 
 `conformanceSpec` turns a registration into an hspec `Spec`. Each declared capability that is not
@@ -312,6 +355,103 @@ is unknown is an `UnsupportedCipher`, and a payload shorter than the 28-byte non
 authentication tag or altered ciphertext is a `DecryptionFailed`; no ciphertext, plaintext or default
 value is returned on failure. `encryptedWithAllowlist` returns a new encrypted serializer that shares
 the cipher and merges the tag into the inner allowlist, and the original keeps its old allowlist.
+
+## Serialization to JSON
+
+The checkpoint serializer in the section above writes a value as a type tag and a payload of bytes.
+The modules of `LangChain.Core.Load` write a LangChain object as a JSON document that a Python
+LangChain program reads back, and read such a document into a typed Haskell value. One rule keeps
+the two worlds safe: on read, only the identifiers the caller declared are ever built, and every
+secret comes from the caller rather than from the payload.
+
+The change is six modules. `LangChain.Core.Load` re-exports the public names of the other five so a
+caller can import one module; `LangChain.Core.Load.Serializable` holds the `LCSerializable`
+declaration a type implements and the writer `toSerialized`, together with the `Loaded` value a
+typed read recovers and the `LoadError` a refusal returns; `LangChain.Core.Load.Dump` holds the
+`Dumpable` class and `dumps` that render a value as JSON text; `LangChain.Core.Load.Load` holds the
+reader `loads` and `loadAs`, the `Registry` of allowed identifiers and the `LoadPolicy` that tunes a
+read; `LangChain.Core.Load.Mapping` translates an old identifier to the current one before
+construction; and `LangChain.Core.Load.Validation` holds the escaping that keeps a user dictionary
+from being read as an object and the Jinja2 template refusal.
+
+### The wire format
+
+A serializable object is written as a JSON object with four keys. `lc` is the integer `1`, `type`
+is the text `"constructor"`, `id` is the identifier as a list of text segments and `kwargs` is the
+object of constructor arguments. The identifier is the type's namespace followed by its type name,
+so a `Point` in the `["my", "app"]` namespace carries `["my", "app", "Point"]`.
+
+A field is written when it is required, and when it is optional only if its value is truthy or
+differs from the type's declared default; a field that holds a secret is written even though it is
+optional. Each field named in the type's secret map is replaced by the marker
+`{"lc": 1, "type": "secret", "id": [<secret id>]}`, whose text never contains the secret value. A
+type that does not opt in, and any value that is neither such an object nor JSON itself, is written
+as `{"lc": 1, "type": "not_implemented", "id": <identifier>, "repr": <text or null>}`, which is
+never an error. A plain dictionary that looks like the object format — one that carries an `lc` key
+or whose only key is `__lc_escaped__` — is wrapped as `{"__lc_escaped__": <the dictionary>}`, so it
+survives a round trip as plain data and is never built into an object on read.
+
+### Writing a value
+
+`LangChain.Core.Load.Dump` carries the `Dumpable` class, with instances for the JSON `Value`, for
+lists and maps, and for the primitives that make up a payload. `dumpd` writes a `Dumpable` to a
+`Value` and `dumps` writes it to text; the text form takes a `DumpsOptions` that turns on
+two-space or four-space pretty printing. `dumps` accepts no caller-supplied default encoder, so a
+value that is neither JSON nor serializable always takes the `not_implemented` form and is never
+replaced by a caller's fallback.
+
+### Declaring a serializable type
+
+A Haskell type takes part by implementing the `LCSerializable` declaration of
+`LangChain.Core.Load.Serializable`. The declaration gives the identifier, the secret map, the extra
+attributes that are added to the constructor arguments after the fields, the constructor arguments
+the value writes, and a decoder that rebuilds the value from those arguments. `lcNamespace` supplies
+the namespace every identifier of the type shares, and `toSerialized` returns the JSON object the
+wire format expects. A type that implements only `lcId` writes the `not_implemented` form, so an
+opt-out is the default and opting in is explicit.
+
+A caller builds the identifiers a read may construct as a `Registry` from
+`LangChain.Core.Load.Load`, either from the types it permits with `registryFromTypes`, or with
+the ready-made `messagesRegistry` for the modern message types or `coreRegistry` for the ported core
+types; an empty registry refuses every object.
+
+### Reading with an allowlist
+
+`LangChain.Core.Load.Load` reads a JSON document back with `loads`, and reads it at a specific type
+with `loadAs`. The reader walks a constructor, a secret marker, a not-implemented object, a plain
+dictionary, a list or a scalar, and builds an object only when its identifier is in the allowed
+`Registry`. An identifier that is not declared is refused with a `LoadError` that names it, and the
+reader never imports a name, resolves a path or returns the raw payload; the first segment of the
+identifier must be a namespace in the allowed set, so a root identifier such as `["langchain"]` is
+never built. Before construction the reader translates an old identifier to the current one with the
+mapping table of `LangChain.Core.Load.Mapping`, and calls the caller's validator with the identifier
+and the constructor arguments first, so a validator can refuse a payload before anything is built.
+
+A read is a `LoadError` on any refusal. `LCIdentifierNotAllowed` names a refused identifier,
+`LCTooDeep` reports a value nested more than `200` levels deep, `LCNotSerializable` reports a
+not-implemented object the caller did not ask to ignore, and `LCJsonError` reports a document that is
+not valid JSON. A caller tunes the read through a `LoadPolicy`: `withSecrets` supplies the map a
+secret marker is resolved against, `withMaxDepth` changes the depth limit,
+`withIgnoreUnserializableFields` turns a not-implemented object into `null`, and `withValidator`
+supplies the check that runs before construction. `defaultPolicy` refuses a `template_format` of
+`"jinja2"` and allows `"f-string"`; the `messagesPolicy` and `corePolicy` pair a ready-made registry
+with those defaults.
+
+### Secrets
+
+A secret marker is resolved by looking its secret id up in the map `withSecrets` supplies; an id
+that is absent becomes `null`. The reader reads a secret value from no payload, from no environment
+and from no other source, so a marker with an id the caller did not pass is always `null`.
+
+### Old identifiers and caller mappings
+
+The mapping table of `LangChain.Core.Load.Mapping` translates the identifiers a caller might still
+write — the messages, generations, agent actions and runnables this library ports — to the ones the
+current instances declare: `serializableMapping`, `ogSerializableMapping`, `oldCoreNamespacesMapping`
+and `jsSerializableMapping`, kept to the rows of the ported types. `resolveId` performs the
+translation and `legacyIdsFor` inverts it, and `withMapping` adds a caller's own translation. An
+entry is present only when the type is ported, so an identifier whose current type is not ported is
+refused even with the most permissive registry.
 
 ## Caches
 
@@ -610,6 +750,650 @@ backward edge with `.`.
 `LangChain.Core.Runnables.Iter` provides iterator helpers. `tee` splits one iterator into independent copies,
 and `batchIterate` groups an iterator into batches.
 
+## Messages
+
+The message layer gives the library the values that chat models, tools and graphs exchange: the
+message types and their JSON form, the tool calls and usage metadata a model returns, the chunks a
+streaming model yields and the merge that turns chunks into a message, and the utilities that
+convert, filter, merge and trim a conversation. It is a port of the message layer of
+`langchain-core` 1.8.6, following `langchain_core.messages` and `langchain_core.utils`. It lives in
+the modules under `LangChain.Core.Messages`:
+
+- `LangChain.Core.Messages.Base`: the `Content` of a message, the `BaseMessage` record, the
+  `{type, data}` JSON writer and reader, and the identifier helpers.
+- `LangChain.Core.Messages.Human`: the human message and its chunk.
+- `LangChain.Core.Messages.System`: the system message and its chunk.
+- `LangChain.Core.Messages.AI`: the AI message and chunk, its tool calls, invalid tool calls and
+  usage.
+- `LangChain.Core.Messages.Tool`: the tool call, its chunk, the invalid tool call, the tool message
+  and its chunk, and the tool parsers.
+- `LangChain.Core.Messages.Chat`: the role-tagged chat message and its chunk.
+- `LangChain.Core.Messages.Function`: the function message and its chunk.
+- `LangChain.Core.Messages.Modifier`: the remove message.
+- `LangChain.Core.Messages.Notification`: the agent-harness notification metadata.
+- `LangChain.Core.Messages.Types`: the `Message` and `MessageChunk` sums, the `Role`, the
+  `MessageStatus` and the generic accessors.
+- `LangChain.Core.Messages.Merge`: the merge rules for nested data and lists.
+- `LangChain.Core.Messages.Usage`: the usage metadata and the recursive integer operation.
+- `LangChain.Core.Messages.Utils`: the conversion from input forms, the dictionary reader, the
+  buffer string, the filters, the run merge, the trimming, the OpenAI format and the approximate
+  token counter.
+
+The umbrella `LangChain.Core.Messages` re-exports the modules and the reconciliation names the state
+graph and the streaming layer switch on by import.
+
+### The message record and its JSON form
+
+Every message is a record with the fields of the Python `BaseMessage`: the content, the additional
+data, the response metadata, the message type, an optional name and an optional identifier. The
+additional data and the response metadata default to an empty object, and the identifier accepts a
+number and stores it as text. The content is either a text or an ordered list of content blocks, and
+it is readable as one text with `messageText`, which returns a text unchanged and joins the string
+elements and the `text` of the `text` blocks of a list, ignoring every other block.
+
+A message is written as a JSON object with a `type` key holding the message type and a `data` key
+holding every field, and that object reads back into an equal message. `messageToJson` and
+`messageFromJson` write and read that form, and `messageToObject` and `messagesToObject` write one
+message or a list of messages to a value. A human message with content `Hi`, identifier `m1` and name
+`bob` is, in that form,
+
+```json
+{"type": "human", "data": {"content": "Hi", "additional_kwargs": {}, "response_metadata": {}, "type": "human", "name": "bob", "id": "m1"}}
+```
+
+An identifier that is absent when a message is built is filled with one. `ensureId` generates a
+version 4 UUID, and `lcAutoPrefix` and `lcIdPrefix` name the `lc_` and `lc_run-` prefixes an
+identifier may carry, so a generated identifier starts with `lc_`.
+
+### The message types and their names
+
+The library provides the message types of the Python `human`, `system`, `ai`, `chat`, `function` and
+`modifier` modules, each with the type name that identifies it in JSON: `human`, `system`, `ai`,
+`chat`, `function` and `remove`. A chat message carries a required role, a function message a
+required name, and a remove message the identifier of the message to remove, an empty content, and a
+constructor that refuses a content. Each message type also has a chunk variant whose type name takes
+the `MessageChunk` suffix, so a streaming model yields a `HumanMessageChunk`, an `AIMessageChunk` and
+so on through the `SystemMessageChunk`, `ChatMessageChunk`, `FunctionMessageChunk` and
+`ToolMessageChunk` variants.
+
+`LangChain.Core.Messages.Types` holds the `Message` and `MessageChunk` sums that unify the types, the
+`Role`, the `MessageStatus` of a tool message, and the generic accessors that read the identifier,
+name, content, role, tool calls, tool-call identifier and status from any message. The role
+constructors kept for callers are `Human`, `Assistant`, `System` and `Tool`.
+
+### Tool calls on an AI message
+
+A `ToolCall` is a tool name, a JSON argument object and an optional identifier, and its factory sets
+the `type` marker to `tool_call`. An `InvalidToolCall` carries a name, raw argument text, an optional
+identifier and an optional error text. An `AIMessage` holds a `tool_calls` list and an
+`invalid_tool_calls` list. A tool call given as a plain object is completed with the `type` marker.
+
+When an AI message carries no explicit tool calls but its additional data holds raw provider calls
+under `additional_kwargs["tool_calls"]`, `defaultToolParser` reads the OpenAI `function` shape: a
+call whose `function.arguments` is valid JSON becomes a tool call with the parsed argument object,
+and a call whose arguments are not valid JSON becomes an invalid call that keeps the raw argument
+text and no error text. `defaultToolChunkParser` applies the same split to a chunk.
+
+### The tool message that answers a call
+
+A `ToolMessage` answers a tool call. It carries the `tool_call_id` of the call it answers, a content,
+an optional artifact that is not sent to the model, and a status of either `success` or `error` that
+defaults to `success`; `ToolMessageChunk` carries the same fields for a stream. A content that is a
+tuple becomes a list, a content that is neither text nor a list is converted to text, and a list
+element that is neither text nor an object is converted to text. A call identifier given as a number
+or a UUID is stored as text.
+
+### Usage metadata
+
+`UsageMetadata` is a record with the required `input_tokens`, `output_tokens` and `total_tokens`
+counts and optional `input_token_details` and `output_token_details` objects. The input details hold
+the `audio`, `cache_creation` and `cache_read` counts plus any provider-specific integer key, and the
+output details hold the `audio` and `reasoning` counts plus any provider-specific integer key. The
+details may omit any key and need not sum to the full count. The record has a JSON writer and reader,
+so a provider answer such as `{"input_tokens": 350, "output_tokens": 240, "total_tokens": 590}` with
+its detail objects reads into the three counts and the detail maps.
+
+### Adding and subtracting usage
+
+`addUsage` and `subtractUsage` combine two usages. Adding two absent usages gives zero for the three
+required counts, and adding one absent usage to a present one returns the present usage unchanged.
+Adding two present usages adds the three counts and recursively adds every matching integer in the
+detail objects, keeping a key that only one side holds. Subtracting applies the same recursion with
+`max(left - right, 0)`, so no count becomes negative.
+
+`dictIntOp` implements the recursive operation. It accepts only integers and nested objects, keeps a
+key that only one side holds, fails on any other value type, and fails when it goes deeper than its
+maximum depth of 100 levels.
+
+### Tool call chunks and their merge into a tool call
+
+A `ToolCallChunk` is a record with an optional name, optional raw argument text, an optional
+identifier and an optional index, and its factory sets the `type` marker to `tool_call_chunk`. An
+`AIMessageChunk` holds a list of tool call chunks. When two chunks have the same index that is not
+absent, adding them concatenates their text fields; a chunk without a matching index stays separate.
+
+An AI message chunk parses each of its tool call chunks into a tool call: the raw arguments are read
+as partial JSON into an object, a missing argument text becomes an empty object, and a chunk whose
+arguments do not parse or do not give an object becomes an invalid tool call. A chunk whose
+`chunk_position` is `last` is treated as the end of the stream, after which the chunks may be read as
+complete tool calls.
+
+### Adding message chunks
+
+`addMessageChunk` adds two chunks of the same type, or one chunk and a list of chunks of that type,
+and produces one chunk of that type. The contents merge with `mergeContent`: two texts concatenate; a
+text followed by a list becomes a list that starts with the text; two lists merge element by element;
+a list followed by a text appends the text to the list's last text element, or adds a new element
+when the last element is not text; an empty text changes nothing. The additional data and the
+response metadata merge with the dictionary rules.
+
+A chat chunk refuses another chat chunk with a different role, a function chunk another function
+chunk with a different name, and a tool chunk another tool chunk with a different call identifier. A
+tool chunk also merges its artifact and has status `error` when either side is `error`. Adding a
+value that is not a chunk fails with a type error.
+
+### Adding AI message chunks
+
+`addAIMessageChunks` adds AI message chunks. The content, additional data and response metadata merge
+as for any chunk, and the tool call chunks merge with the list rules, so fragments with the same
+index join. The usage metadata is the recursive sum of every chunk that has it.
+
+The identifier is chosen by preference: a provider-assigned identifier that starts with neither
+`lc_` nor `lc_run-` wins immediately, then an identifier that starts with `lc_run-`, then any other
+identifier, and an absent identifier loses to any present one. The `chunk_position` is `last` when
+any added chunk has it, and absent otherwise.
+
+### The merge rules for nested data and lists
+
+`mergeDicts` merges two objects. It adds a missing key from the right side, replaces a left null with
+a non-null right value, ignores a right null, and fails when the two values have different types.
+Two texts concatenate, with the special keys `index`, `id`, `output_version` and `model_provider`
+preserved rather than concatenated: an `index` that starts with `lc_` is kept, and `id`,
+`output_version` and `model_provider` are kept when both sides agree. Two objects merge recursively,
+two lists merge with `mergeLists`, an equal value is kept, two different booleans fail, and two
+integers add except that `index`, `created` and `timestamp` take the right value. Any other type
+fails.
+
+`mergeLists` treats an absent list as empty. An element that has an integer index, or a text index
+that starts with `lc_`, merges into the earlier element with that index when their identifiers are
+compatible, that is absent, empty or equal; every other element is appended. A non-standard element
+merges its `value` into the earlier standard element as `extras`, or into the earlier non-standard
+element as `value`.
+
+`mergeObj` merges two single objects. It returns the present one when the other is absent, fails on
+different types, concatenates two texts, merges two objects or two lists, returns two equal objects,
+and otherwise fails.
+
+### Converting input forms to messages
+
+`toMessages`, `convertToMessage` and the `MessageLike` input type convert the accepted message-like
+forms. A message passes through unchanged, a text becomes a human message, and a two-element sequence
+becomes a message of the named role with the second element as content. An object is read from its
+`role` key, or its `type` key when there is no role, and from its `content`, which defaults to empty.
+
+The role names map to messages: `human` and `user` give a human message, `ai` and `assistant` an AI
+message, `system` a system message, `developer` a system message with `__openai_role__` set to
+`developer` in its additional data, `function` a function message, `tool` a tool message and `remove`
+a remove message. An object in the serializable constructor envelope is read structurally and routed
+by an allowlist of the message class names. An object tool call in the OpenAI `function` shape becomes
+a tool call with its argument text parsed as JSON. An unknown role fails with an error naming the
+accepted roles.
+
+### Messages from dictionaries and a chunk to a message
+
+A message is written to a dictionary as an object with a `type` key and a `data` key, and a list of
+messages to a list of such objects. `messagesFromJson` reads a dictionary and dispatches on its
+`type` over the six message types, the six chunk types and the remove message, and fails with an
+error naming the unexpected type otherwise.
+
+`messageChunkToMessage` converts a chunk to its message. A value that is not a chunk is returned
+unchanged. Otherwise the result is the parent message type with the chunk's fields, without the
+chunk's type and, for an AI chunk, without its tool call chunks and chunk position; the parsed tool
+calls are kept.
+
+### The buffer string of a conversation
+
+`getBufferString` renders a list of messages as one text. In the default prefix form each message is
+rendered as its role prefix, a colon, a space and its text, joined by a separator that defaults to a
+newline. The prefixes default to `Human`, `AI`, `System`, `Function` and `Tool` and are configurable.
+A chat message uses its own role as the prefix. An AI message with tool calls appends the text of its
+tool calls after its text, and an AI message with a legacy function call and no tool calls appends
+that function call. Any other message type fails with an error.
+
+The XML form wraps each message in `<message type="role">content</message>`, escapes the text and the
+attribute values, renders an AI message with tool calls as a nested `<content>` and one
+`<tool_call>` per call, and abbreviates a call identifier longer than 64 characters to its first 64
+characters followed by `...`. An unrecognised format fails naming the two supported formats.
+
+### Filtering messages
+
+`filterMessages` accepts include and exclude lists of names, types and identifiers, where a type is
+either the type name or the message type itself. A message is excluded when it matches an exclude
+name, type or identifier. With no include condition a message is included unless excluded; with an
+include condition it is included only when it matches one.
+
+The tool-call filter is either all or a list of call identifiers. All removes every AI message that
+has tool calls and every tool message. A list removes the matching calls from an AI message, removes
+the AI message when no call remains, removes the matching provider `tool_use` blocks from its
+content, and removes the tool messages that answer those calls. Filtering does not change the input
+messages.
+
+### Merging consecutive messages of one type
+
+`mergeMessageRuns` merges consecutive messages of the same type. A run of two or more messages of the
+same type becomes one message, but a tool message is never merged with another tool message. When
+both contents are non-empty texts, the separator, which defaults to a newline, is inserted between
+them; when at least one content is a list, the merged content is a list. The response metadata of a
+later message is cleared before merging, so the first message's response metadata is kept. Tool calls
+are concatenated and the first message's identifier is kept. The input messages are not changed.
+
+### Trimming messages to a token budget
+
+`trimMessages` trims a conversation to a maximum token count. The token counter may be a function
+over the whole list, a function over one message, a model that counts a list of messages, or the
+shortcut `approximate`. The strategy is either `first`, which keeps the first messages within the
+budget, or `last`, which keeps the last messages within the budget and is the default.
+
+An `end_on` type or list of types drops every message after the last occurrence of that type under
+`last`, and every message after the accepted prefix under `first`. A `start_on` type or list of types
+drops every message before the first occurrence of that type under `last`. `include_system` keeps a
+system message at index 0 under `last`. `allow_partial` splits the first message that does not fit,
+keeping its first part under `first` and its last part under `last`, using a caller-supplied text
+splitter that defaults to splitting on newlines. `start_on` and `include_system` are refused with
+`first`. An unknown strategy or token counter shortcut fails with an error.
+
+### Conversion to the OpenAI message format
+
+`convertToOpenAIMessages` converts one message to one OpenAI message object and a sequence to a list
+of them. The role is `assistant` for an AI message, `user` for a human message, `tool` for a tool
+message, `function` for a function message, the chat role for a chat message, and for a system message
+its `__openai_role__` when present and `system` otherwise. The name is copied when present.
+
+An AI message's tool calls become `function` objects with the arguments written as JSON text. A tool
+message's call identifier is copied, and a refusal in the additional data is copied. The identifier
+is copied only when requested. The content follows `text_format` `string`, which keeps a text, joins
+all-text blocks with a newline and otherwise keeps the blocks, or `block`, which wraps a text in one
+text block. An empty content is an empty text under `string` and an empty list under `block`. An
+unrecognised text format fails naming the two supported formats.
+
+### The approximate token counter
+
+`countTokensApproximately` approximates the token count of messages. For each message it counts the
+characters of the content, the role and optionally the name, adds the text of an AI message's tool
+calls when the content is not a list, adds a tool message's call identifier, divides by the
+characters per token (4 by default) and rounds up, then adds the extra tokens per message (3 by
+default). A list content counts text blocks by their `text`, an image block or an image URL block
+costs a fixed number of tokens (85 by default) instead of its characters, and any other block counts
+the text of its value. An empty list counts 0. When tools are given, their JSON schemas are counted
+too.
+
+When usage scaling is requested and every AI message names the same model provider, the count up to
+the most recent AI message that has a total token count is scaled by that total over the approximate
+count, clamped between 1.0 and 1.25. The result is a whole number.
+
+### Notification metadata on a message
+
+`NotificationMetadata` marks a message as added by the agent harness. `addNotificationMetadata`
+returns a copy with the same identifier and content, sets `lc_source` in the additional data to the
+source, and sets `lc_data` to a copy of the data when data is given. Marking removes an earlier
+`lc_source` and `lc_data`.
+
+`getNotificationMetadata` returns the source and a copy of the data when `lc_source` is text, leaves
+out data that is not an object, and returns nothing when `lc_source` is absent or not text. The
+metadata survives the dictionary round trip.
+
+## Content blocks and translators
+
+The message layer stores a message's content as a text or an ordered list of blocks. The
+content-blocks change adds the blocks the providers understand and the translators that map the
+library's blocks to the JSON each provider's API expects. A block the message layer does not
+interpret stays a non-standard block, so an unknown provider block survives a round trip. The change
+lives in the modules under `LangChain.Core.Messages.Content`:
+
+- `LangChain.Core.Messages.Content`: the block sum and its text and non-standard arms, the
+  text-block, citation and annotation records, the block index, and the JSON form the
+  readers and writers use.
+- `LangChain.Core.Messages.Content.Translate`: the translator interface that maps a block to and
+  from a provider's JSON form.
+- `LangChain.Core.Messages.Content.Registry`: the translator registry that holds one translator per
+  provider, keyed by the provider's name.
+- `LangChain.Core.Messages.Content.Normalize`: the normalisation of a message's content blocks.
+- `LangChain.Core.Messages.Content.OpenAI`: the OpenAI translator.
+- `LangChain.Core.Messages.Content.Anthropic`: the Anthropic translator.
+- `LangChain.Core.Messages.Content.Bedrock`: the Bedrock translator.
+- `LangChain.Core.Messages.Content.BedrockConverse`: the Bedrock Converse translator.
+- `LangChain.Core.Messages.Content.GoogleGenAI`: the Google GenAI translator.
+- `LangChain.Core.Messages.Content.GoogleVertexAI`: the Google Vertex AI translator.
+- `LangChain.Core.Messages.Content.Groq`: the Groq translator.
+- `LangChain.Core.Messages.Content.LangChainV0`: the LangChain v0 translator.
+
+### The block sum and its arms
+
+The `ContentBlock` sum in `LangChain.Core.Messages.Content` has the text and the non-standard arms
+the message layer needs. A block the message layer does not interpret stays a non-standard block, so
+an unknown provider block survives a round trip. The provider translators recognise the arms of a
+message by the `type` marker a block's JSON carries: an image block, an image URL block, a thinking
+or reasoning block, and a tool-call block. Each translator reads and writes the fields its provider's
+JSON needs from and to a non-standard block.
+
+### Block factories and the data-block predicate
+
+A text block is built from its text and its optional annotations, identifier and index by the `TextBlock`
+constructor and the `TextContentBlock` fields, and its JSON writer `contentBlockToValue` marks it with
+`type` `text`. A block is read back with `contentBlockFromValue`, which keeps a bare string or a
+`text` object as a text block and every other value as a non-standard block. The list-level readers
+and writers `blocksFromValue` and `blocksToValue` read and write a content list the same way.
+
+A reasoning block is built by `reasoningContentBlock` in `LangChain.Core.Messages.Utils`: it holds
+the thinking text and marks it with `type` `reasoning`. The message layer adds it to the fallback
+parse from `additional_kwargs["reasoning_content"]` when the content does not already carry a
+reasoning block.
+
+`isDataBlock` reports whether a block's JSON object carries data, so a caller can tell a known data
+block from one the layer keeps as data. It is defined in `LangChain.Core.LanguageModels.ChatModels`
+over a block's JSON fields, not over a `ContentBlock`, and it is used when the layer formats blocks
+for tracing.
+
+### The translator interface and the registry
+
+`LangChain.Core.Messages.Content.Translate` defines the translator that maps the library's blocks to
+and from a provider's JSON form. A translator reads a block through the block's JSON writer and writes
+it through the block's JSON reader, and it recognises its own blocks by their `type` marker, so a
+block the translator does not recognise stays non-standard. The `TranslatorRegistry` holds one
+translator per provider, keyed by the provider's name, and a caller asks the registry for a provider
+to get its translator.
+
+### The OpenAI translator
+
+`LangChain.Core.Messages.Content.OpenAI` maps the library's blocks to the OpenAI message content
+form. Its blocks are an image block and a tool-call block: the text block carries the text, the
+annotations and the metadata, the image block carries an image URL and its optional `detail` level,
+and the tool-call block carries the tool name, the JSON argument object, the `id` and the `type`
+marker.
+
+### The Anthropic translator
+
+`LangChain.Core.Messages.Content.Anthropic` maps the library's blocks to the Anthropic message
+content form. Its blocks are a thinking block and a tool-use block: the text block carries the text,
+the annotations and the metadata, the thinking block carries the thinking text with the `thinking`
+marker, and the tool-use block carries the tool name, the JSON argument object, the `id` and the
+`type` marker.
+
+### The Bedrock translator
+
+`LangChain.Core.Messages.Content.Bedrock` maps the library's blocks to the Bedrock message content
+form. Its blocks are a text block and a thinking block: the text block carries the text, the
+annotations and the metadata, and the thinking block carries the thinking text with the Bedrock
+thinking marker.
+
+### The Bedrock Converse translator
+
+`LangChain.Core.Messages.Content.BedrockConverse` maps the library's blocks to the Bedrock Converse
+message content form. It handles the same arms the Bedrock translator uses, rewritten for the
+Converse request shape, which nests the thinking and tool-use blocks under their own objects.
+
+### The Google GenAI translator
+
+`LangChain.Core.Messages.Content.GoogleGenAI` maps the library's blocks to the Google GenAI message
+content form. Its blocks are a thinking block and a tool-calling block: the text block carries the
+text, the annotations and the metadata, the thinking block carries the thinking text, and the
+tool-calling block carries the tool declarations the model is asked to call.
+
+### The Google Vertex AI translator
+
+`LangChain.Core.Messages.Content.GoogleVertexAI` maps the library's blocks to the Google Vertex AI
+message content form. It handles the same arms the Google GenAI translator does, rewritten for the
+Vertex AI request shape.
+
+### The Groq translator
+
+`LangChain.Core.Messages.Content.Groq` maps the library's blocks to the Groq message content form.
+It handles the same arms the Anthropic translator does, rewritten for the Groq request shape.
+
+### The LangChain v0 translator
+
+`LangChain.Core.Messages.Content.LangChainV0` maps the library's blocks to the LangChain v0 message
+form, the format the message layer used before the content blocks. Its blocks are the text block and
+the reasoning block, so a message without the provider arms still converts.
+
+### Normalising content blocks
+
+`LangChain.Core.Messages.Content.Normalize` normalises a message's content blocks. It reads the
+content as its JSON value and rewrites the legacy data blocks into standard blocks, so a message
+read from the old format converts to the new one.
+
+## Embeddings and vector stores
+
+The embedding layer ports the embedding and vector-store half of LangChain `core`: an embedding model
+abstraction, two fake models for tests, the vector helpers the searches share and an in-memory
+vector store that ranks stored documents by cosine similarity. The vector store is independent of the
+long-term store above: it keeps one vector per identifier instead of JSON items per namespace. The
+layer lives in six modules:
+
+- `LangChain.Core.Embeddings`: the embedding model interface.
+- `LangChain.Core.Embeddings.Fake`: two fake models for tests, one pseudo-random and one
+  deterministic.
+- `LangChain.Core.Embeddings.VectorStore`: the entry point that brings the layer under one import.
+- `LangChain.Core.Embeddings.VectorStore.Types`: the document, the stored entry and the in-memory
+  store record.
+- `LangChain.Core.Embeddings.VectorStore.InMemory`: adding, getting, deleting and searching, and
+  saving and loading the store.
+- `LangChain.Core.Embeddings.VectorStore.Utils`: the row-wise cosine similarity of two matrices and
+  the maximal marginal relevance selection.
+
+### The embedding interface
+
+An `Embeddings` model holds two operations, both in `IO`. `embedDocuments` takes a list of texts and
+returns one vector per text, in the same order as the texts, and `embedQuery` takes one text and
+returns a single vector, not a list of vectors. A vector is a list of `Double` whose length is the
+dimension of the model, so a model of dimension 3 answers two texts with two vectors of 3 numbers and
+a query with one vector of 3. The two operations may use different implementations for documents and
+queries, so a query vector is not required to equal the vector of the same text embedded as a
+document. A model returns exactly one vector per text it is given, and `embeddingFunction` presents
+the document operation in the plain function form, a list of texts to a list of vectors.
+
+### The fake models
+
+Both fake models of `LangChain.Core.Embeddings.Fake` are for tests, and both are created from a
+vector size: every vector they return holds exactly that many coordinates.
+
+`fakeEmbeddingModel` draws a new pseudo-random vector on every call, so the same text is no promise
+of the same vector on two calls. It answers a list of texts with one vector per text and a query with
+one vector.
+
+`deterministicEmbeddingModel` derives a seed from the text instead: the SHA-256 hash of the UTF-8
+text, read as an unsigned big-endian integer, modulo 100,000,000. The same text gives the same vector
+on every call, for a query and for a document alike, and two texts that differ give different
+vectors. `deterministicSeed` is that derivation on its own.
+
+### The in-memory store
+
+`newInMemoryVectorStore` creates a store with an embedding model and keeps one `VectorEntry` per
+identifier. An entry holds the identifier, the vector of its text, the document text and the metadata
+object, and the store record exposes the model it was created with, so a search embeds its query with
+that model's query operation. A `Document` is an identifier, a text and a metadata object; a metadata
+object is a JSON value, and a document without one is stored with empty metadata.
+
+### Adding documents, texts and metadata
+
+`addDocuments` embeds the texts of all its documents in one call to the model, then stores the
+entries and returns the identifiers in document order. Adding a document whose identifier already
+exists replaces its entry rather than adding a second one.
+
+An identifier list given to the add is used in document order and wins over the identifier each
+document carries; an empty identifier list behaves like no list, and then the identifier of the
+document is used, with a fresh random version 4 UUID for a document that carries none. A metadata
+list holds one object per text, and a text without metadata is stored with empty metadata. Both
+counts fail closed: when a non-empty identifier list has another length than the documents, or a
+non-empty metadata list another length than the texts, or the model returns another number of vectors
+than it was given texts, the operation fails with a `StoreError` — `StoreVectorCountMismatch` for the
+vector count — and the store is unchanged.
+
+`addTexts` takes bare texts with an optional metadata list and an optional identifier list and runs
+the same rules, and `fromTexts` creates a store from texts: the smallest way to build one for a test.
+
+### Getting and deleting by identifier
+
+`getByIds` returns, for a list of identifiers, the documents that exist, in the order of the requested
+identifiers and skipping the identifiers that do not exist. Each returned document carries the stored
+identifier, text and metadata, and a repeated identifier returns its document again.
+
+`deleteByIds` deletes every requested identifier that exists, ignores the identifiers that do not,
+and leaves the store unchanged when no list is given or the list is empty.
+
+### Similarity search
+
+The four searches read the store and change nothing. `similaritySearch` and
+`similaritySearchWithScore` take a query text, which the model's query operation embeds;
+`similaritySearchByVector` and `similaritySearchWithScoreByVector` take a query vector and never call
+the model, so they also work with a model whose query operation fails. Each search keeps the
+documents its filter accepts, scores them by cosine similarity with the query vector, sorts by
+descending score — documents with equal scores come in ascending identifier order — and returns the
+first `k` documents. `k` defaults to 4: a search returns nothing when `k` is zero or when the store
+is empty, and every document when `k` is larger than the number of documents.
+
+`similaritySearchWithScore` pairs every returned document with its score, the cosine similarity
+between the query vector and the document's vector. A score lies between -1 and 1, an identical text
+scores 1, and the order and the scores are the same as those of the search without scores.
+
+A filter is a predicate on a document with its identifier, text and metadata, and every search takes
+one. It applies before the scores and before the `k`, so a document the filter refuses is never
+scored or returned, and a filter that matches nothing returns nothing. With the texts `foo` and
+`bar` added with the metadata objects whose `id` is 1 and 2, the filter that asks for `id` 1 returns
+only `foo`.
+
+Scoring goes through the row-wise cosine helper below, so it has its limits: a stored document whose
+vector is all zeros scores 0, because the cosine of a zero vector is not a number, and a search whose
+query vector is all zeros fails, because then every score is not a number.
+
+### Maximal marginal relevance
+
+`maxMarginalRelevanceSearch` and `maxMarginalRelevanceSearchByVector` trade relevance for diversity.
+Both first take the best `min(fetch_k, matching documents)` candidates by similarity search with the
+filter — the text form embeds its query first, the vector form never calls the model — then select at
+most `k` of them with the maximal marginal relevance rule and return them in selection order, which
+is not the score order. `k` defaults to 4, `fetch_k` to 20 and `lambda_mult` to 0.5. A search returns
+every candidate when `k` is larger than the number of candidates, and nothing when `k` is zero or
+negative. With the texts `foo`, `foo`, `fou` and `foy`, the first result for the query `foo` is
+`foo` and the second is not the duplicate: the identical text adds nothing over what is already
+selected, so a different text is more useful.
+
+### The vector helpers
+
+`LangChain.Core.Embeddings.VectorStore.Utils` holds the two pure helpers of the searches.
+
+`cosineSimilarityMatrix` computes the row-wise cosine similarity of two matrices of equal width: `n`
+rows against `k` rows give `n * k` scores, each the dot product of the two rows divided by the
+product of their lengths. A score that is not finite becomes 0, and when every score is not a number,
+as with a zero vector, the helper fails with `CosineAllNaN`; a width mismatch fails with
+`CosineDimensionMismatch`. A matrix without rows gives a matrix with one empty row, and a finite
+score lies between -1 and 1 and does not depend on the scale of the vectors.
+
+`maximalMarginalRelevance` selects indices into a list of candidate vectors: the first is the
+candidate with the highest cosine similarity to the query, and each next maximizes
+`lambda_mult * similarity(query, candidate)` minus `(1 - lambda_mult)` times the similarity to the
+closest document already selected, where equal scores pick the lowest index. It returns no indices
+when `k` or the number of candidates is zero or negative, and every candidate when `k` exceeds the
+candidate count. For the query `[1, 0]` against the candidates `[1, 0]`, `[1, 0]` and `[0, 1]`, the
+selection with `lambda_mult` 0.1 is the indices `[0, 2, 1]`.
+
+### Saving and loading
+
+`dumpStore` writes a store to a JSON file: one object keyed by identifier, whose entries hold the
+fields `id`, `vector`, `text` and `metadata` of the stored entries. It creates the parent
+directories of the path when they are missing and writes the file pretty-printed with two spaces.
+`loadStore` reads such a file back with a supplied embedding model and restores the identifiers,
+vectors, texts and metadata without calling the model, so a store that is saved and loaded answers
+the same searches with the same model. A file that does not parse, or that does not have the saved
+shape, fails with a `StoreJsonError` or a `StoreLoadError`.
+
+## Tools
+
+The tool framework lets a caller describe a tool, run it against a model's arguments and convert it
+to the form the OpenAI function-calling API expects. It ports `langchain_core.tools` and lives in
+the modules under `LangChain.Core.Tools`, with the JSON-schema helpers under `LangChain.Core.Utils`:
+
+- `LangChain.Core.Tools.Base`: the tool and its arguments, the response formats, the tool-run
+  context, the result, the tool exception and the tool-error and validation-error policies.
+- `LangChain.Core.Tools`: the umbrella that re-exports the core types plus the construction,
+  invocation, rendering and conversion functions.
+- The `LangChain.Core.Utils` modules: the JSON-schema resolver and the function-calling conversions.
+
+### The tool and its schema
+
+A tool carries a name, a description, an argument schema, a separate tool-call schema, a response
+format, the injected arguments and the error policies, and a call that runs it. The model sees only
+the `properties` of the argument schema, and the tool-call schema leaves out the arguments the model
+does not supply. An `ArgSpec` declares an argument by name, JSON type, required flag and optional
+description; `argsSchema` builds the object schema (a `title`, a `type` of `object`, a `properties`
+object, a `required` list and the tool description) and titles each property with its argument name,
+`toolArgs` exposes the `properties` object, and `toolCallSchema` exposes the schema minus the
+injected arguments, falling back to the tool description when the schema has none. An `InjectedArg`
+(whose marker covers the injected tool-call identifier `tool_call_id`) is never seen by the model, is
+removed from every schema and is supplied by the caller; the callbacks `run_manager` and `callbacks`
+are excluded from every declared schema too.
+
+### Building and calling
+
+A tool is built from a callable, a name, an optional description and an optional schema. The
+description comes from the explicit description, then the schema description, and a tool with neither
+fails. With a schema the tool is structured and accepts any number of arguments; without one it is
+simple and accepts a single argument named `tool_input`. `simpleTool` and `structuredTool` build a
+simple and a structured tool, `simpleToolFromFunction` and `structuredToolFromFunction` build them
+from a callable, and `tool` and `toolWith` build either one, with `toolWith` taking an explicit schema
+that wins over inference and an `infer_schema` flag that forces a simple tool. `invokeTool` runs a
+tool from a text, an argument object or a tool call, validating the arguments against the schema
+first; a simple tool accepts exactly one argument or fails, naming the tool and its arguments.
+
+### Results, messages and response formats
+
+The run reports a `ToolFailure`, a success or a handled tool error. In the `Content` format the
+call's value is the message content; in `ContentAndArtifact` the call must return a pair whose first
+element is the content and second the artifact, and a value that is not a pair fails, naming the
+expected pair and the type returned. A call with an identifier becomes a `ToolMessage` carrying the
+call identifier, the tool name, the content, the optional artifact and a status of success or error;
+a call without an identifier returns its normalised content as a plain value. The normalisation keeps
+text and a list of valid content blocks, materialises a tuple as a list and turns any other value
+into its JSON text.
+
+### Error handling
+
+A tool applies its `handle_tool_error` policy to a `ToolException`: it re-raises the exception when
+the policy is off, uses its message (or the fixed text `Tool execution error`) when the policy is
+`true`, the given text when the policy is text, and a function's result when the policy is a
+function. A handled tool error becomes an error tool message when the call has an identifier, and
+every other exception propagates. The tool applies its `handle_validation_error` policy the same way
+to a validation error raised while checking the arguments, returning `Tool input validation error`
+when the policy is `true`, the given text or a function result otherwise, and marking the run as an
+error; every other exception propagates. The policies are `ToolErrorRaise`, `ToolErrorMessage`,
+`ToolErrorText` and `ToolErrorHandler`, and `ValidationErrorRaise`, `ValidationErrorDefault`,
+`ValidationErrorText` and `ValidationErrorHandler`.
+
+### Injected arguments and rendering
+
+An injected argument is supplied by the caller through the tool run and is never taken from the model
+arguments. When a tool declares the injected tool-call identifier, the run takes it from the call,
+fails when the call is not a full tool call and overwrites any value the model supplied for it.
+`renderTextDescription` renders a tool as `<name> - <description>`, and `renderTextDescriptionAndArgs`
+appends `, args: <properties>`, where the schema is the tool's `properties` object.
+
+### OpenAI conversion and JSON schema
+
+`convertToOpenAIFunction` produces the OpenAI function with `name`, and `description` and `parameters`
+when they exist: the parameters are the schema with its references inlined, its `definitions` or
+`$defs` removed and its titles dropped except those describing a property, and with `strict` every
+object of the parameters also sets `additionalProperties` to `false`; a tool without a schema gets a
+single required string parameter named `__arg1`. `convertToOpenAITool` wraps the function as
+`{"type": "function", "function": <function>}`, passes an already-formatted provider tool through
+unchanged and turns a custom simple tool into `{"type": "custom", ...}`. `convertToJsonSchema` returns
+the schema form, with the name as its `title` and the parameters merged at the top level.
+`dereferenceRefs` resolves a schema's `$ref` values before it is sent to a provider: a pure reference
+is inlined, a mixed reference merges the extra keys on top of the target, a cycle keeps only the
+non-reference keys of the repeated reference, and an explicit skip list walks every key and inlines
+every reference; a reference that cannot be resolved fails with `ReferenceMissing` or
+`ReferenceNotFragment`.
+
+
 ## Agent2Agent protocol
 
 The library also speaks version 1.0 of the [Agent2Agent](https://a2a-protocol.org) (A2A) protocol
@@ -815,6 +1599,493 @@ size outside 1 to 100 and a token the store did not issue.
 `TVar` of a map, which is enough for tests and for a single process; another store can keep the
 same pagination elsewhere.
 
+## Chat models
+
+The chat-model layer turns messages into a chat message, streams the answer chunk by chunk,
+caches repeated calls, rate-limits the provider, binds tools and parses structured output. It is a
+port of the chat-model layer of `langchain-core`, following `langchain_core.language_models`,
+`langchain_core.outputs`, `langchain_core.caches`, `langchain_core.globals` and
+`langchain_core.rate_limiters`. It lives in fifteen modules under `LangChain.Core`:
+
+- `LangChain.Core.Outputs.Generation`: the `Generation` with its text, generation info and type
+  marker, the `GenerationChunk`, `mergeGenerationInfo` and the `Semigroup` instance.
+- `LangChain.Core.Outputs.ChatGeneration`: the `ChatGeneration`, the `chatGeneration` smart
+  constructor, the `ChatGenerationChunk`, `addChatGenerationChunk` and `mergeChatGenerationChunks`.
+- `LangChain.Core.Outputs.ChatResult`: the `ChatResult` and the `GenerationValue` sum.
+- `LangChain.Core.Outputs.LLMResult`: the `LLMResult` and `flattenLLMResult`.
+- `LangChain.Core.Outputs.RunInfo`: the `RunInfo` and `runInfoRunId`.
+- `LangChain.Core.Outputs`: the umbrella that re-exports the five output modules.
+- `LangChain.Core.LanguageModels.Base`: the `BaseLanguageModel`, `defaultBufferOptions` and token
+  counting.
+- `LangChain.Core.LanguageModels.ChatModels`: the `ModelInput`, `CallOptions`, `GenerateRequest`
+  and `ChatModel` records, `defaultChatModel`, `simpleChatModel` and `newChatModel`, invoking,
+  batching, streaming, the callbacks, the streaming switch, the output version and tool binding.
+- `LangChain.Core.LanguageModels.Structured`: `withStructuredOutput`, the `StructuredRaw` result
+  and the tool-call strategy.
+- `LangChain.Core.LanguageModels.ModelProfile`: the `ModelProfile` map, its declared keys, the
+  typed accessors and the unknown-key warning.
+- `LangChain.Core.LanguageModels.Fake`: the fake chat models for tests.
+- `LangChain.Core.LanguageModels`: the umbrella that re-exports `Base`, `ChatModels`, `Structured`,
+  `ModelProfile` and `Fake`.
+- `LangChain.Core.Caches`: the `Cache` record, `CacheSetting`, `CacheError` and the in-memory cache.
+- `LangChain.Core.Globals`: the process-wide cache, verbose and debug settings.
+- `LangChain.Core.RateLimiters`: the `RateLimiter`, `MonotonicClock`, `systemClock`,
+  `RateLimiterOptions` and the in-memory token bucket.
+
+### A model and its input
+
+A `ChatModel` is defined by one required generation operation and one optional stream operation.
+It also carries the text name of its type, a map of identifying parameters and the settings a call
+reads: the cache setting, an optional rate limiter, the streaming switch, the output version and an
+optional model profile. `defaultChatModel` fills the defaults and `simpleChatModel` builds a model
+from operations; `newChatModel` reads `LC_OUTPUT_VERSION` and emits the profile warning. A model
+without a stream operation stays usable: streaming reports that it is unavailable and falls back to
+one chunk built from the generated result.
+
+`ModelInput` is a text, a list of messages or a list of message-like values; a text becomes one
+human message. `CallOptions` carries the run configuration, the stop words, the call parameters and
+the call tools and tool choice, and `GenerateRequest` is the request the generation operation
+receives.
+
+### Invoking and batching
+
+`invokeChatModel` runs one call and returns the first candidate message, and
+`generatePromptChatModel` is the prompt-taking variant. `generateChatModel` runs the call: it
+formats the messages, opens one run per prompt, calls `onChatModelStart`, calls the provider and
+closes each run with `llmEnd`, then combines the provider outputs. `batchChatModel` runs one call
+per input, keeps the input order, reports each run with a batch size of one and returns one message
+per input. Stop words cut the output at the first occurrence of any of them. The library does not
+compute token usage: the usage metadata of a returned message is the one the provider put there.
+
+### Streaming
+
+`streamChatModel` yields the message chunks of one input. When the model supplies a stream
+operation and streaming is allowed, it yields one message chunk per model chunk, gives every chunk
+an identifier, copies each chunk's generation info into the response metadata and reports every
+chunk through `llmNewToken`. The identifier is the provider identifier when the provider assigns
+one and one derived from the run otherwise. When the model marked no last chunk, the library
+appends a final empty chunk marked as the last chunk. Without a stream operation, or when streaming
+is disabled for the call, the streaming call yields exactly one chunk holding the result of the
+non-streaming call. A stream that produced no chunk fails with `NoGenerationChunks`, a fallback
+generation that is not an assistant message fails with `StreamChunkNotAssistant`, and a failure
+during streaming reports the chunks received so far through `llmError` and is raised.
+
+### Streaming switch
+
+`StreamingSwitch` has three settings: always use the stream operation when the model has one, never
+use it, and use it only when neither the call nor the model carries tools. `shouldStream` applies
+the switch. A disabled streaming call is served by the generation operation, and an invocation uses
+the stream operation only when the call asks for streaming and the switch allows it.
+
+### Output version
+
+The output version of message content is either the provider version or the standard version. With
+the provider version the content stays as the provider wrote it. With the standard version every
+generated message has its content replaced by its standard content blocks and its response
+metadata records `output_version = v1`. In a streamed answer, a content block without an index
+receives one that increases each time the block type changes. `outputVersionOf` resolves the
+version of a model from `LC_OUTPUT_VERSION` when it is set and from the provider version otherwise.
+`formatForTracing` converts a data image or file block to the OpenAI form and adds a `type` key to
+a block that has a single key and no type.
+
+### Callbacks
+
+A call reports `onChatModelStart`, one `llmNewToken` per streamed chunk, `llmEnd` and `llmError`.
+The start event carries a description of the model, the messages of each prompt, the invocation
+parameters and the call options; the end event carries an `LLMResult` with one generation list per
+prompt; the error event carries the failure and the generations received so far. Every run carries
+the identifier and the parent identifier of the configuration, the tags and metadata of the
+configuration and of the model, and its batch size is one. The messages reported at the start have
+their data image and file blocks converted to the OpenAI form, and a block with a single key and no
+type gains a `type` key.
+
+### Binding tools
+
+`bindTools` binds a list of tool definitions and a tool choice to a model and returns a model of
+the same interface that passes both to the provider on every call. The bound tools and choice are
+also part of the cache key, so calls bound to different tools never share a cached answer. A tool
+definition is a tool, a JSON schema or a declared function in the sense of
+`a2a-langgraph-core-tools`. The `ToolChoice` is
+one of let the model choose, require any tool, require no tool, or require one named tool. Binding
+changes neither the messages nor the result types. A model that does not implement binding raises
+`BindToolsNotImplemented` and stays usable for calls without tools; asked for structured output,
+it fails with `with_structured_output is not implemented for this model.`.
+
+### Structured output
+
+`withStructuredOutput` takes a JSON schema and options and returns a callable that asks the model
+for a value matching the schema. It names three strategies: a tool call, JSON mode and JSON schema.
+The base implementation implements the tool-call strategy by binding the schema as one tool and
+requiring a tool call, and refuses a strategy the model does not offer with an error that names the
+strategy. The options say whether the raw message is returned. Without it the result is the
+argument object of the first tool call whose name is the schema name, and nothing when the model
+made no such call; arguments that are not valid JSON fail the call. With it the result is a
+`StructuredRaw` holding the raw message, the parsed value or nothing, and the parsing failure or
+nothing. A refusal of the model fails the call with `ModelRefusalError` without the raw message and
+appears as the parsing failure with it, even when a tool call is present. The JSON mode and JSON
+schema strategies are refused unless the model lists them and supplies `chatModelStructuredCall`.
+`chatModelRunnable` exposes the model as a runnable over `ModelInput`, and the structured wrapper is
+built with `runnableLambda`.
+
+### Result types
+
+A `Generation` carries the text a model produces, its generation info and a type marker, and a
+`GenerationChunk` is the same value for one chunk of a stream. A `ChatGeneration` is a generation
+whose text is a chat message, and a `ChatGenerationChunk` holds a message chunk. A `ChatResult` is
+one call's list of chat generations with optional provider output; an `LLMResult` is one list of
+candidates per prompt with optional provider output, optional run infos and a flatten operation; a
+`RunInfo` carries a run identifier. The text of a chat generation is the text of its message. Two
+results compare equal by their generations and their provider output, ignoring run info.
+`flattenLLMResult` produces one result per prompt and keeps token usage only on the first; the other
+results have an empty token usage when there was a provider output. A batch's provider output is
+the combination of the provider outputs of its prompts, and the default combination is an empty
+object. `GenerationValue` is either a generation or a chat generation.
+
+### Concatenating chunks
+
+`mergeGenerationInfo` follows the merge rules of `a2a-langgraph-core-messages`: an absent key is
+taken from the other side, two texts concatenate, two integers add and any other key takes the
+right value. Two generation chunks concatenate their texts and merge their generation info, and two
+chat generation chunks concatenate their messages the same way. `mergeChatGenerationChunks` gives
+nothing for an empty list, the chunk itself for one and the left-to-right concatenation for many.
+
+### Token counting
+
+`getNumTokens` counts a text by the length of its token identifier list, and
+`getNumTokensFromMessages` sums the buffered form of each message; tool schemas are accepted and
+ignored. Both use the token encoder the caller supplies. With no encoder, counting fails with
+`No token encoder is configured for this model.` because the Python fallback uses the GPT-2
+tokenizer of `transformers`, which is not a dependency of the library.
+
+### Caching
+
+A `Cache` looks a response up by a prompt text and a model-configuration text, updates the
+generations for that pair and clears its entries; a miss answers nothing. `newInMemoryCache` starts
+empty, accepts an optional maximum number of entries, fails with `maxsize must be greater than 0`
+for a maximum of zero or less and removes the oldest insertion when a write would exceed the
+maximum. A write of an existing pair replaces its value without moving it, and a write of a new
+pair appends it. `CacheSetting` is one of disabled, the global cache, the global setting when
+unset, or a cache the caller supplied. A call looks its response up before calling the model and
+writes the generated candidates back after a successful call. A setting of the global cache with
+no global cache fails with an error saying the call was asked to cache but found no cache. The key
+is the JSON dump of the messages with their identifiers removed and the model-configuration text of
+the sorted invocation parameters, without the rate limiter and the other non-serializable settings.
+A cache hit sets the total token cost to zero and consumes no rate-limiter token. A cached plain
+generation becomes a chat generation whose message holds its text.
+
+### Global settings
+
+`LangChain.Core.Globals` keeps one process-wide response cache, one verbose flag and one debug
+flag. `setLlmCache` and `getLlmCache` read and write the cache; setting it to nothing disables the
+global cache. `setVerbose` and `getVerbose`, and `setDebug` and `getDebug`, do the same for the two
+flags.
+
+### Rate limiter
+
+A `RateLimiter` has an acquire operation that takes a blocking flag and answers whether a token was
+taken. `newInMemoryRateLimiter` and `newInMemoryRateLimiterWith` build a token bucket from
+`RateLimiterOptions`: it starts empty, adds `requests_per_second` tokens per second, caps the
+bucket at `max_bucket_size`, which must be at least one token, and consumes one token per request.
+The bucket starts counting at the first acquire, so a fresh limiter does not start full. A
+non-blocking acquire answers at once; a blocking acquire waits and retries every
+`check_every_n_seconds` until a token is available. The bucket is safe to use from several threads
+and reads time from a `MonotonicClock`; `systemClock` is the real one. A model call acquires one
+token after the cache lookup and before calling the model, so a cache hit consumes no token.
+
+### Model profile
+
+A model may carry a `ModelProfile`, a map of optional capabilities: the model name, status, release
+and update dates and open-weight flag; the maximum input and output tokens; the text, image, PDF,
+audio and video inputs and outputs; the support of an image or a PDF in a tool message; tool
+calling, tool choice and structured tool-call streaming; reasoning output, its effort levels and
+default effort; mid-conversation system messages and tools; structured output; attachments; and the
+temperature parameter. Every field is optional, and a key the library does not declare is kept as
+data. `modelProfileUnknownKeys` lists the unrecognised keys and `modelProfileWarning` writes one
+warning that names them in sorted order and says to consider upgrading langchain-core; a profile
+with only declared keys, or an empty profile, warns nothing. The `profile*` accessors read the
+typed fields.
+
+### Fake models
+
+`LangChain.Core.LanguageModels.Fake` provides the fake chat models. A fake model consumes a list of
+responses in order and wraps back to the first after the last. It accepts an optional delay before
+each streamed piece and an optional index of a streamed piece at which the call fails; the failure
+is raised after the pieces before that index were delivered. The streaming fake splits a response
+into pieces and marks the
+last piece as the last chunk. The fake models need no network, provider client or tokenizer.
+
+## Callbacks and run configuration
+
+The callback layer ports the callback, configuration, retry, root-listener and agent-record parts of
+`langchain-core` 1.8.6 that the graph engine and its tests use. It reports the progress of a run to
+handlers, carries the configuration of a call, merges and patches that configuration, retries a
+failing call, and supplies the console, file and fake pieces around them. It lives in twelve modules
+under `LangChain.Core`:
+
+- `LangChain.Core.Callbacks`: the umbrella that re-exports the public names of the layer.
+- `LangChain.Core.Callbacks.Base`: the run identifier, the event vocabulary, the handler interface,
+  the callback manager record, its errors and the retry state.
+- `LangChain.Core.Callbacks.Manager`: the manager operations, the run manager and the dispatchers.
+- `LangChain.Core.Callbacks.Config`: the run configuration, its defaults, its ensure, merge and patch
+  rules and the function that receives it.
+- `LangChain.Core.Callbacks.Retry`: the retry settings, the exponential wait and the retrying calls.
+- `LangChain.Core.Callbacks.RootListeners`: the tracer that reports the root run of a call.
+- `LangChain.Core.Callbacks.StdOut` and `LangChain.Core.Callbacks.StreamingStdOut`: the console
+  handlers.
+- `LangChain.Core.Callbacks.File`: the file handler.
+- `LangChain.Core.Callbacks.Input`: the colour and print helpers.
+- `LangChain.Core.Callbacks.Agents`: the agent action, step and finish records.
+- `LangChain.Core.Callbacks.FakeModels`: the fake chat models used by the tests.
+
+`LangChain.Core.Utils.Input` and `LangChain.Core.Agents` re-export the names the messages and
+serialization changes expect.
+
+### The event vocabulary
+
+A `RunId` is the text identifier of one run. Every callback event carries an `EventMeta`: the
+identifier of the run, the identifier of its parent run when there is one, the tags and the
+metadata. The events are the chat model start, the LLM start, the new token, the model end, the
+model error, the chain start, the chain end, the chain error, the tool start, the tool end, the tool
+error, the retriever start, the retriever end, the retriever error, the retry, the arbitrary text,
+the agent action, the agent finish and the custom event.
+
+A chat model start carries the serialized model and one list of messages per call; a chain start
+carries the serialized chain and the inputs; a chain end carries the outputs; a tool start carries
+the serialized tool, the input as text and the input as data; a tool end carries the output; a
+retriever start carries the serialized retriever and the query; a retry carries the attempt number,
+the last failure and the delay before the next attempt; a custom event carries a name and free-form
+data. The start events, the new-token event, the model end and model error events, the custom event
+and the tool start event also carry the tags and the metadata of the run.
+
+### Handlers and their failures
+
+A `CallbackHandler` has a name, a `HandlerIgnore` record, a flag that says whether its failure must
+reach the caller, and the function that receives an event. `HandlerIgnore` declares that the handler
+ignores models, chat models, chains, agents, retrievers, retries or custom events, and an event of an
+ignored class is never delivered to that handler. `noopHandler` accepts every event without acting, and a chat model
+start reaches it as an unimplemented event.
+
+A handler that raises does not stop the run. Its failure is written to the manager's log and every
+other handler still receives the event; only a handler whose raise flag is set sends its failure to
+the caller. A handler that does not implement chat model start receives the equivalent LLM start
+instead, with each batch of messages rendered as one prompt string, so a batch holding
+`HumanMessage("hello")` becomes the prompt `Human: hello`. The other events have no fallback: a
+missing implementation is reported and skipped.
+
+### The callback manager
+
+A `CallbackManager` keeps its handlers and its inheritable handlers in two separate lists, next to a
+parent run identifier, tags and inheritable tags, metadata and inheritable metadata, and the log
+sink for handler failures. Adding a handler appends it to the handler list and, when inheritance is
+asked, to the inheritable list. Removing a handler removes it from both lists and succeeds when it
+is in only one. Setting the handlers replaces both lists.
+
+Adding tags moves a tag that is already present to the end and then appends the new tags, so
+`["a", "b"]` followed by `["a", "c"]` gives `["b", "a", "c"]`; removing a tag removes it from both
+tag lists. Adding metadata merges it per key and merges the nested `lc_versions` map one level
+deeper, with the new value winning; removing a key removes it from both metadata maps.
+
+A copy of a manager is independent of its source. Merging two managers combines the two handler
+lists and the two inheritable handler lists each on its own, keeps the parent run identifier of the
+first manager that has one, and combines the tags without duplicates and the metadata per key.
+
+### Configuring a manager
+
+A `ConfigureOptions` record carries the inheritable callbacks, local callbacks, inheritable tags,
+local tags, inheritable metadata and local metadata, and `configureManager` builds a manager from
+them. The inheritable callbacks are both handlers and inheritable handlers of the new manager, while
+the local callbacks are handlers only; inheritable tags and metadata are inheritable and local ones
+are not. A list of inheritable callbacks is copied,
+so emptying the caller's list leaves the manager unchanged. When the inheritable callbacks are
+already a manager, its handlers, inheritable handlers, tags, metadata and parent run identifier are
+copied and the local values are added on top.
+
+### Run managers and start events
+
+A `RunManager` carries the identifier of its run, its parent identifier, the handlers, the
+inheritable handlers, the tags, the inheritable tags, the metadata, the inheritable metadata and the
+log sink. `childManager` produces the manager a called run starts from: its parent run identifier is
+the run's identifier, it takes the inheritable handlers, tags and metadata of the parent, and it does
+not inherit the parent's non-inheritable handlers, tags or metadata. The child manager accepts one
+extra tag that is not inherited further; the retry of a call uses `retry:attempt:<n>` from attempt
+`2` on.
+
+A `StartOptions` record carries the optional run identifier of the first run, the invocation
+parameters, the call options and the batch size of a start event. `onLlmStart`, `onChatModelStart`,
+`onChainStart`, `onToolStart` and `onRetrieverStart` generate a run identifier when the caller did
+not give one and return the run manager that reports the end or the error of the run. A chain start, a tool start and a retriever start return one run manager. An
+LLM start and a chat model start return one run manager per prompt and per batch of messages; a
+given identifier is used by the first run only and the following runs get fresh identifiers, so two
+runs of one call never share an identifier. The event reporters `llmNewToken`, `llmEnd`, `llmError`,
+`chainEnd`, `chainError`, `agentAction`, `agentFinish`, `toolEnd`, `toolError`, `retrieverEnd`,
+`retrieverError`, `sendText` and `retryEvent` each honour the ignore flags of the handler.
+
+### Custom events and chain groups
+
+`onCustomEvent` on a manager and `dispatchCustomEvent` on a configuration dispatch a custom event
+from inside a run to the handlers of that run. The event carries the identifier of the active run,
+its tags including the inherited ones and its metadata including the inherited ones. A dispatch with
+no active run fails with an error that says a parent run is required and dispatches nothing; a
+dispatch refuses a keyword argument besides the name, the data and the configuration with an error
+that tells the caller to put the extra value in the data. A handler that ignores custom events
+receives neither.
+
+A `GroupOptions` record carries the name and the inputs of a group, and `withChainGroup` reports
+several calls as one chain run. Opening a group with a name dispatches a chain start with that name
+and the given inputs and yields a `ChainGroup` whose child runs have the group run as parent. When the body returns normally and the group was not ended explicitly, the
+group dispatches a chain end with the empty outputs. When the body raises and the group was not
+ended, the group dispatches a chain error carrying the failure and re-raises it. An explicit end
+prevents the automatic end or error from being dispatched a second time.
+
+### The run configuration
+
+A `RunnableConfig` carries `tags`, `metadata`, `callbacks`, `run_name`, `max_concurrency`,
+`recursion_limit`, `configurable` and `run_id`, and keeps any extra key until the configuration is
+ensured. `defaultRunnableConfig` has no tags, metadata, callbacks, run name or run identifier, no
+maximum concurrency, the recursion limit `25` and an empty configurable map. The callbacks are
+none, a list of handlers or a callback manager.
+
+`ensureConfig` fills the missing keys with the defaults, copies the tags, metadata, callbacks and
+configurable map instead of sharing them with the input, folds every key outside the eight into
+`configurable`, and leaves the input unchanged. A configurable key named `model` or `checkpoint_ns`
+whose value is text is also copied into the metadata under the same name when the metadata does not
+already hold that key.
+
+`mergeConfigs` merges configurations from left to right. Tags become a sorted list without
+duplicates; metadata merges per key with the later value winning, except the nested `lc_versions`
+map, which merges one level deeper so the versions of several packages coexist; `configurable`
+merges per key with the later value winning. Two callback lists concatenate, a list and a manager
+add the list to a copy of the manager as inheritable handlers, and two managers merge. A recursion
+limit equal to the default `25` does not replace a limit already present, while any other limit
+replaces it. The other keys keep the later value when it is set and the earlier one otherwise, and
+neither input changes.
+
+`patchConfig` applies a `ConfigPatch` to an existing configuration: a field left absent keeps its
+value, replacing the callbacks also removes the run name and the run identifier because they belong
+to the run the old callbacks observed, and configurable values merge per key with the patch winning.
+`configCallbackManager`, `configRunId`, `configurableValue`, `configRecursionLimit` and
+`configsForBatch` read the manager, the run identifier, a configurable value, the recursion limit
+and the per-input configurations of a batch.
+
+### The configuration of a function
+
+`callWithConfig` gives the configuration of a run to a function that asks for it. A function that
+takes a configuration receives the configuration of its call with the callback manager of the call's
+own run as its callbacks, so a custom event or a nested call it makes belongs to that run and not to
+its parent. A function that takes a run manager receives the run manager of the call, and a function
+that takes neither is called with its input alone. The library keeps no global, thread-local or
+ambient current configuration: a nested call receives its parent's configuration as an explicit
+value, and no function reads a configuration from the environment.
+
+### Retrying a call
+
+`retryCall` retries a call that fails. A `RetrySettings` names the failure types to retry or a
+predicate over the failure, the maximum number of attempts, whose default is `3`, the switch for the
+exponential wait, whose default is on, and the `ExponentialJitter` initial wait, maximum wait, base
+and jitter of that wait. A failure the retry does not accept reaches the caller after the first attempt. A failure it
+accepts is retried until an attempt succeeds or the maximum is reached, and then the last failure
+reaches the caller. The wait before attempt `n`, counted from `1`, is the exponential wait of the
+call with jitter added when it is on; `retryDelayFor` returns that wait. From the second attempt on,
+the call carries the extra tag `retry:attempt:<n>`.
+
+`retryBatch` retries only the inputs that failed, keeps the results in input order and runs an input
+that succeeded only once. Streaming and transformation are not retried.
+
+### Root listeners
+
+`rootListenersTracer` builds a tracer from a `RootListeners` record holding one start listener, one
+end listener and one error listener. The start listener is called once, when the first run is
+created, with that run and the configuration of the call. The end listener is called once when the
+root run ends without an error and the error listener once when it ends with an error; a run that is
+not the root run calls none of the three. A listener that takes a configuration receives the
+configuration of the call, and a listener that takes only the run receives the run alone.
+
+### Console and file handlers
+
+`stdOutHandler` prints the progress of a run to standard output. A chain start prints a blank line
+and a bold line `> Entering new <name> chain...`, where the name is the name given with the event,
+else the name of the serialized chain, else the last element of its identifier, else `<unknown>`. A
+chain end prints `> Finished chain.`, and the handler also prints the log of an agent action and an
+agent finish and the output of a tool end with its observation prefix before it and its LLM prefix
+after it when those are given. It accepts a colour, overridden per call. `streamingStdOutHandler`
+writes each new token to standard output and flushes after each token.
+
+`fileHandler` and `FileCallbackHandler` write the same progress messages as the console handler to a
+file, without the colour codes. The file is opened when the handler is created, in the mode the
+caller gives, append by default, and with UTF-8 encoding, and it is closed when the handler is
+closed or used as the body of a context; `withFileHandler` wraps that use. Writing after the file
+was closed fails with an error that says the file is not open.
+
+### Colours and printing
+
+`getColorMapping` maps item names to the five colours `blue`, `yellow`, `pink`, `green` and `red` in
+that order and repeats from `blue` for a sixth item; a colour passed as excluded is skipped, and
+excluding all five fails with an error that says no colour is available. `getColoredText` wraps a
+text in the escape sequence of its colour and in bold, `getBoldedText` wraps a text in the bold
+escape sequence, and `printText` writes a text to the given output or to standard output with the
+requested colour and end text and flushes when the output is a file.
+
+### Agent records
+
+`AgentAction` carries the tool name, the tool input as text or data, and a log;
+`AgentActionMessageLog` adds the messages that produced it; `AgentStep` carries an action and its
+observation; `AgentFinish` carries a map of return values and a log. Each record declares whether it
+is serializable and its namespace, so the serialization layer can write and read it; an agent action
+and an agent finish declare the namespace `["langchain", "schema", "agent"]` and their types
+`AgentAction` and `AgentFinish`.
+
+`actionToMessages` returns the message log of a message-log action and, for a plain action, one AI
+message holding its log. `observationToMessages` returns, for a plain action, a human message holding
+the observation as text with a non-text observation rendered as JSON, and for a message-log action a
+function message named after the tool. `finishToMessages` returns one AI message holding the log of
+an agent finish.
+
+### The fake models
+
+`LangChain.Core.Callbacks.FakeModels` is public test support for the rest of the changes. It
+exposes `FakeMessagesListModel`, `FakeListModel`, `FakeChatModel`, `GenericFakeChatModel` and
+`ParrotFakeChatModel`, each with its constructor. A message-list model returns the messages of its
+list in order and cycles back to the first after the last. A string-list model does the same for its strings, streams the characters of its next string
+one chunk at a time and marks the last chunk as the last position; it fails with its own error when
+its configured chunk number is reached, and its batch keeps the input order and runs its inputs
+without concurrency. A simple model always answers `fake response` and names itself
+`fake-chat-model`. A generic model takes an iterator of messages or strings, returns the next one,
+and streams an AI message by splitting its content on whitespace while keeping the whitespace and
+reporting each piece through the run manager's new-token event. A parrot model returns the last
+message it receives and fails with an error that says the message list cannot be empty when it
+receives none.
+
+## Tracers
+
+The tracer layer ports the tracer parts of `langchain-core` 1.8.6 that the graph engine and its tests
+use. A tracer records the progress of a run for later inspection and reporting. It observes the same
+events as the handlers — the chat model start, the LLM start, the new token, the model end, the model
+error, the chain start, the chain end, the tool start and the tool end — but instead of acting on them
+it stores them as run records, collects the runs of a call, prints them, scores an evaluation and
+adapts a tracer to a callback manager. It lives in ten modules under `LangChain.Core.Tracers`:
+
+- `LangChain.Core.Tracers`: the umbrella that re-exports the public names of the layer.
+- `LangChain.Core.Tracers.Schemas`: the data model of the layer. The run schema records the run
+  identifier, the child run identifier, the tags and metadata of a run, and the tracer context
+  carries the run identifiers and the tags and metadata that a tracer needs to report its events.
+- `LangChain.Core.Tracers.Context`: the tracer context. It carries the run identifiers and the tags
+  and metadata that a tracer needs to report its events.
+- `LangChain.Core.Tracers.Base`: the tracer interface and its base implementation. A tracer declares
+  the events it reports, and the base tracer opens and closes runs through the core, creating and
+  completing runs, and reports token and retry events.
+- `LangChain.Core.Tracers.RunCollector`: the run-collector tracer. It collects the runs of a graph
+  into a list, keyed by their run identifier.
+- `LangChain.Core.Tracers.StdOut`: the standard output tracer. It prints the name of each run and
+  the child runs of an agent to standard output.
+- `LangChain.Core.Tracers.Usage`: the token and cost usage tracer. It accumulates the input and
+  output tokens and the input and output costs of the runs it observes.
+- `LangChain.Core.Tracers.Exporter`: the export tracer. It serializes the runs it observes into a
+  stream of JSON values.
+- `LangChain.Core.Tracers.Evaluation`: the evaluation tracer. It evaluates the runs it observes
+  against a set of assertions.
+- `LangChain.Core.Tracers.OpenTelemetry`: the OpenTelemetry tracer. It reports the runs it observes
+  as OpenTelemetry spans.
+
 ## Build and test
 
 The compiler and cabal are pinned with [devenv](https://devenv.sh):
@@ -840,3 +2111,64 @@ vulnerability, see [SECURITY.md](SECURITY.md).
 ## License
 
 [MIT](LICENSE)
+
+## LangChain Chat Model Streaming
+
+The `LangChain.Core.LanguageModels.Stream` module provides an event-driven streaming
+model for chat interactions. It defines the event types, finish fields, the
+stream handling logic, compatibility bridging, and gateway configuration
+support. The API is designed to emulate the behaviour of the upstream
+Python library while maintaining type safety and a consistent public
+interface.
+
+*Modules and main concepts*:
+- `LangChain.Core.LanguageModels.Stream.Types`: defines `StreamEvent` and event
+  payloads.
+- `LangChain.Core.LanguageModels.Stream.Finish`: defines finish-related
+  structures and normalisation logic.
+- `LangChain.Core.LanguageModels.Stream`: re-exports submodules and
+  exposes the top‑level streaming functionality.
+- `LangChain.Core.LanguageModels.Stream.Bridge`: provides
+  compatibility logic for providers that only expose a chunk stream.
+- `LangChain.Core.LanguageModels.Stream.Gateway`: configures a request
+  gateway, key resolution, and metadata handling.
+
+### Example
+
+```haskell
+import LangChain.Core.LanguageModels.Stream (streamChatModelEvents)
+
+manager <- newManager defaultManagerSettings
+chatModel <- buildChatModel "gpt-4"
+stream <- streamChatModelEvents manager chatModel input options
+```
+
+(An example with actual types omitted for brevity.)
+
+## Event Streams and Run Logs
+
+`LangChain.Core.Tracers.Stream` lets a caller watch a run while it executes, in two forms. Both
+return a pull stream (`Stream`): `streamNext` returns the next item, or `Nothing` once the stream
+has ended, and the end is sticky. Nothing runs ahead of the reader. The Haddock documentation of
+each module gives the exact signatures and guarantees.
+
+- **Event stream**: `streamEvents` yields `StreamEvent` values for the start, the chunks and the
+  end of every run of a call, in the order the call produces them. An `EventFilter` (by name,
+  run type or tag) selects which runs are reported.
+
+- **Run log stream**: `streamRunLog` yields `RunLogPatch` values, each a list of JSON patch
+  operations (`LogOperation`, with `PatchOp` add, replace or remove) that build the run state
+  document step by step. `streamRunLogs` yields the accumulated `RunLog` after each patch.
+  `applyPatch` and `combinePatches` rebuild the state from the patches.
+
+Both handlers are ordinary `CallbackHandler`s of `LangChain.Core.Callbacks.Base`, so a callback
+manager feeds them the library's own events and logs their internal errors instead of raising
+them to the caller. Both are also a `StreamingHandler`: a tap that takes a run's output stream
+and returns the same chunks, observing each one as it is read. The first tap of a run emits one
+`on_<type>_stream` event per chunk; a later tap passes its chunks through.
+
+The module also provides in-memory streams (`streamOfList`, `newMemoryStream`), the handler
+plumbing for attaching a stream to a run configuration (`addConfigHandler`, `configWithRunId`),
+and time-ordered UUID v7 identifiers (`uuid7`, `uuid7FromNanos`, also exported by
+`LangChain.Core.Utils.Uuid`). Run identifiers issued by the callback manager are UUID v7 too.
+

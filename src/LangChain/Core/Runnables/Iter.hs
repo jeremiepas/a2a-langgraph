@@ -34,30 +34,11 @@ import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (uncons)
 import Data.Text qualified as T
 import LangChain.Core.Runnables.Config (Error (..))
+import LangChain.Core.Tracers.Stream.Source (Stream (..), streamOfList)
 
--- | A pull stream. 'streamNext' is the only way to advance it: it returns the
--- next item, or 'Nothing' once the stream has ended; the end is sticky, so
--- every later read returns 'Nothing' again.
---
--- This @Stream@ is the stand-in for 'LangChain.Core.Tracers.Stream.Source.Stream':
--- that module is not written yet, and the event stream of the log path needs
--- the same shape (one read, a sticky end), so a caller reads both the same way.
-newtype Stream a = Stream
-  { -- | Read the next item, or 'Nothing' at the end of the stream.
-    streamNext :: IO (Maybe a)
-  }
-
--- | A stream that yields the items of the list in order, then the end.
-streamOfList :: [a] -> IO (Stream a)
-streamOfList xs = do
-  ref <- newIORef xs
-  pure . Stream $ do
-    remaining <- readIORef ref
-    case remaining of
-      [] -> pure Nothing
-      (y : ys) -> do
-        writeIORef ref ys
-        pure (Just y)
+-- The pull stream is 'LangChain.Core.Tracers.Stream.Source.Stream', re-exported
+-- here with 'streamOfList': the runnable layer and the event stream tap the same
+-- stream type, so a caller reads both the same way.
 
 -- | The source of a @Tee@: a pull stream plus the action that closes it.
 --

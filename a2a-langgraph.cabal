@@ -37,7 +37,111 @@ common shared
 library
   import:           shared
   hs-source-dirs:   src
-  exposed-modules:  LangGraph
+  exposed-modules:  LangChain.Core.Agents
+                   , LangChain.Core.Tracers
+                   , LangChain.Core.Tracers.Base
+                   , LangChain.Core.Tracers.Core
+                   , LangChain.Core.Tracers.Context
+                   , LangChain.Core.Tracers.Exporter
+                   , LangChain.Core.Tracers.Evaluation
+                   , LangChain.Core.Tracers.OpenTelemetry
+                   , LangChain.Core.Tracers.RunCollector
+                   , LangChain.Core.Tracers.Schemas
+                   , LangChain.Core.Tracers.StdOut
+                   , LangChain.Core.Tracers.Usage
+                  , LangChain.Core.Caches
+                  , LangChain.Core.Callbacks
+                  , LangChain.Core.Callbacks.Agents
+                  , LangChain.Core.Callbacks.Base
+                  , LangChain.Core.Callbacks.Config
+                  , LangChain.Core.Callbacks.FakeModels
+                  , LangChain.Core.Callbacks.File
+                  , LangChain.Core.Callbacks.Input
+                  , LangChain.Core.Callbacks.Manager
+                  , LangChain.Core.Callbacks.Retry
+                  , LangChain.Core.Callbacks.RootListeners
+                  , LangChain.Core.Callbacks.StdOut
+                  , LangChain.Core.Callbacks.StreamingStdOut
+                  , LangChain.Core.Embeddings
+                  , LangChain.Core.Embeddings.Fake
+                  , LangChain.Core.Embeddings.VectorStore
+                  , LangChain.Core.Embeddings.VectorStore.InMemory
+                  , LangChain.Core.Embeddings.VectorStore.Types
+                  , LangChain.Core.Embeddings.VectorStore.Utils
+                  , LangChain.Core.Globals
+                  , LangChain.Core.LanguageModels
+                  , LangChain.Core.LanguageModels.Base
+                  , LangChain.Core.LanguageModels.ChatModels
+                  , LangChain.Core.LanguageModels.Fake
+                  , LangChain.Core.LanguageModels.ModelProfile
+                  , LangChain.Core.LanguageModels.Stream
+                  , LangChain.Core.LanguageModels.Stream.Bridge
+                  , LangChain.Core.LanguageModels.Stream.Finish
+                  , LangChain.Core.LanguageModels.Stream.Gateway
+                  , LangChain.Core.LanguageModels.Stream.Model
+                  , LangChain.Core.LanguageModels.Stream.Types
+                  , LangChain.Core.LanguageModels.Structured
+                  , LangChain.Core.Load
+                  , LangChain.Core.Load.Dump
+                  , LangChain.Core.Load.Load
+                  , LangChain.Core.Load.Mapping
+                  , LangChain.Core.Load.Serializable
+                  , LangChain.Core.Load.Validation
+                  , LangChain.Core.Messages
+                  , LangChain.Core.Messages.AI
+                  , LangChain.Core.Messages.Base
+                  , LangChain.Core.Messages.Chat
+                  , LangChain.Core.Messages.Content
+                  , LangChain.Core.Messages.Content.Anthropic
+                  , LangChain.Core.Messages.Content.Bedrock
+                  , LangChain.Core.Messages.Content.BedrockConverse
+                  , LangChain.Core.Messages.Content.GoogleGenAI
+                  , LangChain.Core.Messages.Content.GoogleVertexAI
+                  , LangChain.Core.Messages.Content.Groq
+                  , LangChain.Core.Messages.Content.LangChainV0
+                  , LangChain.Core.Messages.Content.Normalize
+                  , LangChain.Core.Messages.Content.OpenAI
+                  , LangChain.Core.Messages.Content.Registry
+                  , LangChain.Core.Messages.Content.Translate
+                  , LangChain.Core.Messages.Function
+                  , LangChain.Core.Messages.Human
+                  , LangChain.Core.Messages.Merge
+                  , LangChain.Core.Messages.Modifier
+                  , LangChain.Core.Messages.Notification
+                  , LangChain.Core.Messages.System
+                  , LangChain.Core.Messages.Tool
+                  , LangChain.Core.Messages.Types
+                  , LangChain.Core.Messages.Usage
+                  , LangChain.Core.Messages.Utils
+                  , LangChain.Core.Outputs
+                  , LangChain.Core.Outputs.ChatGeneration
+                  , LangChain.Core.Outputs.ChatResult
+                  , LangChain.Core.Outputs.Generation
+                  , LangChain.Core.Outputs.LLMResult
+                  , LangChain.Core.Outputs.RunInfo
+                  , LangChain.Core.RateLimiters
+                  , LangChain.Core.Runnables.Passthrough
+                  , LangChain.Core.Tools
+                  , LangChain.Core.Tools.Base
+                  , LangChain.Core.Tools.Convert
+                  , LangChain.Core.Tools.Render
+                  , LangChain.Core.Tools.Simple
+                  , LangChain.Core.Tools.Structured
+                  , LangChain.Core.Utils.FunctionCalling
+                  , LangChain.Core.Utils.Input
+                  , LangChain.Core.Utils.JsonSchema
+                  , LangChain.Core.Tracers.Stream
+                  , LangChain.Core.Tracers.Stream.Event
+                  , LangChain.Core.Tracers.Stream.Filter
+                  , LangChain.Core.Tracers.Stream.Log
+                  , LangChain.Core.Tracers.Stream.Memory
+                  , LangChain.Core.Tracers.Stream.Patch
+                  , LangChain.Core.Tracers.Stream.Protocol
+                  , LangChain.Core.Tracers.Stream.Schema
+                  , LangChain.Core.Tracers.Stream.Source
+                  , LangChain.Core.Tracers.Stream.Uuid
+                  , LangChain.Core.Utils.Uuid
+                  , LangGraph
                   , LangGraph.Cache.Base
                   , LangGraph.Cache.Memory
                   , LangGraph.Cache.Sqlite
@@ -57,6 +161,9 @@ library
                   , LangGraph.Checkpoint.Serde.EventHooks
                   , LangGraph.Checkpoint.Serde.JsonPlus
                   , LangGraph.Checkpoint.Serde.Types
+                  , LangGraph.Checkpoint.Sqlite
+                  , LangGraph.Checkpoint.Sqlite.Delta
+                  , LangGraph.Checkpoint.Sqlite.Utils
                   , LangGraph.Store.Base
                   , LangGraph.Store.Base.Embed
                   , LangGraph.Store.Filter
@@ -72,7 +179,6 @@ library
                   , Network.A2A.Server
                   , Network.A2A.TaskStore
                   , Network.A2A.Types
-                   , LangChain.Core.Callbacks.Retry
                    , LangChain.Core.Runnables
                    , LangChain.Core.Runnables.Base
                     , LangChain.Core.Runnables.Callbacks
@@ -85,7 +191,6 @@ library
                    , LangChain.Core.Runnables.History
                    , LangChain.Core.Runnables.Iter
                    , LangChain.Core.Runnables.Node
-                   , LangChain.Core.Runnables.Passthrough
                    , LangChain.Core.Runnables.Retry
                    , LangChain.Core.Runnables.Router
                    , LangChain.Core.Runnables.Types
@@ -102,24 +207,31 @@ library
                   , LangGraph.Checkpoint.Conformance.Spec.Prune
                   , LangGraph.Checkpoint.Conformance.Validate
   build-depends:    base >=4.19 && <5
+                  , aeson-pretty >=0.8 && <0.9
                   , aeson >=2.2 && <2.4
                   , async >=2.2 && <2.3
                   , base64-bytestring >=1.2 && <1.3
                   , bytestring >=0.11 && <0.13
                   , cborg >=0.2 && <0.3
                   , containers >=0.6 && <0.8
+                  , cryptohash-sha256 >=0.11 && <0.12
                   , cryptonite >=0.30 && <0.31
                   , Decimal >=0.5 && <0.6
+                  , directory >=1.3 && <1.4
+                  , exceptions >=0.10 && <0.12
+                  , filepath >=1.4 && <1.6
                   , hspec >=2.10 && <3
                   , http-client >=0.7 && <0.8
                   , http-types >=0.12 && <0.13
                   , memory >=0.18 && <0.19
                   , random >=1.2 && <1.4
+                  , scientific >=0.3 && <0.4
                   , sqlite-simple >=0.4 && <0.5
                   , stm >=2.5 && <2.6
                   , text >=2.0 && <2.2
                   , time >=1.12 && <1.15
                   , uuid >=1.3 && <1.4
+                  , vector >=0.13 && <0.14
                   , wai >=3.2 && <3.3
                   , yaml >=0.11 && <0.16
 
@@ -128,7 +240,80 @@ test-suite spec
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Spec.hs
-  other-modules:    LangGraph.Cache.MemoryCacheSpec
+  other-modules:    LangChain.Core.CachesSpec
+                  , LangChain.Core.Callbacks.AgentsSpec
+                  , LangChain.Core.Callbacks.BaseSpec
+                  , LangChain.Core.Callbacks.ConfigSpec
+                  , LangChain.Core.Callbacks.FakeModelsSpec
+                  , LangChain.Core.Callbacks.FileSpec
+                  , LangChain.Core.Callbacks.InputSpec
+                  , LangChain.Core.Callbacks.LicenseSpec
+                  , LangChain.Core.Callbacks.ManagerSpec
+                  , LangChain.Core.Callbacks.ReExportSpec
+                  , LangChain.Core.Callbacks.RetrySpec
+                  , LangChain.Core.Callbacks.RootListenersSpec
+                  , LangChain.Core.Callbacks.StdOutSpec
+                  , LangChain.Core.Callbacks.StreamingStdOutSpec
+                  , LangChain.Core.Callbacks.TestSupport
+                  , LangChain.Core.Embeddings.FakeSpec
+                  , LangChain.Core.Embeddings.LicenseSpec
+                  , LangChain.Core.Embeddings.VectorStore.InMemorySpec
+                  , LangChain.Core.Embeddings.VectorStore.UtilsSpec
+                  , LangChain.Core.EmbeddingsSpec
+                  , LangChain.Core.GlobalsSpec
+                  , LangChain.Core.LanguageModels.BaseSpec
+                  , LangChain.Core.LanguageModels.ChatModelsSpec
+                  , LangChain.Core.LanguageModels.FakeSpec
+                  , LangChain.Core.LanguageModels.ModelProfileSpec
+                  , LangChain.Core.LanguageModels.Stream.BridgeSpec
+                  , LangChain.Core.LanguageModels.Stream.FinishSpec
+                  , LangChain.Core.LanguageModels.Stream.GatewaySpec
+                  , LangChain.Core.LanguageModels.Stream.LicenseSpec
+                  , LangChain.Core.LanguageModels.Stream.ModelSpec
+                  , LangChain.Core.LanguageModels.Stream.TypesSpec
+                  , LangChain.Core.LanguageModels.StreamSpec
+                  , LangChain.Core.LanguageModels.StructuredSpec
+                  , LangChain.Core.LanguageModelsSpec
+                  , LangChain.Core.LoadSpec
+                  , LangChain.Core.Messages.AISpec
+                  , LangChain.Core.Messages.BaseSpec
+                  , LangChain.Core.Messages.ChatSpec
+                  , LangChain.Core.Messages.ContentSpec
+                   , LangChain.Core.Messages.Content.AbsenceSpec
+                   , LangChain.Core.Messages.Content.AnthropicSpec
+                  , LangChain.Core.Messages.Content.BedrockConverseSpec
+                   , LangChain.Core.Messages.Content.BedrockSpec
+                  , LangChain.Core.Messages.Content.GoogleGenAISpec
+                  , LangChain.Core.Messages.Content.GroqSpec
+                  , LangChain.Core.Messages.Content.LangChainV0Spec
+                  , LangChain.Core.Messages.Content.NormalizeSpec
+                  , LangChain.Core.Messages.Content.OpenAISpec
+                  , LangChain.Core.Messages.Content.RegistrySpec
+                  , LangChain.Core.Messages.FunctionSpec
+                  , LangChain.Core.Messages.HumanSpec
+                  , LangChain.Core.Messages.LicenseSpec
+                  , LangChain.Core.Messages.MergeSpec
+                  , LangChain.Core.Messages.ModifierSpec
+                  , LangChain.Core.Messages.NotificationSpec
+                  , LangChain.Core.Messages.SystemSpec
+                  , LangChain.Core.Messages.ToolSpec
+                  , LangChain.Core.Messages.TypesSpec
+                  , LangChain.Core.Messages.UsageSpec
+                  , LangChain.Core.Messages.UtilsSpec
+                  , LangChain.Core.OutputsSpec
+                  , LangChain.Core.RateLimitersSpec
+                  , LangChain.Core.Tools.BaseSpec
+                  , LangChain.Core.Tools.ConvertSpec
+                  , LangChain.Core.Tools.LicenseSpec
+                  , LangChain.Core.Tools.RenderSpec
+                  , LangChain.Core.Tools.SimpleSpec
+                  , LangChain.Core.Tools.StructuredSpec
+                  , LangChain.Core.TracersSpec
+                    , LangChain.Core.ToolsSpec
+                  , LangChain.Core.Utils.FunctionCallingSpec
+                  , LangChain.Core.Utils.JsonSchemaSpec
+                  , LangChain.Core.Tracers.StreamSpec
+                  , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
                   , LangGraph.Checkpoint.BaseSpec
                   , LangGraph.Checkpoint.DeltaFixtures
@@ -136,6 +321,12 @@ test-suite spec
                   , LangGraph.Checkpoint.IdSpec
                   , LangGraph.Checkpoint.MemorySpec
                   , LangGraph.Checkpoint.PutWritesSpec
+                  , LangGraph.Checkpoint.Sqlite.ConcurrencySpec
+                  , LangGraph.Checkpoint.Sqlite.ConformanceSpec
+                  , LangGraph.Checkpoint.Sqlite.DeltaSpec
+                  , LangGraph.Checkpoint.Sqlite.ListSpec
+                  , LangGraph.Checkpoint.Sqlite.OperationsSpec
+                  , LangGraph.Checkpoint.Sqlite.SchemaSpec
                   , LangGraph.Checkpoint.Serde.AllowlistSpec
                   , LangGraph.Checkpoint.Serde.EncryptedSpec
                   , LangGraph.Checkpoint.Serde.EventHooksSpec
@@ -194,11 +385,14 @@ test-suite spec
                   , containers >=0.6 && <0.8
                   , Decimal >=0.5 && <0.6
                   , directory >=1.3 && <1.4
+                  , direct-sqlite >=2.3 && <2.4
+                  , filepath >=1.4 && <1.6
                   , hspec >=2.10 && <3
                   , http-client >=0.7 && <0.8
                   , http-types >=0.12 && <0.13
                   , sqlite-simple >=0.4 && <0.5
                   , stm >=2.5 && <2.6
+                  , temporary >=1.3 && <1.4
                   , text >=2.0 && <2.2
                   , time >=1.12 && <1.15
                   , uuid >=1.3 && <1.4
