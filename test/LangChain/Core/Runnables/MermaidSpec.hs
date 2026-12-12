@@ -119,6 +119,44 @@ spec = describe "drawMermaid" $ do
     out `shouldSatisfy` T.isInfixOf "a(a<hr/><small><em>k = v\nlist = a, b</em></small>)"
     out `shouldSatisfy` (not . T.isInfixOf "obj")
 
+  it "renders the tools, agent and sub metadata labels, a set as a sorted array, omitting non-scalars" $ do
+    let subAgent = toJSON (Map.fromList [("description" :: Text, "b" :: Text)])
+        subAgents = toJSON (Map.fromList [("a" :: Text, subAgent)])
+        toolsMeta =
+          Map.fromList
+            [ ("__tools" :: Text, toJSON ["search", "lookup" :: Text])
+            -- A set of scalars; Aeson has no set type, so the elements are given
+            -- as an already-sorted array.
+            , ("tags", toJSON ["a", "b", "c" :: Text])
+            , ("__subagents", toJSON (Map.fromList [("a" :: Text, "b" :: Text)]))
+            ]
+        agentMeta =
+          Map.fromList
+            [ ("note" :: Text, String "say \"hi\" [x] (y) {z} <b> #1 str | None") ]
+        subMeta =
+          Map.fromList
+            [ ("__subagents", subAgents)
+            , ("nested", toJSON [[1 :: Int]])
+            ]
+        nodes =
+          [ (mkNode "__start__" "__start__")
+          , (mkNode "tools" "tools") {nodeMetadata = Just toolsMeta}
+          , (mkNode "agent" "agent") {nodeMetadata = Just agentMeta}
+          , (mkNode "sub" "sub") {nodeMetadata = Just subMeta}
+          , (mkNode "__end__" "__end__")
+          ]
+        edges =
+          [ Edge "__start__" "agent" Nothing False
+          , Edge "agent" "tools" Nothing False
+          , Edge "tools" "sub" Nothing False
+          , Edge "sub" "__end__" Nothing False
+          ]
+        out = right (drawMermaid defaultMermaidOptions nodes edges)
+    out `shouldSatisfy` T.isInfixOf "\ttools(tools<hr/><small><em>__tools = search, lookup\ntags = a, b, c</em></small>)\n"
+    out `shouldSatisfy` T.isInfixOf "\tagent(agent<hr/><small><em>note = say #quot;hi#quot; #91;x#93; #40;y#41; #123;z#125; #60;b#62; #35;1 str #124; None</em></small>)\n"
+    out `shouldSatisfy` T.isInfixOf "\tsub(sub)\n"
+    out `shouldSatisfy` (not . T.isInfixOf "__subagents")
+
   it "cuts a label longer than nine words with &nbsp<br>&nbsp;" $
     right
       ( drawMermaid

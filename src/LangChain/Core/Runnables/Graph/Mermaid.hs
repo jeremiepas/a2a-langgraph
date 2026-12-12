@@ -278,7 +278,7 @@ toSafeId = T.concatMap f
       | otherwise = T.pack ('\\' : showHex (ord c) "")
 
 -- | The metadata lines of a node: one escaped @key = value@ per scalar entry or
--- array of scalars.
+-- array of scalars, one per line, in map order.
 metadataLines :: Map.Map Text Value -> [Text]
 metadataLines m =
   [ escapeMermaidLabel (k <> " = " <> v')
@@ -287,6 +287,8 @@ metadataLines m =
   ]
 
 -- | The text of a scalar or of an array of scalars; 'Nothing' for anything else.
+-- Arrays are joined with @", "@ in their order; a set of scalars is represented as
+-- an already-sorted array, since Aeson has no set type.
 metadataValue :: Value -> Maybe Text
 metadataValue v = case scalar v of
   Just t -> Just t
