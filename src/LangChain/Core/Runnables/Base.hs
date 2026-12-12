@@ -40,6 +40,7 @@ module LangChain.Core.Runnables.Base
   , BatchResult (..)
   , defaultBatch
   , batchResults
+  , firstBatchFailure
   , batch
   , -- * The stream and the transform
     runnableStream
