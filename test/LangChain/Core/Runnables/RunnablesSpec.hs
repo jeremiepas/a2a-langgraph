@@ -8,8 +8,9 @@
 module LangChain.Core.Runnables.RunnablesSpec (spec) where
 
 import Control.Exception (try)
-import Data.Aeson (Value (String))
+import Data.Aeson (Value (..))
 import LangChain.Core.Runnables.Config (Error (Error))
+import LangChain.Core.Runnables.Iter (Stream (..), streamOfList, streamNext)
 import LangChain.Core.Runnables.Node (runnableCall)
 import LangChain.Core.Runnables.Types
   ( RunnableConfig
@@ -28,6 +29,8 @@ import LangChain.Core.Runnables.Types
   , metadata
   , recursionLimit
   , Runnable (Runnable)
+  , runnableStream
+  , runnableTransform
   , runId
   , tags
   , ValueRunnable
@@ -56,6 +59,16 @@ erroringRunnable = Runnable (Nothing :: Maybe (RunnableConfig c)) (\_input _conf
 -- 'runnableCall' returns the error of a step that returns a 'Value'.
 valueErroringRunnable :: ValueRunnable
 valueErroringRunnable = Runnable (Nothing :: Maybe (RunnableConfig ())) (\_input _config -> Left (Error "boom"))
+
+-- | Read every item of a stream, in order.
+readAll :: Stream a -> IO [a]
+readAll stream = do
+  item <- streamNext stream
+  case item of
+    Nothing -> pure []
+    Just x -> do
+      rest <- readAll stream
+      pure (x : rest)
 
 spec :: Spec
 spec = describe "the runnable graph engine" $ do
@@ -132,3 +145,22 @@ spec = describe "the runnable graph engine" $ do
       let cfg = defaultRunnableConfig :: RunnableConfig ()
       results <- batchResults r cfg ReturnErrors []
       results `shouldBe` []
+  describe "streaming" $ do
+    it "streams the single invoke result 2 and ends" $ do
+      let r = fromFunction valueRunnableWith :: ValueRunnable
+      stream <- runnableStream r defaultRunnableConfig (String "1")
+      chunks <- readAll stream
+      chunks `shouldBe` [String "2"]
+  describe "transforming" $ do
+    it "transforms the identity lambda over the chunks a and b into ab" $ do
+      let r = fromFunction id :: ValueRunnable
+      stream <- streamOfList ([String "a", String "b"] :: [Value])
+      transformed <- runnableTransform r defaultRunnableConfig stream
+      chunks <- readAll transformed
+      chunks `shouldBe` [String "ab"]
+    it "keeps the last chunk when the next chunk is not addable" $ do
+      let r = fromFunction id :: ValueRunnable
+      stream <- streamOfList ([String "a", Number 5] :: [Value])
+      transformed <- runnableTransform r defaultRunnableConfig stream
+      chunks <- readAll transformed
+      chunks `shouldBe` [Number 5]

@@ -24,12 +24,17 @@ module LangChain.Core.Runnables.Base
   , defaultBatch
   , batchResults
   , batch
+  , -- * The stream and the transform
+    runnableStream
+  , runnableTransform
   ) where
 
 import Control.Concurrent.Async (async, wait)
 import Control.Exception (throwIO)
 import LangChain.Core.Runnables.Config (Error, RunnableConfig (..), configsForBatch)
-import Data.Aeson (Value)
+import LangChain.Core.Runnables.Iter (Stream (..), streamOfList)
+import LangChain.Core.Runnables.Utils (addValues)
+import Data.Aeson (Value (..))
 
 -- | One step of a graph: it takes a value and produces a value.
 --
@@ -181,3 +186,51 @@ batch :: Runnable i o c -> RunnableConfig c -> [i] -> IO (Either Error [o])
 batch runnable config inputs = do
   results <- defaultBatch runnable (configsForBatch config inputs) inputs
   pure (foldBatchResults results)
+
+-- | Stream a 'Runnable' with a value and a configuration.
+--
+-- The default stream is one chunk holding the result of the invoke: the value is
+-- passed to the runnable's step with the configuration, and the output is yielded
+-- as the single chunk of the stream. A step that fails raises the error it
+-- raised, as 'batch' does with 'RaiseOnError'.
+runnableStream :: Runnable i o c -> RunnableConfig c -> i -> IO (Stream o)
+runnableStream runnable config input = case invoke runnable config input of
+  Right output -> streamOfList [output]
+  Left err -> throwIO err
+
+-- | Transform a stream of values into a stream of outputs.
+--
+-- The default transform buffers the input stream and accumulates every chunk with
+-- 'addValues', keeping the last chunk when the next one cannot be added, then
+-- streams the accumulated value through 'runnableStream'. An empty stream yields
+-- an empty stream. The input is of type 'Value' so the chunks can be added.
+runnableTransform :: Runnable Value o c -> RunnableConfig c -> Stream Value -> IO (Stream o)
+runnableTransform runnable config stream = do
+  chunks <- readStream stream
+  case chunks of
+    [] -> streamOfList []
+    _ -> runnableStream runnable config (accumulateValues chunks)
+
+-- | Read every item of a stream, in order.
+readStream :: Stream a -> IO [a]
+readStream stream = do
+  item <- streamNext stream
+  case item of
+    Nothing -> pure []
+    Just x -> do
+      rest <- readStream stream
+      pure (x : rest)
+
+-- | Accumulate the chunks of a value stream into one value with 'addValues',
+-- keeping the last chunk whenever the next one cannot be added.
+accumulateValues :: [Value] -> Value
+accumulateValues chunks = case foldl' addChunk (Nothing :: Maybe Value) chunks of
+  Nothing -> Null
+  Just value -> value
+  where
+    addChunk :: Maybe Value -> Value -> Maybe Value
+    addChunk acc chunk = case acc of
+      Nothing -> Just chunk
+      Just v -> case addValues v chunk of
+        Right summed -> Just summed
+        Left _ -> Just chunk

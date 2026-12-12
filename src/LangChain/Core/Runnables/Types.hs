@@ -31,6 +31,9 @@ module LangChain.Core.Runnables.Types
   , defaultBatch
   , batchResults
   , batch
+  , -- * The stream and the transform
+    runnableStream
+  , runnableTransform
   ) where
 
 import LangChain.Core.Runnables.Base
