@@ -5,7 +5,26 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE TypeApplications #-}
 
+{-# OPTIONS_GHC -Wno-unused-imports #-}
+
 module LangChain.Core.Runnables.RunnablesSpec (spec) where
+
+-- Importing each exported name of the umbrella checks that it exists.
+import LangChain.Core.Runnables qualified as Umbrella
+import LangChain.Core.Runnables
+  ( Binding, BranchArm, CoerceToRunnable (coerceToRunnable), CurveStyle (..)
+  , Edge (..), FallbackSettings (..), Graph (..), HistoryOptions (..)
+  , MermaidOptions (..), MessageHistory (..), Node (..), NodeData (..)
+  , NodeStyles (..), RetrySettings (..), RunnableSequence
+  , addEdge, addNode, branchCase, branchDefault, configCallbackManager
+  , defaultFallbackSettings, defaultHistoryOptions, defaultMermaidOptions
+  , defaultNodeStyles, defaultRetrySettings, drawAscii, drawMermaid
+  , drawMermaidGraph, emptyGraph, firstNode, lastNode, passthroughTap
+  , reid, routerRunnable, runnableAssign, runnableBranch, runnableCall
+  , runnableGraph, runnablePassthrough, runnablePick
+  , runnableWithMessageHistory, trimFirst, trimLast, withFallbacks
+  , withRetry, batchIterate
+  )
 
 import Control.Exception (try)
 import Data.Aeson (Value (..), object, toJSON, (.=))
