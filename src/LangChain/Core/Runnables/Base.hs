@@ -25,6 +25,11 @@ module LangChain.Core.Runnables.Base
   , invoke
   , -- * The chain run
     withChainRun
+  , -- * The lifecycle listeners
+    withListeners
+  , RootListeners (..)
+  , rootListenersTracer
+  , Run (..)
   , -- * The value runnable and batching
     ValueRunnable
   , toValue
@@ -54,16 +59,19 @@ module LangChain.Core.Runnables.Base
 
 import Control.Concurrent.Async (async, wait)
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
-import Control.Exception (throwIO, try)
+import Control.Exception (SomeException, fromException, throwIO, try)
 import LangChain.Core.Runnables.Callbacks
-  ( CallbackHandler
+  ( CallbackEvent (EvChainEnd, EvChainError, EvChainStart)
+  , CallbackHandler (..)
   , CallbackManager (..)
+  , EventMeta (..)
   , RunManager
   , RunId (..)
   , StartOptions (..)
   , chainEnd
   , chainError
   , childManager
+  , defaultHandlerIgnore
   , defaultStartOptions
   , onChainStart
   )
@@ -73,7 +81,11 @@ import LangChain.Core.Runnables.Iter (Stream (..), streamOfList, streamNext)
 import LangChain.Core.Runnables.Utils (addValues)
 import Data.Aeson (Value (..), FromJSON, fromJSON, Result (Success), ToJSON, toJSON, object, (.=))
 import Data.Aeson.Key qualified as Key
+import qualified Data.Aeson.KeyMap as KeyMap
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.Map.Strict (Map)
 import Data.Text (Text)
+import System.IO.Unsafe (unsafePerformIO)
 
 -- | One step of a graph: it takes a value and produces a value.
 --
@@ -265,6 +277,144 @@ withChainRun config name inputs childTag body = do
               Just identifier -> Just (RunId identifier)
               Nothing -> Nothing
           }
+
+-- | The record of one run, as received by the lifecycle listeners.
+--
+-- A run is identified by its 'RunId' and its name, and carries the input it was
+-- started with, the output it produced when it ended, the failure it raised when
+-- it failed, and the tags and metadata of its run. The output and the failure are
+-- 'Nothing' until the run ends or fails.
+data Run = Run
+  { -- | The identifier of the run.
+    runIdentifier :: !RunId
+  , -- | The name of the run.
+    runName :: !Text
+  , -- | The input the run was started with.
+    runInput :: !Value
+  , -- | The output the run produced when it ended.
+    runOutput :: !(Maybe Value)
+  , -- | The failure the run raised when it failed.
+    runError :: !(Maybe SomeException)
+  , -- | The tags of the run.
+    runTags :: ![Text]
+  , -- | The metadata of the run.
+    runMetadata :: !(Map Text Value)
+  }
+
+-- | The lifecycle listeners of a run.
+--
+-- Each listener receives the 'Run' of the run it is attached to: the start
+-- listener before the run, the end listener with the output, and the error
+-- listener with the failure. A listener is a function, so it can record the runs
+-- it is given.
+data RootListeners = RootListeners
+  { -- | The listener called before the run starts.
+    onStart :: Run -> IO ()
+  , -- | The listener called after the run ends, with its output.
+    onEnd :: Run -> IO ()
+  , -- | The listener called when the run fails, with its failure.
+    onError :: Run -> IO ()
+  }
+
+-- | Build the callback handler that fires the lifecycle listeners of the root
+-- run of a run tree.
+--
+-- The tracer records the first run it sees and calls the start listener with it;
+-- it then calls the end listener with the run and its output, or the error
+-- listener with the run and its failure, only for that root run. Runs other than
+-- the root (the children of the run tree) are ignored.
+rootListenersTracer :: RootListeners -> IO CallbackHandler
+rootListenersTracer listeners = do
+  rootRef <- newIORef (Nothing :: Maybe Run)
+  pure CallbackHandler
+    { handlerName = "rootListenersTracer"
+    , handlerIgnore = defaultHandlerIgnore
+    , handlerRaiseError = False
+    , handlerOn = \event ->
+        case event of
+          EvChainStart meta serialized input -> do
+            current <- readIORef rootRef
+            case current of
+              Nothing ->
+                let run =
+                      Run
+                        { runIdentifier = eventRunId meta
+                        , runName = runNameOf serialized
+                        , runInput = input
+                        , runOutput = Nothing
+                        , runError = Nothing
+                        , runTags = eventTags meta
+                        , runMetadata = eventMetadata meta
+                        }
+                in atomicModifyIORef' rootRef (\_ -> (Just run, Just run))
+                   >> onStart listeners run
+              Just _ -> pure ()
+          EvChainEnd meta output -> do
+            current <- readIORef rootRef
+            case current of
+              Just root
+                | eventRunId meta == runIdentifier root ->
+                    onEnd listeners (root { runOutput = Just output })
+              _ -> pure ()
+          EvChainError meta failure -> do
+            current <- readIORef rootRef
+            case current of
+              Just root
+                | eventRunId meta == runIdentifier root ->
+                    onError listeners (root { runError = Just failure })
+              _ -> pure ()
+    }
+  where
+    -- | The name of a run, read from the serialized chain it was started with.
+    runNameOf :: Value -> Text
+    runNameOf (Object m) = case KeyMap.lookup (Key.fromText "name") m of
+      Just (String name) -> name
+      _ -> "unknown"
+    runNameOf _ = "unknown"
+
+-- | Attach lifecycle listeners to a runnable, naming the run it wraps.
+--
+-- The listeners are fired by the 'rootListenersTracer' attached to the
+-- configuration of the run the wrapped runnable runs in: the start listener
+-- before the call, the end listener with the output, and the error listener with
+-- the failure. The tracer is appended to the callbacks of the configuration, so
+-- the callbacks already present are kept. The run is started with the given name
+-- and the wrapped runnable is invoked with the child configuration of the run, so
+-- the listeners fire for the run of the whole wrapped runnable, and still inside
+-- an existing chain group.
+withListeners ::
+  (ToJSON i, ToJSON o) =>
+  Text ->
+  RootListeners ->
+  Runnable i o CallbackHandler ->
+  Runnable i o CallbackHandler
+withListeners name listeners inner =
+  Runnable
+    { run = Nothing
+    , step = \input config ->
+        unsafePerformIO $ do
+          tracer <- rootListenersTracer listeners
+          let listenerConfig = config { callbacks = callbacks config ++ [tracer] }
+          outcome <-
+            try
+              ( withChainRun listenerConfig name (toJSON input) Nothing
+                  (\_manager childConfig ->
+                   case invoke inner childConfig input of
+                     Right value -> pure value
+                     Left err -> throwIO err) )
+          case outcome of
+            Right value -> pure (Right value)
+            Left failure -> pure (Left (errorOf failure))
+    , stream = Nothing
+    , customBatch = Nothing
+    }
+
+-- | The runnable error carried by a failure of a listener run, or a default one
+-- when the failure is not a runnable error.
+errorOf :: SomeException -> Error
+errorOf failure = case fromException failure of
+  Just err -> err
+  Nothing -> Error "Unknown listener failure"
 
 -- | A 'Runnable' that takes and returns a 'Value'.
 --
