@@ -5,9 +5,11 @@
 -- | The configuration of a run and the operations that build and check it.
 --
 -- Holds 'RunnableConfig', its defaults in 'defaultRunnableConfig', and
--- 'ensureConfig', which fills in the defaults of an absent configuration; the
--- 'Error' a failed step raises. The runnables that carry and run with this
--- configuration live in 'LangChain.Core.Runnables.Base'.
+-- 'ensureConfig', which fills in the defaults of an absent configuration;
+-- 'configsForBatch', which copies the configuration once per input of a batch so
+-- the run id applies to the first input only; and the 'Error' a failed step
+-- raises. The runnables that carry and run with this configuration live in
+-- 'LangChain.Core.Runnables.Base'.
 {-# LANGUAGE RankNTypes #-}
 
 module LangChain.Core.Runnables.Config
@@ -15,10 +17,13 @@ module LangChain.Core.Runnables.Config
     RunnableConfig (..)
   , defaultRunnableConfig
   , ensureConfig
+  , -- * A batch of configurations
+    configsForBatch
   , -- * A runnable error
     Error (..)
   ) where
 
+import Control.Exception (Exception)
 import Data.Text (Text)
 
 -- | The configuration of a run.
@@ -44,6 +49,10 @@ data RunnableConfig c = RunnableConfig
     callbacks :: ![c]
   , -- | The optional concurrency limit of the run's batch and stream work.
     concurrencyLimit :: !(Maybe Int)
+  , -- | The optional id of the run, so the callbacks and listeners can tell the
+    -- run apart; a batch copies the configuration per input and applies the run
+    -- id to the first input only.
+    runId :: Maybe Text
   }
   deriving stock (Eq, Show)
 
@@ -58,6 +67,7 @@ defaultRunnableConfig = RunnableConfig
   , metadata = []
   , callbacks = []
   , concurrencyLimit = Nothing
+  , runId = Nothing
   }
 
 -- | Fill in the defaults of an absent configuration.
@@ -72,6 +82,15 @@ ensureConfig :: Maybe (forall c. RunnableConfig c) -> forall c. RunnableConfig c
 ensureConfig Nothing = defaultRunnableConfig
 ensureConfig (Just config) = config
 
+-- | Copy the configuration once per input of a batch.
+--
+-- The first input keeps the configuration, including its run id, and each of the
+-- remaining inputs gets a copy with the run id dropped, so the run id applies to
+-- the first element only. The result is empty when the batch is empty.
+configsForBatch :: RunnableConfig c -> [i] -> [RunnableConfig c]
+configsForBatch _ [] = []
+configsForBatch config (_:inputs) = config : map (const (config { runId = Nothing })) inputs
+
 -- | A runnable error.
 --
 -- The 'invoke' of a 'LangChain.Core.Runnables.Base.Runnable' returns the output
@@ -82,3 +101,7 @@ data Error = Error
     unError :: !Text
   }
   deriving stock (Eq, Show)
+
+-- | An 'Error' is an exception, so a batch that runs with 'RaiseOnError' can
+-- rethrow the error a step raised.
+instance Exception Error

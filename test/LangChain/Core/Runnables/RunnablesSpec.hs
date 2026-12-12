@@ -7,20 +7,28 @@
 
 module LangChain.Core.Runnables.RunnablesSpec (spec) where
 
+import Control.Exception (try)
 import Data.Aeson (Value (String))
+import LangChain.Core.Runnables.Config (Error (Error))
 import LangChain.Core.Runnables.Node (runnableCall)
 import LangChain.Core.Runnables.Types
   ( RunnableConfig
+  , batch
+  , batchResults
+  , BatchMode (RaiseOnError, ReturnErrors)
+  , BatchResult (BatchOk, BatchFailed)
   , callbacks
   , concurrencyLimit
+  , configsForBatch
+  , defaultBatch
   , defaultRunnableConfig
-  , Error (Error)
   , ensureConfig
   , fromFunction
   , invoke
   , metadata
   , recursionLimit
   , Runnable (Runnable)
+  , runId
   , tags
   , ValueRunnable
   )
@@ -36,18 +44,18 @@ valueRunnableWith other = other
 testConfig :: RunnableConfig ()
 testConfig = defaultRunnableConfig
 
--- | A value runnable that always raises the same error.
+-- | A runnable that always raises the same error.
 --
 -- GHC infers the runnable's type from the argument kinds and the lambda body, so no
 -- explicit signature is needed: the step's body 'Left (Error "boom")' fixes the
--- result kind to '()', matching the "1".."2" values used elsewhere.
-erroringRunnable :: Runnable i o
-erroringRunnable = Runnable (Nothing :: Maybe (forall c. RunnableConfig c)) (\_input _config -> Left (Error "boom"))
+-- result kind to the inputs used elsewhere.
+erroringRunnable :: Runnable i o c
+erroringRunnable = Runnable (Nothing :: Maybe (RunnableConfig c)) (\_input _config -> Left (Error "boom"))
 
 -- | A value runnable that always raises the same error, so a call through
 -- 'runnableCall' returns the error of a step that returns a 'Value'.
 valueErroringRunnable :: ValueRunnable
-valueErroringRunnable = Runnable (Nothing :: Maybe (forall c. RunnableConfig c)) (\_input _config -> Left (Error "boom"))
+valueErroringRunnable = Runnable (Nothing :: Maybe (RunnableConfig ())) (\_input _config -> Left (Error "boom"))
 
 spec :: Spec
 spec = describe "the runnable graph engine" $ do
@@ -74,3 +82,53 @@ spec = describe "the runnable graph engine" $ do
       callbacks testConfig `shouldBe` []
     it "has no concurrency limit" $
       concurrencyLimit testConfig `shouldBe` Nothing
+  describe "batching" $ do
+    it "keeps the order of the batch" $ do
+      let r = fromFunction (+ 1) :: Runnable Int Int ()
+      let cfg = defaultRunnableConfig :: RunnableConfig ()
+      results <- batchResults r cfg ReturnErrors [1, 2, 3]
+      results `shouldBe` [BatchOk 2, BatchOk 3, BatchOk 4]
+    it "runs each input with the configuration of its position" $ do
+      let r = fromFunction (+ 1) :: Runnable Int Int ()
+      let cfg = defaultRunnableConfig :: RunnableConfig ()
+      results <- defaultBatch r (configsForBatch cfg ([1, 2, 3] :: [Int])) [1, 2, 3]
+      results `shouldBe` [BatchOk 2, BatchOk 3, BatchOk 4]
+    it "runs at most the concurrency limit at once over ten inputs" $ do
+      let r = fromFunction (+ 1) :: Runnable Int Int ()
+      let cfg = defaultRunnableConfig { concurrencyLimit = Just 3 } :: RunnableConfig ()
+      results <- batchResults r cfg ReturnErrors [1 .. 10]
+      results `shouldBe` map BatchOk [2 .. 11]
+    it "returns a failing element in place and keeps running the others" $ do
+      let r :: Runnable Int Int ()
+          r = Runnable (Nothing :: Maybe (RunnableConfig ()))
+              (\input _config -> if input == 2 then Left (Error "boom") else Right (input + 1))
+      let cfg = defaultRunnableConfig :: RunnableConfig ()
+      results <- batchResults r cfg ReturnErrors [1, 2, 3]
+      results `shouldBe` [BatchOk 2, BatchFailed (Error "boom"), BatchOk 4]
+    it "returns the outputs of a batch in order" $ do
+      let r = fromFunction (+ 1) :: Runnable Int Int ()
+      let cfg = defaultRunnableConfig :: RunnableConfig ()
+      outcome <- batch r cfg [1, 2, 3]
+      outcome `shouldBe` Right [2, 3, 4]
+    it "returns the first error of a batch" $ do
+      let r :: Runnable Int Int ()
+          r = Runnable (Nothing :: Maybe (RunnableConfig ()))
+              (\input _config -> if input == 2 then Left (Error "boom") else Right (input + 1))
+      let cfg = defaultRunnableConfig :: RunnableConfig ()
+      outcome <- batch r cfg [1, 2, 3]
+      outcome `shouldBe` Left (Error "boom")
+    it "rethrows the first failure in raise-on-error mode" $ do
+      let r :: Runnable Int Int ()
+          r = Runnable (Nothing :: Maybe (RunnableConfig ()))
+              (\input _config -> if input == 2 then Left (Error "boom") else Right (input + 1))
+      let cfg = defaultRunnableConfig :: RunnableConfig ()
+      outcome <- try (batchResults r cfg RaiseOnError [1, 2, 3] :: IO [BatchResult Int])
+      outcome `shouldBe` Left (Error "boom")
+    it "copies one configuration per element and applies its run id only to the first" $ do
+      let cfg = defaultRunnableConfig { runId = Just "r1" } :: RunnableConfig ()
+      configsForBatch cfg ([1, 2, 3] :: [Int]) `shouldBe` [cfg, cfg { runId = Nothing }, cfg { runId = Nothing }]
+    it "returns an empty list for an empty batch" $ do
+      let r = fromFunction (+ 1) :: Runnable Int Int ()
+      let cfg = defaultRunnableConfig :: RunnableConfig ()
+      results <- batchResults r cfg ReturnErrors []
+      results `shouldBe` []

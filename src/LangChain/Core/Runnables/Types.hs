@@ -17,6 +17,7 @@ module LangChain.Core.Runnables.Types
     RunnableConfig (..)
   , defaultRunnableConfig
   , ensureConfig
+  , configsForBatch
   , -- * A runnable error
     Error (..)
   , -- * A runnable step
@@ -27,6 +28,9 @@ module LangChain.Core.Runnables.Types
     ValueRunnable
   , BatchMode (..)
   , BatchResult (..)
+  , defaultBatch
+  , batchResults
+  , batch
   ) where
 
 import LangChain.Core.Runnables.Base

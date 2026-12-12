@@ -7,8 +7,9 @@
 -- Holds 'Runnable', 'fromFunction', and 'invoke', which runs a step with a
 -- configuration, filling in the defaults of an absent one; the 'ValueRunnable'
 -- of a runnable on generic values, and the batching types 'BatchMode' and
--- 'BatchResult'. The configuration the runnables carry lives in
--- 'LangChain.Core.Runnables.Config'.
+-- 'BatchResult' with 'defaultBatch', 'batchResults' and 'batch', which run a
+-- batch of values concurrently and keep the input order. The configuration the
+-- runnables carry lives in 'LangChain.Core.Runnables.Config'.
 {-# LANGUAGE RankNTypes #-}
 
 module LangChain.Core.Runnables.Base
@@ -20,9 +21,14 @@ module LangChain.Core.Runnables.Base
     ValueRunnable
   , BatchMode (..)
   , BatchResult (..)
+  , defaultBatch
+  , batchResults
+  , batch
   ) where
 
-import LangChain.Core.Runnables.Config (Error, RunnableConfig)
+import Control.Concurrent.Async (async, wait)
+import Control.Exception (throwIO)
+import LangChain.Core.Runnables.Config (Error, RunnableConfig (..), configsForBatch)
 import Data.Aeson (Value)
 
 -- | One step of a graph: it takes a value and produces a value.
@@ -30,21 +36,24 @@ import Data.Aeson (Value)
 -- The 'run' field is the optional configuration the runnable was created with,
 -- and 'invoke' runs the step with a configuration, filling in the defaults of an
 -- absent one. Invoking returns the output of the step, or the error it raised.
-data Runnable i o = Runnable
+-- The runnable is parameterized by 'c', the type of a callback, so the
+-- configuration it runs with is concrete and a batch can copy it once per
+-- input.
+data Runnable i o c = Runnable
   { -- | The optional configuration the runnable was created with.
-    run :: !(Maybe (forall c. RunnableConfig c))
+    run :: !(Maybe (RunnableConfig c))
   , -- | The step the runnable runs: it takes a value and a configuration and
     -- returns the output of the step on the right, or the error it raised on the
     -- left, unchanged. The 'invoke' wrapper fills in the defaults of an absent
     -- configuration before calling it.
-    step :: !(i -> forall c. RunnableConfig c -> Either Error o)
+    step :: !(i -> RunnableConfig c -> Either Error o)
   }
 
 -- | Wrap a plain function as a 'Runnable'.
 --
 -- The runnable is created with no configuration and ignores the configuration it
 -- is invoked with, so it runs the function on the input and returns its result.
-fromFunction :: (i -> o) -> Runnable i o
+fromFunction :: (i -> o) -> Runnable i o c
 fromFunction function = Runnable Nothing (\input _config -> Right (function input))
 
 -- | Run a 'Runnable' with a value and a configuration.
@@ -53,7 +62,7 @@ fromFunction function = Runnable Nothing (\input _config -> Right (function inpu
 -- the result is the output of the step on the right, or the error it raised on the
 -- left, unchanged. The configuration is not merged with the runnable's stored one;
 -- the configuration passed here is the one the step runs with.
-invoke :: forall i o. Runnable i o -> (forall c. RunnableConfig c) -> i -> Either Error o
+invoke :: Runnable i o c -> RunnableConfig c -> i -> Either Error o
 invoke runnable config input = case runnable of
   Runnable _ stepFn -> stepFn input config
 
@@ -62,25 +71,113 @@ invoke runnable config input = case runnable of
 -- The 'Value' is the generic value of "aeson", which stands in for the generic
 -- value of "data-data" (the original LangGraph type), since "data-data" is not
 -- available to build this package here.
-type ValueRunnable = Runnable Value Value
+type ValueRunnable = Runnable Value Value ()
 
 -- | How a batch of values runs.
 data BatchMode
-  = -- | Run the whole batch as one unit, all values concurrently.
-    BatchAll
-  | -- | Run the batch one value at a time, in the order of the batch.
-    BatchEach
-  | -- | Let the runnable choose how to run the batch.
-    BatchDefault
+  = -- | Run every input and, on the first failure, rethrow the error it raised,
+    -- in the order of the batch.
+    RaiseOnError
+  | -- | Run every input and keep each position, a failed position holding the
+    -- error it raised, so one failure leaves the others running.
+    ReturnErrors
   deriving stock (Eq, Show)
 
--- | The result of a batch.
+-- | The result of one value in a batch.
 --
--- One slot holds the output of one value, and a failed slot holds the error that
--- value raised, so a single failure leaves its slot failed without stopping the
--- others.
-data BatchResult o = BatchResult
-  { -- | The outcome of each value, in the order of the batch.
-    batchResults :: ![Either Error o]
-  }
+-- A position holds the output of one value, and a failed position holds the error
+-- that value raised, so a single failure leaves its position failed without
+-- stopping the others.
+data BatchResult o
+  = -- | The output of the value.
+    BatchOk o
+  | -- | The error the value raised.
+    BatchFailed Error
   deriving stock (Eq, Show)
+
+-- | The result of running a step on one value of a batch.
+--
+-- The output of the step is wrapped in 'BatchOk', or the error it raised in
+-- 'BatchFailed', so a batch keeps one position per value whatever the outcome.
+runStep :: Runnable i o c -> RunnableConfig c -> i -> BatchResult o
+runStep runnable config input = case invoke runnable config input of
+  Right output -> BatchOk output
+  Left err -> BatchFailed err
+
+-- | Run one chunk of a batch: the step on each (configuration, input) pair at once,
+-- waiting for every pair to settle, so at most the chunk size runs concurrently.
+runChunk :: Runnable i o c -> [(RunnableConfig c, i)] -> IO [BatchResult o]
+runChunk runnable group = do
+  as <- mapM (\(cfg, input) -> async (pure (runStep runnable cfg input))) group
+  mapM wait as
+
+-- | Split a list into chunks of at most 'n' elements, keeping the order.
+chunksOf :: Int -> [a] -> [[a]]
+chunksOf n = reverse . go []
+  where
+    go acc [] = acc
+    go acc rest =
+      let (g, rest') = splitAt n rest
+      in go (g : acc) rest'
+
+-- | The primitive batch: it runs the runnable's step on every input, at most the
+-- concurrency limit of the configuration at once, with the configuration of each
+-- position, and returns one result per position, in the order of the inputs. A
+-- failed step is a 'BatchFailed' at its position; the other steps still run. A
+-- single input is invoked on the calling thread.
+defaultBatch :: Runnable i o c -> [RunnableConfig c] -> [i] -> IO [BatchResult o]
+defaultBatch runnable configs inputs =
+  case zip configs inputs of
+    [] -> pure []
+    [(cfg, input)] -> pure [runStep runnable cfg input]
+    _ -> do
+      limit <- case configs of
+        (cfg:_) -> pure (concurrencyLimit cfg)
+        [] -> pure Nothing
+      pairs <- pure (zip configs inputs)
+      chunk <- case limit of
+        Nothing -> pure (length pairs)
+        Just n -> pure (max 1 n)
+      go (chunksOf chunk pairs)
+      where
+        go cs = case cs of
+          [] -> pure []
+          (ch:chs) -> do
+            r <- runChunk runnable ch
+            rest <- go chs
+            pure (r ++ rest)
+
+-- | The first error of a batch of results, in the order of the batch.
+firstBatchFailure :: [BatchResult o] -> Maybe Error
+firstBatchFailure = go
+  where
+    go [] = Nothing
+    go (BatchFailed err:_) = Just err
+    go (BatchOk _ : rest) = go rest
+
+-- | Fold a batch of results into the outputs in order, or the first error raised.
+foldBatchResults :: [BatchResult o] -> Either Error [o]
+foldBatchResults = go []
+  where
+    go acc [] = Right (reverse acc)
+    go acc (BatchOk out : rest) = go (out : acc) rest
+    go _ (BatchFailed err : _) = Left err
+
+-- | Run a batch with a configuration, in a mode. 'ReturnErrors' returns one slot
+-- per input, in order, with a failed slot holding the error it raised;
+-- 'RaiseOnError' rethrows the first failure, in the order of the batch.
+batchResults :: Runnable i o c -> RunnableConfig c -> BatchMode -> [i] -> IO [BatchResult o]
+batchResults runnable config mode inputs = do
+  results <- defaultBatch runnable (configsForBatch config inputs) inputs
+  case mode of
+    ReturnErrors -> pure results
+    RaiseOnError -> case firstBatchFailure results of
+      Nothing -> pure results
+      Just err -> throwIO err
+
+-- | Run a batch and return the outputs in the order of the inputs, or the first
+-- error the batch raised, on the left.
+batch :: Runnable i o c -> RunnableConfig c -> [i] -> IO (Either Error [o])
+batch runnable config inputs = do
+  results <- defaultBatch runnable (configsForBatch config inputs) inputs
+  pure (foldBatchResults results)
