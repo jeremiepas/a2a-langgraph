@@ -8,7 +8,8 @@
 module LangChain.Core.Runnables.RunnablesSpec (spec) where
 
 import Control.Exception (try)
-import Data.Aeson (Value (..))
+import Data.Aeson (Value (..), object, (.=))
+import Data.Text (Text)
 import LangChain.Core.Runnables.Config (Error (Error))
 import LangChain.Core.Runnables.Iter (Stream (..), streamOfList, streamNext)
 import LangChain.Core.Runnables.Node (runnableCall)
@@ -35,6 +36,7 @@ import LangChain.Core.Runnables.Types
   , tags
   , ValueRunnable
   )
+import LangChain.Core.Runnables.Utils (addValues)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | A value runnable that maps the input "1" to the output "2".
@@ -69,6 +71,17 @@ readAll stream = do
     Just x -> do
       rest <- readAll stream
       pure (x : rest)
+
+-- | Add the value chunks of a list together with 'addValues', returning the first
+-- error encountered when two values cannot be added.
+addChunks :: [Value] -> Either Error Value
+addChunks [] = Right Null
+addChunks (x : xs) = foldl' step (Right x) xs
+  where
+    step :: Either Error Value -> Value -> Either Error Value
+    step acc chunk = case acc of
+      Left e  -> Left e
+      Right v -> addValues v chunk
 
 spec :: Spec
 spec = describe "the runnable graph engine" $ do
@@ -164,3 +177,35 @@ spec = describe "the runnable graph engine" $ do
       transformed <- runnableTransform r defaultRunnableConfig stream
       chunks <- readAll transformed
       chunks `shouldBe` [Number 5]
+  describe "addValues" $ do
+    it "adds three object chunks and rebuilds one object" $ do
+      let chunk1 = object [ "chat" .= object [ "content" .= ("i" :: Text) ] ]
+          chunk2 = object [ "chat" .= object [ "content" .= ("'m a chatbot" :: Text) ] ]
+          chunk3 = object [ "llm" .= ("i'm a textbot" :: Text) ]
+          expected = object
+            [ "chat" .= object [ "content" .= ("i'm a chatbot" :: Text) ]
+            , "llm" .= ("i'm a textbot" :: Text)
+            ]
+      addChunks [chunk1, chunk2, chunk3] `shouldBe` Right expected
+    it "takes the right value for a key absent from the left" $ do
+      let left = object [ "a" .= (1 :: Int) ]
+          right = object [ "b" .= (2 :: Int) ]
+      addValues left right `shouldBe` Right (object [ "a" .= (1 :: Int), "b" .= (2 :: Int) ])
+    it "takes the right value for a key whose left value is null" $ do
+      let left = object [ "data" .= Null ]
+          right = object [ "data" .= object [ "a" .= (1 :: Int) ] ]
+      addValues left right `shouldBe` Right (object [ "data" .= object [ "a" .= (1 :: Int) ] ])
+    it "keeps the left value for a null right value" $ do
+      let left = object [ "data" .= object [ "a" .= (1 :: Int) ] ]
+          right = object [ "data" .= Null ]
+      addValues left right `shouldBe` Right (object [ "data" .= object [ "a" .= (1 :: Int) ] ])
+    it "adds shared numbers, strings and arrays recursively" $ do
+      let left = object [ "count" .= (1 :: Int), "text" .= ("a" :: Text), "items" .= ([1, 2] :: [Int]) ]
+          right = object [ "count" .= (2 :: Int), "text" .= ("b" :: Text), "items" .= ([3] :: [Int]) ]
+      addValues left right
+        `shouldBe` Right (object [ "count" .= (3 :: Int), "text" .= ("ab" :: Text), "items" .= ([1, 2, 3] :: [Int]) ])
+    it "fails with a typed error on incompatible values" $ do
+      let left = object [ "count" .= (1 :: Int) ]
+          right = object [ "count" .= ("some_string" :: Text) ]
+      addValues left right
+        `shouldBe` Left (Error "Cannot add incompatible types for key \"count\": 'number' and 'string'.")
