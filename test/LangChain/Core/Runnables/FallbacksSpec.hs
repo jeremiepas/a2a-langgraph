@@ -14,8 +14,10 @@ import LangChain.Core.Runnables.Base
   , Runnable (..)
   , batchResults
   , invoke
+  , runnableStream
   , withChainRun
   )
+import LangChain.Core.Runnables.Iter (Stream (..), streamOfList)
 import LangChain.Core.Runnables.Callbacks
   ( CallbackEvent (EvChainStart)
   , CallbackHandler (..)
@@ -146,6 +148,46 @@ spec = describe "the fallbacks of a value runnable" $ do
     let wrapped = withFallbacks (withExceptionKey (const True)) failing [returning "bar"]
     invoke wrapped emptyConfig (String "x")
       `shouldBe` Left (Error "RunnableWithFallbacks requires dict input when exception_key is set.")
+
+  it "restarts the stream on a failure before the first chunk" $ do
+    let chunks = [String (Text.singleton c) | c <- "foo bar"]
+        immediateError =
+          (stepRunnable (\_ _ -> Left (Error "ValueError: immediate")))
+            { stream = Just (\_ _ -> throwIO (Error "ValueError: immediate")) }
+        lateRead =
+          (stepRunnable (\_ _ -> Left (Error "ValueError: on first read")))
+            { stream = Just (\_ _ -> pure (Stream (throwIO (Error "ValueError: on first read")))) }
+        generator =
+          (stepRunnable (\_ _ -> Right (String "foo bar")))
+            { stream = Just (\_ _ -> streamOfList chunks) }
+        drain s = do
+          item <- streamNext s
+          case item of
+            Nothing -> pure []
+            Just x -> (x :) <$> drain s
+    fromImmediate <-
+      runnableStream (withFallbacks defaultFallbackSettings immediateError [generator]) emptyConfig (String "x")
+    drain fromImmediate >>= (`shouldBe` chunks)
+    fromRead <-
+      runnableStream (withFallbacks defaultFallbackSettings lateRead [generator]) emptyConfig (String "x")
+    drain fromRead >>= (`shouldBe` chunks)
+
+  it "raises a failure after the first chunk of a stream instead of falling back" $ do
+    let midFailure =
+          (stepRunnable (\_ _ -> Left (Error "ValueError: mid")))
+            { stream = Just $ \_ _ -> do
+                remaining <- newIORef [Just (String "a")]
+                pure . Stream $ do
+                  pending <- readIORef remaining
+                  case pending of
+                    (x : xs) -> modifyIORef' remaining (const xs) >> pure x
+                    [] -> throwIO (Error "ValueError: mid")
+            }
+    opened <-
+      runnableStream (withFallbacks defaultFallbackSettings midFailure [returning "bar"]) emptyConfig (String "x")
+    streamNext opened >>= (`shouldBe` Just (String "a"))
+    outcome <- try (streamNext opened)
+    outcome `shouldBe` Left (Error "ValueError: mid")
 
   it "runs each attempt as a child run of the fallback run" $ do
     events <- newIORef []
