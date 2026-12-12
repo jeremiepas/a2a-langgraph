@@ -57,6 +57,9 @@ module LangChain.Core.Runnables.Base
     runnableEach
   , -- * A parallel map of runnables
     runnableParallel
+  , -- * Coercing a value into a runnable
+    CoerceToRunnable (coerceToRunnable)
+  , coerceGenerator
   , -- * Binding arguments and configuration
     Binding
   , ConfigPatch (..)
@@ -883,6 +886,40 @@ runnableParallel entries =
     -- | Wrap a chunk of an entry in an object holding only the entry's key.
     wrap :: (Text, Value) -> Value
     wrap (key, chunk) = object [(Key.fromText key, chunk)]
+
+-- | Coerce a runnable-like value into a 'ValueRunnable'.
+--
+-- A runnable is coerced into a value runnable with 'toValue'; a map of runnables
+-- is coerced into one parallel step (see 'runnableParallel'); and a callable is
+-- coerced into a lambda that runs the function on the input (see 'fromFunction').
+-- A generator function is not coerced by this class, because it is also a
+-- callable and the two would overlap; coerce it with 'coerceGenerator' instead.
+class CoerceToRunnable a where
+  -- | Coerce the value into a 'ValueRunnable'.
+  coerceToRunnable :: a -> ValueRunnable
+
+-- | A runnable coerces into a 'ValueRunnable' with 'toValue'.
+instance (FromJSON i, ToJSON o) => CoerceToRunnable (Runnable i o ()) where
+  coerceToRunnable = toValue
+
+-- | A map of runnables coerces into one parallel step.
+instance CoerceToRunnable (Map Text ValueRunnable) where
+  coerceToRunnable m = runnableParallel (Map.toList m)
+
+-- | A callable coerces into a lambda that runs the function on the input.
+instance (FromJSON i, ToJSON o) => CoerceToRunnable (i -> o) where
+  coerceToRunnable f = toValue (fromFunction f)
+
+-- | Coerce a generator function into a 'ValueRunnable'.
+--
+-- A generator function is a callable that returns the list of chunks it yields;
+-- it is coerced with 'runnableGenerator', which accumulates the chunks into the
+-- output on an invoke and yields them one by one on a stream. It is a separate
+-- function from the callable coercion because a generator function is also a
+-- callable, so the two cannot be instances of the same type class without
+-- overlapping.
+coerceGenerator :: (FromJSON i, ToJSON o, AddChunks o) => (i -> [o]) -> ValueRunnable
+coerceGenerator g = toValue (runnableGenerator g)
 
 -- | The part of a configuration a binding carries: only the entries that were
 -- set, so a merge can tell a set scalar from a default one.

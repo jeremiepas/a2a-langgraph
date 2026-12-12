@@ -34,6 +34,8 @@ import LangChain.Core.Runnables.Base
   , runnableSequence
   , runnableEach
   , runnableParallel
+  , coerceToRunnable
+  , coerceGenerator
   , sequenceToValue
   , sequenceFirst
   , sequenceMiddle
@@ -438,6 +440,35 @@ spec = describe "the runnable graph engine" $ do
       addChunks chunks `shouldBe` Right (object [ "a" .= (Number 3), "b" .= (Number 7), "c" .= (Number 11) ])
     it "returns an empty map for an empty parallel map" $ do
       invoke (runnableParallel []) defaultRunnableConfig (Number 1) `shouldBe` Right (object [])
+  describe "coerceToRunnable" $ do
+    it "coerces a map of runnables into one parallel step" $ do
+      let double = toValue (fromFunction (* 2) :: Runnable Int Int ())
+          square = toValue (fromFunction (\x -> x * x) :: Runnable Int Int ())
+          mapSteps :: Map.Map Text ValueRunnable
+          mapSteps = Map.fromList [ ("double", double), ("square", square) ]
+          coercedMap = coerceToRunnable mapSteps
+          addOne = toValue (fromFunction (+ 1) :: Runnable Int Int ())
+          seqSteps = runnableSequence [addOne, coercedMap]
+      -- The map is the last step of the sequence: invoking it on 2 gives the
+      -- parallel map's output, not the lambda's.
+      invoke (sequenceLast seqSteps) defaultRunnableConfig (Number 2)
+        `shouldBe` Right (object [ "double" .= (Number 4), "square" .= (Number 4) ])
+      -- The sequence runs the lambda then the map: addOne 1 is 2, then the map
+      -- on 2.
+      invoke (sequenceToValue seqSteps) defaultRunnableConfig (Number 1)
+        `shouldBe` Right (object [ "double" .= (Number 4), "square" .= (Number 4) ])
+    it "coerces a callable into a runnable that runs it on the input" $ do
+      let doubled = coerceToRunnable ((* 2) :: Int -> Int)
+      invoke doubled defaultRunnableConfig (Number 1) `shouldBe` Right (Number 2)
+    it "coerces a generator function into a generator that accumulates its chunks" $ do
+      let g :: Value -> [Int]
+          g _ = [1, 2, 3]
+          gen = coerceGenerator g
+      invoke gen defaultRunnableConfig (Number 0) `shouldBe` Right (Number 6)
+    it "coerces a value runnable into itself" $ do
+      let r = toValue (fromFunction id :: Runnable Value Value ())
+          coerced = coerceToRunnable r
+      invoke coerced defaultRunnableConfig (String "a") `shouldBe` Right (String "a")
   describe "bind and withConfig" $ do
     it "passes the bound n = 1 to 3 + n and streams the single chunk 4" $ do
       let binding = bind (Map.fromList [("n", Number 1)]) (mkBinding "plus" plusRunnable)
