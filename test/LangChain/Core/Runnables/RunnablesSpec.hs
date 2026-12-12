@@ -72,12 +72,26 @@ testConfig = defaultRunnableConfig
 -- explicit signature is needed: the step's body 'Left (Error "boom")' fixes the
 -- result kind to the inputs used elsewhere.
 erroringRunnable :: Runnable i o c
-erroringRunnable = Runnable (Nothing :: Maybe (RunnableConfig c)) (\_input _config -> Left (Error "boom")) Nothing
+erroringRunnable = Runnable (Nothing :: Maybe (RunnableConfig c)) (\_input _config -> Left (Error "boom")) Nothing Nothing
 
 -- | A value runnable that always raises the same error, so a call through
 -- 'runnableCall' returns the error of a step that returns a 'Value'.
 valueErroringRunnable :: ValueRunnable
-valueErroringRunnable = Runnable (Nothing :: Maybe (RunnableConfig ())) (\_input _config -> Left (Error "boom")) Nothing
+valueErroringRunnable = Runnable (Nothing :: Maybe (RunnableConfig ())) (\_input _config -> Left (Error "boom")) Nothing Nothing
+
+-- | A value runnable that records the inputs of every batch it is given into the
+-- given 'IORef', in order, and returns them unchanged, so a test can verify which
+-- inputs a step of a sequence batch received and in what order.
+spyBatchRunnable :: IORef [Value] -> ValueRunnable
+spyBatchRunnable events =
+  Runnable
+    Nothing
+    (\input _config -> Right input)
+    Nothing
+    (Just (\_config _mode inputs -> do
+        modifyIORef' events (\acc -> acc ++ inputs)
+        pure (map BatchOk inputs)
+      ))
 
 -- | Build a JSON array value from a list of strings.
 jsonList :: [Text] -> Value
@@ -195,6 +209,7 @@ spec = describe "the runnable graph engine" $ do
           r = Runnable (Nothing :: Maybe (RunnableConfig ()))
               (\input _config -> if input == 2 then Left (Error "boom") else Right (input + 1))
               Nothing
+              Nothing
       let cfg = defaultRunnableConfig :: RunnableConfig ()
       results <- batchResults r cfg ReturnErrors [1, 2, 3]
       results `shouldBe` [BatchOk 2, BatchFailed (Error "boom"), BatchOk 4]
@@ -208,6 +223,7 @@ spec = describe "the runnable graph engine" $ do
           r = Runnable (Nothing :: Maybe (RunnableConfig ()))
               (\input _config -> if input == 2 then Left (Error "boom") else Right (input + 1))
               Nothing
+              Nothing
       let cfg = defaultRunnableConfig :: RunnableConfig ()
       outcome <- batch r cfg [1, 2, 3]
       outcome `shouldBe` Left (Error "boom")
@@ -215,6 +231,7 @@ spec = describe "the runnable graph engine" $ do
       let r :: Runnable Int Int ()
           r = Runnable (Nothing :: Maybe (RunnableConfig ()))
               (\input _config -> if input == 2 then Left (Error "boom") else Right (input + 1))
+              Nothing
               Nothing
       let cfg = defaultRunnableConfig :: RunnableConfig ()
       outcome <- try (batchResults r cfg RaiseOnError [1, 2, 3] :: IO [BatchResult Int])
@@ -351,6 +368,25 @@ spec = describe "the runnable graph engine" $ do
       invoke (sequenceLast combined) defaultRunnableConfig (Number 0) `shouldBe` Right (Number 6)
       map (\step -> invoke step defaultRunnableConfig (Number 0)) (sequenceMiddle combined)
         `shouldBe` [Right (Number 2), Right (Number 3), Right (Number 4), Right (Number 5)]
+    it "batches each step in order and pipes each transform into the next" $ do
+      events1 <- newIORef ([] :: [Value])
+      events2 <- newIORef ([] :: [Value])
+      let spy1 = spyBatchRunnable events1
+          spy2 = spyBatchRunnable events2
+          composed = runnableSequence [spy1, spy2]
+      outcome <- batch (sequenceToValue composed) defaultRunnableConfig [Number 1, Number 2, Number 3]
+      outcome `shouldBe` Right [Number 1, Number 2, Number 3]
+      received1 <- readIORef events1
+      received2 <- readIORef events2
+      received1 `shouldBe` [Number 1, Number 2, Number 3]
+      received2 `shouldBe` [Number 1, Number 2, Number 3]
+    it "streams a sequence by piping the transform of each step into the next" $ do
+      let gen = runnableGenerator (\_ -> [Number 1, Number 2, Number 3]) :: ValueRunnable
+          identity = fromFunction id :: ValueRunnable
+          composed = runnableSequence [identity, gen]
+      stream <- runnableStream (sequenceToValue composed) defaultRunnableConfig (Number 0)
+      chunks <- readAll stream
+      chunks `shouldBe` [Number 1, Number 2, Number 3]
   describe "runnableEach" $ do
     it "maps the splitting runnable over the tuple (a, b; c) to [[a, b], [c]]" $ do
       let splitting = fromFunction splitValue :: ValueRunnable

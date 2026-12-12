@@ -91,6 +91,11 @@ data Runnable i o c = Runnable
     -- chunk derived from the step's invoke. A generator lambda provides it so it
     -- can yield its chunks one by one instead of a single accumulated value.
     stream :: !(Maybe (RunnableConfig c -> i -> IO (Stream o)))
+  , -- | The optional custom batch, which overrides the default batch that runs the
+    -- step on each input at once. A sequence provides it so it invokes the batch of
+    -- each step in order, passing the outputs of one step to the next, instead of
+    -- batching the whole sequence as a single step.
+    customBatch :: !(Maybe (RunnableConfig c -> BatchMode -> [i] -> IO [BatchResult o]))
   }
 
 -- | Wrap a plain function as a 'Runnable'.
@@ -98,7 +103,7 @@ data Runnable i o c = Runnable
 -- The runnable is created with no configuration and ignores the configuration it
 -- is invoked with, so it runs the function on the input and returns its result.
 fromFunction :: (i -> o) -> Runnable i o c
-fromFunction function = Runnable Nothing (\input _config -> Right (function input)) Nothing
+fromFunction function = Runnable Nothing (\input _config -> Right (function input)) Nothing Nothing
 
 -- | Accumulate the chunks yielded by a generator function into one value.
 --
@@ -163,6 +168,7 @@ runnableLambda lambda =
                else runnableStream r (config { recursionLimit = limit - 1 }) input
         Right (LambdaChunks chunks) -> streamOfList chunks
       )
+    , customBatch = Nothing
     }
   where
     -- | Invoke a runnable returned by a lambda, raising an error when the
@@ -185,6 +191,7 @@ runnableGenerator generator =
     { run = Nothing
     , step = \input _config -> Right (accumulateChunks (generator input))
     , stream = Just (\_config input -> streamOfList (generator input))
+    , customBatch = Nothing
     }
 
 -- | Accumulate the chunks of a generator function into one value.
@@ -212,7 +219,7 @@ accumulateChunks chunks = case foldl' addChunk (Nothing :: Maybe o) chunks of
 -- the configuration passed here is the one the step runs with.
 invoke :: Runnable i o c -> RunnableConfig c -> i -> Either Error o
 invoke runnable config input = case runnable of
-  Runnable _ stepFn _ -> stepFn input config
+  Runnable _ stepFn _ _ -> stepFn input config
 
 -- | Run a body under one chain run of the callbacks of a configuration.
 --
@@ -272,7 +279,7 @@ type ValueRunnable = Runnable Value Value ()
 -- the value runnable.
 toValue :: (FromJSON i, ToJSON o) => Runnable i o () -> ValueRunnable
 toValue runnable =
-  Runnable (run runnable) step (toValueStream (stream runnable))
+  Runnable (run runnable) step (toValueStream (stream runnable)) Nothing
   where
     step :: Value -> RunnableConfig () -> Either Error Value
     step input config = case fromJSON input of
@@ -387,21 +394,25 @@ foldBatchResults = go []
 
 -- | Run a batch with a configuration, in a mode. 'ReturnErrors' returns one slot
 -- per input, in order, with a failed slot holding the error it raised;
--- 'RaiseOnError' rethrows the first failure, in the order of the batch.
+-- 'RaiseOnError' rethrows the first failure, in the order of the batch. A
+-- runnable that carries a custom batch, such as a sequence, runs it instead of the
+-- default batch, so it can invoke the batch of each of its steps in order.
 batchResults :: Runnable i o c -> RunnableConfig c -> BatchMode -> [i] -> IO [BatchResult o]
-batchResults runnable config mode inputs = do
-  results <- defaultBatch runnable (configsForBatch config inputs) inputs
-  case mode of
-    ReturnErrors -> pure results
-    RaiseOnError -> case firstBatchFailure results of
-      Nothing -> pure results
-      Just err -> throwIO err
+batchResults runnable config mode inputs = case customBatch runnable of
+  Just customBatch -> customBatch config mode inputs
+  Nothing -> do
+    results <- defaultBatch runnable (configsForBatch config inputs) inputs
+    case mode of
+      ReturnErrors -> pure results
+      RaiseOnError -> case firstBatchFailure results of
+        Nothing -> pure results
+        Just err -> throwIO err
 
 -- | Run a batch and return the outputs in the order of the inputs, or the first
 -- error the batch raised, on the left.
 batch :: Runnable i o c -> RunnableConfig c -> [i] -> IO (Either Error [o])
 batch runnable config inputs = do
-  results <- defaultBatch runnable (configsForBatch config inputs) inputs
+  results <- batchResults runnable config ReturnErrors inputs
   pure (foldBatchResults results)
 
 -- | Stream a 'Runnable' with a value and a configuration.
@@ -475,7 +486,8 @@ accumulateValues chunks = case foldl' addChunk (Nothing :: Maybe Value) chunks o
 -- type of the intermediate values is unknown to the top level, so every step
 -- takes and returns the generic value, the way the middle steps of a sequence
 -- do. The sequence is invoked by passing the output of each step to the next,
--- and a batch runs every step on every input in order.
+-- its batch invokes the batch of each step in order, and its stream pipes the
+-- transform of each step into the next.
 data RunnableSequence = RunnableSequence
   { -- | All the steps of the sequence, in the order they run.
     sequenceSteps :: [ValueRunnable]
@@ -516,13 +528,16 @@ sequenceConcat :: RunnableSequence -> RunnableSequence -> RunnableSequence
 sequenceConcat left right = RunnableSequence (sequenceSteps left ++ sequenceSteps right)
 
 -- | The value runnable of a sequence: it runs every step in order, passing the
--- output of each step to the next, and returns the output of the last step.
+-- output of each step to the next, and returns the output of the last step. Its
+-- batch invokes the batch of each step in order, passing the outputs of one step
+-- to the next, and its stream pipes the transform of each step into the next.
 sequenceToValue :: RunnableSequence -> ValueRunnable
 sequenceToValue s =
   Runnable
     { run = Nothing
     , step = \input config -> foldStepResults (sequenceSteps s) input config
-    , stream = Nothing
+    , stream = Just (sequenceStream s)
+    , customBatch = Just (sequenceBatch s)
     }
   where
     -- | Run the steps in order, passing the output of each step to the next,
@@ -533,6 +548,48 @@ sequenceToValue s =
       case invoke step config input of
         Right output -> foldStepResults rest output config
         Left err -> Left err
+
+-- | Batch a sequence step by step: invoke the batch of each step in order,
+-- passing the outputs of one step to the next, so every step receives every
+-- input and the order of the batch is preserved. In 'ReturnErrors' mode a failed
+-- input keeps its position with the error the first step that failed on it
+-- raised, and the later steps only receive the inputs the earlier steps kept.
+-- In 'RaiseOnError' mode the first failure a step raised is rethrown at once.
+sequenceBatch :: RunnableSequence -> RunnableConfig () -> BatchMode -> [Value] -> IO [BatchResult Value]
+sequenceBatch s config mode inputs =
+  go (sequenceSteps s) (map BatchOk inputs)
+  where
+    go [] state = pure state
+    go (step:rest) state = do
+      let okInputs = [value | BatchOk value <- state]
+      results <- batchResults step config mode okInputs
+      go rest (mergeState state results)
+
+-- | Merge the results of one step of a sequence batch into the running state of
+-- the batch: the positions the step failed on hold its errors, the positions it
+-- kept hold its outputs, and the positions a previous step failed on are kept, so
+-- one failure leaves its position failed without stopping the others.
+mergeState :: [BatchResult o] -> [BatchResult o] -> [BatchResult o]
+mergeState state results = reverse $ go state results []
+  where
+    go [] [] acc = acc
+    go (BatchFailed err: rest) restResults acc = go rest restResults (BatchFailed err : acc)
+    go (BatchOk _: rest) (result: restResults) acc = go rest restResults (result : acc)
+    go _ _ _ = error "mergeState: the results of a step do not match its inputs"
+
+-- | Stream a sequence by piping the transform of each step into the next: the
+-- input stream is the single input, and the transform of every step is applied
+-- to the stream the previous step produced, so a step that can emit before its
+-- input ends streams its chunks one by one.
+sequenceStream :: RunnableSequence -> RunnableConfig () -> Value -> IO (Stream Value)
+sequenceStream s config input = do
+  stream <- streamOfList [input]
+  go (sequenceSteps s) stream
+  where
+    go [] stream = pure stream
+    go (step:rest) stream = do
+      transformed <- runnableTransform step config stream
+      go rest transformed
 
 -- | Map a runnable over a sequence of inputs.
 --
@@ -546,6 +603,7 @@ runnableEach bound =
     { run = Nothing
     , step = \inputs config -> mapElements inputs config
     , stream = Nothing
+    , customBatch = Nothing
     }
   where
     -- | Invoke the bound runnable on every element, in order, returning the list
