@@ -41,7 +41,7 @@ import LangChain.Core.Runnables.Types
   , withChainRun
   , ValueRunnable
   )
-import LangChain.Core.Runnables.Utils (addValues)
+import LangChain.Core.Runnables.Utils (addValues, indentLinesAfterFirst, nodeNameFrom)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | A value runnable that maps the input "1" to the output "2".
@@ -253,3 +253,21 @@ spec = describe "the runnable graph engine" $ do
           right = object [ "count" .= ("some_string" :: Text) ]
       addValues left right
         `shouldBe` Left (Error "Cannot add incompatible types for key \"count\": 'number' and 'string'.")
+  describe "indentLinesAfterFirst" $ do
+    it "indents the lines after the first one with one space" $
+      indentLinesAfterFirst "line 1\nline 2\nline 3" "1" `shouldBe` "line 1\n line 2\n line 3"
+    it "indents the lines after the first one with two spaces" $
+      indentLinesAfterFirst "line 1\nline 2\nline 3" "ax" `shouldBe` "line 1\n  line 2\n  line 3"
+    it "keeps a single line unchanged" $
+      indentLinesAfterFirst "only" "1" `shouldBe` "only"
+    it "keeps the text unchanged when it ends with a newline" $
+      indentLinesAfterFirst "line 1\nline 2\n" "1" `shouldBe` "line 1\n line 2"
+  describe "nodeNameFrom" $ do
+    it "keeps a UUID identifier unchanged" $
+      nodeNameFrom "f47ac10b-58cc-4372-a567-0e02b2c3d479" `shouldBe` "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+    it "keeps a readable identifier unchanged" $
+      nodeNameFrom "ask_question" `shouldBe` "ask_question"
+    it "takes the part after the last colon of a subgraph identifier" $
+      nodeNameFrom "sub:meow" `shouldBe` "meow"
+    it "takes the part after the last colon of a nested subgraph identifier" $
+      nodeNameFrom "sub:a:b" `shouldBe` "b"
