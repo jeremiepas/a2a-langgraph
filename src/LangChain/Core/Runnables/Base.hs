@@ -47,10 +47,13 @@ module LangChain.Core.Runnables.Base
   , sequenceToValue
   , -- * Mapping a runnable over a sequence
     runnableEach
+  , -- * A parallel map of runnables
+    runnableParallel
   ) where
 
 
 import Control.Concurrent.Async (async, wait)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import Control.Exception (throwIO, try)
 import LangChain.Core.Runnables.Callbacks
   ( CallbackHandler
@@ -66,9 +69,10 @@ import LangChain.Core.Runnables.Callbacks
   )
 import LangChain.Core.Runnables.Config
   (Error (..), RunnableConfig (..), configsForBatch, configCallbackManager)
-import LangChain.Core.Runnables.Iter (Stream (..), streamOfList)
+import LangChain.Core.Runnables.Iter (Stream (..), streamOfList, streamNext)
 import LangChain.Core.Runnables.Utils (addValues)
 import Data.Aeson (Value (..), FromJSON, fromJSON, Result (Success), ToJSON, toJSON, object, (.=))
+import Data.Aeson.Key qualified as Key
 import Data.Text (Text)
 
 -- | One step of a graph: it takes a value and produces a value.
@@ -616,3 +620,88 @@ runnableEach bound =
             Right outputs -> Right (output : outputs)
             Left err -> Left err
           Left err -> Left err
+
+-- | A parallel map of runnables: it runs every entry on the same input and
+-- returns an object mapping each entry key to the output of its runnable.
+--
+-- The entries are the value runnables of the map, in the order of the list, so
+-- the output object keeps the keys of the map in that order. On an invoke the
+-- entries are invoked one by one on the same input (the step of a runnable is
+-- pure, so the entries cannot run concurrently there) and their outputs are
+-- gathered into the object, returning the first error any entry raised. A batch
+-- uses the default batch, so every input is handled by every entry at most the
+-- concurrency limit of the configuration at once. On a stream every entry runs
+-- concurrently, up to the concurrency limit of the configuration: each entry's
+-- stream runs in the background, and once every entry is exhausted each chunk
+-- an entry produces is emitted wrapped in an object holding only the entry's
+-- key, so the chunks can be added together with 'addValues' to rebuild the final
+-- map. An empty map returns an empty object.
+runnableParallel :: [(Text, ValueRunnable)] -> ValueRunnable
+runnableParallel entries =
+  Runnable
+    { run = Nothing
+    , step = \input config -> parallelStep entries input config
+    , stream = Just (parallelStream entries)
+    , customBatch = Nothing
+    }
+  where
+    -- | Invoke every entry on the same input, in the order of the entries,
+    -- gathering the outputs into an object keyed by the entry keys, and
+    -- returning the first error any entry raised.
+    parallelStep :: [(Text, ValueRunnable)] -> Value -> RunnableConfig () -> Either Error Value
+    parallelStep entryList input config =
+      foldl' step (Right (object [])) entryList
+      where
+        step :: Either Error Value -> (Text, ValueRunnable) -> Either Error Value
+        step acc (key, entry) = case acc of
+          Left err -> Left err
+          Right cur -> case invoke entry config input of
+            Right output -> addValues cur (object [(Key.fromText key .= output)])
+            Left err -> Left err
+
+    -- | Stream a parallel map by running every entry concurrently, up to the
+    -- concurrency limit: the entries of each group run in the background and
+    -- append every chunk they produce to a shared buffer, and once every entry
+    -- is exhausted the buffer is drained and every chunk is emitted, each
+    -- wrapped in an object holding only the entry's key. The stream ends when
+    -- every entry is exhausted.
+    parallelStream :: [(Text, ValueRunnable)] -> RunnableConfig () -> Value -> IO (Stream Value)
+    parallelStream entryList config input = do
+      buffer <- newMVar ([] :: [(Text, Value)])
+      limit <- case concurrencyLimit config of
+        Nothing -> pure (length entryList)
+        Just k  -> pure (max 1 k)
+      mapM_ (\group -> runGroup buffer group config input) (chunksOf limit entryList)
+      events <- modifyMVar buffer $ \es -> pure (es, es)
+      streamOfList (map wrap events)
+
+    -- | Run one group of entries at once: every entry of the group runs in the
+    -- background and appends its chunks to the buffer, and the group ends when
+    -- every entry of it is exhausted.
+    runGroup :: MVar [(Text, Value)] -> [(Text, ValueRunnable)] -> RunnableConfig () -> Value -> IO ()
+    runGroup buffer group config input = do
+      handles <- mapM (\(key, entry) -> async (runEntry buffer key entry config input)) group
+      mapM_ wait handles
+
+    -- | Run the stream of an entry: append every chunk it produces to the
+    -- buffer, until the stream is exhausted. An error the entry raises is
+    -- raised when its handle is waited on.
+    runEntry :: MVar [(Text, Value)] -> Text -> ValueRunnable -> RunnableConfig () -> Value -> IO ()
+    runEntry buffer key entry config input = do
+      entryStream <- runnableStream entry config input
+      go entryStream
+      where
+        -- | Read one chunk of the entry's stream and append it to the
+        -- buffer, until the stream is exhausted.
+        go :: Stream Value -> IO ()
+        go stream = do
+          item <- streamNext stream
+          case item of
+            Just chunk -> do
+              modifyMVar buffer $ \es -> pure (es ++ [(key, chunk)], ())
+              go stream
+            Nothing -> pure ()
+
+    -- | Wrap a chunk of an entry in an object holding only the entry's key.
+    wrap :: (Text, Value) -> Value
+    wrap (key, chunk) = object [(Key.fromText key, chunk)]

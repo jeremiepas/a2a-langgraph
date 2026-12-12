@@ -17,6 +17,7 @@ import LangChain.Core.Runnables.Base
   , runnableLambda
   , runnableSequence
   , runnableEach
+  , runnableParallel
   , sequenceToValue
   , sequenceFirst
   , sequenceMiddle
@@ -123,6 +124,11 @@ addChunks (x : xs) = foldl' step (Right x) xs
     step acc chunk = case acc of
       Left e  -> Left e
       Right v -> addValues v chunk
+
+-- | The number of keys of a JSON object value, or zero when it is not an object.
+objectKeyCount :: Value -> Int
+objectKeyCount (Object m) = length m
+objectKeyCount _ = 0
 
 -- | A callback handler that records every event it receives, newest first.
 recordingHandler :: IORef [CallbackEvent] -> CallbackHandler
@@ -398,3 +404,21 @@ spec = describe "the runnable graph engine" $ do
         `shouldBe` Right
           [ [jsonList ["a", "b"], jsonList ["c"]]
           , [jsonList ["c", "e"]] ]
+  describe "runnableParallel" $ do
+    it "runs mul_2 and mul_5 on the same input 1 and returns {mul_2: 2, mul_5: 5}" $ do
+      let mul2 = toValue (fromFunction (* 2) :: Runnable Int Int ())
+          mul5 = toValue (fromFunction (* 5) :: Runnable Int Int ())
+          parallel = runnableParallel [ ("mul_2", mul2), ("mul_5", mul5) ]
+      invoke parallel defaultRunnableConfig (Number 1)
+        `shouldBe` Right (object [ "mul_2" .= (Number 2), "mul_5" .= (Number 5) ])
+    it "streams one key per chunk and sums the chunks back to the three final outputs" $ do
+      let a = runnableGenerator (\_ -> [Number 1, Number 2]) :: ValueRunnable
+          b = runnableGenerator (\_ -> [Number 3, Number 4]) :: ValueRunnable
+          c = runnableGenerator (\_ -> [Number 5, Number 6]) :: ValueRunnable
+          parallel = runnableParallel [ ("a", a), ("b", b), ("c", c) ]
+      stream <- runnableStream parallel defaultRunnableConfig (Number 1)
+      chunks <- readAll stream
+      map objectKeyCount chunks `shouldBe` [1, 1, 1, 1, 1, 1]
+      addChunks chunks `shouldBe` Right (object [ "a" .= (Number 3), "b" .= (Number 7), "c" .= (Number 11) ])
+    it "returns an empty map for an empty parallel map" $ do
+      invoke (runnableParallel []) defaultRunnableConfig (Number 1) `shouldBe` Right (object [])
