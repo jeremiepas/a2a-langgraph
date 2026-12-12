@@ -1,26 +1,47 @@
--- | Tests for the iterator helpers: the batch cut of 'batchIterate' and the
--- batching of a stream by 'batchStream'.
+-- | Tests for the iterator helpers: the tee of 'tee', and the batch cut of
+-- 'batchIterate' and the batching of a stream by 'batchStream'.
 module LangChain.Core.Runnables.IterSpec (spec) where
 
+import Data.IORef (newIORef, readIORef, writeIORef)
 import LangChain.Core.Runnables.Config (Error (..))
 import LangChain.Core.Runnables.Iter
   ( batchIterate
   , batchStream
+  , closeTee
+  , peer
   , streamOfList
   , Stream
   , streamNext
+  , tee
+  , teeSourceOfList
+  , TeeSource (..)
   )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
--- | Read every batch of a stream, in order.
-readAll :: Stream [a] -> IO [[a]]
+-- | Read every item of a stream, in order.
+readAll :: Stream a -> IO [a]
 readAll stream = do
-  batch <- streamNext stream
-  case batch of
+  item <- streamNext stream
+  case item of
     Nothing -> pure []
-    Just b -> do
+    Just x -> do
       rest <- readAll stream
-      pure (b : rest)
+      pure (x : rest)
+
+-- | A closeable source over a list, with a custom close action.
+teeSourceWithClose :: [a] -> IO () -> IO (TeeSource a)
+teeSourceWithClose xs close = do
+  ref <- newIORef xs
+  pure TeeSource
+    { teeSourceNext = do
+        remaining <- readIORef ref
+        case remaining of
+          [] -> pure Nothing
+          (y : ys) -> do
+            writeIORef ref ys
+            pure (Just y)
+      , teeSourceClose = close
+    }
 
 spec :: Spec
 spec = describe "the iterator helpers" $ do
@@ -54,3 +75,42 @@ spec = describe "the iterator helpers" $ do
       stream <- streamOfList ([] :: [Int])
       batches <- readAll (batchStream (Nothing :: Maybe Int) stream)
       batches `shouldBe` []
+  describe "tee" $ do
+    it "gives two peers of [1, 2, 3] the same 1, 2, 3 when the first is read first" $ do
+      source <- teeSourceOfList ([1, 2, 3] :: [Int])
+      tee' <- tee 2 source
+      let p1 = peer tee' 0
+          p2 = peer tee' 1
+      first <- readAll p1
+      second <- readAll p2
+      first `shouldBe` [1, 2, 3]
+      second `shouldBe` [1, 2, 3]
+    it "gives the same items to three peers in an interleaved read order" $ do
+      source <- teeSourceOfList ([1, 2, 3] :: [Int])
+      tee' <- tee 3 source
+      let p1 = peer tee' 0
+          p2 = peer tee' 1
+          p3 = peer tee' 2
+      first <- readAll p1
+      third <- readAll p3
+      second <- readAll p2
+      first `shouldBe` [1, 2, 3]
+      second `shouldBe` [1, 2, 3]
+      third `shouldBe` [1, 2, 3]
+    it "closes the source when the last peer is exhausted" $ do
+      closed <- newIORef False
+      source <- teeSourceWithClose ([1, 2, 3] :: [Int]) (writeIORef closed True)
+      tee' <- tee 2 source
+      let p1 = peer tee' 0
+          p2 = peer tee' 1
+      _ <- readAll p1
+      _ <- readAll p2
+      isClosed <- readIORef closed
+      isClosed `shouldBe` True
+    it "closes the source when the tee is closed" $ do
+      closed <- newIORef False
+      source <- teeSourceWithClose ([1, 2, 3] :: [Int]) (writeIORef closed True)
+      tee' <- tee 2 source
+      closeTee tee'
+      isClosed <- readIORef closed
+      isClosed `shouldBe` True
