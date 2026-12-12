@@ -12,6 +12,9 @@
 -- 'BatchResult' with 'defaultBatch', 'batchResults' and 'batch', which run a
 -- batch of values concurrently and keep the input order.
 -- The configuration the runnables carry lives in 'LangChain.Core.Runnables.Config'.
+-- The drawable graph of a runnable is built by 'runnableGraph' for a leaf,
+-- 'sequenceGraph' for a sequence and 'parallelGraph' for a parallel map, and
+-- the nodes and edges of the graph live in 'LangChain.Core.Runnables.Graph.Types'.
 {-# LANGUAGE RankNTypes #-}
 
 module LangChain.Core.Runnables.Base
@@ -54,6 +57,10 @@ module LangChain.Core.Runnables.Base
     runnableEach
   , -- * A parallel map of runnables
     runnableParallel
+  , -- * The drawable graph of a runnable
+    runnableGraph
+  , sequenceGraph
+  , parallelGraph
   ) where
 
 
@@ -77,6 +84,14 @@ import LangChain.Core.Runnables.Callbacks
   )
 import LangChain.Core.Runnables.Config
   (Error (..), RunnableConfig (..), configsForBatch, configCallbackManager)
+import LangChain.Core.Runnables.Graph.Types
+  ( Edge (..)
+  , Graph (..)
+  , Node (..)
+  , NodeData (..)
+  , trimFirst
+  , trimLast
+  )
 import LangChain.Core.Runnables.Iter (Stream (..), streamOfList, streamNext)
 import LangChain.Core.Runnables.Utils (addValues)
 import Data.Aeson (Value (..), FromJSON, fromJSON, Result (Success), ToJSON, toJSON, object, (.=))
@@ -84,7 +99,9 @@ import Data.Aeson.Key qualified as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
+import qualified Data.Text as T
 import System.IO.Unsafe (unsafePerformIO)
 
 -- | One step of a graph: it takes a value and produces a value.
@@ -855,3 +872,82 @@ runnableParallel entries =
     -- | Wrap a chunk of an entry in an object holding only the entry's key.
     wrap :: (Text, Value) -> Value
     wrap (key, chunk) = object [(Key.fromText key, chunk)]
+
+-- | The drawable graph of a leaf runnable: the three-node chain of the input
+-- schema, the runnable and the output schema, named after the runnable:
+-- @<name>Input@, @<name>@ and @<name>Output@, with two edges between them.
+--
+-- The runnable node holds the runnable as a generic value, and the input and
+-- output schema nodes carry the name of their schema. The graph is not
+-- trimmed: a leaf keeps its input and output schema nodes.
+runnableGraph :: Text -> ValueRunnable -> Graph
+runnableGraph name _runnable =
+  Graph
+    { graphNodes = Map.fromList
+        [ (input, Node input input (Just (NodeSchema input)) Nothing)
+        , (name, Node name name (Just (NodeRunnable Null)) Nothing)
+        , (output, Node output output (Just (NodeSchema output)) Nothing)
+        ]
+    , graphEdges = [Edge input name Nothing False, Edge name output Nothing False]
+    }
+  where
+    input = name <> "Input"
+    output = name <> "Output"
+
+-- | The drawable graph of a sequence of runnables: the chain of the input
+-- schema, the steps and the output schema, @<name>Input@, @<name>_1@, ...,
+-- @<name>_n@, @<name>Output@, with one edge between consecutive nodes, trimmed
+-- of its first and last schema nodes, so that the graph is the chain of the
+-- steps @<name>_1@, ..., @<name>_n@.
+--
+-- The steps are named after the sequence, numbered from one in the order they
+-- run, and hold the runnable as a generic value. The input and output schema
+-- nodes are trimmed when they have a single edge to their neighbour, so a
+-- sequence of one step is a single node.
+sequenceGraph :: Text -> RunnableSequence -> Graph
+sequenceGraph name sequence' =trimLast . trimFirst $
+  Graph
+    { graphNodes = Map.fromList $
+        [ (input, Node input input (Just (NodeSchema input)) Nothing)
+        , (output, Node output output (Just (NodeSchema output)) Nothing)
+        ]
+          ++ [ (step i, Node (step i) (step i) (Just (NodeRunnable Null)) Nothing)
+             | i <- [1 .. length steps]
+             ]
+    , graphEdges = [Edge input (step 1) Nothing False]
+        ++ [Edge (step i) (step (i + 1)) Nothing False | i <- [1 .. length steps - 1]]
+        ++ [Edge (step (length steps)) output Nothing False]
+    }
+  where
+    input = name <> "Input"
+    output = name <> "Output"
+    step :: Int -> Text
+    step i = name <> "_" <> T.pack (show i)
+    steps = sequenceSteps sequence'
+
+-- | The drawable graph of a parallel map of runnables: the fan-in and fan-out
+-- of the input schema to every entry and of every entry to the output schema:
+-- @Parallel\<k1,k2,...\>Input@, the entries named after their keys, and
+-- @Parallel\<k1,k2,...\>Output@, with one edge from the input to each entry
+-- and one edge from each entry to the output.
+--
+-- The entries hold the runnable as a generic value. The input and output
+-- schema nodes are trimmed when they have a single edge to their neighbour,
+-- which is never the case for more than one entry, so the graph keeps them.
+parallelGraph :: [(Text, ValueRunnable)] -> Graph
+parallelGraph entries = trimLast . trimFirst $
+  Graph
+    { graphNodes = Map.fromList $
+        [ (input, Node input input (Just (NodeSchema input)) Nothing)
+        , (output, Node output output (Just (NodeSchema output)) Nothing)
+        ]
+          ++ [ (key, Node key key (Just (NodeRunnable Null)) Nothing)
+             | (key, _) <- entries
+             ]
+    , graphEdges = [Edge input key Nothing False | (key, _) <- entries]
+        ++ [Edge key output Nothing False | (key, _) <- entries]
+    }
+  where
+    name = "Parallel<" <> T.intercalate "," (map fst entries) <> ">"
+    input = name <> "Input"
+    output = name <> "Output"

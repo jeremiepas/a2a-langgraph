@@ -1,10 +1,19 @@
 -- | Tests for the drawable graph types.
 module LangChain.Core.Runnables.GraphSpec (spec) where
 
+import Data.Aeson (Value (Null))
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
+import LangChain.Core.Runnables.Base
+  ( ValueRunnable
+  , fromFunction
+  , parallelGraph
+  , runnableGraph
+  , runnableSequence
+  , sequenceGraph
+  )
 import LangChain.Core.Runnables.Graph.Types
   ( Edge (..)
   , Graph (..)
@@ -100,6 +109,37 @@ spec = describe "the drawable graph types" $ do
     lastNode cyc `shouldBe` Nothing
     trimFirst cyc `shouldBe` cyc
     trimLast cyc `shouldBe` cyc
+  it "builds the three-node graph of a leaf, sequence and parallel map" $ do
+    let leaf = runnableGraph "StrOutputParser" (fromFunction id :: ValueRunnable)
+    Map.keys (graphNodes leaf) `shouldBe`
+      ["StrOutputParser", "StrOutputParserInput", "StrOutputParserOutput"]
+    graphEdges leaf `shouldBe`
+      [ Edge "StrOutputParserInput" "StrOutputParser" Nothing False
+      , Edge "StrOutputParser" "StrOutputParserOutput" Nothing False
+      ]
+    Map.lookup "StrOutputParser" (graphNodes leaf) `shouldBe`
+      Just (Node "StrOutputParser" "StrOutputParser" (Just (NodeRunnable Null)) Nothing)
+    Map.lookup "StrOutputParserInput" (graphNodes leaf) `shouldBe`
+      Just (Node "StrOutputParserInput" "StrOutputParserInput" (Just (NodeSchema "StrOutputParserInput")) Nothing)
+    Map.lookup "StrOutputParserOutput" (graphNodes leaf) `shouldBe`
+      Just (Node "StrOutputParserOutput" "StrOutputParserOutput" (Just (NodeSchema "StrOutputParserOutput")) Nothing)
+    let idStep = fromFunction id :: ValueRunnable
+        chain = sequenceGraph "chain" (runnableSequence [idStep, idStep, idStep])
+    Map.keys (graphNodes chain) `shouldBe` ["chain_1", "chain_2", "chain_3"]
+    graphEdges chain `shouldBe`
+      [ Edge "chain_1" "chain_2" Nothing False
+      , Edge "chain_2" "chain_3" Nothing False
+      ]
+    let par = parallelGraph [("mul_2", idStep), ("mul_5", idStep)]
+        pin = "Parallel<mul_2,mul_5>Input"
+        pout = "Parallel<mul_2,mul_5>Output"
+    Map.keys (graphNodes par) `shouldBe` [pin, pout, "mul_2", "mul_5"]
+    graphEdges par `shouldBe`
+      [ Edge pin "mul_2" Nothing False
+      , Edge pin "mul_5" Nothing False
+      , Edge "mul_2" pout Nothing False
+      , Edge "mul_5" pout Nothing False
+      ]
 
 -- | A graph of bare nodes and unlabelled, unconditional edges.
 mkGraph :: [Text] -> [(Text, Text)] -> Graph
