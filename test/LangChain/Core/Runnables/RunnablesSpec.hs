@@ -8,13 +8,20 @@
 module LangChain.Core.Runnables.RunnablesSpec (spec) where
 
 import Control.Exception (try)
-import Data.Aeson (Value (..), object, (.=))
+import Data.Aeson (Value (..), object, toJSON, (.=))
 import Data.IORef (IORef, newIORef, readIORef, modifyIORef')
-import Data.Text (Text)
+import Data.Text (Text, splitOn)
 import LangChain.Core.Runnables.Base
   ( LambdaResult (..)
   , runnableGenerator
   , runnableLambda
+  , runnableSequence
+  , runnableEach
+  , sequenceToValue
+  , sequenceFirst
+  , sequenceMiddle
+  , sequenceLast
+  , sequenceConcat
   )
 import LangChain.Core.Runnables.Callbacks
   (CallbackEvent (EvChainEnd, EvChainStart), CallbackHandler (..), defaultHandlerIgnore)
@@ -71,6 +78,16 @@ erroringRunnable = Runnable (Nothing :: Maybe (RunnableConfig c)) (\_input _conf
 -- 'runnableCall' returns the error of a step that returns a 'Value'.
 valueErroringRunnable :: ValueRunnable
 valueErroringRunnable = Runnable (Nothing :: Maybe (RunnableConfig ())) (\_input _config -> Left (Error "boom")) Nothing
+
+-- | Build a JSON array value from a list of strings.
+jsonList :: [Text] -> Value
+jsonList = toJSON
+
+-- | A value step that splits a comma-separated string into a list of strings,
+-- passing any other value through unchanged.
+splitValue :: Value -> Value
+splitValue (String s) = jsonList (splitOn ", " s)
+splitValue other = other
 
 -- | Read every item of a stream, in order.
 readAll :: Stream a -> IO [a]
@@ -317,3 +334,31 @@ spec = describe "the runnable graph engine" $ do
       nodeNameFrom "sub:meow" `shouldBe` "meow"
     it "takes the part after the last colon of a nested subgraph identifier" $
       nodeNameFrom "sub:a:b" `shouldBe` "b"
+  describe "runnableSequence" $ do
+    it "composes add-one then times-two to 4 on 1 and [4, 6, 8] on [1, 2, 3]" $ do
+      let addOne = toValue (fromFunction (+ 1) :: Runnable Int Int ())
+          timesTwo = toValue (fromFunction (* 2) :: Runnable Int Int ())
+          composed = runnableSequence [addOne] `sequenceConcat` runnableSequence [timesTwo]
+      invoke (sequenceToValue composed) defaultRunnableConfig (Number 1) `shouldBe` Right (Number 4)
+      outcome <- batch (sequenceToValue composed) defaultRunnableConfig [Number 1, Number 2, Number 3]
+      outcome `shouldBe` Right [Number 4, Number 6, Number 8]
+    it "flattens two sequences into the left first, left middle, right first and middle, and right last" $ do
+      let mkStep n = toValue (fromFunction (const n) :: Runnable Int Int ())
+          left = runnableSequence [mkStep 1, mkStep 2, mkStep 3]
+          right = runnableSequence [mkStep 4, mkStep 5, mkStep 6]
+          combined = left `sequenceConcat` right
+      invoke (sequenceFirst combined) defaultRunnableConfig (Number 0) `shouldBe` Right (Number 1)
+      invoke (sequenceLast combined) defaultRunnableConfig (Number 0) `shouldBe` Right (Number 6)
+      map (\step -> invoke step defaultRunnableConfig (Number 0)) (sequenceMiddle combined)
+        `shouldBe` [Right (Number 2), Right (Number 3), Right (Number 4), Right (Number 5)]
+  describe "runnableEach" $ do
+    it "maps the splitting runnable over the tuple (a, b; c) to [[a, b], [c]]" $ do
+      let splitting = fromFunction splitValue :: ValueRunnable
+      invoke (runnableEach splitting) defaultRunnableConfig [String "a, b", String "c"]
+        `shouldBe` Right [jsonList ["a", "b"], jsonList ["c"]]
+    it "maps the mapping twice over nested elements" $ do
+      let splitting = fromFunction splitValue :: ValueRunnable
+      invoke (runnableEach (runnableEach splitting)) defaultRunnableConfig [[String "a, b", String "c"], [String "c, e"]]
+        `shouldBe` Right
+          [ [jsonList ["a", "b"], jsonList ["c"]]
+          , [jsonList ["c", "e"]] ]

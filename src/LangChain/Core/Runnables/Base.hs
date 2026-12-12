@@ -36,7 +36,19 @@ module LangChain.Core.Runnables.Base
   , -- * The stream and the transform
     runnableStream
   , runnableTransform
+  , -- * A sequence of runnables
+    RunnableSequence
+  , runnableSequence
+  , sequenceConcat
+  , sequenceSteps
+  , sequenceFirst
+  , sequenceMiddle
+  , sequenceLast
+  , sequenceToValue
+  , -- * Mapping a runnable over a sequence
+    runnableEach
   ) where
+
 
 import Control.Concurrent.Async (async, wait)
 import Control.Exception (throwIO, try)
@@ -455,3 +467,94 @@ accumulateValues chunks = case foldl' addChunk (Nothing :: Maybe Value) chunks o
       Just v -> case addValues v chunk of
         Right summed -> Just summed
         Left _ -> Just chunk
+
+-- | A sequence of runnables: the output of one is the input of the next.
+--
+-- The steps of the sequence are the value runnables in the order they run; the
+-- first step, the middle steps and the last step are derived from the list. The
+-- type of the intermediate values is unknown to the top level, so every step
+-- takes and returns the generic value, the way the middle steps of a sequence
+-- do. The sequence is invoked by passing the output of each step to the next,
+-- and a batch runs every step on every input in order.
+data RunnableSequence = RunnableSequence
+  { -- | All the steps of the sequence, in the order they run.
+    sequenceSteps :: [ValueRunnable]
+  }
+
+-- | Build a sequence from a list of value runnables.
+--
+-- The steps run in the order of the list. An empty list raises an error: a
+-- sequence needs at least one step.
+runnableSequence :: [ValueRunnable] -> RunnableSequence
+runnableSequence steps = case steps of
+  [] -> error "runnableSequence: a sequence needs at least one step"
+  _ -> RunnableSequence steps
+
+-- | The first step of the sequence.
+sequenceFirst :: RunnableSequence -> ValueRunnable
+sequenceFirst s = case sequenceSteps s of
+  (first : _) -> first
+  [] -> error "sequenceFirst: the sequence has no steps"
+
+-- | The middle steps of the sequence, between the first and the last step.
+sequenceMiddle :: RunnableSequence -> [ValueRunnable]
+sequenceMiddle = init . drop 1 . sequenceSteps
+
+-- | The last step of the sequence.
+sequenceLast :: RunnableSequence -> ValueRunnable
+sequenceLast = last . sequenceSteps
+
+-- | Compose two sequences into one, the output of one being the input of the
+-- next.
+--
+-- The two sequences are flattened into one, keeping the order: the steps of the
+-- left sequence are followed by the steps of the right sequence, so the first
+-- step is the first step of the left, the middle steps are the middle steps of
+-- the left followed by the first and middle steps of the right, and the last
+-- step is the last step of the right.
+sequenceConcat :: RunnableSequence -> RunnableSequence -> RunnableSequence
+sequenceConcat left right = RunnableSequence (sequenceSteps left ++ sequenceSteps right)
+
+-- | The value runnable of a sequence: it runs every step in order, passing the
+-- output of each step to the next, and returns the output of the last step.
+sequenceToValue :: RunnableSequence -> ValueRunnable
+sequenceToValue s =
+  Runnable
+    { run = Nothing
+    , step = \input config -> foldStepResults (sequenceSteps s) input config
+    , stream = Nothing
+    }
+  where
+    -- | Run the steps in order, passing the output of each step to the next,
+    -- returning the output of the last step or the first error a step raised.
+    foldStepResults :: [ValueRunnable] -> Value -> RunnableConfig () -> Either Error Value
+    foldStepResults [] input _config = Right input
+    foldStepResults (step : rest) input config =
+      case invoke step config input of
+        Right output -> foldStepResults rest output config
+        Left err -> Left err
+
+-- | Map a runnable over a sequence of inputs.
+--
+-- The bound runnable is applied to every element of the input list, and the
+-- result is the list of outputs in the order of the inputs. Each element is
+-- invoked through the bound runnable, so its configuration and errors are
+-- preserved.
+runnableEach :: Runnable i o c -> Runnable [i] [o] c
+runnableEach bound =
+  Runnable
+    { run = Nothing
+    , step = \inputs config -> mapElements inputs config
+    , stream = Nothing
+    }
+  where
+    -- | Invoke the bound runnable on every element, in order, returning the list
+    -- of outputs or the first error any element raised.
+    mapElements inputs config =
+      case inputs of
+        [] -> Right []
+        (input : rest) -> case invoke bound config input of
+          Right output -> case mapElements rest config of
+            Right outputs -> Right (output : outputs)
+            Left err -> Left err
+          Left err -> Left err
