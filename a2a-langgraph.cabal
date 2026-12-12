@@ -74,6 +74,7 @@ library
                   , Network.A2A.Types
                    , LangChain.Core.Runnables
                    , LangChain.Core.Runnables.Base
+                    , LangChain.Core.Runnables.Callbacks
                    , LangChain.Core.Runnables.Branch
                     , LangChain.Core.Runnables.Config
                    , LangChain.Core.Runnables.Fallbacks

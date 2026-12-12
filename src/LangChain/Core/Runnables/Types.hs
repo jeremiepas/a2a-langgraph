@@ -10,20 +10,24 @@
 -- configuration and its operations from 'LangChain.Core.Runnables.Config', and
 -- the runnables and how to run them from 'LangChain.Core.Runnables.Base', so the
 -- common case of importing everything needs only this module. The 'callbacks'
--- field of 'RunnableConfig' stays polymorphic in the callback type, so this
--- module builds before 'LangChain.Core.Runnables.Callbacks' is written.
+-- field of 'RunnableConfig' stays polymorphic in the callback type, so a
+-- configuration pins the type of the callbacks it runs with, and
+-- 'LangChain.Core.Runnables.Callbacks' is the concrete callback type of the
+-- runnables.
 module LangChain.Core.Runnables.Types
   ( -- * The configuration of a run
     RunnableConfig (..)
   , defaultRunnableConfig
   , ensureConfig
   , configsForBatch
+  , configCallbackManager
   , -- * A runnable error
     Error (..)
   , -- * A runnable step
     Runnable (..)
   , fromFunction
   , invoke
+  , withChainRun
   , -- * The value runnable and batching
     ValueRunnable
   , BatchMode (..)

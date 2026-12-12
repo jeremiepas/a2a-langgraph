@@ -9,7 +9,10 @@ module LangChain.Core.Runnables.RunnablesSpec (spec) where
 
 import Control.Exception (try)
 import Data.Aeson (Value (..), object, (.=))
+import Data.IORef (IORef, newIORef, readIORef, modifyIORef')
 import Data.Text (Text)
+import LangChain.Core.Runnables.Callbacks
+  (CallbackEvent (EvChainEnd, EvChainStart), CallbackHandler (..), defaultHandlerIgnore)
 import LangChain.Core.Runnables.Config (Error (Error))
 import LangChain.Core.Runnables.Iter (Stream (..), streamOfList, streamNext)
 import LangChain.Core.Runnables.Node (runnableCall)
@@ -34,6 +37,7 @@ import LangChain.Core.Runnables.Types
   , runnableTransform
   , runId
   , tags
+  , withChainRun
   , ValueRunnable
   )
 import LangChain.Core.Runnables.Utils (addValues)
@@ -83,6 +87,26 @@ addChunks (x : xs) = foldl' step (Right x) xs
       Left e  -> Left e
       Right v -> addValues v chunk
 
+-- | A callback handler that records every event it receives, newest first.
+recordingHandler :: IORef [CallbackEvent] -> CallbackHandler
+recordingHandler events =
+  CallbackHandler
+    { handlerName = "recorder"
+    , handlerIgnore = defaultHandlerIgnore
+    , handlerRaiseError = True
+    , handlerOn = \event -> modifyIORef' events (\acc -> event : acc)
+    }
+
+-- | Whether an event is the start of a chain run.
+isChainStart :: CallbackEvent -> Bool
+isChainStart (EvChainStart {}) = True
+isChainStart _ = False
+
+-- | Whether an event is the end of a chain run.
+isChainEnd :: CallbackEvent -> Bool
+isChainEnd (EvChainEnd {}) = True
+isChainEnd _ = False
+
 spec :: Spec
 spec = describe "the runnable graph engine" $ do
   describe "invoke" $ do
@@ -95,6 +119,17 @@ spec = describe "the runnable graph engine" $ do
       runnableCall (fromFunction valueRunnableWith :: ValueRunnable) (String "1") defaultRunnableConfig `shouldBe` Right (String "2")
     it "returns the error a runnable raises unchanged" $
       runnableCall valueErroringRunnable (String "1") defaultRunnableConfig `shouldBe` Left (Error "boom")
+  describe "withChainRun" $ do
+    it "records one chain start and one chain end for one invocation" $ do
+      events <- newIORef ([] :: [CallbackEvent])
+      let handler = recordingHandler events
+          config = defaultRunnableConfig { callbacks = [handler] } :: RunnableConfig CallbackHandler
+      result <- withChainRun config "chain" (String "1") Nothing $ \_manager _config -> pure (String "2")
+      result `shouldBe` String "2"
+      recorded <- readIORef events
+      length [event | event <- recorded, isChainStart event] `shouldBe` 1
+      length [event | event <- recorded, isChainEnd event] `shouldBe` 1
+      length recorded `shouldBe` 2
   describe "the configuration of an absent configuration" $ do
     it "fills in the defaults of an absent configuration" $
       (ensureConfig Nothing :: RunnableConfig ()) `shouldBe` testConfig

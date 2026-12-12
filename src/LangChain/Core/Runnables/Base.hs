@@ -5,11 +5,12 @@
 -- | The runnable steps of the graph engine and how to run them.
 --
 -- Holds 'Runnable', 'fromFunction', and 'invoke', which runs a step with a
--- configuration, filling in the defaults of an absent one; the 'ValueRunnable'
--- of a runnable on generic values, and the batching types 'BatchMode' and
--- 'BatchResult' with 'defaultBatch', 'batchResults' and 'batch', which run a
--- batch of values concurrently and keep the input order. The configuration the
--- runnables carry lives in 'LangChain.Core.Runnables.Config'.
+-- configuration, filling in the defaults of an absent one; 'withChainRun',
+-- which runs a body under one chain run of the callbacks of a configuration;
+-- the 'ValueRunnable' of a runnable on generic values, and the batching types
+-- 'BatchMode' and 'BatchResult' with 'defaultBatch', 'batchResults' and
+-- 'batch', which run a batch of values concurrently and keep the input order.
+-- The configuration the runnables carry lives in 'LangChain.Core.Runnables.Config'.
 {-# LANGUAGE RankNTypes #-}
 
 module LangChain.Core.Runnables.Base
@@ -17,6 +18,8 @@ module LangChain.Core.Runnables.Base
     Runnable (..)
   , fromFunction
   , invoke
+  , -- * The chain run
+    withChainRun
   , -- * The value runnable and batching
     ValueRunnable
   , BatchMode (..)
@@ -30,11 +33,25 @@ module LangChain.Core.Runnables.Base
   ) where
 
 import Control.Concurrent.Async (async, wait)
-import Control.Exception (throwIO)
-import LangChain.Core.Runnables.Config (Error, RunnableConfig (..), configsForBatch)
+import Control.Exception (throwIO, try)
+import LangChain.Core.Runnables.Callbacks
+  ( CallbackHandler
+  , CallbackManager (..)
+  , RunManager
+  , RunId (..)
+  , StartOptions (..)
+  , chainEnd
+  , chainError
+  , childManager
+  , defaultStartOptions
+  , onChainStart
+  )
+import LangChain.Core.Runnables.Config
+  (Error, RunnableConfig (..), configsForBatch, configCallbackManager)
 import LangChain.Core.Runnables.Iter (Stream (..), streamOfList)
 import LangChain.Core.Runnables.Utils (addValues)
-import Data.Aeson (Value (..))
+import Data.Aeson (Value (..), ToJSON, toJSON, object, (.=))
+import Data.Text (Text)
 
 -- | One step of a graph: it takes a value and produces a value.
 --
@@ -70,6 +87,47 @@ fromFunction function = Runnable Nothing (\input _config -> Right (function inpu
 invoke :: Runnable i o c -> RunnableConfig c -> i -> Either Error o
 invoke runnable config input = case runnable of
   Runnable _ stepFn -> stepFn input config
+
+-- | Run a body under one chain run of the callbacks of a configuration.
+--
+-- The run is named by the given name and starts from the callbacks, tags,
+-- metadata and run identifier of the configuration. The body receives the run
+-- manager and the configuration of a child run: its callbacks are replaced by
+-- the child manager of the run, with an optional tag, and its run identifier is
+-- cleared so the child starts its own run. On success the output of the body is
+-- reported with 'chainEnd'; on failure the failure is reported with
+-- 'chainError' and rethrown, so the caller sees the same failure.
+withChainRun ::
+  ToJSON a =>
+  RunnableConfig CallbackHandler ->
+  Text ->
+  Value ->
+  Maybe Text ->
+  (RunManager -> RunnableConfig CallbackHandler -> IO a) ->
+  IO a
+withChainRun config name inputs childTag body = do
+  manager <-
+    onChainStart
+      (configCallbackManager config)
+      startOptions
+      (object ["name" .= name])
+      inputs
+  let childConfig = config
+        { callbacks = managerHandlers (childManager manager childTag)
+        , runId = Nothing
+        }
+  outcome <- try (body manager childConfig)
+  case outcome of
+    Right result -> chainEnd manager (toJSON result) >> pure result
+    Left failure -> chainError manager failure >> throwIO failure
+  where
+    startOptions =
+      defaultStartOptions
+        { startRunId =
+            case runId config of
+              Just identifier -> Just (RunId identifier)
+              Nothing -> Nothing
+          }
 
 -- | A 'Runnable' that takes and returns a 'Value'.
 --
