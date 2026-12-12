@@ -11,7 +11,11 @@ import Control.Exception (try)
 import Data.Aeson (Value (..), object, (.=))
 import Data.IORef (IORef, newIORef, readIORef, modifyIORef')
 import Data.Text (Text)
-import LangChain.Core.Runnables.Base (LambdaResult (..), runnableLambda)
+import LangChain.Core.Runnables.Base
+  ( LambdaResult (..)
+  , runnableGenerator
+  , runnableLambda
+  )
 import LangChain.Core.Runnables.Callbacks
   (CallbackEvent (EvChainEnd, EvChainStart), CallbackHandler (..), defaultHandlerIgnore)
 import LangChain.Core.Runnables.Config (Error (Error))
@@ -250,6 +254,19 @@ spec = describe "the runnable graph engine" $ do
     it "accumulates the chunks of a generator lambda on invoke" $
       invoke (runnableLambda (\_config _input -> Right (LambdaChunks [String "a", String "b"])) :: ValueRunnable)
         defaultRunnableConfig (String "1") `shouldBe` Right (String "ab")
+  describe "runnableGenerator" $ do
+    it "streams a generator runnable as 1, 2, 3 and invokes it to 6" $ do
+      let r = runnableGenerator (\_ -> [1, 2, 3]) :: Runnable (Maybe Int) Int ()
+      invoke r defaultRunnableConfig Nothing `shouldBe` Right 6
+      stream <- runnableStream r defaultRunnableConfig Nothing
+      chunks <- readAll stream
+      chunks `shouldBe` [1, 2, 3]
+    it "accumulates a generator runnable to 6 on invoke and [6, 6] on batch" $ do
+      let r = runnableGenerator (\_ -> [1, 2, 3]) :: Runnable (Maybe Int) Int ()
+      let cfg = defaultRunnableConfig :: RunnableConfig ()
+      invoke r cfg Nothing `shouldBe` Right 6
+      results <- batchResults r cfg ReturnErrors [Nothing, Nothing]
+      results `shouldBe` [BatchOk 6, BatchOk 6]
   describe "addValues" $ do
     it "adds three object chunks and rebuilds one object" $ do
       let chunk1 = object [ "chat" .= object [ "content" .= ("i" :: Text) ] ]

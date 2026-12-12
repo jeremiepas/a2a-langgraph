@@ -19,6 +19,7 @@ module LangChain.Core.Runnables.Base
     Runnable (..)
   , fromFunction
   , runnableLambda
+  , runnableGenerator
   , LambdaResult (..)
   , AddChunks (addChunks)
   , invoke
@@ -102,7 +103,8 @@ class AddChunks a where
 instance AddChunks Value where
   addChunks = addValues
 
-instance AddChunks Int
+instance AddChunks Int where
+  addChunks x chunk = Right (x + chunk)
 
 -- | The result of a lambda step.
 --
@@ -159,6 +161,19 @@ runnableLambda lambda =
       in if limit <= 0
            then Left (Error "Recursion limit reached.")
            else invoke r (config { recursionLimit = limit - 1 }) input
+
+-- | Wrap a generator function as a 'Runnable'.
+--
+-- The generator function takes an input and returns the chunks it yields. On an
+-- invoke the chunks are accumulated into the output with 'accumulateChunks'; on
+-- a stream they are yielded one by one, in the order of the list.
+runnableGenerator :: AddChunks o => (i -> [o]) -> Runnable i o c
+runnableGenerator generator =
+  Runnable
+    { run = Nothing
+    , step = \input _config -> Right (accumulateChunks (generator input))
+    , stream = Just (\_config input -> streamOfList (generator input))
+    }
 
 -- | Accumulate the chunks of a generator function into one value.
 --
