@@ -4,8 +4,8 @@
 --
 -- | The runnable steps of the graph engine and how to run them.
 --
--- Holds 'Runnable', 'fromFunction', and 'invoke', which runs a step with a
--- configuration, filling in the defaults of an absent one; 'withChainRun',
+-- Holds @Runnable@, 'fromFunction', and @invoke@, which runs a step with a
+-- configuration, filling in the defaults of an absent one; @withChainRun@,
 -- which runs a body under one chain run of the callbacks of a configuration;
 -- the 'ValueRunnable' of a runnable on generic values and 'toValue', which
 -- converts a typed runnable to one, and the batching types 'BatchMode' and
@@ -122,9 +122,9 @@ import System.IO.Unsafe (unsafePerformIO)
 -- | One step of a graph: it takes a value and produces a value.
 --
 -- The 'run' field is the optional configuration the runnable was created with,
--- and 'invoke' runs the step with a configuration, filling in the defaults of an
+-- and @invoke@ runs the step with a configuration, filling in the defaults of an
 -- absent one. Invoking returns the output of the step, or the error it raised.
--- The runnable is parameterized by 'c', the type of a callback, so the
+-- The runnable is parameterized by @c@, the type of a callback, so the
 -- configuration it runs with is concrete and a batch can copy it once per
 -- input.
 data Runnable i o c = Runnable
@@ -132,7 +132,7 @@ data Runnable i o c = Runnable
     run :: !(Maybe (RunnableConfig c))
   , -- | The step the runnable runs: it takes a value and a configuration and
     -- returns the output of the step on the right, or the error it raised on the
-    -- left, unchanged. The 'invoke' wrapper fills in the defaults of an absent
+    -- left, unchanged. The @invoke@ wrapper fills in the defaults of an absent
     -- configuration before calling it.
     step :: !(i -> RunnableConfig c -> Either Error o)
   , -- | The optional custom stream, which overrides the default stream of one
@@ -146,7 +146,7 @@ data Runnable i o c = Runnable
     customBatch :: !(Maybe (RunnableConfig c -> BatchMode -> [i] -> IO [BatchResult o]))
   }
 
--- | Wrap a plain function as a 'Runnable'.
+-- | Wrap a plain function as a @Runnable@.
 --
 -- The runnable is created with no configuration and ignores the configuration it
 -- is invoked with, so it runs the function on the input and returns its result.
@@ -186,7 +186,7 @@ data LambdaResult i o c
   | -- | The chunks of a generator function.
     LambdaChunks [o]
 
--- | Wrap a lambda function as a 'Runnable'.
+-- | Wrap a lambda function as a @Runnable@.
 --
 -- The lambda function takes a configuration and an input and returns a
 -- 'LambdaResult'. When the result is a plain value it is returned as the output;
@@ -228,10 +228,10 @@ runnableLambda lambda =
            then Left (Error "Recursion limit reached.")
            else invoke r (config { recursionLimit = limit - 1 }) input
 
--- | Wrap a generator function as a 'Runnable'.
+-- | Wrap a generator function as a @Runnable@.
 --
 -- The generator function takes an input and returns the chunks it yields. On an
--- invoke the chunks are accumulated into the output with 'accumulateChunks'; on
+-- invoke the chunks are accumulated into the output with @accumulateChunks@; on
 -- a stream they are yielded one by one, in the order of the list.
 runnableGenerator :: AddChunks o => (i -> [o]) -> Runnable i o c
 runnableGenerator generator =
@@ -259,7 +259,7 @@ accumulateChunks chunks = case foldl' addChunk (Nothing :: Maybe o) chunks of
         Right summed -> Just summed
         Left _ -> Just chunk
 
--- | Run a 'Runnable' with a value and a configuration.
+-- | Run a @Runnable@ with a value and a configuration.
 --
 -- The value is passed to the runnable's step together with the configuration, and
 -- the result is the output of the step on the right, or the error it raised on the
@@ -312,7 +312,7 @@ withChainRun config name inputs childTag body = do
 
 -- | The record of one run, as received by the lifecycle listeners.
 --
--- A run is identified by its 'RunId' and its name, and carries the input it was
+-- A run is identified by its @RunId@ and its name, and carries the input it was
 -- started with, the output it produced when it ended, the failure it raised when
 -- it failed, and the tags and metadata of its run. The output and the failure are
 -- 'Nothing' until the run ends or fails.
@@ -335,7 +335,7 @@ data Run = Run
 
 -- | The lifecycle listeners of a run.
 --
--- Each listener receives the 'Run' of the run it is attached to: the start
+-- Each listener receives the @Run@ of the run it is attached to: the start
 -- listener before the run, the end listener with the output, and the error
 -- listener with the failure. A listener is a function, so it can record the runs
 -- it is given.
@@ -448,7 +448,7 @@ errorOf failure = case fromException failure of
   Just err -> err
   Nothing -> Error "Unknown listener failure"
 
--- | A 'Runnable' that takes and returns a 'Value'.
+-- | A @Runnable@ that takes and returns a 'Value'.
 --
 -- The 'Value' is the generic value of "aeson", which stands in for the generic
 -- value of "data-data" (the original LangGraph type), since "data-data" is not
@@ -526,7 +526,7 @@ runChunk runnable group = do
   as <- mapM (\(cfg, input) -> async (pure (runStep runnable cfg input))) group
   mapM wait as
 
--- | Split a list into chunks of at most 'n' elements, keeping the order.
+-- | Split a list into chunks of at most @n@ elements, keeping the order.
 chunksOf :: Int -> [a] -> [[a]]
 chunksOf n = reverse . go []
   where
@@ -580,7 +580,7 @@ foldBatchResults = go []
 
 -- | Run a batch with a configuration, in a mode. 'ReturnErrors' returns one slot
 -- per input, in order, with a failed slot holding the error it raised;
--- 'RaiseOnError' rethrows the first failure, in the order of the batch. A
+-- @RaiseOnError@ rethrows the first failure, in the order of the batch. A
 -- runnable that carries a custom batch, such as a sequence, runs it instead of the
 -- default batch, so it can invoke the batch of each of its steps in order.
 batchResults :: Runnable i o c -> RunnableConfig c -> BatchMode -> [i] -> IO [BatchResult o]
@@ -601,12 +601,12 @@ batch runnable config inputs = do
   results <- batchResults runnable config ReturnErrors inputs
   pure (foldBatchResults results)
 
--- | Stream a 'Runnable' with a value and a configuration.
+-- | Stream a @Runnable@ with a value and a configuration.
 --
 -- The default stream is one chunk holding the result of the invoke: the value is
 -- passed to the runnable's step with the configuration, and the output is yielded
 -- as the single chunk of the stream. A step that fails raises the error it
--- raised, as 'batch' does with 'RaiseOnError'.
+-- raised, as 'batch' does with @RaiseOnError@.
 runnableStream :: Runnable i o c -> RunnableConfig c -> i -> IO (Stream o)
 runnableStream runnable config input = case stream runnable of
   Just customStream -> customStream config input
@@ -740,7 +740,7 @@ sequenceToValue s =
 -- input and the order of the batch is preserved. In 'ReturnErrors' mode a failed
 -- input keeps its position with the error the first step that failed on it
 -- raised, and the later steps only receive the inputs the earlier steps kept.
--- In 'RaiseOnError' mode the first failure a step raised is rethrown at once.
+-- In @RaiseOnError@ mode the first failure a step raised is rethrown at once.
 sequenceBatch :: RunnableSequence -> RunnableConfig () -> BatchMode -> [Value] -> IO [BatchResult Value]
 sequenceBatch s config mode inputs =
   go (sequenceSteps s) (map BatchOk inputs)

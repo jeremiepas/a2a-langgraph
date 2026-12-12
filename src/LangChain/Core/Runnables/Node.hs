@@ -26,8 +26,8 @@ import LangChain.Core.Runnables.Config (Error, RunnableConfig)
 -- result is the output of the step on the right, or the error it raised on the
 -- left, unchanged. The configuration is not merged with the runnable's stored
 -- one; the configuration passed here is the one the step runs with. It must be
--- polymorphic in the callback type, as the step of a 'Runnable' takes one, so
--- 'defaultRunnableConfig' is the configuration a call gets when none is
+-- polymorphic in the callback type, as the step of a @Runnable@ takes one, so
+-- @defaultRunnableConfig@ is the configuration a call gets when none is
 -- supplied.
 runnableCall :: ValueRunnable -> Value -> (forall c. RunnableConfig c) -> Either Error Value
 runnableCall r v cfg = invoke r cfg v

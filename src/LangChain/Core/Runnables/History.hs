@@ -4,9 +4,9 @@
 --
 -- | The message history of a runnable and the options that configure it.
 --
--- Holds 'MessageHistory', the read/write/clear interface of a conversation store,
--- and 'HistoryOptions', the fields that drive how a runnable wraps a
--- 'MessageHistory' into a conversation-aware step. The message type is generic,
+-- Holds @MessageHistory@, the read/write/clear interface of a conversation store,
+-- and @HistoryOptions@, the fields that drive how a runnable wraps a
+-- @MessageHistory@ into a conversation-aware step. The message type is generic,
 -- so this module builds before 'LangChain.Core.Messages' is part of the change;
 -- a concrete store is instantiated over its message type once that module exists
 -- (or over 'Data.Aeson.Value' for the value-based runnables).
@@ -36,12 +36,12 @@ import System.IO.Unsafe (unsafePerformIO)
 
 -- | The read/write/clear interface of a conversation store.
 --
--- A 'MessageHistory' holds the messages of one conversation and exposes three
+-- A @MessageHistory@ holds the messages of one conversation and exposes three
 -- operations: read the stored messages, append new messages, and clear the store.
--- The message type 'm' is generic so this module does not depend on
+-- The message type @m@ is generic so this module does not depend on
 -- 'LangChain.Core.Messages', which is not part of this change; a concrete store
 -- is built over an in-memory list, a database, or any other persistence, with
--- 'm' the type of its messages.
+-- @m@ the type of its messages.
 data MessageHistory m = MessageHistory
   { -- | Read the stored messages, in the order they were added.
     historyMessages :: IO [m]
@@ -51,7 +51,7 @@ data MessageHistory m = MessageHistory
     historyClear :: IO ()
   }
 
--- | The options that configure how a runnable wraps a 'MessageHistory' into a
+-- | The options that configure how a runnable wraps a @MessageHistory@ into a
 -- conversation-aware step.
 data HistoryOptions = HistoryOptions
   { -- | The configuration field that names the session, by default "session_id".
@@ -93,7 +93,7 @@ aiMessage content = object ["type" .= ("ai" :: Text), "content" .= content]
 -- after it.
 --
 -- The factory receives the values of the declared fields ('historyFields', read
--- from the metadata of the configuration) and returns the 'MessageHistory' of the
+-- from the metadata of the configuration) and returns the @MessageHistory@ of the
 -- session; a missing field fails with a message listing the missing keys and an
 -- example configuration. The stored messages are loaded and either placed under
 -- the 'historyMessagesKey' of the input map or prepended to the input messages,

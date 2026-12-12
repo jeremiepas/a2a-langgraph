@@ -2,8 +2,8 @@
 -- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
 -- Licensed under the MIT License; see LICENSE.
 --
--- | The drawable graph of a runnable: 'Node's, 'Edge's and the 'Graph' that holds
--- them, plus the 'CurveStyle' and 'NodeStyles' used when drawing it.
+-- | The drawable graph of a runnable: @Node@s, @Edge@s and the @Graph@ that holds
+-- them, plus the 'CurveStyle' and @NodeStyles@ used when drawing it.
 --
 -- Follows @Graph@, @Node@, @Edge@, @CurveStyle@ and @NodeStyles@ of
 -- @langchain_core/runnables/graph.py@. This module imports no other module of the

@@ -4,12 +4,12 @@
 --
 -- | The configuration of a run and the operations that build and check it.
 --
--- Holds 'RunnableConfig', its defaults in 'defaultRunnableConfig', and
+-- Holds @RunnableConfig@, its defaults in 'defaultRunnableConfig', and
 -- 'ensureConfig', which fills in the defaults of an absent configuration;
 -- 'configsForBatch', which copies the configuration once per input of a batch so
 -- the run id applies to the first input only; 'configCallbackManager', which
 -- builds the callback manager of a configuration from its callbacks, tags,
--- metadata and run identifier; and the 'Error' a failed step raises. The
+-- metadata and run identifier; and the @Error@ a failed step raises. The
 -- runnables that carry and run with this configuration live in
 -- 'LangChain.Core.Runnables.Base'.
 {-# LANGUAGE RankNTypes #-}
@@ -41,8 +41,8 @@ import LangChain.Core.Runnables.Callbacks
 -- and an optional concurrency limit for its batch and stream work. A call may pass
 -- an absent configuration and 'ensureConfig' fills in the defaults.
 --
--- The type is parameterized by 'c', the type of a callback, so a configuration
--- can be shared before the callback type is fixed; the runnable layer pins 'c'
+-- The type is parameterized by @c@, the type of a callback, so a configuration
+-- can be shared before the callback type is fixed; the runnable layer pins @c@
 -- to 'CallbackHandler' to run with 'LangChain.Core.Runnables.Callbacks'.
 data RunnableConfig c = RunnableConfig
   { -- | The maximum depth of a runnable chain before it fails to stop a runaway graph.
@@ -51,7 +51,7 @@ data RunnableConfig c = RunnableConfig
     tags :: ![Text]
   , -- | The extra metadata attached to the run.
     metadata :: ![(Text, Text)]
-  , -- | The callbacks of the run, of type 'c'. A configuration pins 'c' to
+  , -- | The callbacks of the run, of type @c@. A configuration pins @c@ to
     -- 'CallbackHandler' to run with 'LangChain.Core.Runnables.Callbacks'.
     callbacks :: ![c]
   , -- | The optional concurrency limit of the run's batch and stream work.
@@ -120,7 +120,7 @@ configCallbackManager config =
 
 -- | A runnable error.
 --
--- The 'invoke' of a 'LangChain.Core.Runnables.Base.Runnable' returns the output
+-- The @invoke@ of a 'LangChain.Core.Runnables.Base.Runnable' returns the output
 -- of the step on the right, or this error on the left, so a failure propagates
 -- unchanged through a run.
 data Error = Error
@@ -129,6 +129,6 @@ data Error = Error
   }
   deriving stock (Eq, Show)
 
--- | An 'Error' is an exception, so a batch that runs with 'RaiseOnError' can
+-- | An @Error@ is an exception, so a batch that runs with @RaiseOnError@ can
 -- rethrow the error a step raised.
 instance Exception Error

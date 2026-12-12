@@ -5,7 +5,7 @@
 
 -- | The retry of a call.
 --
--- A 'RetrySettings' names the failures to retry, the maximum number of
+-- A @RetrySettings@ names the failures to retry, the maximum number of
 -- attempts, the exponential-wait switch and the parameters of that wait. The
 -- default settings accept every failure and try three times, and the
 -- exponential wait is on by default.

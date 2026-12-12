@@ -6,7 +6,7 @@
 -- @langchain_core/runnables/retry.py@.
 --
 -- 'withRetry' wraps a runnable so a failing call is tried again under the
--- 'RetrySettings' of the callbacks change: the failures to retry, the maximum
+-- @RetrySettings@ of the callbacks change: the failures to retry, the maximum
 -- number of attempts and the exponential wait between attempts. A failure the
 -- settings refuse is raised after the first attempt. The invoke runs every
 -- attempt inside one chain run with 'retryCall'; the batch retries only the

@@ -38,7 +38,7 @@ runnablePassthrough = fromFunction id
 -- The side function is called once with the input, and its result is discarded;
 -- the output of the runnable is the input, unchanged. The step of a runnable is
 -- pure, so the side function is pure as well: a test that wants to observe the
--- call records the input in an 'IORef' through the closure it passes.
+-- call records the input in an @IORef@ through the closure it passes.
 passthroughTap :: (Value -> ()) -> ValueRunnable
 passthroughTap tap =
   Runnable

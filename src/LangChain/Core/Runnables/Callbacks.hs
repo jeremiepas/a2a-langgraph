@@ -4,21 +4,21 @@
 --
 -- | The callback layer of the runnable call interface.
 --
--- A run is named by a 'RunId'. Every 'CallbackEvent' carries an 'EventMeta' with
+-- A run is named by a @RunId@. Every 'CallbackEvent' carries an @EventMeta@ with
 -- the run identifier, the parent run identifier when there is one, the tags and
 -- the metadata. The start of a chain run carries the serialized chain and its
 -- inputs, and the other chain events carry the outputs, the failure or the data
 -- of the moment they report.
 --
--- A 'CallbackHandler' declares the event categories it ignores through
--- 'HandlerIgnore' and says with 'handlerRaiseError' whether its failure reaches
+-- A @CallbackHandler@ declares the event categories it ignores through
+-- @HandlerIgnore@ and says with 'handlerRaiseError' whether its failure reaches
 -- the caller. The callback manager keeps its handlers and its inheritable
 -- handlers in two lists, so a child run inherits only what the caller marks as
 -- inheritable. 'CallbackError' reports a dispatch that lacks a parent run, an
 -- extra dispatch argument, or an unimplemented event.
 --
 -- This is the callback layer the runnable call interface needs: it carries the
--- chain events and the run manager that 'withChainRun' in
+-- chain events and the run manager that @withChainRun@ in
 -- 'LangChain.Core.Runnables.Base' starts, ends and fails. The wider callback
 -- layer (language-model, tool, retriever and agent events) is provided by the
 -- callbacks change.
@@ -105,7 +105,7 @@ data EventMeta = EventMeta
 
 -- | One callback event.
 --
--- Every constructor carries the 'EventMeta' of its run: the run identifier, the
+-- Every constructor carries the @EventMeta@ of its run: the run identifier, the
 -- parent run identifier when there is one, the tags and the metadata. The chain
 -- start carries the serialized chain and its inputs; the chain end carries the
 -- outputs; the chain error carries the failure.

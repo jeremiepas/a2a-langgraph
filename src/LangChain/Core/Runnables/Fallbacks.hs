@@ -6,7 +6,7 @@
 -- @langchain_core/runnables/fallbacks.py@.
 --
 -- 'withFallbacks' wraps a runnable and a list of fallbacks. The runnable is
--- tried first and then each fallback in order. A failure the 'FallbackSettings'
+-- tried first and then each fallback in order. A failure the @FallbackSettings@
 -- handle moves to the next runnable; any other failure is raised at once. When
 -- every runnable fails, the first handled failure is raised. The whole call is
 -- one chain run named @RunnableWithFallbacks@ and each attempt runs with the

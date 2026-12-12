@@ -4,11 +4,11 @@
 --
 -- | The iterator helpers of the stream path.
 --
--- Holds the pull stream 'Stream' that the event stream reads, the tee that
+-- Holds the pull stream @Stream@ that the event stream reads, the tee that
 -- splits one source into several peers ('tee', 'peer' and 'closeTee'), and the
 -- two batching helpers 'batchIterate' and 'batchStream', which cut an iterable
--- into lists of a requested size; they follow 'batch_iterate' and the 'tee' of
--- 'langchain_core/utils/iter.py'. The 'Stream' is the stand-in for
+-- into lists of a requested size; they follow @batch_iterate@ and the 'tee' of
+-- 'langchain_core/utils/iter.py'. The @Stream@ is the stand-in for
 -- 'LangChain.Core.Tracers.Stream.Source.Stream', which is not written yet in
 -- this change; the error a non-positive batch size raises lives in
 -- 'LangChain.Core.Runnables.Config'.
@@ -20,6 +20,7 @@ module LangChain.Core.Runnables.Iter
     TeeSource (..)
   , teeSourceOfList
   , Tee (..)
+  , TeeState (..)
   , tee
   , peer
   , closeTee
@@ -38,7 +39,7 @@ import LangChain.Core.Runnables.Config (Error (..))
 -- next item, or 'Nothing' once the stream has ended; the end is sticky, so
 -- every later read returns 'Nothing' again.
 --
--- This 'Stream' is the stand-in for 'LangChain.Core.Tracers.Stream.Source.Stream':
+-- This @Stream@ is the stand-in for 'LangChain.Core.Tracers.Stream.Source.Stream':
 -- that module is not written yet, and the event stream of the log path needs
 -- the same shape (one read, a sticky end), so a caller reads both the same way.
 newtype Stream a = Stream
@@ -58,7 +59,7 @@ streamOfList xs = do
         writeIORef ref ys
         pure (Just y)
 
--- | The source of a 'Tee': a pull stream plus the action that closes it.
+-- | The source of a @Tee@: a pull stream plus the action that closes it.
 --
 -- A tee reads from one source and buffers every item it reads until all the
 -- peers have yielded it; when the last peer is closed or exhausted the source
@@ -88,7 +89,7 @@ teeSourceOfList xs = do
       , teeSourceClose = pure ()
     }
 
--- | The shared state of a 'Tee', guarded by one 'MVar'.
+-- | The shared state of a @Tee@, guarded by one 'MVar'.
 --
 -- Holds the source and one buffer per peer; an item is buffered in every peer's
 -- buffer until the least advanced peer has yielded it.
@@ -102,7 +103,7 @@ data TeeState a = TeeState
     tsActive :: [Bool]
   }
 
--- | A tee: 'n' peers that each yield the same items from one shared source.
+-- | A tee: @n@ peers that each yield the same items from one shared source.
 --
 -- The peers read lazily and share the items of the source in the same order:
 -- an item is buffered until the least advanced peer has yielded it, so the
@@ -113,7 +114,7 @@ data Tee a = Tee
     teeState :: MVar (TeeState a)
   }
 
--- | Split a source into 'n' peers.
+-- | Split a source into @n@ peers.
 --
 -- Each peer yields the same items as the source, in the same order, and reads
 -- lazily: an item is buffered in every peer until the least advanced peer has
@@ -128,7 +129,7 @@ tee n source = do
       })
   pure (Tee state)
 
--- | The 'i'-th peer of a 'Tee', as a stream.
+-- | The @i@-th peer of a @Tee@, as a stream.
 --
 -- The peer yields the items of the source in order; it buffers an item until
 -- it has yielded it as well, so a peer that lags behind the others still sees
@@ -136,7 +137,7 @@ tee n source = do
 peer :: Tee a -> Int -> Stream a
 peer tee' i = Stream (peerNext tee' i)
 
--- | Close every peer of a 'Tee'.
+-- | Close every peer of a @Tee@.
 --
 -- Closing the tee closes the source as well, because the last peer is then
 -- closed, so the underlying iterator is released.
@@ -149,7 +150,7 @@ closeTee tee' = modifyMVar (teeState tee') $ \state -> do
       teeSourceClose s
       pure (TeeState Nothing (tsBuffers state) active', ())
 
--- | Read the next item of the 'i'-th peer of the tee.
+-- | Read the next item of the @i@-th peer of the tee.
 --
 -- The read happens under the 'MVar' of the tee, so at most one peer reads the
 -- source at a time; the item is buffered in every peer before any of them
@@ -190,7 +191,7 @@ readSource :: Maybe (TeeSource a) -> IO (Maybe a)
 readSource Nothing = pure Nothing
 readSource (Just source) = teeSourceNext source
 
--- | Mark the 'i'-th peer inactive and close the source when it is the last
+-- | Mark the @i@-th peer inactive and close the source when it is the last
 -- active peer.
 endPeer :: Maybe (TeeSource a) -> [Bool] -> Int -> IO ([Bool])
 endPeer source active i = do
@@ -209,14 +210,14 @@ popFront xs = case uncons xs of
   Just (first, rest) -> (first, rest)
   Nothing -> error "popFront: empty list"
 
--- | Replace the 'i'-th element of a list.
+-- | Replace the @i@-th element of a list.
 setI :: [a] -> Int -> a -> [a]
 setI xs i x = take i xs ++ [x] ++ drop (i + 1) xs
 
--- | Cut a list into consecutive batches of 'size' elements, the last one
+-- | Cut a list into consecutive batches of @size@ elements, the last one
 -- holding the remainder.
 --
--- This is the block cut of 'batch_iterate' in 'langchain_core/utils/iter.py',
+-- This is the block cut of @batch_iterate@ in 'langchain_core/utils/iter.py',
 -- to be called only with a positive size.
 batchCut :: Int -> [a] -> [[a]]
 batchCut size xs = go xs
@@ -229,7 +230,7 @@ batchCut size xs = go xs
 -- A size of 'Nothing' gives one batch holding the whole list, or no batch when
 -- the list is empty; a size of zero or less fails with
 -- 'Batch size must be a positive integer, got <size>.'; otherwise the list is
--- cut into consecutive batches of 'size' elements, the last one holding the
+-- cut into consecutive batches of @size@ elements, the last one holding the
 -- remainder.
 batchIterate :: Maybe Int -> [a] -> Either Error [[a]]
 batchIterate size xs = case size of
@@ -244,7 +245,7 @@ batchIterate size xs = case size of
 -- A size of 'Nothing' gives one batch holding every item of the stream; a size
 -- of zero or less fails with 'Batch size must be a positive integer, got
 -- <size>.' on the first read, because a stream cannot fail before it is read;
--- otherwise the stream is read in batches of 'size' elements, the last one
+-- otherwise the stream is read in batches of @size@ elements, the last one
 -- holding the remainder.
 batchStream :: Maybe Int -> Stream a -> Stream [a]
 batchStream size stream = Stream (nextBatch [])

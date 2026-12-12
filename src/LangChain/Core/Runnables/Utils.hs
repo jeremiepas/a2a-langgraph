@@ -4,12 +4,12 @@
 --
 -- | The value helpers of the runnable layer.
 --
--- Holds 'addValues', which adds two values the way Python's 'AddableDict' adds
+-- Holds 'addValues', which adds two values the way Python's @AddableDict@ adds
 -- them: objects merge key by key, a key absent from the left or whose left value
 -- is null takes the right value, a null right value keeps the left, and the
 -- shared values are added recursively; numbers, strings and arrays add directly;
 -- any other pair fails with a typed error. The default
--- 'runnableTransform' of 'LangChain.Core.Runnables.Base' accumulates a stream
+-- @runnableTransform@ of 'LangChain.Core.Runnables.Base' accumulates a stream
 -- of chunks with it. 'indentLinesAfterFirst' indents the lines of a text after
 -- the first one with as many spaces as the prefix has characters, and
 -- 'nodeNameFrom' gives the name of a node from its identifier: the part after
@@ -29,7 +29,7 @@ import Data.Text (Text, splitOn)
 import qualified Data.Text as T
 import LangChain.Core.Runnables.Config (Error (..))
 
--- | Add two values, the way Python's 'AddableDict' adds them.
+-- | Add two values, the way Python's @AddableDict@ adds them.
 --
 -- The left value is the accumulator and the right value is the chunk to merge
 -- into it. Objects merge key by key: a key absent from the left, or whose left
@@ -90,10 +90,10 @@ incompatibleKeyMsg k left right =
 -- | Indent every line of the text after the first one with as many spaces as
 -- the prefix has characters.
 --
--- Faithful port of Python's 'indent_lines_after_first': the lines of the text
+-- Faithful port of Python's @indent_lines_after_first@: the lines of the text
 -- are joined back with newlines after prefixing every line after the first one
 -- with spaces whose number matches the length of the prefix. As in Python's
--- 'splitlines', a trailing newline does not produce an extra empty line.
+-- @splitlines@, a trailing newline does not produce an extra empty line.
 indentLinesAfterFirst :: Text -> Text -> Text
 indentLinesAfterFirst text prefix =
   case dropTrailingBlank (splitOn "\n" text) of
@@ -112,7 +112,7 @@ indentLinesAfterFirst text prefix =
 nodeNameFrom :: Text -> Text
 nodeNameFrom name = lastLine (splitOn ":" name)
 
--- | Drop a single trailing empty line, the way Python's 'splitlines' drops the
+-- | Drop a single trailing empty line, the way Python's @splitlines@ drops the
 -- trailing empty line of text ending in a newline.
 dropTrailingBlank :: [Text] -> [Text]
 dropTrailingBlank allLines =

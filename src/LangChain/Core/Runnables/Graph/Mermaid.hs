@@ -72,7 +72,7 @@ defaultMermaidOptions = MermaidOptions
   , moFrontmatter = Object KM.empty
   }
 
--- | Draw a 'Graph', taking its first and last nodes from 'firstNode' and
+-- | Draw a @Graph@, taking its first and last nodes from 'firstNode' and
 -- 'lastNode' unless the options already name them. Nodes are written in
 -- identifier order; use 'drawMermaid' to control the order.
 drawMermaidGraph :: MermaidOptions -> Graph -> Either Text Text
