@@ -8,6 +8,7 @@
 module LangChain.Core.Runnables.RunnablesSpec (spec) where
 
 import Data.Aeson (Value (String))
+import LangChain.Core.Runnables.Node (runnableCall)
 import LangChain.Core.Runnables.Types
   ( RunnableConfig
   , callbacks
@@ -43,6 +44,11 @@ testConfig = defaultRunnableConfig
 erroringRunnable :: Runnable i o
 erroringRunnable = Runnable (Nothing :: Maybe (forall c. RunnableConfig c)) (\_input _config -> Left (Error "boom"))
 
+-- | A value runnable that always raises the same error, so a call through
+-- 'runnableCall' returns the error of a step that returns a 'Value'.
+valueErroringRunnable :: ValueRunnable
+valueErroringRunnable = Runnable (Nothing :: Maybe (forall c. RunnableConfig c)) (\_input _config -> Left (Error "boom"))
+
 spec :: Spec
 spec = describe "the runnable graph engine" $ do
   describe "invoke" $ do
@@ -50,6 +56,11 @@ spec = describe "the runnable graph engine" $ do
       invoke (fromFunction valueRunnableWith :: ValueRunnable) defaultRunnableConfig (String "1") `shouldBe` Right (String "2")
     it "returns the error a runnable raises unchanged" $
       (invoke erroringRunnable defaultRunnableConfig (String "1") :: Either Error Value) `shouldBe` Left (Error "boom")
+  describe "runnableCall" $ do
+    it "round-trips a value through a runnable with a configuration" $
+      runnableCall (fromFunction valueRunnableWith :: ValueRunnable) (String "1") defaultRunnableConfig `shouldBe` Right (String "2")
+    it "returns the error a runnable raises unchanged" $
+      runnableCall valueErroringRunnable (String "1") defaultRunnableConfig `shouldBe` Left (Error "boom")
   describe "the configuration of an absent configuration" $ do
     it "fills in the defaults of an absent configuration" $
       (ensureConfig Nothing :: RunnableConfig ()) `shouldBe` testConfig
