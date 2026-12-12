@@ -72,6 +72,7 @@ library
                   , Network.A2A.Server
                   , Network.A2A.TaskStore
                   , Network.A2A.Types
+                   , LangChain.Core.Callbacks.Retry
                    , LangChain.Core.Runnables
                    , LangChain.Core.Runnables.Base
                     , LangChain.Core.Runnables.Callbacks
