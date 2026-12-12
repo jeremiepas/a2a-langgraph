@@ -18,6 +18,9 @@ module LangChain.Core.Runnables.Base
   ( -- * A runnable step
     Runnable (..)
   , fromFunction
+  , runnableLambda
+  , LambdaResult (..)
+  , AddChunks (addChunks)
   , invoke
   , -- * The chain run
     withChainRun
@@ -71,6 +74,10 @@ data Runnable i o c = Runnable
     -- left, unchanged. The 'invoke' wrapper fills in the defaults of an absent
     -- configuration before calling it.
     step :: !(i -> RunnableConfig c -> Either Error o)
+  , -- | The optional custom stream, which overrides the default stream of one
+    -- chunk derived from the step's invoke. A generator lambda provides it so it
+    -- can yield its chunks one by one instead of a single accumulated value.
+    stream :: !(Maybe (RunnableConfig c -> i -> IO (Stream o)))
   }
 
 -- | Wrap a plain function as a 'Runnable'.
@@ -78,7 +85,97 @@ data Runnable i o c = Runnable
 -- The runnable is created with no configuration and ignores the configuration it
 -- is invoked with, so it runs the function on the input and returns its result.
 fromFunction :: (i -> o) -> Runnable i o c
-fromFunction function = Runnable Nothing (\input _config -> Right (function input))
+fromFunction function = Runnable Nothing (\input _config -> Right (function input)) Nothing
+
+-- | Accumulate the chunks yielded by a generator function into one value.
+--
+-- The method adds one chunk to an accumulator, keeping the chunk when the two
+-- cannot be added; the default keeps the last chunk. 'Value' accumulates with
+-- 'addValues', the way the chunks of a generator are merged.
+class AddChunks a where
+  -- | Add one chunk to an accumulator, keeping the chunk when they cannot be
+  -- added.
+  addChunks :: a -> a -> Either Error a
+  -- | Keep the chunk: the default when the two values cannot be added.
+  addChunks _ chunk = Right chunk
+
+instance AddChunks Value where
+  addChunks = addValues
+
+instance AddChunks Int
+
+-- | The result of a lambda step.
+--
+-- A lambda function may return one of three results: a plain value, which is the
+-- output of the step; a runnable, which is invoked recursively with the same
+-- input and the recursion limit decreased by one; or the chunks of a generator
+-- function, which are accumulated into the output for an invoke and yielded one
+-- by one for a stream.
+data LambdaResult i o c
+  = -- | A plain value, the output of the step.
+    LambdaValue o
+  | -- | A runnable to be invoked recursively with the same input.
+    LambdaRunnable (Runnable i o c)
+  | -- | The chunks of a generator function.
+    LambdaChunks [o]
+
+-- | Wrap a lambda function as a 'Runnable'.
+--
+-- The lambda function takes a configuration and an input and returns a
+-- 'LambdaResult'. When the result is a plain value it is returned as the output;
+-- when it is a runnable, that runnable is invoked with the same input and the
+-- recursion limit of the configuration decreased by one, and a recursion limit of
+-- '0' raises an error; when it is the chunks of a generator function, they are
+-- accumulated into the output for an invoke and yielded one by one for a stream.
+runnableLambda ::
+  AddChunks o =>
+  (RunnableConfig c -> i -> Either Error (LambdaResult i o c)) ->
+  Runnable i o c
+runnableLambda lambda =
+  Runnable
+    { run = Nothing
+    , step = \input config -> case lambda config input of
+        Left err -> Left err
+        Right (LambdaValue output) -> Right output
+        Right (LambdaRunnable r) -> invokeReturned r config input
+        Right (LambdaChunks chunks) -> Right (accumulateChunks chunks)
+    , stream = Just (\config input -> case lambda config input of
+        Left err -> throwIO err
+        Right (LambdaValue output) -> streamOfList [output]
+        Right (LambdaRunnable r) ->
+          let limit = recursionLimit config
+          in if limit <= 0
+               then throwIO (Error "Recursion limit reached.")
+               else runnableStream r (config { recursionLimit = limit - 1 }) input
+        Right (LambdaChunks chunks) -> streamOfList chunks
+      )
+    }
+  where
+    -- | Invoke a runnable returned by a lambda, raising an error when the
+    -- recursion limit of the configuration is reached.
+    invokeReturned :: Runnable i o c -> RunnableConfig c -> i -> Either Error o
+    invokeReturned r config input =
+      let limit = recursionLimit config
+      in if limit <= 0
+           then Left (Error "Recursion limit reached.")
+           else invoke r (config { recursionLimit = limit - 1 }) input
+
+-- | Accumulate the chunks of a generator function into one value.
+--
+-- The chunks are added with 'addChunks', keeping the chunk when the next one
+-- cannot be added; the default keeps the last chunk. An empty list of chunks
+-- raises an error.
+accumulateChunks :: AddChunks o => [o] -> o
+accumulateChunks chunks = case foldl' addChunk (Nothing :: Maybe o) chunks of
+  Nothing -> error "accumulateChunks: empty chunks"
+  Just value -> value
+  where
+    addChunk :: AddChunks o => Maybe o -> o -> Maybe o
+    addChunk acc chunk = case acc of
+      Nothing -> Just chunk
+      Just v -> case addChunks v chunk of
+        Right summed -> Just summed
+        Left _ -> Just chunk
 
 -- | Run a 'Runnable' with a value and a configuration.
 --
@@ -88,7 +185,7 @@ fromFunction function = Runnable Nothing (\input _config -> Right (function inpu
 -- the configuration passed here is the one the step runs with.
 invoke :: Runnable i o c -> RunnableConfig c -> i -> Either Error o
 invoke runnable config input = case runnable of
-  Runnable _ stepFn -> stepFn input config
+  Runnable _ stepFn _ -> stepFn input config
 
 -- | Run a body under one chain run of the callbacks of a configuration.
 --
@@ -148,7 +245,7 @@ type ValueRunnable = Runnable Value Value ()
 -- the value runnable.
 toValue :: (FromJSON i, ToJSON o) => Runnable i o () -> ValueRunnable
 toValue runnable =
-  Runnable (run runnable) step
+  Runnable (run runnable) step (toValueStream (stream runnable))
   where
     step :: Value -> RunnableConfig () -> Either Error Value
     step input config = case fromJSON input of
@@ -157,6 +254,19 @@ toValue runnable =
         Left err -> Left err
       -- The input is not a JSON value of the input type of the runnable.
       _ -> Left (Error "Cannot parse the input of the typed runnable.")
+    -- | Carry the optional custom stream over, adapted to the generic value: the
+    -- input value is parsed with the input type and every output chunk is encoded
+    -- with the output type.
+    toValueStream :: (FromJSON i, ToJSON o) => Maybe (RunnableConfig () -> i -> IO (Stream o))
+                  -> Maybe (RunnableConfig () -> Value -> IO (Stream Value))
+    toValueStream customStream = case customStream of
+      Nothing -> Nothing
+      Just customStreamFn -> Just $ \config value -> case fromJSON value of
+        Success typedInput -> do
+          stream <- customStreamFn config typedInput
+          pure (mapStream (\chunk -> toJSON chunk) stream)
+        -- The input is not a JSON value of the input type of the runnable.
+        _ -> streamOfList []
 
 -- | How a batch of values runs.
 data BatchMode
@@ -274,9 +384,12 @@ batch runnable config inputs = do
 -- as the single chunk of the stream. A step that fails raises the error it
 -- raised, as 'batch' does with 'RaiseOnError'.
 runnableStream :: Runnable i o c -> RunnableConfig c -> i -> IO (Stream o)
-runnableStream runnable config input = case invoke runnable config input of
-  Right output -> streamOfList [output]
-  Left err -> throwIO err
+runnableStream runnable config input = case stream runnable of
+  Just customStream -> customStream config input
+  -- | The default stream is one chunk holding the result of the invoke.
+  Nothing -> case invoke runnable config input of
+    Right output -> streamOfList [output]
+    Left err -> throwIO err
 
 -- | Transform a stream of values into a stream of outputs.
 --
@@ -300,6 +413,19 @@ readStream stream = do
     Just x -> do
       rest <- readStream stream
       pure (x : rest)
+
+-- | Build a stream that applies a function to every item of a stream.
+--
+-- The stream is a pull stream, so each read advances the input stream by one
+-- item and applies the function to it, keeping the order and the end.
+mapStream :: (a -> b) -> Stream a -> Stream b
+mapStream function stream =
+  Stream (do
+    item <- streamNext stream
+    case item of
+      Nothing -> pure Nothing
+      Just x -> pure (Just (function x))
+    )
 
 -- | Accumulate the chunks of a value stream into one value with 'addValues',
 -- keeping the last chunk whenever the next one cannot be added.

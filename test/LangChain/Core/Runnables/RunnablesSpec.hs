@@ -11,6 +11,7 @@ import Control.Exception (try)
 import Data.Aeson (Value (..), object, (.=))
 import Data.IORef (IORef, newIORef, readIORef, modifyIORef')
 import Data.Text (Text)
+import LangChain.Core.Runnables.Base (LambdaResult (..), runnableLambda)
 import LangChain.Core.Runnables.Callbacks
   (CallbackEvent (EvChainEnd, EvChainStart), CallbackHandler (..), defaultHandlerIgnore)
 import LangChain.Core.Runnables.Config (Error (Error))
@@ -60,12 +61,12 @@ testConfig = defaultRunnableConfig
 -- explicit signature is needed: the step's body 'Left (Error "boom")' fixes the
 -- result kind to the inputs used elsewhere.
 erroringRunnable :: Runnable i o c
-erroringRunnable = Runnable (Nothing :: Maybe (RunnableConfig c)) (\_input _config -> Left (Error "boom"))
+erroringRunnable = Runnable (Nothing :: Maybe (RunnableConfig c)) (\_input _config -> Left (Error "boom")) Nothing
 
 -- | A value runnable that always raises the same error, so a call through
 -- 'runnableCall' returns the error of a step that returns a 'Value'.
 valueErroringRunnable :: ValueRunnable
-valueErroringRunnable = Runnable (Nothing :: Maybe (RunnableConfig ())) (\_input _config -> Left (Error "boom"))
+valueErroringRunnable = Runnable (Nothing :: Maybe (RunnableConfig ())) (\_input _config -> Left (Error "boom")) Nothing
 
 -- | Read every item of a stream, in order.
 readAll :: Stream a -> IO [a]
@@ -107,6 +108,14 @@ isChainStart _ = False
 isChainEnd :: CallbackEvent -> Bool
 isChainEnd (EvChainEnd {}) = True
 isChainEnd _ = False
+
+-- | A recursive lambda: for x < 10 it returns a lambda that recurses to x + 1,
+-- otherwise it returns the value x.
+simpleRecursion :: Int -> Runnable Int Int ()
+simpleRecursion x =
+  if x < 10
+    then runnableLambda (\_config _input -> Right (LambdaRunnable (simpleRecursion (x + 1))))
+    else runnableLambda (\_config _input -> Right (LambdaValue x))
 
 spec :: Spec
 spec = describe "the runnable graph engine" $ do
@@ -164,6 +173,7 @@ spec = describe "the runnable graph engine" $ do
       let r :: Runnable Int Int ()
           r = Runnable (Nothing :: Maybe (RunnableConfig ()))
               (\input _config -> if input == 2 then Left (Error "boom") else Right (input + 1))
+              Nothing
       let cfg = defaultRunnableConfig :: RunnableConfig ()
       results <- batchResults r cfg ReturnErrors [1, 2, 3]
       results `shouldBe` [BatchOk 2, BatchFailed (Error "boom"), BatchOk 4]
@@ -176,6 +186,7 @@ spec = describe "the runnable graph engine" $ do
       let r :: Runnable Int Int ()
           r = Runnable (Nothing :: Maybe (RunnableConfig ()))
               (\input _config -> if input == 2 then Left (Error "boom") else Right (input + 1))
+              Nothing
       let cfg = defaultRunnableConfig :: RunnableConfig ()
       outcome <- batch r cfg [1, 2, 3]
       outcome `shouldBe` Left (Error "boom")
@@ -183,6 +194,7 @@ spec = describe "the runnable graph engine" $ do
       let r :: Runnable Int Int ()
           r = Runnable (Nothing :: Maybe (RunnableConfig ()))
               (\input _config -> if input == 2 then Left (Error "boom") else Right (input + 1))
+              Nothing
       let cfg = defaultRunnableConfig :: RunnableConfig ()
       outcome <- try (batchResults r cfg RaiseOnError [1, 2, 3] :: IO [BatchResult Int])
       outcome `shouldBe` Left (Error "boom")
@@ -221,6 +233,23 @@ spec = describe "the runnable graph engine" $ do
       transformed <- runnableTransform r defaultRunnableConfig stream
       chunks <- readAll transformed
       chunks `shouldBe` [Number 5]
+  describe "runnableLambda" $ do
+    it "invokes a lambda that returns a value" $
+      invoke (runnableLambda (\_config x -> Right (LambdaValue (x + 1))) :: Runnable Int Int ())
+        defaultRunnableConfig 1 `shouldBe` Right 2
+    it "invokes a recursive lambda that returns runnables" $
+      invoke (simpleRecursion 5) defaultRunnableConfig 5 `shouldBe` Right 10
+    it "raises a recursion error when the limit is reached" $ do
+      let cfg = defaultRunnableConfig { recursionLimit = 9 } :: RunnableConfig ()
+      invoke (simpleRecursion 0) cfg 0 `shouldBe` Left (Error "Recursion limit reached.")
+    it "streams the chunks of a generator lambda one by one" $ do
+      let r = runnableLambda (\_config _input -> Right (LambdaChunks [String "a", String "b"])) :: ValueRunnable
+      stream <- runnableStream r defaultRunnableConfig (String "1")
+      chunks <- readAll stream
+      chunks `shouldBe` [String "a", String "b"]
+    it "accumulates the chunks of a generator lambda on invoke" $
+      invoke (runnableLambda (\_config _input -> Right (LambdaChunks [String "a", String "b"])) :: ValueRunnable)
+        defaultRunnableConfig (String "1") `shouldBe` Right (String "ab")
   describe "addValues" $ do
     it "adds three object chunks and rebuilds one object" $ do
       let chunk1 = object [ "chat" .= object [ "content" .= ("i" :: Text) ] ]
