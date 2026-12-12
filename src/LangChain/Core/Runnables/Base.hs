@@ -57,6 +57,17 @@ module LangChain.Core.Runnables.Base
     runnableEach
   , -- * A parallel map of runnables
     runnableParallel
+  , -- * Binding arguments and configuration
+    Binding
+  , ConfigPatch (..)
+  , emptyConfigPatch
+  , mkBinding
+  , bindWith
+  , bind
+  , withConfig
+  , bindingName
+  , bindingArgs
+  , bindingRunnable
   , -- * The drawable graph of a runnable
     runnableGraph
   , sequenceGraph
@@ -83,7 +94,7 @@ import LangChain.Core.Runnables.Callbacks
   , onChainStart
   )
 import LangChain.Core.Runnables.Config
-  (Error (..), RunnableConfig (..), configsForBatch, configCallbackManager)
+  (Error (..), RunnableConfig (..), configsForBatch, configCallbackManager, defaultRunnableConfig)
 import LangChain.Core.Runnables.Graph.Types
   ( Edge (..)
   , Graph (..)
@@ -872,6 +883,127 @@ runnableParallel entries =
     -- | Wrap a chunk of an entry in an object holding only the entry's key.
     wrap :: (Text, Value) -> Value
     wrap (key, chunk) = object [(Key.fromText key, chunk)]
+
+-- | The part of a configuration a binding carries: only the entries that were
+-- set, so a merge can tell a set scalar from a default one.
+--
+-- The scalar entries are absent ('Nothing') when unset; tags, metadata and
+-- callbacks combine on a merge.
+data ConfigPatch c = ConfigPatch
+  { -- | The recursion limit to apply, when set.
+    patchRecursionLimit :: !(Maybe Int)
+  , -- | The tags to add.
+    patchTags :: ![Text]
+  , -- | The metadata to add.
+    patchMetadata :: ![(Text, Text)]
+  , -- | The callbacks to add.
+    patchCallbacks :: ![c]
+  , -- | The concurrency limit to apply, when set.
+    patchConcurrencyLimit :: !(Maybe Int)
+  , -- | The run identifier to apply, when set.
+    patchRunId :: !(Maybe Text)
+  }
+
+-- | A patch that sets nothing.
+emptyConfigPatch :: ConfigPatch c
+emptyConfigPatch = ConfigPatch Nothing [] [] [] Nothing Nothing
+
+-- | Merge two patches: the later scalar wins, tags and callbacks combine in
+-- order without repeating a tag, and the later metadata value wins per key.
+mergePatches :: ConfigPatch c -> ConfigPatch c -> ConfigPatch c
+mergePatches earlier later =
+  ConfigPatch
+    { patchRecursionLimit = patchRecursionLimit later `orElse` patchRecursionLimit earlier
+    , patchTags = mergeTags (patchTags earlier) (patchTags later)
+    , patchMetadata = mergeMetadata (patchMetadata earlier) (patchMetadata later)
+    , patchCallbacks = patchCallbacks earlier ++ patchCallbacks later
+    , patchConcurrencyLimit = patchConcurrencyLimit later `orElse` patchConcurrencyLimit earlier
+    , patchRunId = patchRunId later `orElse` patchRunId earlier
+    }
+
+-- | The first value when present, else the second.
+orElse :: Maybe a -> Maybe a -> Maybe a
+orElse (Just x) _ = Just x
+orElse Nothing y = y
+
+-- | Combine two tag lists in order, dropping a tag already present.
+mergeTags :: [Text] -> [Text] -> [Text]
+mergeTags earlier later = earlier ++ filter (`notElem` earlier) later
+
+-- | Combine two metadata lists, the later value winning for a shared key.
+mergeMetadata :: [(Text, Text)] -> [(Text, Text)] -> [(Text, Text)]
+mergeMetadata earlier later =
+  filter (\(k, _) -> k `notElem` map fst later) earlier ++ later
+
+-- | Merge a bound patch with the configuration of a call.
+--
+-- The configuration of the call is the later one: its tags and metadata combine
+-- with the bound ones, and its scalar wins when it differs from the default; a
+-- scalar the call left at its default takes the bound value.
+applyPatch :: ConfigPatch c -> RunnableConfig c -> RunnableConfig c
+applyPatch patch config =
+  config
+    { recursionLimit =
+        if recursionLimit config /= recursionLimit defaultRunnableConfig
+          then recursionLimit config
+          else maybe (recursionLimit config) id (patchRecursionLimit patch)
+    , tags = mergeTags (patchTags patch) (tags config)
+    , metadata = mergeMetadata (patchMetadata patch) (metadata config)
+    , callbacks = patchCallbacks patch ++ callbacks config
+    , concurrencyLimit = concurrencyLimit config `orElse` patchConcurrencyLimit patch
+    , runId = runId config `orElse` patchRunId patch
+    }
+
+-- | A runnable with bound arguments and a bound configuration.
+--
+-- The underlying runnable is built from the bound arguments, so a step can read
+-- them. The binding reports under the name of the underlying runnable.
+data Binding i o c = Binding
+  { -- | The name of the underlying runnable, which the binding reports under.
+    bindingName :: !Text
+  , -- | The bound arguments, passed to every invoke, batch and stream.
+    bindingArgs :: !(Map Text Value)
+  , bindingPatch :: !(ConfigPatch c)
+  , bindingBase :: Map Text Value -> Runnable i o c
+  }
+
+-- | Build a binding with no argument and no configuration from the name of the
+-- underlying runnable and a function from the bound arguments to it.
+mkBinding :: Text -> (Map Text Value -> Runnable i o c) -> Binding i o c
+mkBinding name base = Binding name Map.empty emptyConfigPatch base
+
+-- | The one wrapper behind 'bind' and 'withConfig': merge arguments and a
+-- configuration into a binding. The later argument wins for a shared key, and
+-- the patches merge with the later scalar winning and tags and metadata combining.
+bindWith :: Map Text Value -> ConfigPatch c -> Binding i o c -> Binding i o c
+bindWith args patch binding =
+  binding
+    { bindingArgs = Map.union args (bindingArgs binding)
+    , bindingPatch = mergePatches (bindingPatch binding) patch
+    }
+
+-- | Bind extra arguments to a runnable.
+bind :: Map Text Value -> Binding i o c -> Binding i o c
+bind args = bindWith args emptyConfigPatch
+
+-- | Bind a configuration to a runnable.
+withConfig :: ConfigPatch c -> Binding i o c -> Binding i o c
+withConfig = bindWith Map.empty
+
+-- | The runnable of a binding: every invoke, batch and stream passes the bound
+-- arguments to the underlying runnable and merges the bound configuration with
+-- the configuration of the call.
+bindingRunnable :: Binding i o c -> Runnable i o c
+bindingRunnable binding =
+  Runnable
+    { run = Nothing
+    , step = \input config -> invoke inner (merged config) input
+    , stream = Just (\config input -> runnableStream inner (merged config) input)
+    , customBatch = Just (\config mode inputs -> batchResults inner (merged config) mode inputs)
+    }
+  where
+    inner = bindingBase binding (bindingArgs binding)
+    merged = applyPatch (bindingPatch binding)
 
 -- | The drawable graph of a leaf runnable: the three-node chain of the input
 -- schema, the runnable and the output schema, named after the runnable:

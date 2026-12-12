@@ -11,8 +11,24 @@ import Control.Exception (try)
 import Data.Aeson (Value (..), object, toJSON, (.=))
 import Data.IORef (IORef, newIORef, readIORef, modifyIORef')
 import Data.Text (Text, splitOn)
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KeyMap
+import qualified Data.Map.Strict as Map
+import Test.Hspec (expectationFailure)
 import LangChain.Core.Runnables.Base
-  ( LambdaResult (..)
+  ( Binding
+  , ConfigPatch (..)
+  , RootListeners (..)
+  , Run (..)
+  , bind
+  , bindingArgs
+  , bindingName
+  , bindingRunnable
+  , emptyConfigPatch
+  , mkBinding
+  , withConfig
+  , withListeners
+  , LambdaResult (..)
   , runnableGenerator
   , runnableLambda
   , runnableSequence
@@ -422,3 +438,50 @@ spec = describe "the runnable graph engine" $ do
       addChunks chunks `shouldBe` Right (object [ "a" .= (Number 3), "b" .= (Number 7), "c" .= (Number 11) ])
     it "returns an empty map for an empty parallel map" $ do
       invoke (runnableParallel []) defaultRunnableConfig (Number 1) `shouldBe` Right (object [])
+  describe "bind and withConfig" $ do
+    it "passes the bound n = 1 to 3 + n and streams the single chunk 4" $ do
+      let binding = bind (Map.fromList [("n", Number 1)]) (mkBinding "plus" plusRunnable)
+          bound = bindingRunnable binding
+      invoke bound defaultRunnableConfig (object []) `shouldBe` Right (Number 4)
+      stream' <- runnableStream bound defaultRunnableConfig (object [])
+      chunks <- readAll stream'
+      chunks `shouldBe` [Number 4]
+    it "merges two binds so the later stop wins and one and hello survive" $ do
+      let base = mkBinding "echo" (\args -> fromFunction (const (object (Map.toList (Map.mapKeys Key.fromText args))))) :: Binding Value Value ()
+          twice =
+            bind (Map.fromList [("stop", toJSON ["Observation:" :: Text]), ("hello", String "world")])
+              (bind (Map.fromList [("stop", toJSON ["Thought:" :: Text]), ("one", String "two")]) base)
+          once =
+            bind (Map.fromList [("stop", toJSON ["Observation:" :: Text]), ("one", String "two"), ("hello", String "world")]) base
+      bindingArgs twice `shouldBe` bindingArgs once
+      invoke (bindingRunnable twice) defaultRunnableConfig Null
+        `shouldBe` invoke (bindingRunnable once) defaultRunnableConfig Null
+    it "merges a bound configuration with the call configuration, combining tags and metadata and letting the later scalar win" $ do
+      let patch = emptyConfigPatch
+            { patchTags = ["bound"], patchMetadata = [("k", "bound"), ("b", "1")]
+            , patchRecursionLimit = Just 10, patchConcurrencyLimit = Just 2 }
+          seen = mkBinding "seen" (\_ -> Runnable Nothing
+            (\_ config -> Right (object
+              [ "tags" .= tags config, "metadata" .= metadata config
+              , "limit" .= recursionLimit config, "conc" .= concurrencyLimit config ])) Nothing Nothing)
+          bound = bindingRunnable (withConfig patch seen)
+          callConfig = (defaultRunnableConfig :: RunnableConfig ()) { tags = ["call"], metadata = [("k", "call")], recursionLimit = 5 }
+      invoke bound callConfig Null `shouldBe` Right (object
+        [ "tags" .= (["bound", "call"] :: [Text]), "metadata" .= ([("b", "1"), ("k", "call")] :: [(Text, Text)])
+        , "limit" .= (5 :: Int), "conc" .= (Just 2 :: Maybe Int) ])
+      case invoke bound defaultRunnableConfig Null of
+        Right (Object o) -> KeyMap.lookup "limit" o `shouldBe` Just (Number 10)
+        other -> expectationFailure (show other)
+    it "reports a bound runnable under the name of the underlying runnable" $ do
+      names <- newIORef ([] :: [Text])
+      let listeners = RootListeners { onStart = \r -> modifyIORef' names (runName r :), onEnd = \_ -> pure (), onError = \_ -> pure () }
+          underlying = mkBinding "Underlying" (\_ -> withListeners "Underlying" listeners (fromFunction id :: Runnable Value Value CallbackHandler))
+          bound = bindingRunnable (bind (Map.fromList [("n", Number 1)]) underlying)
+      _ <- pure $! invoke bound defaultRunnableConfig (Number 1)
+      readIORef names >>= (`shouldBe` ["Underlying"])
+      bindingName underlying `shouldBe` "Underlying"
+  where
+    plusRunnable :: Map.Map Text Value -> Runnable Value Value ()
+    plusRunnable args = fromFunction (const (case Map.lookup "n" args of
+      Just (Number n) -> Number (3 + n)
+      _ -> Null))
