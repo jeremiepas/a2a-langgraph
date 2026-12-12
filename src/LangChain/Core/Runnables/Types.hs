@@ -30,6 +30,7 @@ module LangChain.Core.Runnables.Types
   , withChainRun
   , -- * The value runnable and batching
     ValueRunnable
+  , toValue
   , BatchMode (..)
   , BatchResult (..)
   , defaultBatch

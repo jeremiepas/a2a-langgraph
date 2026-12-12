@@ -37,6 +37,7 @@ import LangChain.Core.Runnables.Types
   , runnableTransform
   , runId
   , tags
+  , toValue
   , withChainRun
   , ValueRunnable
   )
@@ -193,6 +194,14 @@ spec = describe "the runnable graph engine" $ do
       let cfg = defaultRunnableConfig :: RunnableConfig ()
       results <- batchResults r cfg ReturnErrors []
       results `shouldBe` []
+  describe "toValue" $ do
+    it "round-trips a Text lambda converted to a value runnable" $
+      invoke (toValue (fromFunction id :: Runnable Text Text ())) defaultRunnableConfig (String "a")
+        `shouldBe` Right (String "a")
+    it "round-trips a batch of Text values through a converted runnable" $ do
+      let r = toValue (fromFunction id :: Runnable Text Text ())
+      results <- batchResults r defaultRunnableConfig ReturnErrors [String "a", String "b"]
+      results `shouldBe` [BatchOk (String "a"), BatchOk (String "b")]
   describe "streaming" $ do
     it "streams the single invoke result 2 and ends" $ do
       let r = fromFunction valueRunnableWith :: ValueRunnable

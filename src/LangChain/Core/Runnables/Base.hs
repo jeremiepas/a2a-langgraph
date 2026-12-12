@@ -7,9 +7,10 @@
 -- Holds 'Runnable', 'fromFunction', and 'invoke', which runs a step with a
 -- configuration, filling in the defaults of an absent one; 'withChainRun',
 -- which runs a body under one chain run of the callbacks of a configuration;
--- the 'ValueRunnable' of a runnable on generic values, and the batching types
--- 'BatchMode' and 'BatchResult' with 'defaultBatch', 'batchResults' and
--- 'batch', which run a batch of values concurrently and keep the input order.
+-- the 'ValueRunnable' of a runnable on generic values and 'toValue', which
+-- converts a typed runnable to one, and the batching types 'BatchMode' and
+-- 'BatchResult' with 'defaultBatch', 'batchResults' and 'batch', which run a
+-- batch of values concurrently and keep the input order.
 -- The configuration the runnables carry lives in 'LangChain.Core.Runnables.Config'.
 {-# LANGUAGE RankNTypes #-}
 
@@ -22,6 +23,7 @@ module LangChain.Core.Runnables.Base
     withChainRun
   , -- * The value runnable and batching
     ValueRunnable
+  , toValue
   , BatchMode (..)
   , BatchResult (..)
   , defaultBatch
@@ -47,10 +49,10 @@ import LangChain.Core.Runnables.Callbacks
   , onChainStart
   )
 import LangChain.Core.Runnables.Config
-  (Error, RunnableConfig (..), configsForBatch, configCallbackManager)
+  (Error (..), RunnableConfig (..), configsForBatch, configCallbackManager)
 import LangChain.Core.Runnables.Iter (Stream (..), streamOfList)
 import LangChain.Core.Runnables.Utils (addValues)
-import Data.Aeson (Value (..), ToJSON, toJSON, object, (.=))
+import Data.Aeson (Value (..), FromJSON, fromJSON, Result (Success), ToJSON, toJSON, object, (.=))
 import Data.Text (Text)
 
 -- | One step of a graph: it takes a value and produces a value.
@@ -135,6 +137,26 @@ withChainRun config name inputs childTag body = do
 -- value of "data-data" (the original LangGraph type), since "data-data" is not
 -- available to build this package here.
 type ValueRunnable = Runnable Value Value ()
+
+-- | Convert a typed runnable into a 'ValueRunnable'.
+--
+-- The 'ValueRunnable' takes and returns the generic value of "aeson": the input
+-- value is parsed with the input type and the output is encoded with the output
+-- type, so a typed step can enter a chain of values. For 'Value' itself the
+-- "aeson" instances are the identity, so a chain of value steps pays nothing.
+-- The optional configuration the runnable was created with is carried over to
+-- the value runnable.
+toValue :: (FromJSON i, ToJSON o) => Runnable i o () -> ValueRunnable
+toValue runnable =
+  Runnable (run runnable) step
+  where
+    step :: Value -> RunnableConfig () -> Either Error Value
+    step input config = case fromJSON input of
+      Success typedInput -> case invoke runnable config typedInput of
+        Right output -> Right (toJSON output)
+        Left err -> Left err
+      -- The input is not a JSON value of the input type of the runnable.
+      _ -> Left (Error "Cannot parse the input of the typed runnable.")
 
 -- | How a batch of values runs.
 data BatchMode
