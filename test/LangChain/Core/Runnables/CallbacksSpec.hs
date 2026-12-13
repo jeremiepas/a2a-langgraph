@@ -63,6 +63,17 @@ spec = describe "the callbacks of a call" $ do
     startParent root `shouldBe` Nothing
     map startParent (named "add_one" starts <> named "times_two" starts)
       `shouldBe` [Just (RunId "my-run"), Just (RunId "my-run")]
+  it "fails every run of a sequence batch that a failed step ends" $ do
+    (handler, events) <- recorder "sequence-batch"
+    let failOnTwo = intLambdaIO "fail_on_two" (\x -> if x == 2 then throwIO (ValueError "two") else pure x)
+        chain = sequenceToValue (runnableSequence (failOnTwo :| [timesTwo]))
+    outcome <- try (batch chain (map number [1, 2, 3]) (Just (handlersConfig [handler])))
+    outcome `shouldBe` Left (ValueError "two")
+    recorded <- events
+    let roots = named "RunnableSequence" (chainStarts recorded)
+    length roots `shouldBe` 3
+    filter (`elem` map startRunId roots) (chainErrors recorded) `shouldMatchList` map startRunId roots
+    named "times_two" (chainStarts recorded) `shouldBe` []
   it "names a run after the run name of the configuration" $ do
     (handler, events) <- recorder "run-name"
     _ <- invoke addOne (number 1) (Just (handlersConfig [handler]) {rcRunName = Just "renamed"})

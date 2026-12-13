@@ -652,9 +652,15 @@ sequenceToValue sequence' =
       runs <- forM pairs (\(input, config) -> startChainRun config name input)
       let initial = [Right input | (input, _) <- pairs]
       final <- runSteps runs (map snd pairs) mode initial steps
-      forM_ (zip runs final) $ \(run, outcome) -> case outcome of
-        Right output -> chainEnd run output
-        Left failure -> chainError run failure
+      -- With RaiseOnError a failed step ends the batch: every run fails, as
+      -- the unfinished inputs never reach the last step.
+      let firstFailure = case [failure | Left failure <- final] of
+            failure : _ | mode == RaiseOnError -> Just failure
+            _ -> Nothing
+      forM_ (zip runs final) $ \(run, outcome) -> case (outcome, firstFailure) of
+        (Right _, Just failure) -> chainError run failure
+        (Right output, Nothing) -> chainEnd run output
+        (Left failure, _) -> chainError run failure
       settleBatch mode (map (either BatchFailed BatchOk) final)
     runSteps _ _ _ states [] = pure states
     runSteps runs configs mode states ((n, step) : rest) = do
