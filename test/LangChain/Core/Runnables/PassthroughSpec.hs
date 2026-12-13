@@ -1,88 +1,73 @@
--- | Tests for the passthrough runnable, covering invoke, assign and pick.
+-- | Tests for the passthrough runnable, the assignment and the pick.
 module LangChain.Core.Runnables.PassthroughSpec (spec) where
 
-import Data.Aeson (Value (..), object, (.=))
+import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
-import Data.IORef (newIORef, readIORef, modifyIORef')
-import LangChain.Core.Runnables.Base
-  (Runnable (..), ValueRunnable, fromFunction, invoke, runnableParallel, toValue)
-import LangChain.Core.Runnables.Config (Error (..), defaultRunnableConfig)
-import LangChain.Core.Runnables.Passthrough
-  (passthroughTap, runnableAssign, runnablePick, runnablePassthrough)
-import System.IO.Unsafe (unsafePerformIO)
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import qualified Data.Map.Strict as Map
+import Data.Text (Text)
+import qualified Data.Text as Text
+import LangChain.Core.Runnables
+import LangChain.Core.Runnables.TestSupport
+import Test.Hspec hiding (parallel)
+import Test.QuickCheck (property, ioProperty, (===))
 
--- | A value runnable that returns the object holding the value of the "input"
--- key plus ten, for example {"added": 15} for an input of {"input": 5}.
-addTenRunnable :: ValueRunnable
-addTenRunnable =
-  Runnable
-    { run = Nothing
-    , step = \input _config -> case input of
-        Object m -> case KeyMap.lookup (Key.fromText "input") m of
-          Just (Number n) -> Right (object [ "added" .= (Number (n + 10)) ])
-          _ -> Left (Error "missing input")
-        _ -> Left (Error "not a dict")
-    , stream = Nothing
-    , customBatch = Nothing
-    }
-
--- | A dictionary input with the keys name, age and city, for the pick tests.
-pickInput :: Value
-pickInput =
-  object
-    [ "name" .= (String "John")
-    , "age" .= (Number 30)
-    , "city" .= (String "New York")
-    ]
+-- | The input of the pick scenarios.
+person :: Value
+person = object ["name" .= ("John" :: Text), "age" .= (30 :: Int), "city" .= ("New York" :: Text), "country" .= ("USA" :: Text)]
 
 spec :: Spec
-spec = describe "the passthrough runnable" $ do
-  describe "runnablePassthrough" $ do
-    it "keeps the input in a parallel map with a modified branch" $
-      invoke
-        (runnableParallel
-          [ ("origin", runnablePassthrough)
-          , ("modified", toValue (fromFunction (+ 1) :: Runnable Int Int ()))
-          ])
-        defaultRunnableConfig
-        (Number 1)
-        `shouldBe` Right (object [ "origin" .= (Number 1), "modified" .= (Number 2) ])
-  describe "passthroughTap" $ do
-    it "calls the side function once with the input and returns the input" $ do
-      ref <- newIORef ([] :: [Value])
-      let tap = \input -> unsafePerformIO (modifyIORef' ref (\acc -> input : acc))
-          r = passthroughTap tap
-          result = invoke r defaultRunnableConfig (String "hello")
-      result `shouldBe` Right (String "hello")
-      recorded <- readIORef ref
-      recorded `shouldBe` [String "hello"]
+spec = describe "the passthrough runnables" $ do
+  describe "runnablePassthrough" $
+    it "keeps origin and adds one to modified" $
+      invoke (runnableParallel [("origin", runnablePassthrough), ("modified", intLambda "add_one" (+ 1))]) (number 1) Nothing
+        `shouldReturn` object ["origin" .= (1 :: Int), "modified" .= (2 :: Int)]
+  describe "passthroughTap" $
+    it "calls a passthrough side function once and still returns the input" $ do
+      seen <- newIORef []
+      let tap = passthroughTap (\input _ -> atomicModifyIORef' seen (\inputs -> (input : inputs, ())))
+      invoke tap (String "hello") Nothing `shouldReturn` String "hello"
+      readIORef seen `shouldReturn` [String "hello"]
   describe "runnableAssign" $ do
-    it "merges the parallel map output into the input" $
-      invoke
-        (runnableAssign [ ("add_step", addTenRunnable) ])
-        defaultRunnableConfig
-        (object [ "input" .= (Number 5) ])
-        `shouldBe` Right (object [ "input" .= (Number 5), "add_step" .= (object [ "added" .= (Number 15) ]) ])
-    it "fails when the input is not a dictionary" $
-      invoke
-        (runnableAssign [ ("add_step", addTenRunnable) ])
-        defaultRunnableConfig
-        (Number 5)
-        `shouldBe` Left (Error "The input to RunnablePassthrough.assign() must be a dict.")
-  describe "runnablePick" $ do
-    it "picks the value of a single key" $
-      invoke (runnablePick ["name"]) defaultRunnableConfig pickInput `shouldBe` Right (String "John")
-    it "picks the object of the present keys" $
-      invoke (runnablePick ["name", "age"]) defaultRunnableConfig pickInput
-        `shouldBe` Right (object [ "name" .= (String "John"), "age" .= (Number 30) ])
-    it "picks Null for an absent single key" $
-      invoke (runnablePick ["age"]) defaultRunnableConfig (object [ "name" .= (String "John") ])
-        `shouldBe` Right Null
-    it "picks Null when none of the keys is present" $
-      invoke (runnablePick ["age", "city"]) defaultRunnableConfig (object [ "name" .= (String "John") ])
-        `shouldBe` Right Null
-    it "fails when the input is not a dictionary" $
-      invoke (runnablePick ["name"]) defaultRunnableConfig (Number 5)
-        `shouldBe` Left (Error "The input to RunnablePassthrough.assign() must be a dict.")
+    it "assigns add_step to {added: 15} on {input: 5}" $ do
+      let addTen = runnableLambda (\value _ -> pure (object ["added" .= (inputOf value + 10)])) :: ValueRunnable
+          inputOf = \case
+            Object fields | Just (Number n) <- KeyMap.lookup "input" fields -> n
+            _ -> 0
+      invoke (runnableAssign [("add_step", addTen)]) (object ["input" .= (5 :: Int)]) Nothing
+        `shouldReturn` object ["input" .= (5 :: Int), "add_step" .= object ["added" .= (15 :: Int)]]
+    it "lets an assigned key override the key of the input" $ do
+      let two = runnableLambda (\_ _ -> pure (number 2)) :: ValueRunnable
+          text = runnableLambda (\_ _ -> pure (String "new")) :: ValueRunnable
+      invoke (runnableAssign [("a", two), ("b", text)]) (object ["a" .= (1 :: Int), "b" .= (3 :: Int)]) Nothing
+        `shouldReturn` object ["a" .= (2 :: Int), "b" .= ("new" :: Text)]
+    it "fails on a value that is not a map with The input to RunnablePassthrough.assign() must be a dict." $
+      invoke (runnableAssign [("a", runnablePassthrough)]) (number 1) Nothing `shouldThrow` (== NotAMap)
+    it "keeps every input key and assigns every new key, the new value winning" $
+      property $ \(inputPairs :: [(Int, Int)]) (assignedPairs :: [(Int, Int)]) -> ioProperty $ do
+        let key k = Text.pack ("k" <> show k)
+            constant v = runnableLambda (\_ _ -> pure (toJSON v)) :: ValueRunnable
+            input = Map.fromList [(key k, v) | (k, v) <- inputPairs]
+            assigned = Map.fromList [(key k, v) | (k, v) <- assignedPairs]
+            expected = Map.union assigned input
+        output <- invoke (runnableAssign [(k, constant v) | (k, v) <- Map.toList assigned]) (toJSON input) Nothing
+        pure (output === toJSON expected)
+  describe "the pick" $ do
+    it "picks name as John and picks name and age as {name: John, age: 30}" $ do
+      invoke (pickRunnable (runnablePick ["name"])) person Nothing `shouldReturn` String "John"
+      invoke (pickRunnable (runnablePick ["name", "age"])) person Nothing
+        `shouldReturn` object ["name" .= ("John" :: Text), "age" .= (30 :: Int)]
+    it "returns nothing for an absent single key and for keys that are all absent" $ do
+      invoke (pickRunnable (runnablePick ["missing"])) person Nothing `shouldReturn` Null
+      invoke (pickRunnable (runnablePick ["missing", "other"])) person Nothing `shouldReturn` Null
+    it "fails a pick on 1 with The input to RunnablePassthrough.assign() must be a dict." $
+      invoke (pickRunnable (runnablePick ["name"])) (number 1) Nothing `shouldThrow` (== NotAMap)
+    it "picks exactly the present keys of several keys" $
+      property $ \(present :: [Int]) (wanted :: [Int]) -> ioProperty $ do
+        let key k = Key.fromText (Text.pack ("k" <> show k))
+            input = KeyMap.fromList [(key k, toJSON k) | k <- present]
+            picked = KeyMap.filterWithKey (\k _ -> k `elem` map key wanted) input
+            keys = map (Text.pack . ("k" <>) . show) wanted <> ["absent_a", "absent_b"]
+        output <- invoke (pickRunnable (runnablePick keys)) (Object input) Nothing
+        pure (output === (if KeyMap.null picked then Null else Object picked))

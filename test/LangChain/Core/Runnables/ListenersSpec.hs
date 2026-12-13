@@ -4,196 +4,112 @@
 -- without replacing the callbacks already present in the configuration.
 module LangChain.Core.Runnables.ListenersSpec (spec) where
 
-import Control.Exception (fromException)
+import Control.Exception (throwIO)
 import Data.Aeson (Value (..), object, (.=))
-import Data.IORef (IORef, newIORef, readIORef, modifyIORef')
-import LangChain.Core.Runnables.Base
-  ( Runnable (..)
-  , ValueRunnable
-  , fromFunction
-  , invoke
-  , runnableSequence
-  , sequenceToValue
-  , RootListeners (..)
-  , Run (..)
-  , withListeners
-  )
-import LangChain.Core.Runnables.Callbacks
-  ( CallbackEvent (EvChainEnd, EvChainStart)
-  , CallbackHandler (..)
-  , EventMeta (..)
-  , RunId (..)
-  , defaultHandlerIgnore
-  )
-import LangChain.Core.Runnables.Config
-  ( Error (..)
-  , RunnableConfig (..)
-  , defaultRunnableConfig
-  )
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.Map.Strict as Map
+import Data.Text (Text)
+import LangChain.Core.Callbacks.Base (CallbackSpec (..), emptyManager)
+import LangChain.Core.Callbacks.Manager (ChainGroup (..), GroupOptions (..), RunManager (..), withChainGroup)
+import LangChain.Core.Runnables
+import LangChain.Core.Runnables.TestSupport
+import LangChain.Core.Tracers.Schemas (Run (..))
+import Test.Hspec hiding (parallel)
+import Test.QuickCheck (ioProperty, property, (===))
 
--- | A value step that returns its input unchanged, standing in for a prompt.
-identityStep :: ValueRunnable
-identityStep = fromFunction id :: ValueRunnable
+-- | A step that returns its input, standing in for a prompt.
+prompt :: ValueRunnable
+prompt = withName "prompt" (runnableLambda (\value _ -> pure value))
 
--- | A value step that returns "foo", standing in for a chat model.
-chatStep :: ValueRunnable
-chatStep = fromFunction (const (String "foo")) :: ValueRunnable
+-- | A step that returns @foo@, standing in for a chat model.
+chatModel :: ValueRunnable
+chatModel = withName "chat_model" (runnableLambda (\_ _ -> pure (String "foo")))
 
--- | A sequence of the prompt and the chat model, as a value runnable.
-promptChatChain :: ValueRunnable
-promptChatChain = sequenceToValue (runnableSequence [identityStep, chatStep])
+-- | The chain of the prompt and the chat model.
+promptChat :: ValueRunnable
+promptChat = sequenceToValue (runnableSequence (prompt :| [chatModel]))
 
--- | The input of the chain, as in the scenario of the spec.
-chainInput :: Value
-chainInput = object [ "question" .= (String "Who are you?") ]
+-- | The input of the scenarios.
+question :: Value
+question = object ["question" .= ("Who are you?" :: Text)]
 
--- | A value runnable adapted to the callback-handler configuration type, so it
--- can be given a configuration that carries the callbacks of a run. The inner
--- runnable is invoked with the configuration stripped of its callbacks, so it
--- runs as a value runnable; the callbacks of the surrounding run are observed by
--- the callbacks of the configuration, not by the inner runnable's step.
-asCallbackHandler :: ValueRunnable -> Runnable Value Value CallbackHandler
-asCallbackHandler inner =
-  Runnable
-    { run = Nothing
-    , step = \input config -> invoke inner (unitConfig config) input
-    , stream = Nothing
-    , customBatch = Nothing
-    }
-  where
-    unitConfig :: RunnableConfig CallbackHandler -> RunnableConfig ()
-    unitConfig config = RunnableConfig
-      { recursionLimit = recursionLimit config
-      , tags = tags config
-      , metadata = metadata config
-      , callbacks = []
-      , concurrencyLimit = concurrencyLimit config
-      , runId = runId config
-      }
+-- | Listeners that record the runs they receive, and the readers of the
+-- start, end and error runs.
+recording :: IO (Listeners, IO [Run], IO [Run], IO [Run])
+recording = do
+  starts <- newIORef []
+  ends <- newIORef []
+  errors <- newIORef []
+  let record ref run = atomicModifyIORef' ref (\runs -> (run : runs, ()))
+      readBack ref = reverse <$> readIORef ref
+  pure
+    ( Listeners (Just (record starts)) (Just (record ends)) (Just (record errors))
+    , readBack starts
+    , readBack ends
+    , readBack errors
+    )
 
--- | A callback handler that records every event it receives, newest first.
-recordingHandler :: IORef [CallbackEvent] -> CallbackHandler
-recordingHandler events =
-  CallbackHandler
-    { handlerName = "recorder"
-    , handlerIgnore = defaultHandlerIgnore
-    , handlerRaiseError = True
-    , handlerOn = \event -> modifyIORef' events (\acc -> event : acc)
-    }
+-- | The one element of a list.
+only :: IO [a] -> IO a
+only action =
+  action >>= \case
+    [x] -> pure x
+    other -> fail ("expected exactly one element, found " <> show (length other))
 
--- | Whether an event is the start of a chain run.
-isChainStart :: CallbackEvent -> Bool
-isChainStart (EvChainStart {}) = True
-isChainStart _ = False
-
--- | Whether an event is the end of a chain run.
-isChainEnd :: CallbackEvent -> Bool
-isChainEnd (EvChainEnd {}) = True
-isChainEnd _ = False
-
--- | Build the listeners that record the runs they are given into the given
--- refs.
-recordingListeners ::
-  IORef [Run] ->
-  IORef [Run] ->
-  IORef [Run] ->
-  RootListeners
-recordingListeners startRef endRef errorRef =
-  RootListeners
-    { onStart = \run -> modifyIORef' startRef (\acc -> run : acc)
-    , onEnd = \run -> modifyIORef' endRef (\acc -> run : acc)
-    , onError = \run -> modifyIORef' errorRef (\acc -> run : acc)
-    }
+-- | Count the calls through a reference.
+bump :: IORef Int -> IO ()
+bump ref = atomicModifyIORef' ref (\n -> (n + 1, ()))
 
 spec :: Spec
-spec = describe "the lifecycle listeners" $ do
+spec = describe "withListeners" $ do
   it "fires the start and end listeners once, with the run named RunnableSequence" $ do
-    startRef <- newIORef ([] :: [Run])
-    endRef <- newIORef ([] :: [Run])
-    errorRef <- newIORef ([] :: [Run])
-    let listeners = recordingListeners startRef endRef errorRef
-        wrapped = withListeners "RunnableSequence" listeners (asCallbackHandler promptChatChain)
-        config = defaultRunnableConfig :: RunnableConfig CallbackHandler
-    invoke wrapped config chainInput `shouldBe` Right (String "foo")
-    startEvents <- readIORef startRef
-    endEvents <- readIORef endRef
-    errorEvents <- readIORef errorRef
-    length startEvents `shouldBe` 1
-    length endEvents `shouldBe` 1
-    length errorEvents `shouldBe` 0
-    case startEvents of
-      [startRun] -> runName startRun `shouldBe` "RunnableSequence"
-      _ -> pure ()
-    case endEvents of
-      [endRun] -> runOutput endRun `shouldBe` Just (String "foo")
-      _ -> pure ()
+    (listeners, starts, ends, errors) <- recording
+    invoke (withListeners listeners promptChat) question Nothing `shouldReturn` String "foo"
+    started <- only starts
+    runName started `shouldBe` "RunnableSequence"
+    runInputs started `shouldBe` question
+    ended <- only ends
+    runName ended `shouldBe` "RunnableSequence"
+    runOutputs ended `shouldBe` Just (String "foo")
+    errors `shouldReturn` []
   it "fires the error listener with the failure, and not the end listener" $ do
-    startRef <- newIORef ([] :: [Run])
-    endRef <- newIORef ([] :: [Run])
-    errorRef <- newIORef ([] :: [Run])
-    let listeners = recordingListeners startRef endRef errorRef
-        failing :: ValueRunnable
-        failing =
-          Runnable
-            (Nothing :: Maybe (RunnableConfig ()))
-            (\_input _config -> Left (Error "boom"))
-            Nothing
-            Nothing
-        wrapped = withListeners "RunnableSequence" listeners (asCallbackHandler failing)
-        config = defaultRunnableConfig :: RunnableConfig CallbackHandler
-    invoke wrapped config chainInput `shouldBe` Left (Error "boom")
-    startEvents <- readIORef startRef
-    endEvents <- readIORef endRef
-    errorEvents <- readIORef errorRef
-    length startEvents `shouldBe` 1
-    length endEvents `shouldBe` 0
-    length errorEvents `shouldBe` 1
-    case errorEvents of
-      [errorRun] -> case runError errorRun of
-        Just failure -> fromException failure `shouldBe` Just (Error "boom")
-        Nothing -> pure ()
-      _ -> pure ()
-    case startEvents of
-      [startRun] -> runOutput startRun `shouldBe` Nothing
-      _ -> pure ()
+    (listeners, starts, ends, errors) <- recording
+    let failing = withName "failing" (runnableLambda (\_ _ -> throwIO (ValueError "boom"))) :: ValueRunnable
+    invoke (withListeners listeners failing) question Nothing `shouldThrow` (== ValueError "boom")
+    started <- only starts
+    runOutputs started `shouldBe` Nothing
+    ends `shouldReturn` []
+    failed <- only errors
+    runName failed `shouldBe` "failing"
+    runError failed `shouldBe` Just "ValueError \"boom\""
   it "fires the listeners once inside a chain group" $ do
-    startRef <- newIORef ([] :: [Run])
-    endRef <- newIORef ([] :: [Run])
-    errorRef <- newIORef ([] :: [Run])
-    events <- newIORef ([] :: [CallbackEvent])
-    let handler = recordingHandler events
-        listeners = recordingListeners startRef endRef errorRef
-        wrapped = withListeners "RunnableSequence" listeners (asCallbackHandler promptChatChain)
-        config =
-          defaultRunnableConfig { runId = Just "group", callbacks = [handler] }
-            :: RunnableConfig CallbackHandler
-    invoke wrapped config chainInput `shouldBe` Right (String "foo")
-    startEvents <- readIORef startRef
-    endEvents <- readIORef endRef
-    recorded <- readIORef events
-    length startEvents `shouldBe` 1
-    length endEvents `shouldBe` 1
-    case startEvents of
-      [startRun] -> runName startRun `shouldBe` "RunnableSequence"
-      _ -> pure ()
-    case [meta | EvChainStart meta _ _ <- recorded] of
-      [meta] -> eventParentRunId meta `shouldBe` Just (RunId "group")
-      _ -> pure ()
+    (listeners, starts, ends, _) <- recording
+    groupId <- withChainGroup emptyManager "group" (GroupOptions (object []) [] Map.empty Nothing) $ \group -> do
+      let config = defaultRunnableConfig {rcCallbacks = ManagerCallbacks (groupManager group)}
+      invoke (withListeners listeners promptChat) question (Just config) `shouldReturn` String "foo"
+      pure (runManagerId (groupRun group))
+    started <- only starts
+    runName started `shouldBe` "RunnableSequence"
+    runParentId started `shouldBe` Just groupId
+    _ <- only ends
+    pure ()
   it "keeps the callbacks already present in the configuration" $ do
-    events <- newIORef ([] :: [CallbackEvent])
-    startRef <- newIORef ([] :: [Run])
-    endRef <- newIORef ([] :: [Run])
-    errorRef <- newIORef ([] :: [Run])
-    let handler = recordingHandler events
-        listeners = recordingListeners startRef endRef errorRef
-        wrapped = withListeners "RunnableSequence" listeners (asCallbackHandler promptChatChain)
-        config = defaultRunnableConfig { callbacks = [handler] } :: RunnableConfig CallbackHandler
-    invoke wrapped config chainInput `shouldBe` Right (String "foo")
-    recorded <- readIORef events
-    startEvents <- readIORef startRef
-    endEvents <- readIORef endRef
-    length [event | event <- recorded, isChainStart event] `shouldBe` 1
-    length [event | event <- recorded, isChainEnd event] `shouldBe` 1
-    length startEvents `shouldBe` 1
-    length endEvents `shouldBe` 1
+    (handler, events) <- recorder "present"
+    (listeners, starts, ends, _) <- recording
+    _ <- invoke (withListeners listeners promptChat) question (Just (handlersConfig [handler]))
+    recorded <- events
+    map startName (chainStarts recorded) `shouldBe` [Just "RunnableSequence", Just "prompt", Just "chat_model"]
+    length (chainEnds recorded) `shouldBe` 3
+    _ <- only starts
+    _ <- only ends
+    pure ()
+  it "fires once per input of a batch" $
+    property $ \(count :: Int) -> ioProperty $ do
+      let inputs = replicate (count `mod` 6) question
+      startCalls <- newIORef 0
+      endCalls <- newIORef 0
+      let listeners = Listeners (Just (const (bump startCalls))) (Just (const (bump endCalls))) Nothing
+      _ <- batch (withListeners listeners promptChat) inputs Nothing
+      fired <- (,) <$> readIORef startCalls <*> readIORef endCalls
+      pure (fired === (length inputs, length inputs))

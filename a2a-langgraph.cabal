@@ -364,6 +364,7 @@ test-suite spec
                   , Network.A2A.TypesSpec
                   , LangChain.Core.Runnables.AsciiSpec
                   , LangChain.Core.Runnables.BranchRouterSpec
+                  , LangChain.Core.Runnables.CallbacksSpec
                   , LangChain.Core.Runnables.FallbacksSpec
                   , LangChain.Core.Runnables.GraphSpec
                   , LangChain.Core.Runnables.HistorySpec
@@ -374,6 +375,7 @@ test-suite spec
                   , LangChain.Core.Runnables.PassthroughSpec
                   , LangChain.Core.Runnables.RetrySpec
                   , LangChain.Core.Runnables.RunnablesSpec
+                  , LangChain.Core.Runnables.TestSupport
   ghc-options:      -threaded
   build-depends:    base
                   , a2a-langgraph

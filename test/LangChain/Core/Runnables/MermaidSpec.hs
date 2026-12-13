@@ -6,9 +6,12 @@ import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
+import Test.QuickCheck (Positive (..), property, (===))
+import LangChain.Core.Runnables.Graph.Types (Graph (..))
 
 import LangChain.Core.Runnables.Graph.Mermaid
-  ( MermaidOptions (..)
+  ( drawMermaidGraph
+  , MermaidOptions (..)
   , defaultMermaidOptions
   , drawMermaid
   )
@@ -176,3 +179,8 @@ spec = describe "drawMermaid" $ do
       , Edge "b:sub:x" "b:sub:y" Nothing False
       ]
       `shouldSatisfy` either (T.isInfixOf "Found duplicate subgraph 'sub'") (const False)
+  it "writes one edge line per edge of any chain" $
+    property $ \(Positive (size :: Int)) ->
+      let ids = [T.pack ("n" <> show i) | i <- [1 .. size + 1]]
+          graph = Graph (Map.fromList [(i, Node i i Nothing Nothing) | i <- ids]) [Edge s t Nothing False | (s, t) <- zip ids (drop 1 ids)]
+       in fmap (length . filter (T.isInfixOf " --> ") . T.lines) (drawMermaidGraph defaultMermaidOptions graph) === Right size

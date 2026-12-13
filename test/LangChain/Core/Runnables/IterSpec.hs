@@ -3,7 +3,9 @@
 module LangChain.Core.Runnables.IterSpec (spec) where
 
 import Data.IORef (newIORef, readIORef, writeIORef)
-import LangChain.Core.Runnables.Config (Error (..))
+import Control.Exception (displayException)
+import Control.Monad (forM)
+import LangChain.Core.Runnables.Types (RunnablesError (..))
 import LangChain.Core.Runnables.Iter
   ( batchIterate
   , batchStream
@@ -16,7 +18,8 @@ import LangChain.Core.Runnables.Iter
   , teeSourceOfList
   , TeeSource (..)
   )
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldThrow)
+import Test.QuickCheck (Positive (..), ioProperty, property, (.&&.), (===))
 
 -- | Read every item of a stream, in order.
 readAll :: Stream a -> IO [a]
@@ -54,14 +57,23 @@ spec = describe "the iterator helpers" $ do
       batchIterate (Nothing :: Maybe Int) ([] :: [Int]) `shouldBe` Right []
     it "refuses a size of zero" $
       batchIterate (Just 0) ([1, 2, 3] :: [Int])
-        `shouldBe` Left (Error "Batch size must be a positive integer, got 0.")
+        `shouldBe` Left (BatchSize 0)
+    it "says Batch size must be a positive integer, got 0." $
+      displayException (BatchSize 0) `shouldBe` "Batch size must be a positive integer, got 0."
     it "refuses a negative size" $
       batchIterate (Just (-1)) ([1, 2, 3] :: [Int])
-        `shouldBe` Left (Error "Batch size must be a positive integer, got -1.")
+        `shouldBe` Left (BatchSize (-1))
     it "gives no batch when the size is positive and the list is empty" $
       batchIterate (Just 2) ([] :: [Int]) `shouldBe` Right []
     it "gives one batch when the list is shorter than the size" $
       batchIterate (Just 3) ([1, 2] :: [Int]) `shouldBe` Right [[1, 2]]
+    it "cuts any list into full batches and one remainder that concatenate back" $
+      property $ \(Positive size) (items :: [Int]) -> case batchIterate (Just size) items of
+        Right batches ->
+          concat batches === items
+            .&&. all ((== size) . length) (drop 1 (reverse batches)) === True
+            .&&. all (\b -> not (null b) && length b <= size) batches === True
+        Left _ -> property False
   describe "batchStream" $ do
     it "batches a stream by two" $ do
       stream <- streamOfList ([1, 2, 3, 4, 5] :: [Int])
@@ -71,6 +83,9 @@ spec = describe "the iterator helpers" $ do
       stream <- streamOfList ([1, 2, 3] :: [Int])
       batches <- readAll (batchStream (Nothing :: Maybe Int) stream)
       batches `shouldBe` [[1, 2, 3]]
+    it "refuses a non-positive size on the first read" $ do
+      stream <- streamOfList ([1, 2, 3] :: [Int])
+      readAll (batchStream (Just 0) stream) `shouldThrow` (== BatchSize 0)
     it "gives no batch when the stream is empty" $ do
       stream <- streamOfList ([] :: [Int])
       batches <- readAll (batchStream (Nothing :: Maybe Int) stream)
@@ -97,6 +112,16 @@ spec = describe "the iterator helpers" $ do
       first `shouldBe` [1, 2, 3]
       second `shouldBe` [1, 2, 3]
       third `shouldBe` [1, 2, 3]
+    it "gives every peer every item in any read order" $
+      property $ \(items :: [Int]) (order :: [Bool]) -> ioProperty $ do
+        source <- teeSourceOfList items
+        tee'' <- tee 2 source
+        heads <- forM order (\flag -> streamNext (peer tee'' (if flag then 0 else 1)))
+        rest0 <- readAll (peer tee'' 0)
+        rest1 <- readAll (peer tee'' 1)
+        let firsts = [x | (True, Just x) <- zip order heads]
+            seconds = [x | (False, Just x) <- zip order heads]
+        pure (firsts <> rest0 === items .&&. seconds <> rest1 === items)
     it "closes the source when the last peer is exhausted" $ do
       closed <- newIORef False
       source <- teeSourceWithClose ([1, 2, 3] :: [Int]) (writeIORef closed True)

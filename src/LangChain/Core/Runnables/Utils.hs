@@ -66,6 +66,9 @@ instance AddChunks Integer where
 instance AddChunks Double where
   addChunks left right = Just (left + right)
 
+-- | Booleans do not add: a stream of booleans keeps its last one.
+instance AddChunks Bool
+
 -- | Lists concatenate.
 instance AddChunks [a] where
   addChunks left right = Just (left <> right)

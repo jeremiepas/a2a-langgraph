@@ -1,537 +1,450 @@
--- | Tests for the runnable graph engine: invoking a 'Runnable' with one value,
--- filling in the defaults of an absent configuration, and the propagation of a
--- runnable's error.
-{-# LANGUAGE Rank2Types #-}
-{-# LANGUAGE RankNTypes #-}
-{-# LANGUAGE TypeApplications #-}
-
-{-# OPTIONS_GHC -Wno-unused-imports #-}
-
+-- | Tests for the call interface and the combinators of the runnable layer:
+-- invoke, batch, stream and transform with their defaults, lambdas and
+-- generators, sequences, the mapping over a list, parallel maps, coercion,
+-- binding, the chunk @+@ and the small text helpers.
 module LangChain.Core.Runnables.RunnablesSpec (spec) where
 
--- Importing each exported name of the umbrella checks that it exists.
-import LangChain.Core.Runnables qualified as Umbrella
-import LangChain.Core.Runnables
-  ( Binding, BranchArm, CoerceToRunnable (coerceToRunnable), CurveStyle (..)
-  , Edge (..), FallbackSettings (..), Graph (..), HistoryOptions (..)
-  , MermaidOptions (..), MessageHistory (..), Node (..), NodeData (..)
-  , NodeStyles (..), RetrySettings (..), RunnableSequence
-  , addEdge, addNode, branchCase, branchDefault, configCallbackManager
-  , defaultFallbackSettings, defaultHistoryOptions, defaultMermaidOptions
-  , defaultNodeStyles, defaultRetrySettings, drawAscii, drawMermaid
-  , drawMermaidGraph, emptyGraph, firstNode, lastNode, passthroughTap
-  , reid, routerRunnable, runnableAssign, runnableBranch, runnableCall
-  , runnableGraph, runnablePassthrough, runnablePick
-  , runnableWithMessageHistory, trimFirst, trimLast, withFallbacks
-  , withRetry, batchIterate
-  )
-
-import Control.Exception (try)
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.Chan (newChan, readChan, writeChan)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Exception (fromException, throwIO)
 import Data.Aeson (Value (..), object, toJSON, (.=))
-import Data.IORef (IORef, newIORef, readIORef, modifyIORef')
-import Data.Text (Text, splitOn)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
+import Data.Foldable (toList)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
+import Data.List (sort)
+import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
-import Test.Hspec (expectationFailure)
+import Data.Text (Text)
+import qualified Data.Text as Text
+import LangChain.Core.Callbacks.Base (CallbackSpec (..), RunId (..))
+import LangChain.Core.Callbacks.Config (configRecursionLimit)
+import LangChain.Core.Runnables
 import LangChain.Core.Runnables.Base
-  ( Binding
-  , ConfigPatch (..)
-  , RootListeners (..)
-  , Run (..)
-  , bind
-  , bindingArgs
-  , bindingName
-  , bindingRunnable
-  , emptyConfigPatch
-  , mkBinding
-  , withConfig
-  , withListeners
-  , LambdaResult (..)
-  , runnableGenerator
-  , runnableLambda
-  , runnableSequence
-  , runnableEach
-  , runnableParallel
-  , coerceToRunnable
-  , coerceGenerator
-  , sequenceToValue
+  ( bindingArgs
+  , mkRunnable
   , sequenceFirst
-  , sequenceMiddle
   , sequenceLast
-  , sequenceConcat
+  , sequenceMiddle
   )
-import LangChain.Core.Runnables.Callbacks
-  (CallbackEvent (EvChainEnd, EvChainStart), CallbackHandler (..), defaultHandlerIgnore)
-import LangChain.Core.Runnables.Config (Error (Error))
-import LangChain.Core.Runnables.Iter (Stream (..), streamOfList, streamNext)
-import LangChain.Core.Runnables.Node (runnableCall)
-import LangChain.Core.Runnables.Types
-  ( RunnableConfig
-  , batch
-  , batchResults
-  , BatchMode (RaiseOnError, ReturnErrors)
-  , BatchResult (BatchOk, BatchFailed)
-  , callbacks
-  , concurrencyLimit
-  , configsForBatch
-  , defaultBatch
-  , defaultRunnableConfig
-  , ensureConfig
-  , fromFunction
-  , invoke
-  , metadata
-  , recursionLimit
-  , Runnable (Runnable)
-  , runnableStream
-  , runnableTransform
-  , runId
-  , tags
-  , toValue
-  , withChainRun
-  , ValueRunnable
+import LangChain.Core.Runnables.TestSupport
+import LangChain.Core.Runnables.Utils (indentLinesAfterFirst, nodeNameFrom)
+import Test.Hspec hiding (parallel)
+import Test.QuickCheck
+  ( NonNegative (..)
+  , Positive (..)
+  , ioProperty
+  , property
+  , (===)
   )
-import LangChain.Core.Runnables.Utils (addValues, indentLinesAfterFirst, nodeNameFrom)
-import Test.Hspec (Spec, describe, it, shouldBe)
 
--- | A value runnable that maps the input "1" to the output "2".
-valueRunnableWith :: Value -> Value
-valueRunnableWith (String "1") = String "2"
-valueRunnableWith other = other
+-- | Add one to an integer value.
+addOne :: ValueRunnable
+addOne = intLambda "add_one" (+ 1)
 
--- | A concrete configuration pinned to the unit callback type, so the polymorphic
--- callback type variable is resolved and the configuration comparisons are unambiguous.
-testConfig :: RunnableConfig ()
-testConfig = defaultRunnableConfig
+-- | Multiply an integer value by two.
+timesTwo :: ValueRunnable
+timesTwo = intLambda "times_two" (* 2)
 
--- | A runnable that always raises the same error.
---
--- GHC infers the runnable's type from the argument kinds and the lambda body, so no
--- explicit signature is needed: the step's body 'Left (Error "boom")' fixes the
--- result kind to the inputs used elsewhere.
-erroringRunnable :: Runnable i o c
-erroringRunnable = Runnable (Nothing :: Maybe (RunnableConfig c)) (\_input _config -> Left (Error "boom")) Nothing Nothing
+-- | A probe that records the configuration of each call and returns its input.
+probe :: IO (ValueRunnable, IO [RunnableConfig])
+probe = do
+  seen <- newIORef []
+  let runnable = mkRunnable "probe" (\input config -> atomicModifyIORef' seen (\cs -> (config : cs, ())) >> pure input)
+  pure (runnable, reverse <$> readIORef seen)
 
--- | A value runnable that always raises the same error, so a call through
--- 'runnableCall' returns the error of a step that returns a 'Value'.
-valueErroringRunnable :: ValueRunnable
-valueErroringRunnable = Runnable (Nothing :: Maybe (RunnableConfig ())) (\_input _config -> Left (Error "boom")) Nothing Nothing
+-- | A text runnable that splits on commas and trims each piece.
+splitter :: ValueRunnable
+splitter =
+  withName "splitter" . toValue $
+    (runnableLambda (\text _ -> pure (map Text.strip (Text.splitOn "," text))) :: Runnable Text [Text])
 
--- | A value runnable that records the inputs of every batch it is given into the
--- given 'IORef', in order, and returns them unchanged, so a test can verify which
--- inputs a step of a sequence batch received and in what order.
-spyBatchRunnable :: IORef [Value] -> ValueRunnable
-spyBatchRunnable events =
-  Runnable
-    Nothing
-    (\input _config -> Right input)
-    Nothing
-    (Just (\_config _mode inputs -> do
-        modifyIORef' events (\acc -> acc ++ inputs)
-        pure (map BatchOk inputs)
-      ))
-
--- | Build a JSON array value from a list of strings.
-jsonList :: [Text] -> Value
-jsonList = toJSON
-
--- | A value step that splits a comma-separated string into a list of strings,
--- passing any other value through unchanged.
-splitValue :: Value -> Value
-splitValue (String s) = jsonList (splitOn ", " s)
-splitValue other = other
-
--- | Read every item of a stream, in order.
-readAll :: Stream a -> IO [a]
-readAll stream = do
-  item <- streamNext stream
-  case item of
-    Nothing -> pure []
-    Just x -> do
-      rest <- readAll stream
-      pure (x : rest)
-
--- | Add the value chunks of a list together with 'addValues', returning the first
--- error encountered when two values cannot be added.
-addChunks :: [Value] -> Either Error Value
-addChunks [] = Right Null
-addChunks (x : xs) = foldl' step (Right x) xs
-  where
-    step :: Either Error Value -> Value -> Either Error Value
-    step acc chunk = case acc of
-      Left e  -> Left e
-      Right v -> addValues v chunk
-
--- | The number of keys of a JSON object value, or zero when it is not an object.
-objectKeyCount :: Value -> Int
-objectKeyCount (Object m) = length m
-objectKeyCount _ = 0
-
--- | A callback handler that records every event it receives, newest first.
-recordingHandler :: IORef [CallbackEvent] -> CallbackHandler
-recordingHandler events =
-  CallbackHandler
-    { handlerName = "recorder"
-    , handlerIgnore = defaultHandlerIgnore
-    , handlerRaiseError = True
-    , handlerOn = \event -> modifyIORef' events (\acc -> event : acc)
-    }
-
--- | Whether an event is the start of a chain run.
-isChainStart :: CallbackEvent -> Bool
-isChainStart (EvChainStart {}) = True
-isChainStart _ = False
-
--- | Whether an event is the end of a chain run.
-isChainEnd :: CallbackEvent -> Bool
-isChainEnd (EvChainEnd {}) = True
-isChainEnd _ = False
-
--- | A recursive lambda: for x < 10 it returns a lambda that recurses to x + 1,
--- otherwise it returns the value x.
-simpleRecursion :: Int -> Runnable Int Int ()
-simpleRecursion x =
-  if x < 10
-    then runnableLambda (\_config _input -> Right (LambdaRunnable (simpleRecursion (x + 1))))
-    else runnableLambda (\_config _input -> Right (LambdaValue x))
+-- | A generator that ignores its input and yields the given values.
+yielding :: [Value] -> ValueRunnable
+yielding values = runnableGenerator (\_ _ -> streamOfList values)
 
 spec :: Spec
-spec = describe "the runnable graph engine" $ do
-  describe "invoke" $ do
-    it "invokes a value runnable built from a function" $
-      invoke (fromFunction valueRunnableWith :: ValueRunnable) defaultRunnableConfig (String "1") `shouldBe` Right (String "2")
-    it "returns the error a runnable raises unchanged" $
-      (invoke erroringRunnable defaultRunnableConfig (String "1") :: Either Error Value) `shouldBe` Left (Error "boom")
-  describe "runnableCall" $ do
-    it "round-trips a value through a runnable with a configuration" $
-      runnableCall (fromFunction valueRunnableWith :: ValueRunnable) (String "1") defaultRunnableConfig `shouldBe` Right (String "2")
-    it "returns the error a runnable raises unchanged" $
-      runnableCall valueErroringRunnable (String "1") defaultRunnableConfig `shouldBe` Left (Error "boom")
-  describe "withChainRun" $ do
-    it "records one chain start and one chain end for one invocation" $ do
-      events <- newIORef ([] :: [CallbackEvent])
-      let handler = recordingHandler events
-          config = defaultRunnableConfig { callbacks = [handler] } :: RunnableConfig CallbackHandler
-      result <- withChainRun config "chain" (String "1") Nothing $ \_manager _config -> pure (String "2")
-      result `shouldBe` String "2"
-      recorded <- readIORef events
-      length [event | event <- recorded, isChainStart event] `shouldBe` 1
-      length [event | event <- recorded, isChainEnd event] `shouldBe` 1
-      length recorded `shouldBe` 2
-  describe "the configuration of an absent configuration" $ do
-    it "fills in the defaults of an absent configuration" $
-      (ensureConfig Nothing :: RunnableConfig ()) `shouldBe` testConfig
-    it "uses the default recursion limit" $
-      recursionLimit testConfig `shouldBe` 25
-    it "carries no tags" $
-      tags testConfig `shouldBe` []
-    it "carries no metadata" $
-      metadata testConfig `shouldBe` []
-    it "carries no callbacks" $
-      callbacks testConfig `shouldBe` []
-    it "has no concurrency limit" $
-      concurrencyLimit testConfig `shouldBe` Nothing
-  describe "batching" $ do
-    it "keeps the order of the batch" $ do
-      let r = fromFunction (+ 1) :: Runnable Int Int ()
-      let cfg = defaultRunnableConfig :: RunnableConfig ()
-      results <- batchResults r cfg ReturnErrors [1, 2, 3]
-      results `shouldBe` [BatchOk 2, BatchOk 3, BatchOk 4]
-    it "runs each input with the configuration of its position" $ do
-      let r = fromFunction (+ 1) :: Runnable Int Int ()
-      let cfg = defaultRunnableConfig :: RunnableConfig ()
-      results <- defaultBatch r (configsForBatch cfg ([1, 2, 3] :: [Int])) [1, 2, 3]
-      results `shouldBe` [BatchOk 2, BatchOk 3, BatchOk 4]
-    it "runs at most the concurrency limit at once over ten inputs" $ do
-      let r = fromFunction (+ 1) :: Runnable Int Int ()
-      let cfg = defaultRunnableConfig { concurrencyLimit = Just 3 } :: RunnableConfig ()
-      results <- batchResults r cfg ReturnErrors [1 .. 10]
-      results `shouldBe` map BatchOk [2 .. 11]
-    it "returns a failing element in place and keeps running the others" $ do
-      let r :: Runnable Int Int ()
-          r = Runnable (Nothing :: Maybe (RunnableConfig ()))
-              (\input _config -> if input == 2 then Left (Error "boom") else Right (input + 1))
-              Nothing
-              Nothing
-      let cfg = defaultRunnableConfig :: RunnableConfig ()
-      results <- batchResults r cfg ReturnErrors [1, 2, 3]
-      results `shouldBe` [BatchOk 2, BatchFailed (Error "boom"), BatchOk 4]
-    it "returns the outputs of a batch in order" $ do
-      let r = fromFunction (+ 1) :: Runnable Int Int ()
-      let cfg = defaultRunnableConfig :: RunnableConfig ()
-      outcome <- batch r cfg [1, 2, 3]
-      outcome `shouldBe` Right [2, 3, 4]
-    it "returns the first error of a batch" $ do
-      let r :: Runnable Int Int ()
-          r = Runnable (Nothing :: Maybe (RunnableConfig ()))
-              (\input _config -> if input == 2 then Left (Error "boom") else Right (input + 1))
-              Nothing
-              Nothing
-      let cfg = defaultRunnableConfig :: RunnableConfig ()
-      outcome <- batch r cfg [1, 2, 3]
-      outcome `shouldBe` Left (Error "boom")
-    it "rethrows the first failure in raise-on-error mode" $ do
-      let r :: Runnable Int Int ()
-          r = Runnable (Nothing :: Maybe (RunnableConfig ()))
-              (\input _config -> if input == 2 then Left (Error "boom") else Right (input + 1))
-              Nothing
-              Nothing
-      let cfg = defaultRunnableConfig :: RunnableConfig ()
-      outcome <- try (batchResults r cfg RaiseOnError [1, 2, 3] :: IO [BatchResult Int])
-      outcome `shouldBe` Left (Error "boom")
-    it "copies one configuration per element and applies its run id only to the first" $ do
-      let cfg = defaultRunnableConfig { runId = Just "r1" } :: RunnableConfig ()
-      configsForBatch cfg ([1, 2, 3] :: [Int]) `shouldBe` [cfg, cfg { runId = Nothing }, cfg { runId = Nothing }]
-    it "returns an empty list for an empty batch" $ do
-      let r = fromFunction (+ 1) :: Runnable Int Int ()
-      let cfg = defaultRunnableConfig :: RunnableConfig ()
-      results <- batchResults r cfg ReturnErrors []
-      results `shouldBe` []
-  describe "toValue" $ do
-    it "round-trips a Text lambda converted to a value runnable" $
-      invoke (toValue (fromFunction id :: Runnable Text Text ())) defaultRunnableConfig (String "a")
-        `shouldBe` Right (String "a")
-    it "round-trips a batch of Text values through a converted runnable" $ do
-      let r = toValue (fromFunction id :: Runnable Text Text ())
-      results <- batchResults r defaultRunnableConfig ReturnErrors [String "a", String "b"]
-      results `shouldBe` [BatchOk (String "a"), BatchOk (String "b")]
-  describe "streaming" $ do
-    it "streams the single invoke result 2 and ends" $ do
-      let r = fromFunction valueRunnableWith :: ValueRunnable
-      stream <- runnableStream r defaultRunnableConfig (String "1")
-      chunks <- readAll stream
-      chunks `shouldBe` [String "2"]
-  describe "transforming" $ do
-    it "transforms the identity lambda over the chunks a and b into ab" $ do
-      let r = fromFunction id :: ValueRunnable
-      stream <- streamOfList ([String "a", String "b"] :: [Value])
-      transformed <- runnableTransform r defaultRunnableConfig stream
-      chunks <- readAll transformed
-      chunks `shouldBe` [String "ab"]
-    it "keeps the last chunk when the next chunk is not addable" $ do
-      let r = fromFunction id :: ValueRunnable
-      stream <- streamOfList ([String "a", Number 5] :: [Value])
-      transformed <- runnableTransform r defaultRunnableConfig stream
-      chunks <- readAll transformed
-      chunks `shouldBe` [Number 5]
-  describe "runnableLambda" $ do
-    it "invokes a lambda that returns a value" $
-      invoke (runnableLambda (\_config x -> Right (LambdaValue (x + 1))) :: Runnable Int Int ())
-        defaultRunnableConfig 1 `shouldBe` Right 2
-    it "invokes a recursive lambda that returns runnables" $
-      invoke (simpleRecursion 5) defaultRunnableConfig 5 `shouldBe` Right 10
-    it "raises a recursion error when the limit is reached" $ do
-      let cfg = defaultRunnableConfig { recursionLimit = 9 } :: RunnableConfig ()
-      invoke (simpleRecursion 0) cfg 0 `shouldBe` Left (Error "Recursion limit reached.")
-    it "streams the chunks of a generator lambda one by one" $ do
-      let r = runnableLambda (\_config _input -> Right (LambdaChunks [String "a", String "b"])) :: ValueRunnable
-      stream <- runnableStream r defaultRunnableConfig (String "1")
-      chunks <- readAll stream
-      chunks `shouldBe` [String "a", String "b"]
-    it "accumulates the chunks of a generator lambda on invoke" $
-      invoke (runnableLambda (\_config _input -> Right (LambdaChunks [String "a", String "b"])) :: ValueRunnable)
-        defaultRunnableConfig (String "1") `shouldBe` Right (String "ab")
-  describe "runnableGenerator" $ do
-    it "streams a generator runnable as 1, 2, 3 and invokes it to 6" $ do
-      let r = runnableGenerator (\_ -> [1, 2, 3]) :: Runnable (Maybe Int) Int ()
-      invoke r defaultRunnableConfig Nothing `shouldBe` Right 6
-      stream <- runnableStream r defaultRunnableConfig Nothing
-      chunks <- readAll stream
-      chunks `shouldBe` [1, 2, 3]
-    it "accumulates a generator runnable to 6 on invoke and [6, 6] on batch" $ do
-      let r = runnableGenerator (\_ -> [1, 2, 3]) :: Runnable (Maybe Int) Int ()
-      let cfg = defaultRunnableConfig :: RunnableConfig ()
-      invoke r cfg Nothing `shouldBe` Right 6
-      results <- batchResults r cfg ReturnErrors [Nothing, Nothing]
-      results `shouldBe` [BatchOk 6, BatchOk 6]
-  describe "addValues" $ do
-    it "adds three object chunks and rebuilds one object" $ do
-      let chunk1 = object [ "chat" .= object [ "content" .= ("i" :: Text) ] ]
-          chunk2 = object [ "chat" .= object [ "content" .= ("'m a chatbot" :: Text) ] ]
-          chunk3 = object [ "llm" .= ("i'm a textbot" :: Text) ]
-          expected = object
-            [ "chat" .= object [ "content" .= ("i'm a chatbot" :: Text) ]
-            , "llm" .= ("i'm a textbot" :: Text)
+spec = describe "the runnable call interface" $ do
+  invokeSpec
+  batchSpec
+  streamSpec
+  lambdaSpec
+  generatorSpec
+  sequenceSpec
+  eachSpec
+  parallelSpec
+  coerceSpec
+  bindingSpec
+  valuesSpec
+  propertySpec
+
+invokeSpec :: Spec
+invokeSpec = describe "invoke" $ do
+  it "invokes the add-one lambda on 1 and returns 2" $
+    invoke addOne (number 1) Nothing `shouldReturn` number 2
+  it "fills an absent configuration with no tag, metadata or callback, recursion limit 25 and no concurrency limit" $ do
+    (runnable, seen) <- probe
+    _ <- invoke runnable (number 1) Nothing
+    configs <- seen
+    length configs `shouldBe` 1
+    config <- case configs of
+      [only] -> pure only
+      _ -> fail "expected one configuration"
+    rcTags config `shouldBe` []
+    rcMetadata config `shouldBe` Map.empty
+    case rcCallbacks config of
+      NoCallbacks -> pure ()
+      _ -> expectationFailure "the completed configuration carries callbacks"
+    configRecursionLimit config `shouldBe` 25
+    rcMaxConcurrency config `shouldBe` Nothing
+  it "raises the failure of the invoked code unchanged" $ do
+    let failing = intLambdaIO "failing" (\_ -> throwIO (ValueError "boom"))
+    invoke failing (number 1) Nothing `shouldThrow` (== ValueError "boom")
+  it "round-trips a value through runnableCall with a configuration" $
+    runnableCall addOne (number 41) defaultRunnableConfig `shouldReturn` number 42
+  it "round-trips a Text lambda converted to a value runnable" $ do
+    let exclaim = toValue (runnableLambda (\text _ -> pure (text <> "!")) :: Runnable Text Text)
+    invoke exclaim (String "a") Nothing `shouldReturn` String "a!"
+  it "fails a value that does not parse as the input type with InputParse" $
+    invoke addOne (String "x") Nothing `shouldThrow` \case
+      InputParse {} -> True
+      _ -> False
+
+batchSpec :: Spec
+batchSpec = describe "batch" $ do
+  it "batches add-one on [1, 2, 3] to [2, 3, 4] in input order" $
+    batch addOne (map number [1, 2, 3]) Nothing `shouldReturn` map number [2, 3, 4]
+  it "keeps the input order when the invocations finish out of order" $ do
+    let slowFirst = intLambdaIO "slow_first" (\x -> threadDelay ((4 - x) * 20000) >> pure x)
+    batch slowFirst (map number [1, 2, 3]) Nothing `shouldReturn` map number [1, 2, 3]
+  it "returns the failure of bar in place when batching foo and bar with ReturnErrors" $ do
+    let failOnBar = toValue (runnableLambda (\text _ -> if text == ("bar" :: Text) then throwIO (ValueError "bar") else pure text) :: Runnable Text Text)
+    results <- batchResults failOnBar [String "foo", String "bar"] Nothing
+    length results `shouldBe` 2
+    case results of
+      [BatchOk first, BatchFailed second] -> do
+        first `shouldBe` String "foo"
+        fromException second `shouldBe` Just (ValueError "bar")
+      _ -> expectationFailure ("unexpected results: " <> show results)
+  it "raises the failure of the first failed input in input order" $ do
+    let failing = intLambdaIO "failing" (\x -> if x > 1 then throwIO (ValueError (Text.pack (show x))) else pure x)
+    batch failing (map number [1, 2, 3]) Nothing `shouldThrow` (== ValueError "2")
+  it "runs at most three of ten invocations at once and returns all ten outputs" $ do
+    (wrap, peak) <- inFlightCounter
+    let counted = intLambdaIO "counted" (wrap . pure)
+        config = defaultRunnableConfig {rcMaxConcurrency = Just 3}
+    outputs <- within (batch counted (map number [1 .. 10]) (Just config))
+    outputs `shouldBe` map number [1 .. 10]
+    maximum' <- peak
+    maximum' `shouldSatisfy` (<= 3)
+    maximum' `shouldSatisfy` (> 1)
+  it "runs more than three invocations at once without a limit" $ do
+    (wrap, peak) <- inFlightCounter
+    let counted = intLambdaIO "counted" (wrap . pure)
+    _ <- within (batch counted (map number [1 .. 10]) Nothing)
+    peak >>= (`shouldSatisfy` (> 3))
+  it "copies one configuration per element and applies its run id only to the first" $ do
+    (runnable, seen) <- probe
+    let config = defaultRunnableConfig {rcRunId = Just (RunId "first"), rcTags = ["t"]}
+    _ <- batch runnable (map number [1, 2, 3]) (Just config)
+    configs <- seen
+    length configs `shouldBe` 3
+    sort (map rcRunId configs) `shouldBe` [Nothing, Nothing, Just (RunId "first")]
+    map rcTags configs `shouldBe` replicate 3 ["t"]
+  it "returns an empty list for an empty batch" $
+    batch addOne [] Nothing `shouldReturn` []
+
+streamSpec :: Spec
+streamSpec = describe "stream and transform" $ do
+  it "streams the single invoke result 2 and ends" $ do
+    chunks <- stream addOne (number 1) Nothing >>= streamToList
+    chunks `shouldBe` [number 2]
+  it "transforms the identity lambda over the chunks a and b into ab" $ do
+    let identity = runnableLambda (\value _ -> pure value) :: ValueRunnable
+    source <- streamOfList [String "a", String "b"]
+    chunks <- transform identity source Nothing >>= streamToList
+    chunks `shouldBe` [String "ab"]
+  it "keeps the last chunk when the next chunk is not addable" $ do
+    let identity = runnableLambda (\value _ -> pure value) :: ValueRunnable
+    source <- streamOfList [String "a", number 1]
+    chunks <- transform identity source Nothing >>= streamToList
+    chunks `shouldBe` [number 1]
+  it "transforms an empty stream into an empty stream" $ do
+    source <- streamOfList []
+    chunks <- transform addOne source Nothing >>= streamToList
+    chunks `shouldBe` []
+
+lambdaSpec :: Spec
+lambdaSpec = describe "runnableLambda" $ do
+  it "invokes a recursive lambda to 10 from 5 and raises RecursionError on 0 with limit 9" $ do
+    let simple :: Int -> LambdaResult Int Int
+        simple x
+          | x < 10 = LambdaRunnable (runnableLambdaResult (\_ _ -> pure (simple (x + 1))))
+          | otherwise = LambdaValue x
+        recursive = runnableLambdaResult (\x _ -> pure (simple x))
+    invoke recursive 5 Nothing `shouldReturn` 10
+    invoke recursive 0 (Just defaultRunnableConfig {rcRecursionLimit = Just 9}) `shouldThrow` \case
+      RecursionLimitReached {} -> True
+      _ -> False
+  it "lowers the recursion limit by one for a returned runnable" $ do
+    (runnable, seen) <- probe
+    let returning = runnableLambdaResult (\_ _ -> pure (LambdaRunnable runnable)) :: ValueRunnable
+    _ <- invoke returning (number 1) Nothing
+    map configRecursionLimit <$> seen `shouldReturn` [24]
+  it "streams a generator-function lambda as a then b and invokes it to ab" $ do
+    let chunked = runnableLambdaResult (\_ _ -> pure (LambdaChunks [String "a", String "b"])) :: ValueRunnable
+    (stream chunked Null Nothing >>= streamToList) `shouldReturn` [String "a", String "b"]
+    invoke chunked Null Nothing `shouldReturn` String "ab"
+  it "fails a generator-function lambda that yields no chunk with EmptyChunks" $ do
+    let empty = runnableLambdaResult (\_ _ -> pure (LambdaChunks [])) :: ValueRunnable
+    invoke empty Null Nothing `shouldThrow` (== EmptyChunks "RunnableLambda")
+  it "gives the function the configuration of a child of its run" $ do
+    (handler, events) <- recorder "lambda-recorder"
+    let nested = runnableLambda (\value config -> invoke addOne value (Just config)) :: ValueRunnable
+    invoke nested (number 1) (Just (handlersConfig [handler])) `shouldReturn` number 2
+    starts <- chainStarts <$> events
+    map startName starts `shouldBe` [Just "RunnableLambda", Just "add_one"]
+    case starts of
+      [outer, inner] -> startParent inner `shouldBe` Just (startRunId outer)
+      _ -> expectationFailure "expected two chain starts"
+
+generatorSpec :: Spec
+generatorSpec = describe "runnableGenerator" $ do
+  it "streams a generator runnable as 1, 2, 3 and invokes it to 6" $ do
+    let generator = yielding (map number [1, 2, 3])
+    (stream generator Null Nothing >>= streamToList) `shouldReturn` map number [1, 2, 3]
+    invoke generator Null Nothing `shouldReturn` number 6
+  it "accumulates a generator runnable to 6 on invoke and [6, 6] on batch" $
+    batch (yielding (map number [1, 2, 3])) [Null, Null] Nothing `shouldReturn` [number 6, number 6]
+  it "emits each output chunk before its input ends" $ do
+    channel <- newChan
+    let source = Stream (readChan channel)
+        plusOne = runnableGenerator (\input _ -> pure (Stream (fmap (fmap (\case Number n -> Number (n + 1); other -> other)) (streamNext input))))
+    output <- transform plusOne source Nothing
+    writeChan channel (Just (number 1))
+    within (streamNext output) `shouldReturn` Just (number 2)
+    writeChan channel (Just (number 2))
+    writeChan channel Nothing
+    within (streamToList output) `shouldReturn` [number 3]
+  it "fails a generator that yields no chunk with EmptyChunks" $
+    invoke (yielding []) Null Nothing `shouldThrow` (== EmptyChunks "RunnableGenerator")
+
+sequenceSpec :: Spec
+sequenceSpec = describe "runnableSequence" $ do
+  let chain = sequenceToValue (runnableSequence (addOne :| [timesTwo]))
+  it "composes add-one then times-two to 4 on 1 and [4, 6, 8] on [1, 2, 3]" $ do
+    invoke chain (number 1) Nothing `shouldReturn` number 4
+    batch chain (map number [1, 2, 3]) Nothing `shouldReturn` map number [4, 6, 8]
+  it "flattens two sequences into the left first, left middle, right first and middle, and right last" $ do
+    let named n = intLambda n id
+        left = runnableSequence (named "a" :| [named "b", named "c"])
+        right = runnableSequence (named "d" :| [named "e", named "f"])
+        joined = left <> right
+    runnableName (sequenceFirst joined) `shouldBe` "a"
+    map runnableName (sequenceMiddle joined) `shouldBe` ["b", "c", "d", "e"]
+    runnableName (sequenceLast joined) `shouldBe` "f"
+    map runnableName (toList (sequenceSteps joined)) `shouldBe` ["a", "b", "c", "d", "e", "f"]
+  it "batches each step once over every input, in order" $ do
+    calls <- newIORef []
+    let spy =
+          addOne
+            { runnableBatch = \pairs mode -> do
+                modifyIORef' calls (map fst pairs :)
+                runnableBatch addOne pairs mode
+            }
+        spied = sequenceToValue (runnableSequence (spy :| [timesTwo]))
+    batch spied (map number [1, 2, 3]) Nothing `shouldReturn` map number [4, 6, 8]
+    readIORef calls `shouldReturn` [map number [1, 2, 3]]
+  it "keeps a failed input at its position and runs the others through every step" $ do
+    let failOnTwo = intLambdaIO "fail_on_two" (\x -> if x == 2 then throwIO (ValueError "two") else pure x)
+        chain' = sequenceToValue (runnableSequence (failOnTwo :| [timesTwo]))
+    results <- batchResults chain' (map number [1, 2, 3]) Nothing
+    length results `shouldBe` 3
+    case results of
+      [BatchOk a, BatchFailed b, BatchOk c] -> do
+        (a, c) `shouldBe` (number 2, number 6)
+        fromException b `shouldBe` Just (ValueError "two")
+      _ -> expectationFailure ("unexpected results: " <> show results)
+  it "streams a sequence by piping the transform of each step into the next" $ do
+    let fanOut = runnableGenerator (\input _ -> do
+          values <- streamToList input
+          streamOfList (concat [[v, v] | v <- values]))
+        piped = sequenceToValue (runnableSequence (addOne :| [fanOut]))
+    (stream piped (number 1) Nothing >>= streamToList) `shouldReturn` [number 2, number 2]
+    invoke piped (number 1) Nothing `shouldReturn` number 4
+
+eachSpec :: Spec
+eachSpec = describe "runnableEach" $ do
+  it "maps the splitting runnable over the tuple (a, b; c) to [[a, b], [c]]" $
+    invoke (runnableEach splitter) (toJSON ["a, b" :: Text, "c"]) Nothing
+      `shouldReturn` toJSON [["a", "b"], ["c" :: Text]]
+  it "maps the mapping twice over nested elements" $
+    invoke (runnableEach (runnableEach splitter)) (toJSON [["a, b", "c"], ["c, e" :: Text]]) Nothing
+      `shouldReturn` toJSON [[["a", "b"], ["c"]], [["c", "e" :: Text]]]
+  it "invokes the elements through the bound runnable's batch, once, under the concurrency limit" $ do
+    calls <- newIORef (0 :: Int)
+    (wrap, peak) <- inFlightCounter
+    let counted = intLambdaIO "counted" (wrap . pure)
+        spy =
+          counted
+            { runnableBatch = \pairs mode -> do
+                modifyIORef' calls (+ 1)
+                runnableBatch counted pairs mode
+            }
+        config = defaultRunnableConfig {rcMaxConcurrency = Just 2}
+    outputs <- within (invoke (runnableEach spy) (toJSON [1 .. 6 :: Int]) (Just config))
+    outputs `shouldBe` toJSON [1 .. 6 :: Int]
+    readIORef calls `shouldReturn` 1
+    peak >>= (`shouldSatisfy` (<= 2))
+  it "refuses an input that is not a list with NotASequence" $
+    invoke (runnableEach splitter) (String "a") Nothing `shouldThrow` (== NotASequence)
+
+parallelSpec :: Spec
+parallelSpec = describe "runnableParallel" $ do
+  it "runs mul_2 and mul_5 on the same input 1 and returns {mul_2: 2, mul_5: 5}" $ do
+    let parallel = runnableParallel [("mul_2", intLambda "mul_2" (* 2)), ("mul_5", intLambda "mul_5" (* 5))]
+    invoke parallel (number 1) Nothing `shouldReturn` object ["mul_2" .= (2 :: Int), "mul_5" .= (5 :: Int)]
+    runnableName parallel `shouldBe` "RunnableParallel<mul_2,mul_5>"
+  it "returns an empty map for an empty parallel map" $
+    invoke (runnableParallel []) (number 1) Nothing `shouldReturn` object []
+  it "runs its entries concurrently" $ do
+    left <- newEmptyMVar
+    right <- newEmptyMVar
+    let meet mine theirs = intLambdaIO "meet" (\x -> putMVar mine () >> takeMVar theirs >> pure x)
+        parallel = runnableParallel [("a", meet left right), ("b", meet right left)]
+    within (invoke parallel (number 1) Nothing) `shouldReturn` object ["a" .= (1 :: Int), "b" .= (1 :: Int)]
+  it "raises the failure of the first failed entry in entry order" $ do
+    let failing message = intLambdaIO "failing" (\_ -> throwIO (ValueError message))
+        parallel = runnableParallel [("a", addOne), ("b", failing "b"), ("c", failing "c")]
+    invoke parallel (number 1) Nothing `shouldThrow` (== ValueError "b")
+  it "streams one key per chunk and sums the chunks back to the three final outputs" $ do
+    let parallel =
+          runnableParallel
+            [ ("origin", runnablePassthrough)
+            , ("first", yielding (map String ["a", "b", "c"]))
+            , ("second", yielding (map String ["x", "y"]))
             ]
-      addChunks [chunk1, chunk2, chunk3] `shouldBe` Right expected
-    it "takes the right value for a key absent from the left" $ do
-      let left = object [ "a" .= (1 :: Int) ]
-          right = object [ "b" .= (2 :: Int) ]
-      addValues left right `shouldBe` Right (object [ "a" .= (1 :: Int), "b" .= (2 :: Int) ])
-    it "takes the right value for a key whose left value is null" $ do
-      let left = object [ "data" .= Null ]
-          right = object [ "data" .= object [ "a" .= (1 :: Int) ] ]
-      addValues left right `shouldBe` Right (object [ "data" .= object [ "a" .= (1 :: Int) ] ])
-    it "keeps the left value for a null right value" $ do
-      let left = object [ "data" .= object [ "a" .= (1 :: Int) ] ]
-          right = object [ "data" .= Null ]
-      addValues left right `shouldBe` Right (object [ "data" .= object [ "a" .= (1 :: Int) ] ])
-    it "adds shared numbers, strings and arrays recursively" $ do
-      let left = object [ "count" .= (1 :: Int), "text" .= ("a" :: Text), "items" .= ([1, 2] :: [Int]) ]
-          right = object [ "count" .= (2 :: Int), "text" .= ("b" :: Text), "items" .= ([3] :: [Int]) ]
-      addValues left right
-        `shouldBe` Right (object [ "count" .= (3 :: Int), "text" .= ("ab" :: Text), "items" .= ([1, 2, 3] :: [Int]) ])
-    it "fails with a typed error on incompatible values" $ do
-      let left = object [ "count" .= (1 :: Int) ]
-          right = object [ "count" .= ("some_string" :: Text) ]
-      addValues left right
-        `shouldBe` Left (Error "Cannot add incompatible types for key \"count\": 'number' and 'string'.")
-  describe "indentLinesAfterFirst" $ do
-    it "indents the lines after the first one with one space" $
-      indentLinesAfterFirst "line 1\nline 2\nline 3" "1" `shouldBe` "line 1\n line 2\n line 3"
-    it "indents the lines after the first one with two spaces" $
-      indentLinesAfterFirst "line 1\nline 2\nline 3" "ax" `shouldBe` "line 1\n  line 2\n  line 3"
-    it "keeps a single line unchanged" $
-      indentLinesAfterFirst "only" "1" `shouldBe` "only"
-    it "keeps the text unchanged when it ends with a newline" $
-      indentLinesAfterFirst "line 1\nline 2\n" "1" `shouldBe` "line 1\n line 2"
-  describe "nodeNameFrom" $ do
-    it "keeps a UUID identifier unchanged" $
-      nodeNameFrom "f47ac10b-58cc-4372-a567-0e02b2c3d479" `shouldBe` "f47ac10b-58cc-4372-a567-0e02b2c3d479"
-    it "keeps a readable identifier unchanged" $
-      nodeNameFrom "ask_question" `shouldBe` "ask_question"
-    it "takes the part after the last colon of a subgraph identifier" $
-      nodeNameFrom "sub:meow" `shouldBe` "meow"
-    it "takes the part after the last colon of a nested subgraph identifier" $
-      nodeNameFrom "sub:a:b" `shouldBe` "b"
-  describe "runnableSequence" $ do
-    it "composes add-one then times-two to 4 on 1 and [4, 6, 8] on [1, 2, 3]" $ do
-      let addOne = toValue (fromFunction (+ 1) :: Runnable Int Int ())
-          timesTwo = toValue (fromFunction (* 2) :: Runnable Int Int ())
-          composed = runnableSequence [addOne] `sequenceConcat` runnableSequence [timesTwo]
-      invoke (sequenceToValue composed) defaultRunnableConfig (Number 1) `shouldBe` Right (Number 4)
-      outcome <- batch (sequenceToValue composed) defaultRunnableConfig [Number 1, Number 2, Number 3]
-      outcome `shouldBe` Right [Number 4, Number 6, Number 8]
-    it "flattens two sequences into the left first, left middle, right first and middle, and right last" $ do
-      let mkStep n = toValue (fromFunction (const n) :: Runnable Int Int ())
-          left = runnableSequence [mkStep 1, mkStep 2, mkStep 3]
-          right = runnableSequence [mkStep 4, mkStep 5, mkStep 6]
-          combined = left `sequenceConcat` right
-      invoke (sequenceFirst combined) defaultRunnableConfig (Number 0) `shouldBe` Right (Number 1)
-      invoke (sequenceLast combined) defaultRunnableConfig (Number 0) `shouldBe` Right (Number 6)
-      map (\step -> invoke step defaultRunnableConfig (Number 0)) (sequenceMiddle combined)
-        `shouldBe` [Right (Number 2), Right (Number 3), Right (Number 4), Right (Number 5)]
-    it "batches each step in order and pipes each transform into the next" $ do
-      events1 <- newIORef ([] :: [Value])
-      events2 <- newIORef ([] :: [Value])
-      let spy1 = spyBatchRunnable events1
-          spy2 = spyBatchRunnable events2
-          composed = runnableSequence [spy1, spy2]
-      outcome <- batch (sequenceToValue composed) defaultRunnableConfig [Number 1, Number 2, Number 3]
-      outcome `shouldBe` Right [Number 1, Number 2, Number 3]
-      received1 <- readIORef events1
-      received2 <- readIORef events2
-      received1 `shouldBe` [Number 1, Number 2, Number 3]
-      received2 `shouldBe` [Number 1, Number 2, Number 3]
-    it "streams a sequence by piping the transform of each step into the next" $ do
-      let gen = runnableGenerator (\_ -> [Number 1, Number 2, Number 3]) :: ValueRunnable
-          identity = fromFunction id :: ValueRunnable
-          composed = runnableSequence [identity, gen]
-      stream <- runnableStream (sequenceToValue composed) defaultRunnableConfig (Number 0)
-      chunks <- readAll stream
-      chunks `shouldBe` [Number 1, Number 2, Number 3]
-  describe "runnableEach" $ do
-    it "maps the splitting runnable over the tuple (a, b; c) to [[a, b], [c]]" $ do
-      let splitting = fromFunction splitValue :: ValueRunnable
-      invoke (runnableEach splitting) defaultRunnableConfig [String "a, b", String "c"]
-        `shouldBe` Right [jsonList ["a", "b"], jsonList ["c"]]
-    it "maps the mapping twice over nested elements" $ do
-      let splitting = fromFunction splitValue :: ValueRunnable
-      invoke (runnableEach (runnableEach splitting)) defaultRunnableConfig [[String "a, b", String "c"], [String "c, e"]]
-        `shouldBe` Right
-          [ [jsonList ["a", "b"], jsonList ["c"]]
-          , [jsonList ["c", "e"]] ]
-  describe "runnableParallel" $ do
-    it "runs mul_2 and mul_5 on the same input 1 and returns {mul_2: 2, mul_5: 5}" $ do
-      let mul2 = toValue (fromFunction (* 2) :: Runnable Int Int ())
-          mul5 = toValue (fromFunction (* 5) :: Runnable Int Int ())
-          parallel = runnableParallel [ ("mul_2", mul2), ("mul_5", mul5) ]
-      invoke parallel defaultRunnableConfig (Number 1)
-        `shouldBe` Right (object [ "mul_2" .= (Number 2), "mul_5" .= (Number 5) ])
-    it "streams one key per chunk and sums the chunks back to the three final outputs" $ do
-      let a = runnableGenerator (\_ -> [Number 1, Number 2]) :: ValueRunnable
-          b = runnableGenerator (\_ -> [Number 3, Number 4]) :: ValueRunnable
-          c = runnableGenerator (\_ -> [Number 5, Number 6]) :: ValueRunnable
-          parallel = runnableParallel [ ("a", a), ("b", b), ("c", c) ]
-      stream <- runnableStream parallel defaultRunnableConfig (Number 1)
-      chunks <- readAll stream
-      map objectKeyCount chunks `shouldBe` [1, 1, 1, 1, 1, 1]
-      addChunks chunks `shouldBe` Right (object [ "a" .= (Number 3), "b" .= (Number 7), "c" .= (Number 11) ])
-    it "returns an empty map for an empty parallel map" $ do
-      invoke (runnableParallel []) defaultRunnableConfig (Number 1) `shouldBe` Right (object [])
-  describe "coerceToRunnable" $ do
-    it "coerces a map of runnables into one parallel step" $ do
-      let double = toValue (fromFunction (* 2) :: Runnable Int Int ())
-          square = toValue (fromFunction (\x -> x * x) :: Runnable Int Int ())
-          mapSteps :: Map.Map Text ValueRunnable
-          mapSteps = Map.fromList [ ("double", double), ("square", square) ]
-          coercedMap = coerceToRunnable mapSteps
-          addOne = toValue (fromFunction (+ 1) :: Runnable Int Int ())
-          seqSteps = runnableSequence [addOne, coercedMap]
-      -- The map is the last step of the sequence: invoking it on 2 gives the
-      -- parallel map's output, not the lambda's.
-      invoke (sequenceLast seqSteps) defaultRunnableConfig (Number 2)
-        `shouldBe` Right (object [ "double" .= (Number 4), "square" .= (Number 4) ])
-      -- The sequence runs the lambda then the map: addOne 1 is 2, then the map
-      -- on 2.
-      invoke (sequenceToValue seqSteps) defaultRunnableConfig (Number 1)
-        `shouldBe` Right (object [ "double" .= (Number 4), "square" .= (Number 4) ])
-    it "coerces a callable into a runnable that runs it on the input" $ do
-      let doubled = coerceToRunnable ((* 2) :: Int -> Int)
-      invoke doubled defaultRunnableConfig (Number 1) `shouldBe` Right (Number 2)
-    it "coerces a generator function into a generator that accumulates its chunks" $ do
-      let g :: Value -> [Int]
-          g _ = [1, 2, 3]
-          gen = coerceGenerator g
-      invoke gen defaultRunnableConfig (Number 0) `shouldBe` Right (Number 6)
-    it "coerces a value runnable into itself" $ do
-      let r = toValue (fromFunction id :: Runnable Value Value ())
-          coerced = coerceToRunnable r
-      invoke coerced defaultRunnableConfig (String "a") `shouldBe` Right (String "a")
-  describe "bind and withConfig" $ do
-    it "passes the bound n = 1 to 3 + n and streams the single chunk 4" $ do
-      let binding = bind (Map.fromList [("n", Number 1)]) (mkBinding "plus" plusRunnable)
-          bound = bindingRunnable binding
-      invoke bound defaultRunnableConfig (object []) `shouldBe` Right (Number 4)
-      stream' <- runnableStream bound defaultRunnableConfig (object [])
-      chunks <- readAll stream'
-      chunks `shouldBe` [Number 4]
-    it "merges two binds so the later stop wins and one and hello survive" $ do
-      let base = mkBinding "echo" (\args -> fromFunction (const (object (Map.toList (Map.mapKeys Key.fromText args))))) :: Binding Value Value ()
-          twice =
-            bind (Map.fromList [("stop", toJSON ["Observation:" :: Text]), ("hello", String "world")])
-              (bind (Map.fromList [("stop", toJSON ["Thought:" :: Text]), ("one", String "two")]) base)
-          once =
-            bind (Map.fromList [("stop", toJSON ["Observation:" :: Text]), ("one", String "two"), ("hello", String "world")]) base
-      bindingArgs twice `shouldBe` bindingArgs once
-      invoke (bindingRunnable twice) defaultRunnableConfig Null
-        `shouldBe` invoke (bindingRunnable once) defaultRunnableConfig Null
-    it "merges a bound configuration with the call configuration, combining tags and metadata and letting the later scalar win" $ do
-      let patch = emptyConfigPatch
-            { patchTags = ["bound"], patchMetadata = [("k", "bound"), ("b", "1")]
-            , patchRecursionLimit = Just 10, patchConcurrencyLimit = Just 2 }
-          seen = mkBinding "seen" (\_ -> Runnable Nothing
-            (\_ config -> Right (object
-              [ "tags" .= tags config, "metadata" .= metadata config
-              , "limit" .= recursionLimit config, "conc" .= concurrencyLimit config ])) Nothing Nothing)
-          bound = bindingRunnable (withConfig patch seen)
-          callConfig = (defaultRunnableConfig :: RunnableConfig ()) { tags = ["call"], metadata = [("k", "call")], recursionLimit = 5 }
-      invoke bound callConfig Null `shouldBe` Right (object
-        [ "tags" .= (["bound", "call"] :: [Text]), "metadata" .= ([("b", "1"), ("k", "call")] :: [(Text, Text)])
-        , "limit" .= (5 :: Int), "conc" .= (Just 2 :: Maybe Int) ])
-      case invoke bound defaultRunnableConfig Null of
-        Right (Object o) -> KeyMap.lookup "limit" o `shouldBe` Just (Number 10)
-        other -> expectationFailure (show other)
-    it "reports a bound runnable under the name of the underlying runnable" $ do
-      names <- newIORef ([] :: [Text])
-      let listeners = RootListeners { onStart = \r -> modifyIORef' names (runName r :), onEnd = \_ -> pure (), onError = \_ -> pure () }
-          underlying = mkBinding "Underlying" (\_ -> withListeners "Underlying" listeners (fromFunction id :: Runnable Value Value CallbackHandler))
-          bound = bindingRunnable (bind (Map.fromList [("n", Number 1)]) underlying)
-      _ <- pure $! invoke bound defaultRunnableConfig (Number 1)
-      readIORef names >>= (`shouldBe` ["Underlying"])
-      bindingName underlying `shouldBe` "Underlying"
-  where
-    plusRunnable :: Map.Map Text Value -> Runnable Value Value ()
-    plusRunnable args = fromFunction (const (case Map.lookup "n" args of
-      Just (Number n) -> Number (3 + n)
-      _ -> Null))
+    chunks <- stream parallel (String "in") Nothing >>= streamToList
+    length chunks `shouldBe` 6
+    map (\case Object fields -> KeyMap.size fields; _ -> 0) chunks `shouldBe` replicate 6 1
+    let summed = foldl (\acc chunk -> either (const acc) id (addValues acc chunk)) (object []) chunks
+    summed `shouldBe` object ["origin" .= ("in" :: Text), "first" .= ("abc" :: Text), "second" .= ("xy" :: Text)]
+  it "emits the chunk of a fast entry before a slow entry finishes" $ do
+    gate <- newEmptyMVar
+    let slow = intLambdaIO "slow" (\x -> takeMVar gate >> pure x)
+        parallel = runnableParallel [("fast", runnablePassthrough), ("slow", slow)]
+    output <- stream parallel (number 1) Nothing
+    within (streamNext output) `shouldReturn` Just (object ["fast" .= (1 :: Int)])
+    putMVar gate ()
+    within (streamToList output) `shouldReturn` [object ["slow" .= (1 :: Int)]]
+
+coerceSpec :: Spec
+coerceSpec = describe "coerceToRunnable" $ do
+  it "coerces a map of runnables into one parallel step of a sequence" $ do
+    let mapped = coerceToRunnable (Map.fromList [("double" :: Text, timesTwo), ("square", intLambda "square" (\x -> x * x))])
+        chain = runnableSequence (addOne :| [mapped])
+    runnableName (sequenceLast chain) `shouldBe` "RunnableParallel<double,square>"
+    invoke (sequenceToValue chain) (number 2) Nothing
+      `shouldReturn` object ["double" .= (6 :: Int), "square" .= (9 :: Int)]
+  it "coerces a callable into a runnable that runs it on the input" $
+    invoke (coerceToRunnable ((+ 1) :: Int -> Int)) (number 1) Nothing `shouldReturn` number 2
+  it "coerces a generator function into a generator that adds up its chunks" $ do
+    let generator = coerceGenerator (\_ -> streamOfList [String "a", String "b"])
+    invoke generator Null Nothing `shouldReturn` String "ab"
+
+bindingSpec :: Spec
+bindingSpec = describe "bind and withConfig" $ do
+  let plusN args = runnableLambda (\_ _ -> pure (Number (3 + boundN args))) :: ValueRunnable
+      boundN args = case Map.lookup "n" args of
+        Just (Number n) -> n
+        _ -> 0
+  it "passes the bound n = 1 to 3 + n and streams the single chunk 4" $ do
+    let bound' = bindingRunnable (bind (Map.fromList [("n", number 1)]) (mkBinding plusN))
+    invoke bound' (object []) Nothing `shouldReturn` number 4
+    (stream bound' (object []) Nothing >>= streamToList) `shouldReturn` [number 4]
+  it "merges two binds so the later stop wins and one and hello survive" $ do
+    let once = bind (Map.fromList [("stop", toJSON ["Thought:" :: Text]), ("one", String "two")]) (mkBinding plusN)
+        twice = bind (Map.fromList [("stop", toJSON ["Observation:" :: Text]), ("hello", String "world")]) once
+        single = bind (Map.fromList [("stop", toJSON ["Observation:" :: Text]), ("one", String "two"), ("hello", String "world")]) (mkBinding plusN)
+    bindingArgs twice `shouldBe` bindingArgs single
+  it "merges a bound configuration with the call configuration, combining tags and metadata and letting the later scalar win" $ do
+    (runnable, seen) <- probe
+    let boundConfig = defaultRunnableConfig {rcTags = ["bound"], rcMetadata = Map.fromList [("a", number 1)], rcRecursionLimit = Just 5}
+        bound' = bindingRunnable (withConfig boundConfig (bound runnable))
+        callConfig = defaultRunnableConfig {rcTags = ["call"], rcMetadata = Map.fromList [("b", number 2)]}
+    _ <- invoke bound' (number 1) (Just callConfig)
+    _ <- invoke bound' (number 1) (Just callConfig {rcRecursionLimit = Just 25})
+    configs <- seen
+    length configs `shouldBe` 2
+    map rcTags configs `shouldBe` replicate 2 ["bound", "call"]
+    map rcMetadata configs `shouldBe` replicate 2 (Map.fromList [("a", number 1), ("b", number 2)])
+    map configRecursionLimit configs `shouldBe` [5, 25]
+  it "reports a bound runnable under the name of the underlying runnable" $ do
+    (handler, events) <- recorder "binding-recorder"
+    let bound' = bindingRunnable (bind (Map.fromList [("n", number 1)]) (mkBinding (withName "add_n" . plusN)))
+    _ <- invoke bound' (object []) (Just (handlersConfig [handler]))
+    map startName . chainStarts <$> events `shouldReturn` [Just "add_n"]
+    runnableName bound' `shouldBe` "add_n"
+
+valuesSpec :: Spec
+valuesSpec = describe "the chunk + and the text helpers" $ do
+  it "adds three object chunks and rebuilds one object" $ do
+    let chunks =
+          [ object ["chat" .= object ["content" .= ("i" :: Text)]]
+          , object ["chat" .= object ["content" .= ("'m a chatbot" :: Text)]]
+          , object ["llm" .= ("i'm a textbot" :: Text)]
+          ]
+    foldl (\acc chunk -> acc >>= (`addValues` chunk)) (Right (object [])) chunks
+      `shouldBe` Right (object ["chat" .= object ["content" .= ("i'm a chatbot" :: Text)], "llm" .= ("i'm a textbot" :: Text)])
+  it "takes the right value for a key whose left value is null and keeps the left for a null right value" $ do
+    addValues (object ["data" .= Null]) (object ["data" .= (1 :: Int)]) `shouldBe` Right (object ["data" .= (1 :: Int)])
+    addValues (object ["data" .= (1 :: Int)]) (object ["data" .= Null]) `shouldBe` Right (object ["data" .= (1 :: Int)])
+  it "adds shared numbers, strings and arrays recursively" $
+    addValues
+      (object ["count" .= (1 :: Int), "text" .= ("a" :: Text), "items" .= ([1, 2] :: [Int])])
+      (object ["count" .= (2 :: Int), "text" .= ("b" :: Text), "items" .= ([3] :: [Int])])
+      `shouldBe` Right (object ["count" .= (3 :: Int), "text" .= ("ab" :: Text), "items" .= ([1, 2, 3] :: [Int])])
+  it "fails with IncompatibleChunks on incompatible values" $
+    addValues (object ["count" .= (1 :: Int)]) (object ["count" .= ("some_string" :: Text)])
+      `shouldBe` Left (IncompatibleChunks "Cannot add incompatible types for key \"count\": 'number' and 'string'.")
+  it "indents the lines after the first one with the width of the prefix" $ do
+    indentLinesAfterFirst "line 1\nline 2\nline 3" "1" `shouldBe` "line 1\n line 2\n line 3"
+    indentLinesAfterFirst "line 1\nline 2\nline 3" "ax" `shouldBe` "line 1\n  line 2\n  line 3"
+    indentLinesAfterFirst "only" "1" `shouldBe` "only"
+  it "names a node after the part of its identifier after the last colon" $ do
+    nodeNameFrom "ask_question" `shouldBe` "ask_question"
+    nodeNameFrom "sub:a:b" `shouldBe` "b"
+
+propertySpec :: Spec
+propertySpec = describe "properties" $ do
+  it "a batch returns one output per input, in input order, under any concurrency limit" $
+    property $ \(inputs :: [Int]) (limit :: Maybe (Positive Int)) -> ioProperty $ do
+      let config = defaultRunnableConfig {rcMaxConcurrency = getPositive <$> limit}
+      outputs <- batch (intLambda "add_one" (+ 1)) (map (number . fromIntegral) inputs) (Just config)
+      pure (outputs === map (number . fromIntegral . (+ 1)) inputs)
+  it "the default transform of text chunks streams their concatenation" $
+    property $ \(pieces :: [String]) -> ioProperty $ do
+      let identity = runnableLambda (\value _ -> pure value) :: ValueRunnable
+      source <- streamOfList (map (String . Text.pack) pieces)
+      chunks <- transform identity source Nothing >>= streamToList
+      pure (chunks === [String (Text.pack (concat pieces)) | not (null pieces)])
+  it "a sequence of add-k steps adds the sum of the ks" $
+    property $ \(first :: NonNegative Int) (rest :: [NonNegative Int]) (x :: Int) -> ioProperty $ do
+      let step (NonNegative k) = intLambda "add" (+ k)
+          chain = sequenceToValue (runnableSequence (step first :| map step rest))
+      output <- invoke chain (number (fromIntegral x)) Nothing
+      pure (output === number (fromIntegral (x + sum (map getNonNegative (first : rest)))))
+  it "flattening keeps every step in order" $
+    property $ \(Positive leftCount) (Positive rightCount) ->
+      let names prefix count = [Text.pack (prefix <> show i) | i <- [1 .. count :: Int]]
+          make prefix count = runnableSequence (intLambda (Text.pack (prefix <> "1")) id :| map (`intLambda` id) (drop 1 (names prefix count)))
+          joined = make "l" leftCount <> make "r" rightCount
+       in map runnableName (toList (sequenceSteps joined)) === names "l" leftCount <> names "r" rightCount
+  it "a parallel map returns exactly the keys of its entries" $
+    property $ \(keys :: [Int]) -> ioProperty $ do
+      let entries = [(Text.pack ("k" <> show k), addOne) | k <- keys]
+      output <- invoke (runnableParallel entries) (number 1) Nothing
+      pure $ case output of
+        Object fields -> sort (map Key.toText (KeyMap.keys fields)) === sort (Map.keys (Map.fromList entries))
+        _ -> property False

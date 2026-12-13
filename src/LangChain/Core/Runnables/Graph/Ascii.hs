@@ -12,10 +12,9 @@
 -- is a longest-path layering written without @grandalf@: each layer is a row of
 -- boxes two columns apart centred on one axis, and the canvas width and the box
 -- positions follow Python's formulas (rounding half to even). For a chain this
--- reproduces the Python drawing of @test_graph_sequence[ascii]@ exactly; where
--- @grandalf@ shifts a box off the axis, as for the middle box of
--- @test_graph_single_runnable[ascii]@, the drawing differs by one column, and
--- the placement of several nodes within a layer may differ as well.
+-- reproduces the Python drawings of @test_graph_single_runnable[ascii]@ and
+-- @test_graph_sequence[ascii]@ exactly; the placement of several nodes within
+-- one layer may differ from @grandalf@'s.
 module LangChain.Core.Runnables.Graph.Ascii
   ( drawAscii
   ) where

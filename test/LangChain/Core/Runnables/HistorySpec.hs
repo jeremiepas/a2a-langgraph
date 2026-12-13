@@ -1,156 +1,133 @@
--- | Tests for the history layer.
+-- | Tests for the message history of a runnable.
 module LangChain.Core.Runnables.HistorySpec (spec) where
 
-import Control.Concurrent.MVar (newMVar, modifyMVar_, withMVar)
+import Control.Exception (displayException, throwIO, try)
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Foldable (toList)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (mapMaybe)
 import Data.Text (Text)
-import qualified Data.Text as T
-import Test.Hspec (Spec, describe, it, shouldBe)
-
-import LangChain.Core.Runnables.Base (Runnable (..), ValueRunnable, fromFunction, invoke)
-import LangChain.Core.Runnables.Config (Error (..), RunnableConfig (..), defaultRunnableConfig)
-import LangChain.Core.Runnables.History
-  ( HistoryOptions (..)
-  , MessageHistory (..)
+import qualified Data.Text as Text
+import LangChain.Core.Messages
+  ( Content (..)
+  , Message (..)
   , aiMessage
-  , defaultHistoryOptions
   , humanMessage
-  , runnableWithMessageHistory
+  , messageFromValue
+  , messageText
+  , messageToValue
   )
+import LangChain.Core.Runnables
+import LangChain.Core.Runnables.TestSupport
+import Test.Hspec hiding (parallel)
+import Test.QuickCheck (ioProperty, property, (.&&.), (===))
 
--- | The configuration of session 1.
-sessionConfig :: RunnableConfig ()
-sessionConfig = defaultRunnableConfig { metadata = [("session_id", "1")] }
+-- | A human message.
+human :: Text -> Message
+human = MessageHuman . humanMessage . TextContent
 
--- | The text of the messages of a given type, in a list of message values.
-contents :: Text -> [Value] -> [Text]
-contents ty msgs =
-  [ c
-  | Object m <- msgs
-  , Just (String t) <- [KeyMap.lookup "type" m]
-  , t == ty
-  , Just (String c) <- [KeyMap.lookup "content" m]
-  ]
+-- | An AI message.
+ai :: Text -> Message
+ai = MessageAI . aiMessage . TextContent
 
--- | A runnable that repeats the human messages of a message list.
-echoHuman :: ValueRunnable
-echoHuman = fromFunction $ \v -> case v of
-  Array items -> String ("you said: " <> T.intercalate "\n" (contents "human" (toList items)))
-  _ -> String "unexpected"
+-- | The configuration of a session.
+session :: Text -> RunnableConfig
+session name = defaultRunnableConfig {rcConfigurable = Map.fromList [("session_id", String name)]}
 
--- | A runnable that always fails.
-failingRunnable :: ValueRunnable
-failingRunnable = Runnable Nothing (\_ _ -> Left (Error "boom")) Nothing Nothing
+-- | The messages of a list value.
+messagesIn :: Value -> [Message]
+messagesIn = \case
+  Array items -> mapMaybe messageFromValue (toList items)
+  _ -> []
 
--- | A hand-written 'MessageHistory' over an in-memory list of messages.
-newMemoryHistory :: [a] -> IO (MessageHistory a)
-newMemoryHistory initial = do
-  var <- newMVar initial
-  return
-    MessageHistory
-      { historyMessages = withMVar var (pure . id)
-      , historyAddMessages = \msgs -> modifyMVar_ var $ \current -> pure (current ++ msgs)
-      , historyClear = modifyMVar_ var $ \_ -> pure []
-      }
+-- | The reply that repeats the human messages it is given.
+echo :: [Message] -> Value
+echo messages = String ("you said: " <> Text.intercalate "\n" [messageText m | m@(MessageHuman _) <- messages])
+
+-- | A runnable that repeats the human messages of a list input.
+echoList :: ValueRunnable
+echoList = runnableLambda (\value _ -> pure (echo (messagesIn value)))
+
+-- | A runnable that repeats the human messages under the @messages@ key.
+echoMessagesKey :: ValueRunnable
+echoMessagesKey = runnableLambda $ \value _ -> case value of
+  Object fields | Just messages <- KeyMap.lookup "messages" fields -> pure (echo (messagesIn messages))
+  _ -> pure (String "unexpected")
 
 spec :: Spec
-spec = describe "MessageHistory" $ do
+spec = describe "runnableWithMessageHistory" $ do
   it "builds and reads a hand-written history record" $ do
-    hist <- newMemoryHistory ["a", "b" :: Text]
-    msgs <- historyMessages hist
-    msgs `shouldBe` ["a", "b"]
-  it "appends messages and reads them back" $ do
-    hist <- newMemoryHistory ["a" :: Text]
-    historyAddMessages hist ["b", "c"]
-    msgs <- historyMessages hist
-    msgs `shouldBe` ["a", "b", "c"]
-  it "clears the store" $ do
-    hist <- newMemoryHistory ["a", "b" :: Text]
-    historyClear hist
-    msgs <- historyMessages hist
-    msgs `shouldBe` []
-  describe "runnableWithMessageHistory" $ do
-    it "accumulates hello then good bye and stores human, AI, human, AI in session 1" $ do
-      store <- newMemoryHistory []
-      let wrapped = runnableWithMessageHistory defaultHistoryOptions (const (pure store)) echoHuman
-      first <- pure (invoke wrapped sessionConfig (String "hello"))
-      first `shouldBe` Right (String "you said: hello")
-      second <- pure (invoke wrapped sessionConfig (String "good bye"))
-      second `shouldBe` Right (String "you said: hello\ngood bye")
+    store <- inMemoryHistory
+    historyAddMessages store [human "a"]
+    historyMessages store `shouldReturn` [human "a"]
+    historyClear store
+    historyMessages store `shouldReturn` []
+  it "accumulates hello then good bye and stores human, AI, human, AI in session 1" $ do
+    store <- inMemoryHistory
+    let wrapped = runnableWithMessageHistory defaultHistoryOptions (const (pure store)) echoList
+    invoke wrapped (String "hello") (Just (session "1")) `shouldReturn` String "you said: hello"
+    invoke wrapped (String "good bye") (Just (session "1")) `shouldReturn` String "you said: hello\ngood bye"
+    historyMessages store
+      `shouldReturn` [human "hello", ai "you said: hello", human "good bye", ai "you said: hello\ngood bye"]
+  it "passes the session_id configurable value to the factory" $ do
+    seen <- inMemoryHistory
+    let factory values = do
+          historyAddMessages seen [human (Text.pack (show (Map.toList values)))]
+          inMemoryHistory
+        wrapped = runnableWithMessageHistory defaultHistoryOptions factory echoList
+    _ <- invoke wrapped (String "hi") (Just (session "abc"))
+    historyMessages seen `shouldReturn` [human "[(\"session_id\",String \"abc\")]"]
+  it "reads a map input at messages and gives the wrapped runnable the map with history and new messages under that key" $ do
+    store <- inMemoryHistory
+    historyAddMessages store [human "old"]
+    let options = defaultHistoryOptions {historyInputKey = Just "messages"}
+        wrapped = runnableWithMessageHistory options (const (pure store)) echoMessagesKey
+        input = object ["messages" .= [messageToValue (human "hello")], "other" .= (1 :: Int)]
+    invoke wrapped input (Just (session "2")) `shouldReturn` String "you said: old\nhello"
+    historyMessages store `shouldReturn` [human "old", human "hello", ai "you said: old\nhello"]
+  it "reads input at input and puts old messages under history" $ do
+    store <- inMemoryHistory
+    let options = defaultHistoryOptions {historyInputKey = Just "input", historyMessagesKey = Just "history"}
+        describeInput = runnableLambda $ \value _ -> case value of
+          Object fields ->
+            pure . String $
+              Text.intercalate "|" $
+                maybe [] (map messageText . messagesIn) (KeyMap.lookup "history" fields)
+                  <> [text | Just (String text) <- [KeyMap.lookup "input" fields]]
+          _ -> pure (String "unexpected")
+        wrapped = runnableWithMessageHistory options (const (pure store)) describeInput
+    invoke wrapped (object ["input" .= ("hello" :: Text)]) (Just (session "3")) `shouldReturn` String "hello"
+    invoke wrapped (object ["input" .= ("good bye" :: Text)]) (Just (session "3"))
+      `shouldReturn` String "hello|hello|good bye"
+  it "converts a map output at its output key into an AI message" $ do
+    store <- inMemoryHistory
+    let options = defaultHistoryOptions {historyOutputKey = Just "answer"}
+        answering = runnableLambda (\_ _ -> pure (object ["answer" .= ("yes" :: Text), "other" .= (1 :: Int)]))
+        wrapped = runnableWithMessageHistory options (const (pure store)) answering
+    _ <- invoke wrapped (String "hi") (Just (session "4"))
+    historyMessages store `shouldReturn` [human "hi", ai "yes"]
+  it "fails a missing session_id with the exact error message" $ do
+    store <- inMemoryHistory
+    let wrapped = runnableWithMessageHistory defaultHistoryOptions (const (pure store)) echoList
+    outcome <- try (invoke wrapped (String "hi") Nothing)
+    case outcome of
+      Left failure ->
+        displayException (failure :: RunnablesError)
+          `shouldBe` "Missing keys ['session_id'] in config['configurable'] Expected keys are ['session_id'].When using via .invoke() or .stream(), pass in a config; e.g., chain.invoke({None: 'foo'}, {'configurable': {'session_id': '[your-value-here]'}})"
+      Right _ -> expectationFailure "expected a failure"
+  it "does not write to the store when the wrapped runnable fails" $ do
+    store <- inMemoryHistory
+    let failing = runnableLambda (\_ _ -> throwIO (ValueError "boom")) :: ValueRunnable
+        wrapped = runnableWithMessageHistory defaultHistoryOptions (const (pure store)) failing
+    invoke wrapped (String "hello") (Just (session "5")) `shouldThrow` (== ValueError "boom")
+    historyMessages store `shouldReturn` []
+  it "stores every input and every reply, in order" $
+    property $ \(texts :: [String]) -> ioProperty $ do
+      store <- inMemoryHistory
+      let wrapped = runnableWithMessageHistory defaultHistoryOptions (const (pure store)) echoList
+          inputs = map Text.pack texts
+      mapM_ (\text -> invoke wrapped (String text) (Just (session "p"))) inputs
       stored <- historyMessages store
-      stored
-        `shouldBe` [ humanMessage "hello"
-                   , aiMessage "you said: hello"
-                   , humanMessage "good bye"
-                   , aiMessage "you said: hello\ngood bye"
-                   ]
-    it "reads a map input at messages and prepends the stored history" $ do
-      store <- newMemoryHistory [humanMessage "old", aiMessage "older"]
-      let opts = defaultHistoryOptions {historyInputKey = Just "messages"}
-          wrapped = runnableWithMessageHistory opts (const (pure store)) echoHuman
-          input = object ["messages" .= [humanMessage "hello"]]
-      invoke wrapped sessionConfig input `shouldBe` Right (String "you said: old\nhello")
-    it "reads input at input and puts old messages under history" $ do
-      store <- newMemoryHistory []
-      let opts =
-            defaultHistoryOptions
-              { historyInputKey = Just "input"
-              , historyMessagesKey = Just "history"
-              }
-          describeInput = fromFunction $ \v -> case v of
-            Object m ->
-              String
-                ( T.intercalate
-                    "|"
-                    ( [ c | Just (Array h) <- [KeyMap.lookup "history" m], c <- contents "human" (toList h) ++ contents "ai" (toList h)]
-                        ++ [t | Just (String t) <- [KeyMap.lookup "input" m]]
-                    )
-                )
-            _ -> String "unexpected"
-          wrapped = runnableWithMessageHistory opts (const (pure store)) describeInput
-      invoke wrapped sessionConfig (object ["input" .= ("hello" :: Text)])
-        `shouldBe` Right (String "hello")
-      invoke wrapped sessionConfig (object ["input" .= ("good bye" :: Text)])
-        `shouldBe` Right (String "hello|hello|good bye")
-    it "converts a string output to an AI message and a map output at its output key" $ do
-      store <- newMemoryHistory []
-      let opts = defaultHistoryOptions {historyOutputKey = Just "answer"}
-          wrapped =
-            runnableWithMessageHistory opts (const (pure store)) $
-              fromFunction (const (object ["answer" .= ("yes" :: Text), "other" .= (1 :: Int)]))
-      invoke wrapped sessionConfig (String "hi")
-        `shouldBe` Right (object ["answer" .= ("yes" :: Text), "other" .= (1 :: Int)])
-      stored <- historyMessages store
-      stored `shouldBe` [humanMessage "hi", aiMessage "yes"]
-    it "fails a missing session_id with the exact error message" $ do
-      store <- newMemoryHistory []
-      let wrapped = runnableWithMessageHistory defaultHistoryOptions (const (pure store)) echoHuman
-      case invoke wrapped defaultRunnableConfig (String "hi") of
-        Left (Error msg) ->
-          msg
-            `shouldBe`
-            "Missing keys ['session_id'] in config['configurable'] Expected keys are ['session_id'].When using via .invoke() or .stream(), pass in a config; e.g., chain.invoke({None: 'foo'}, {'configurable': {'session_id': '[your-value-here]'}})"
-        Right _ -> fail "expected a failure"
-    it "does not write to the store when the wrapped runnable fails" $ do
-      store <- newMemoryHistory []
-      let wrapped = runnableWithMessageHistory defaultHistoryOptions (const (pure store)) failingRunnable
-      invoke wrapped sessionConfig (String "hello") `shouldBe` Left (Error "boom")
-      stored <- historyMessages store
-      stored `shouldBe` []
-  describe "HistoryOptions" $ do
-    it "builds with its fields and reads them back" $ do
-      let opts =
-            HistoryOptions
-              { historySessionField = "session_id"
-              , historyFields = ["session_id"]
-              , historyInputKey = Just "messages"
-              , historyOutputKey = Just "answer"
-              , historyMessagesKey = Nothing
-              }
-      historySessionField opts `shouldBe` "session_id"
-      historyFields opts `shouldBe` ["session_id"]
-      historyInputKey opts `shouldBe` Just "messages"
-      historyOutputKey opts `shouldBe` Just "answer"
-      historyMessagesKey opts `shouldBe` Nothing
+      let humans = [messageText m | m@(MessageHuman _) <- stored]
+      pure (length stored === 2 * length inputs .&&. humans === inputs)

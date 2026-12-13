@@ -70,10 +70,10 @@ defaultFallbackSettings =
 -- | The value an attempt receives for a failure: an object with the type name
 -- of the exception and its message.
 failureValue :: SomeException -> Value
-failureValue failure@(SomeException inner) =
+failureValue (SomeException inner) =
   object
     [ "type" .= Text.pack (show (typeOf inner))
-    , "message" .= Text.pack (displayException failure)
+    , "message" .= Text.pack (displayException inner)
     ]
 
 -- | Try a runnable and then its fallbacks, in order.

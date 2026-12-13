@@ -5,15 +5,19 @@ import Data.Aeson (Value (Null))
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.QuickCheck (Positive (..), property, (===))
+import qualified Data.Text as T
 
+import Data.List.NonEmpty (NonEmpty (..))
 import LangChain.Core.Runnables.Base
-  ( ValueRunnable
-  , fromFunction
-  , parallelGraph
+  ( parallelGraph
   , runnableGraph
+  , runnableLambda
   , runnableSequence
   , sequenceGraph
+  , withName
   )
+import LangChain.Core.Runnables.Types (ValueRunnable)
 import LangChain.Core.Runnables.Graph.Types
   ( Edge (..)
   , Graph (..)
@@ -31,6 +35,10 @@ import LangChain.Core.Runnables.Graph.Types
   , trimFirst
   , trimLast
   )
+
+-- | The identity runnable.
+identity :: ValueRunnable
+identity = runnableLambda (\value _ -> pure value)
 
 -- | A graph of two nodes and one edge.
 twoNodeGraph :: Graph
@@ -109,8 +117,20 @@ spec = describe "the drawable graph types" $ do
     lastNode cyc `shouldBe` Nothing
     trimFirst cyc `shouldBe` cyc
     trimLast cyc `shouldBe` cyc
+  it "finds the ends of any chain and trims exactly them" $
+    property $ \(Positive (size :: Int)) ->
+      let ids = [T.pack ("n" <> show i) | i <- [1 .. size + 2]]
+          chain = mkGraph ids (zip ids (drop 1 ids))
+          trimmed = trimLast (trimFirst chain)
+       in (fmap nodeId (firstNode chain), fmap nodeId (lastNode chain), Map.keys (graphNodes trimmed))
+            === (Just (T.pack "n1"), Just (T.pack ("n" <> show (size + 2))), Map.keys (Map.fromList [(i, ()) | i <- drop 1 (take (size + 1) ids)]))
+  it "refuses any identifier that is already present" $
+    property $ \(name :: String) ->
+      let node = Node (T.pack name) (T.pack name) Nothing Nothing
+       in fmap (const ()) (addNode node emptyGraph >>= addNode node)
+            === Left (T.pack ("Node with id " <> name <> " already exists"))
   it "builds the three-node graph of a leaf, sequence and parallel map" $ do
-    let leaf = runnableGraph "StrOutputParser" (fromFunction id :: ValueRunnable)
+    let leaf = runnableGraph (withName "StrOutputParser" identity)
     Map.keys (graphNodes leaf) `shouldBe`
       ["StrOutputParser", "StrOutputParserInput", "StrOutputParserOutput"]
     graphEdges leaf `shouldBe`
@@ -123,8 +143,8 @@ spec = describe "the drawable graph types" $ do
       Just (Node "StrOutputParserInput" "StrOutputParserInput" (Just (NodeSchema "StrOutputParserInput")) Nothing)
     Map.lookup "StrOutputParserOutput" (graphNodes leaf) `shouldBe`
       Just (Node "StrOutputParserOutput" "StrOutputParserOutput" (Just (NodeSchema "StrOutputParserOutput")) Nothing)
-    let idStep = fromFunction id :: ValueRunnable
-        chain = sequenceGraph "chain" (runnableSequence [idStep, idStep, idStep])
+    let idStep = identity
+        chain = sequenceGraph "chain" (runnableSequence (idStep :| [idStep, idStep]))
     Map.keys (graphNodes chain) `shouldBe` ["chain_1", "chain_2", "chain_3"]
     graphEdges chain `shouldBe`
       [ Edge "chain_1" "chain_2" Nothing False

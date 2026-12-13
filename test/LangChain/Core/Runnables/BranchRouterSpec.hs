@@ -1,143 +1,131 @@
--- | Tests for the branch and router layers.
+-- | Tests for the branch and the router.
 module LangChain.Core.Runnables.BranchRouterSpec (spec) where
 
-import Control.Exception (try)
+import Control.Exception (displayException, fromException, throwIO)
 import Data.Aeson (Value (..), object, (.=))
-import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Text (Text)
-import LangChain.Core.Runnables.Base
-  ( BatchMode (..)
-  , BatchResult (..)
-  , Runnable (..)
-  , ValueRunnable
-  , batch
-  , batchResults
-  , fromFunction
-  , invoke
-  , toValue
-  )
-import LangChain.Core.Runnables.Branch (branchCase, branchDefault, runnableBranch)
-import LangChain.Core.Runnables.Config (Error (..), defaultRunnableConfig)
-import LangChain.Core.Runnables.Router (routerRunnable)
-import System.IO.Unsafe (unsafePerformIO)
-import Test.Hspec (Spec, describe, it, shouldBe)
+import LangChain.Core.Runnables
+import LangChain.Core.Runnables.TestSupport
+import Test.Hspec hiding (parallel)
+import Test.QuickCheck (Fun, applyFun, ioProperty, property, (===))
 
--- | Wrap an integer predicate as a value runnable.
-cond :: (Int -> Bool) -> ValueRunnable
-cond f = toValue (fromFunction f :: Runnable Int Bool ())
+-- | A condition over integers.
+condition :: (Int -> Bool) -> ValueRunnable
+condition predicate = coerceToRunnable predicate
 
--- | Wrap an integer function as a value runnable.
-body :: (Int -> Int) -> ValueRunnable
-body f = toValue (fromFunction f :: Runnable Int Int ())
+-- | A condition over integers that counts its calls.
+countingCondition :: IORef Int -> (Int -> Bool) -> ValueRunnable
+countingCondition calls predicate =
+  toValue (runnableLambda (\x _ -> atomicModifyIORef' calls (\n -> (n + 1, ())) >> pure (predicate x)) :: Runnable Int Bool)
 
--- | A function that counts its calls in the given reference.
-counting :: IORef Int -> (a -> b) -> a -> b
-counting ref f x = unsafePerformIO (modifyIORef' ref (+ 1)) `seq` f x
+-- | A body over integers that counts its calls.
+countingBody :: IORef Int -> (Int -> Int) -> ValueRunnable
+countingBody calls function =
+  intLambdaIO "body" (\x -> atomicModifyIORef' calls (\n -> (n + 1, ())) >> pure (function x))
 
--- | Run a branch on an integer.
-runBranch :: ValueRunnable -> Int -> Either Error Value
-runBranch r x = invoke r defaultRunnableConfig (Number (fromIntegral x))
-
--- | The tests of the branch and router layers.
 spec :: Spec
 spec = do
   branchSpec
   routerSpec
 
--- | A routing map with a key and an input.
-routed :: Text -> Value -> Value
-routed k x = object ["key" .= k, "input" .= x]
-
--- | The tests of the router.
-routerSpec :: Spec
-routerSpec = describe "routerRunnable" $ do
-  let router =
-        routerRunnable
-          [ ("add", body (+ 1))
-          , ("square", body (\x -> x * x))
-          ]
-  it "routes key square with input 3 to the square runnable and returns 9" $
-    invoke router defaultRunnableConfig (routed "square" (Number 3))
-      `shouldBe` Right (Number 9)
-  it "routes a math and an english element to their own chains and returns [4, 2]" $ do
-    let math = toValue (fromFunction (const ("4" :: Text) :: Text -> Text) :: Runnable Text Text ())
-        english = toValue (fromFunction (const ("2" :: Text) :: Text -> Text) :: Runnable Text Text ())
-        r = routerRunnable [("math", math), ("english", english)]
-    result <-
-      batch
-        r
-        defaultRunnableConfig
-        [routed "math" (String "2 + 2"), routed "english" (String "how many?")]
-    result `shouldBe` Right [String "4", String "2"]
-  it "refuses an unknown key with No runnable associated with key 'missing'" $
-    invoke router defaultRunnableConfig (routed "missing" (Number 1))
-      `shouldBe` Left (Error "No runnable associated with key 'missing'")
-  it "refuses a batch with an unknown key before invoking any runnable" $ do
-    calls <- newIORef 0
-    let counted = body (counting calls (+ 1))
-        r = routerRunnable [("add", counted)]
-    outcome <-
-      try (batch r defaultRunnableConfig [routed "add" (Number 1), routed "missing" (Number 1)])
-    outcome `shouldBe` (Left (Error "No runnable associated with key 'missing'") :: Either Error (Either Error [Value]))
-    readIORef calls >>= (`shouldBe` 0)
-  it "returns a failed element in place under ReturnErrors" $ do
-    results <-
-      batchResults
-        router
-        defaultRunnableConfig
-        ReturnErrors
-        [routed "add" (Number 1), routed "add" (String "x")]
-    case results of
-      [BatchOk ok, BatchFailed _] -> ok `shouldBe` Number 2
-      _ -> fail "expected one success then one failure"
-
--- | The tests of the branch.
 branchSpec :: Spec
 branchSpec = describe "runnableBranch" $ do
   let branch =
         runnableBranch
-          [ branchCase (cond (> 100)) (body (* 10))
-          , branchCase (cond (\x -> x > 0 && x < 5)) (body (+ 1))
-          , branchCase (cond (> 5)) (body (* 10))
-          , branchDefault (body (subtract 1))
-          ]
-  it "branches 1 to 2, 10 to 100 and 0 to -1" $
-    case branch of
-      Left err -> fail (show err)
-      Right r ->
-        map (runBranch r) [1, 10, 0]
-          `shouldBe` map (Right . Number) [2, 100, -1]
+          ( (condition (> 100), intLambda "too_big" (const 0))
+              :| [ (condition (\x -> x > 0 && x < 5), intLambda "plus_one" (+ 1))
+                 , (condition (> 5), intLambda "times_ten" (* 10))
+                 ]
+          )
+          (intLambda "minus_one" (subtract 1))
+  it "branches 1 to 2, 10 to 100 and 0 to -1" $ do
+    invoke branch (number 1) Nothing `shouldReturn` number 2
+    invoke branch (number 10) Nothing `shouldReturn` number 100
+    invoke branch (number 0) Nothing `shouldReturn` number (-1)
   it "calls the first condition once and stops before the second" $ do
-    condCalls <- newIORef 0
+    conditionCalls <- newIORef 0
     bodyCalls <- newIORef 0
-    let c = cond (counting condCalls (const True))
-        b = body (counting bodyCalls (+ 1))
-    case runnableBranch [branchCase c b, branchCase c b, branchDefault (body id)] of
-      Left err -> fail (show err)
-      Right r -> runBranch r 1 `shouldBe` Right (Number 2)
-    readIORef condCalls >>= (`shouldBe` 1)
-    readIORef bodyCalls >>= (`shouldBe` 1)
+    let same = countingCondition conditionCalls (> 0)
+        counted = runnableBranch ((same, countingBody bodyCalls (+ 1)) :| [(same, countingBody bodyCalls (+ 2))]) (intLambda "default" id)
+    invoke counted (number 1) Nothing `shouldReturn` number 2
+    readIORef conditionCalls `shouldReturn` 1
+    readIORef bodyCalls `shouldReturn` 1
   it "propagates x is too large from the selected body" $ do
-    let tooLarge =
-          Runnable
-            { run = Nothing
-            , step = \_ _ -> Left (Error "x is too large")
-            , stream = Nothing
-            , customBatch = Nothing
-            } :: ValueRunnable
-    case runnableBranch [branchCase (cond (> 100)) tooLarge, branchDefault (body id)] of
-      Left err -> fail (show err)
-      Right r -> do
-        runBranch r 1000 `shouldBe` Left (Error "x is too large")
-        runBranch r 1 `shouldBe` Right (Number 1)
-  it "refuses one condition and one body with RunnableBranch requires at least two branches" $
-    case runnableBranch [branchCase (cond (> 0)) (body id)] of
-      Left err -> err `shouldBe` Error "RunnableBranch requires at least two branches"
-      Right _ -> fail "expected a failure"
-  it "coerces conditions and bodies from runnables and callables" $
-    case runnableBranch
-      [ branchCase ((> 0) :: Int -> Bool) ((+ 1) :: Int -> Int)
-      , branchDefault (fromFunction (subtract 1) :: Runnable Int Int ())
-      ] of
-      Left err -> fail (show err)
-      Right r -> map (runBranch r) [1, 0] `shouldBe` map (Right . Number) [2, -1]
+    let failing = intLambdaIO "failing" (\_ -> throwIO (ValueError "x is too large"))
+        guarded = runnableBranch ((condition (> 500), failing) :| []) (intLambda "default" id)
+    invoke guarded (number 1000) Nothing `shouldThrow` (== ValueError "x is too large")
+  it "refuses one condition and one body with RunnableBranch requires at least two branches" $ do
+    case runnableBranchFrom [branchCase ((> 0) :: Int -> Bool) ((+ 1) :: Int -> Int)] of
+      Left failure -> failure `shouldBe` BranchArity
+      Right _ -> expectationFailure "a branch of one argument was built"
+    displayFailure BranchArity `shouldBe` "RunnableBranch requires at least two branches"
+  it "coerces conditions and bodies from runnables and callables" $ do
+    built <- either throwIO pure $
+      runnableBranchFrom
+        [ branchCase ((> 0) :: Int -> Bool) (intLambda "plus_one" (+ 1))
+        , branchDefault ((subtract 1) :: Int -> Int)
+        ]
+    invoke built (number 1) Nothing `shouldReturn` number 2
+    invoke built (number 0) Nothing `shouldReturn` number (-1)
+  it "selects the body of the first condition that holds, or the default" $
+    property $ \(thresholds :: [Int]) (x :: Int) -> ioProperty $ do
+      let pairs = [(condition (> t), intLambda "pick" (const i)) | (i, t) <- zip [0 ..] thresholds]
+          expected = case [i | (i, t) <- zip [0 :: Int ..] thresholds, x > t] of
+            i : _ -> i
+            [] -> -1
+      case pairs of
+        [] -> pure (property True)
+        first : rest -> do
+          output <- invoke (runnableBranch (first :| rest) (intLambda "default" (const (-1)))) (number (fromIntegral x)) Nothing
+          pure (output === number (fromIntegral expected))
+
+-- | The message of a runnable failure.
+displayFailure :: RunnablesError -> String
+displayFailure = displayException
+
+-- | A routing map with a key and an input.
+routed :: Text -> Value -> Value
+routed key input = object ["key" .= key, "input" .= input]
+
+routerSpec :: Spec
+routerSpec = describe "routerRunnable" $ do
+  let router = routerRunnable [("add", intLambda "add" (+ 1)), ("square", intLambda "square" (\x -> x * x))]
+  it "routes key square with input 3 to the square runnable and returns 9" $
+    invoke router (routed "square" (number 3)) Nothing `shouldReturn` number 9
+  it "routes a math and an english element to their own chains and returns [4, 2]" $ do
+    let maths = runnableLambda (\_ _ -> pure (String "4")) :: ValueRunnable
+        english = runnableLambda (\_ _ -> pure (String "2")) :: ValueRunnable
+        chains = routerRunnable [("math", maths), ("english", english)]
+    batch chains [routed "math" (String "2 + 2"), routed "english" (String "two")] Nothing
+      `shouldReturn` [String "4", String "2"]
+  it "refuses an unknown key with No runnable associated with key 'missing'" $ do
+    invoke router (routed "missing" (number 1)) Nothing `shouldThrow` (== UnknownRouterKey "missing")
+    displayFailure (UnknownRouterKey "missing") `shouldBe` "No runnable associated with key 'missing'"
+  it "refuses a batch with an unknown key before invoking any runnable" $ do
+    calls <- newIORef 0
+    let counted = routerRunnable [("add", countingBody calls (+ 1))]
+    batch counted [routed "add" (number 1), routed "missing" (number 1)] Nothing `shouldThrow` (== UnknownRouterKeys)
+    readIORef calls `shouldReturn` 0
+  it "returns a failed element in place under ReturnErrors" $ do
+    let failing = intLambdaIO "failing" (\_ -> throwIO (ValueError "no"))
+        mixed = routerRunnable [("add", intLambda "add" (+ 1)), ("fail", failing)]
+    results <- batchResults mixed [routed "add" (number 1), routed "fail" (number 1)] Nothing
+    length results `shouldBe` 2
+    case results of
+      [BatchOk first, BatchFailed second] -> do
+        first `shouldBe` number 2
+        fromException second `shouldBe` Just (ValueError "no")
+      _ -> expectationFailure ("unexpected results: " <> show results)
+  it "routes every key to its own runnable" $
+    property $ \(choices :: [Bool]) (f :: Fun Int Int) -> ioProperty $ do
+      let chosen = routerRunnable [("f", intLambda "f" (applyFun f)), ("id", intLambda "id" id)]
+          inputs = [routed (if c then "f" else "id") (number (fromIntegral i)) | (i, c) <- zip [0 :: Int ..] choices]
+          expected = [number (fromIntegral (if c then applyFun f i else i)) | (i, c) <- zip [0 :: Int ..] choices]
+      outputs <- batch chosen inputs Nothing
+      pure (outputs === expected)
+  it "names its runs RouterRunnable" $ do
+    (handler, events) <- recorder "router"
+    _ <- invoke router (routed "add" (number 1)) (Just (handlersConfig [handler]))
+    map startName . chainStarts <$> events `shouldReturn` [Just "RouterRunnable", Just "add"]

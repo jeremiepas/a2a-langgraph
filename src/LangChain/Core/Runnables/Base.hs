@@ -93,7 +93,7 @@ import Control.Concurrent.Async (forConcurrently)
 import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import Control.Concurrent.MVar (modifyMVar, newMVar)
 import Control.Concurrent.QSem (newQSem, signalQSem, waitQSem)
-import Control.Exception (Exception (..), SomeException, bracket_, evaluate, throwIO, try)
+import Control.Exception (Exception (..), SomeException (..), bracket_, evaluate, throwIO, try)
 import Control.Monad (foldM, forM, forM_, when)
 import Data.Aeson (FromJSON, Result (..), ToJSON, Value (..), fromJSON, object, toJSON, (.=))
 import qualified Data.Aeson.Key as Key
@@ -943,7 +943,7 @@ rootListenerHandler listeners = do
                 let run' = case outcome of
                       Right outputs -> run {runEndTime = Just now, runOutputs = Just outputs}
                       Left failure ->
-                        run {runEndTime = Just now, runError = Just (Text.pack (displayException (failure :: SomeException)))}
+                        run {runEndTime = Just now, runError = Just (failureText failure)}
                 pure ((Just run', True), Just (run', outcome))
           _ -> pure (current, Nothing)
         forM_ fire $ \(run', outcome') -> case outcome' of
@@ -973,6 +973,7 @@ rootListenerHandler listeners = do
       , handlerOn = onEvent
       }
   where
+    failureText (SomeException inner) = Text.pack (displayException inner)
     fireWith listener run = forM_ listener ($ run)
     serializedName = \case
       Object fields | Just (String name) <- KeyMap.lookup "name" fields -> name
