@@ -1,52 +1,59 @@
 -- Copyright (c) 2024 LangChain, Inc.
--- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
+-- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
 --
--- | The runnable steps of the graph engine and how to run them.
---
--- Holds @Runnable@, 'fromFunction', and @invoke@, which runs a step with a
--- configuration, filling in the defaults of an absent one; @withChainRun@,
--- which runs a body under one chain run of the callbacks of a configuration;
--- the 'ValueRunnable' of a runnable on generic values and 'toValue', which
--- converts a typed runnable to one, and the batching types 'BatchMode' and
--- 'BatchResult' with 'defaultBatch', 'batchResults' and 'batch', which run a
--- batch of values concurrently and keep the input order.
--- The configuration the runnables carry lives in 'LangChain.Core.Runnables.Config'.
--- The drawable graph of a runnable is built by 'runnableGraph' for a leaf,
--- 'sequenceGraph' for a sequence and 'parallelGraph' for a parallel map, and
--- the nodes and edges of the graph live in 'LangChain.Core.Runnables.Graph.Types'.
-{-# LANGUAGE RankNTypes #-}
 
+-- | The call interface of a runnable and the combinators of @runnables/base.py@.
+--
+-- 'invoke', 'batch', 'stream' and 'transform' take an optional configuration
+-- and complete it with 'ensureConfig' before calling the field of the
+-- 'Runnable' record, so every call sees tags, metadata, callbacks, a recursion
+-- limit and a maximum concurrency. Every argument list reads: the runnable,
+-- then the input, then the configuration.
+--
+-- Every combinator reports to the callbacks of its configuration through one
+-- helper, 'withChainRun' (or 'streamWithChainRun' for a stream), which is the
+-- @_call_with_config@ of Python: it starts one chain run on the callback
+-- manager of the configuration, named after the configuration's run name or
+-- else the runnable, reports the output or the failure, and gives the body the
+-- run manager so each nested call receives a configuration patched with a
+-- child manager ('childConfig'). A sequence step gets the tag @seq:step:<n>@
+-- and a parallel entry @map:key:<key>@; the tag is given to the child manager,
+-- so it is not inherited by the grandchildren. A run identifier in a
+-- configuration is the identifier of the run that configuration starts.
+--
+-- A batch runs its inputs on threads under a 'QSem' of the configuration's
+-- maximum concurrency and keeps the input order; a parallel map runs its
+-- entries the same way, and its stream emits the chunks of every entry as they
+-- arrive.
 module LangChain.Core.Runnables.Base
-  ( -- * A runnable step
-    Runnable (..)
-  , fromFunction
-  , runnableLambda
-  , runnableGenerator
-  , LambdaResult (..)
-  , AddChunks (addChunks)
-  , invoke
-  , -- * The chain run
-    withChainRun
-  , -- * The lifecycle listeners
-    withListeners
-  , RootListeners (..)
-  , rootListenersTracer
-  , Run (..)
-  , -- * The value runnable and batching
-    ValueRunnable
-  , toValue
-  , BatchMode (..)
-  , BatchResult (..)
-  , defaultBatch
-  , batchResults
-  , firstBatchFailure
+  ( -- * The call interface
+    invoke
   , batch
-  , -- * The stream and the transform
-    runnableStream
-  , runnableTransform
-  , -- * A sequence of runnables
-    RunnableSequence
+  , batchResults
+  , batchWithConfigs
+  , stream
+  , transform
+    -- * Building a runnable
+  , mkRunnable
+  , withName
+  , defaultBatch
+  , defaultStream
+  , defaultTransform
+    -- * The chain run of a call
+  , startChainRun
+  , withChainRun
+  , streamWithChainRun
+  , childConfig
+    -- * Lambdas and generators
+  , runnableLambda
+  , LambdaResult (..)
+  , runnableLambdaResult
+  , runnableGenerator
+    -- * Values
+  , toValue
+    -- * Sequences
+  , RunnableSequence
   , runnableSequence
   , sequenceConcat
   , sequenceSteps
@@ -54,51 +61,86 @@ module LangChain.Core.Runnables.Base
   , sequenceMiddle
   , sequenceLast
   , sequenceToValue
-  , -- * Mapping a runnable over a sequence
-    runnableEach
-  , -- * A parallel map of runnables
-    runnableParallel
-  , -- * Coercing a value into a runnable
-    CoerceToRunnable (coerceToRunnable)
+    -- * Each element of a list
+  , runnableEach
+    -- * Parallel maps
+  , runnableParallel
+    -- * Coercion
+  , CoerceToRunnable (..)
   , coerceGenerator
-  , -- * Binding arguments and configuration
-    Binding
-  , ConfigPatch (..)
-  , emptyConfigPatch
+    -- * Binding arguments and configuration
+  , Binding
   , mkBinding
-  , bindWith
+  , bound
   , bind
   , withConfig
-  , bindingName
   , bindingArgs
+  , bindingConfig
   , bindingRunnable
-  , -- * The drawable graph of a runnable
-    runnableGraph
+    -- * Lifecycle listeners
+  , Listeners (..)
+  , noListeners
+  , withListeners
+    -- * The drawable graph of a runnable
+  , runnableGraph
   , sequenceGraph
   , parallelGraph
   ) where
 
-
-import Control.Concurrent.Async (async, wait)
-import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
-import Control.Exception (SomeException, fromException, throwIO, try)
-import LangChain.Core.Runnables.Callbacks
-  ( CallbackEvent (EvChainEnd, EvChainError, EvChainStart)
+import Control.Applicative ((<|>))
+import Control.Concurrent (ThreadId, forkIO, killThread)
+import Control.Concurrent.Async (forConcurrently)
+import Control.Concurrent.Chan (newChan, readChan, writeChan)
+import Control.Concurrent.MVar (modifyMVar, newMVar)
+import Control.Concurrent.QSem (newQSem, signalQSem, waitQSem)
+import Control.Exception (Exception (..), SomeException, bracket_, evaluate, throwIO, try)
+import Control.Monad (foldM, forM, forM_, when)
+import Data.Aeson (FromJSON, Result (..), ToJSON, Value (..), fromJSON, object, toJSON, (.=))
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KeyMap
+import Data.Aeson.Text (encodeToLazyText)
+import Data.Foldable (toList)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as NonEmpty
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
+import Data.Text (Text)
+import qualified Data.Text as Text
+import qualified Data.Text.Lazy as LazyText
+import Data.Time.Clock (getCurrentTime)
+import qualified Data.Vector as Vector
+import LangChain.Core.Callbacks.Base
+  ( CallbackEvent (..)
   , CallbackHandler (..)
-  , CallbackManager (..)
+  , CallbackSpec (..)
   , EventMeta (..)
-  , RunManager
+  , LlmResponse (..)
   , RunId (..)
+  , defaultHandlerIgnore
+  )
+import LangChain.Core.Callbacks.Config
+  ( ConfigPatch (..)
+  , RunnableConfig (..)
+  , configCallbackManager
+  , configRecursionLimit
+  , configsForBatch
+  , defaultRunnableConfig
+  , ensureConfig
+  , mergeConfigs
+  , patchConfig
+  )
+import LangChain.Core.Callbacks.Manager
+  ( RunManager
   , StartOptions (..)
   , chainEnd
   , chainError
   , childManager
-  , defaultHandlerIgnore
   , defaultStartOptions
+  , freshRunId
   , onChainStart
   )
-import LangChain.Core.Runnables.Config
-  (Error (..), RunnableConfig (..), configsForBatch, configCallbackManager, defaultRunnableConfig)
 import LangChain.Core.Runnables.Graph.Types
   ( Edge (..)
   , Graph (..)
@@ -107,1017 +149,908 @@ import LangChain.Core.Runnables.Graph.Types
   , trimFirst
   , trimLast
   )
-import LangChain.Core.Runnables.Iter (Stream (..), streamOfList, streamNext)
-import LangChain.Core.Runnables.Utils (addValues)
-import Data.Aeson (Value (..), FromJSON, fromJSON, Result (Success), ToJSON, toJSON, object, (.=))
-import Data.Aeson.Key qualified as Key
-import qualified Data.Aeson.KeyMap as KeyMap
-import Data.IORef (atomicModifyIORef', newIORef, readIORef)
-import Data.Map.Strict (Map)
-import qualified Data.Map.Strict as Map
-import Data.Text (Text)
-import qualified Data.Text as T
-import System.IO.Unsafe (unsafePerformIO)
+import LangChain.Core.Runnables.Iter (emptyStream, mapStream, streamOfList, streamToList)
+import LangChain.Core.Runnables.Types
+  ( BatchMode (..)
+  , BatchResult (..)
+  , Runnable (..)
+  , RunnablesError (..)
+  , ValueRunnable
+  , batchResultEither
+  )
+import LangChain.Core.Runnables.Utils (AddChunks (..), accumulateChunks)
+import LangChain.Core.Tracers.Schemas (Run (..), RunType (..))
+import LangChain.Core.Tracers.Stream.Source (Stream (..))
 
--- | One step of a graph: it takes a value and produces a value.
+-- The call interface ---------------------------------------------------------
+
+-- | Complete an absent or partial configuration with the defaults of
+-- 'ensureConfig'.
+completeConfig :: Maybe RunnableConfig -> RunnableConfig
+completeConfig = ensureConfig defaultRunnableConfig
+
+-- | Invoke a runnable on one input.
 --
--- The 'run' field is the optional configuration the runnable was created with,
--- and @invoke@ runs the step with a configuration, filling in the defaults of an
--- absent one. Invoking returns the output of the step, or the error it raised.
--- The runnable is parameterized by @c@, the type of a callback, so the
--- configuration it runs with is concrete and a batch can copy it once per
--- input.
-data Runnable i o c = Runnable
-  { -- | The optional configuration the runnable was created with.
-    run :: !(Maybe (RunnableConfig c))
-  , -- | The step the runnable runs: it takes a value and a configuration and
-    -- returns the output of the step on the right, or the error it raised on the
-    -- left, unchanged. The @invoke@ wrapper fills in the defaults of an absent
-    -- configuration before calling it.
-    step :: !(i -> RunnableConfig c -> Either Error o)
-  , -- | The optional custom stream, which overrides the default stream of one
-    -- chunk derived from the step's invoke. A generator lambda provides it so it
-    -- can yield its chunks one by one instead of a single accumulated value.
-    stream :: !(Maybe (RunnableConfig c -> i -> IO (Stream o)))
-  , -- | The optional custom batch, which overrides the default batch that runs the
-    -- step on each input at once. A sequence provides it so it invokes the batch of
-    -- each step in order, passing the outputs of one step to the next, instead of
-    -- batching the whole sequence as a single step.
-    customBatch :: !(Maybe (RunnableConfig c -> BatchMode -> [i] -> IO [BatchResult o]))
-  }
+-- An absent configuration is completed with the defaults of 'ensureConfig':
+-- no tag, no metadata, no callback, the recursion limit of twenty-five and no
+-- concurrency limit. The failure of the invoked code is raised unchanged.
+invoke :: Runnable i o -> i -> Maybe RunnableConfig -> IO o
+invoke runnable input config = runnableInvoke runnable input (completeConfig config)
 
--- | Wrap a plain function as a @Runnable@.
+-- | Batch a runnable over several inputs and return the outputs in input
+-- order.
 --
--- The runnable is created with no configuration and ignores the configuration it
--- is invoked with, so it runs the function on the input and returns its result.
-fromFunction :: (i -> o) -> Runnable i o c
-fromFunction function = Runnable Nothing (\input _config -> Right (function input)) Nothing Nothing
+-- The configuration is copied for each input with 'configsForBatch', so its
+-- run identifier applies to the first input only. Every input runs; then the
+-- failure of the first failed input, in input order, is raised.
+batch :: Runnable i o -> [i] -> Maybe RunnableConfig -> IO [o]
+batch runnable inputs config = do
+  results <- runnableBatch runnable (batchPairs inputs config) RaiseOnError
+  traverse (either throwIO pure . batchResultEither) results
 
--- | Accumulate the chunks yielded by a generator function into one value.
+-- | Batch a runnable over several inputs and keep each failure at its
+-- position, so one failed input leaves the others running.
+batchResults :: Runnable i o -> [i] -> Maybe RunnableConfig -> IO [BatchResult o]
+batchResults runnable inputs config =
+  runnableBatch runnable (batchPairs inputs config) ReturnErrors
+
+-- | Batch a runnable over inputs that each carry their own configuration.
 --
--- The method adds one chunk to an accumulator, keeping the chunk when the two
--- cannot be added; the default keeps the last chunk. 'Value' accumulates with
--- 'addValues', the way the chunks of a generator are merged.
-class AddChunks a where
-  -- | Add one chunk to an accumulator, keeping the chunk when they cannot be
-  -- added.
-  addChunks :: a -> a -> Either Error a
-  -- | Keep the chunk: the default when the two values cannot be added.
-  addChunks _ chunk = Right chunk
+-- This is the configuration-list form of Python's @batch@: each pair is one
+-- input and its configuration, so the two lists cannot differ in length.
+batchWithConfigs :: Runnable i o -> [(i, RunnableConfig)] -> BatchMode -> IO [BatchResult o]
+batchWithConfigs runnable pairs =
+  runnableBatch runnable [(input, completeConfig (Just config)) | (input, config) <- pairs]
 
-instance AddChunks Value where
-  addChunks = addValues
+-- | The inputs of a batch paired with the copies of one configuration.
+batchPairs :: [i] -> Maybe RunnableConfig -> [(i, RunnableConfig)]
+batchPairs inputs config =
+  zip inputs (configsForBatch (completeConfig config) (length inputs))
 
-instance AddChunks Int where
-  addChunks x chunk = Right (x + chunk)
+-- | Stream the output of one input.
+stream :: Runnable i o -> i -> Maybe RunnableConfig -> IO (Stream o)
+stream runnable input config = runnableStream runnable input (completeConfig config)
 
--- | The result of a lambda step.
+-- | Transform a stream of inputs into a stream of outputs.
+transform :: Runnable i o -> Stream i -> Maybe RunnableConfig -> IO (Stream o)
+transform runnable source config = runnableTransform runnable source (completeConfig config)
+
+-- Building a runnable --------------------------------------------------------
+
+-- | Build a runnable from its name and its invoke, with the default batch,
+-- stream and transform.
 --
--- A lambda function may return one of three results: a plain value, which is the
--- output of the step; a runnable, which is invoked recursively with the same
--- input and the recursion limit decreased by one; or the chunks of a generator
--- function, which are accumulated into the output for an invoke and yielded one
--- by one for a stream.
-data LambdaResult i o c
-  = -- | A plain value, the output of the step.
-    LambdaValue o
-  | -- | A runnable to be invoked recursively with the same input.
-    LambdaRunnable (Runnable i o c)
-  | -- | The chunks of a generator function.
-    LambdaChunks [o]
-
--- | Wrap a lambda function as a @Runnable@.
---
--- The lambda function takes a configuration and an input and returns a
--- 'LambdaResult'. When the result is a plain value it is returned as the output;
--- when it is a runnable, that runnable is invoked with the same input and the
--- recursion limit of the configuration decreased by one, and a recursion limit of
--- '0' raises an error; when it is the chunks of a generator function, they are
--- accumulated into the output for an invoke and yielded one by one for a stream.
-runnableLambda ::
-  AddChunks o =>
-  (RunnableConfig c -> i -> Either Error (LambdaResult i o c)) ->
-  Runnable i o c
-runnableLambda lambda =
+-- The invoke is used as given: it does not open a chain run by itself, so a
+-- runnable that reports to callbacks calls 'withChainRun' in its invoke, as
+-- 'runnableLambda' does.
+mkRunnable :: AddChunks i => Text -> (i -> RunnableConfig -> IO o) -> Runnable i o
+mkRunnable name call =
   Runnable
-    { run = Nothing
-    , step = \input config -> case lambda config input of
-        Left err -> Left err
-        Right (LambdaValue output) -> Right output
-        Right (LambdaRunnable r) -> invokeReturned r config input
-        Right (LambdaChunks chunks) -> Right (accumulateChunks chunks)
-    , stream = Just (\config input -> case lambda config input of
-        Left err -> throwIO err
-        Right (LambdaValue output) -> streamOfList [output]
-        Right (LambdaRunnable r) ->
-          let limit = recursionLimit config
-          in if limit <= 0
-               then throwIO (Error "Recursion limit reached.")
-               else runnableStream r (config { recursionLimit = limit - 1 }) input
-        Right (LambdaChunks chunks) -> streamOfList chunks
-      )
-    , customBatch = Nothing
-    }
-  where
-    -- | Invoke a runnable returned by a lambda, raising an error when the
-    -- recursion limit of the configuration is reached.
-    invokeReturned :: Runnable i o c -> RunnableConfig c -> i -> Either Error o
-    invokeReturned r config input =
-      let limit = recursionLimit config
-      in if limit <= 0
-           then Left (Error "Recursion limit reached.")
-           else invoke r (config { recursionLimit = limit - 1 }) input
-
--- | Wrap a generator function as a @Runnable@.
---
--- The generator function takes an input and returns the chunks it yields. On an
--- invoke the chunks are accumulated into the output with @accumulateChunks@; on
--- a stream they are yielded one by one, in the order of the list.
-runnableGenerator :: AddChunks o => (i -> [o]) -> Runnable i o c
-runnableGenerator generator =
-  Runnable
-    { run = Nothing
-    , step = \input _config -> Right (accumulateChunks (generator input))
-    , stream = Just (\_config input -> streamOfList (generator input))
-    , customBatch = Nothing
+    { runnableName = name
+    , runnableInvoke = call
+    , runnableBatch = defaultBatch call
+    , runnableStream = defaultStream call
+    , runnableTransform = defaultTransform (defaultStream call)
     }
 
--- | Accumulate the chunks of a generator function into one value.
---
--- The chunks are added with 'addChunks', keeping the chunk when the next one
--- cannot be added; the default keeps the last chunk. An empty list of chunks
--- raises an error.
-accumulateChunks :: AddChunks o => [o] -> o
-accumulateChunks chunks = case foldl' addChunk (Nothing :: Maybe o) chunks of
-  Nothing -> error "accumulateChunks: empty chunks"
-  Just value -> value
+-- | Give a runnable a name: its runs are named after it unless the
+-- configuration of the call carries a run name, which wins.
+withName :: Text -> Runnable i o -> Runnable i o
+withName name runnable =
+  Runnable
+    { runnableName = name
+    , runnableInvoke = \input config -> runnableInvoke runnable input (named config)
+    , runnableBatch = \pairs -> runnableBatch runnable [(input, named config) | (input, config) <- pairs]
+    , runnableStream = \input config -> runnableStream runnable input (named config)
+    , runnableTransform = \source config -> runnableTransform runnable source (named config)
+    }
   where
-    addChunk :: AddChunks o => Maybe o -> o -> Maybe o
-    addChunk acc chunk = case acc of
-      Nothing -> Just chunk
-      Just v -> case addChunks v chunk of
-        Right summed -> Just summed
-        Left _ -> Just chunk
+    named config = config {rcRunName = rcRunName config <|> Just name}
 
--- | Run a @Runnable@ with a value and a configuration.
+-- | The default batch over an invoke.
 --
--- The value is passed to the runnable's step together with the configuration, and
--- the result is the output of the step on the right, or the error it raised on the
--- left, unchanged. The configuration is not merged with the runnable's stored one;
--- the configuration passed here is the one the step runs with.
-invoke :: Runnable i o c -> RunnableConfig c -> i -> Either Error o
-invoke runnable config input = case runnable of
-  Runnable _ stepFn _ _ -> stepFn input config
+-- A single input is invoked on the calling thread. Several inputs run on
+-- threads, at most the maximum concurrency of the first configuration at once
+-- ('Nothing' starts one thread per input); each output is forced inside its
+-- thread and stored at the position of its input, so the order is the input
+-- order whatever the finish order. 'ReturnErrors' keeps each failure at its
+-- position; 'RaiseOnError' raises the failure of the first failed input in
+-- input order once every input has run.
+defaultBatch :: (i -> RunnableConfig -> IO o) -> [(i, RunnableConfig)] -> BatchMode -> IO [BatchResult o]
+defaultBatch call pairs mode = do
+  results <- case pairs of
+    [] -> pure []
+    [(input, config)] -> (: []) <$> attempt (input, config)
+    ((_, first) : _) -> forConcurrentlyBounded (rcMaxConcurrency first) pairs attempt
+  settleBatch mode results
+  where
+    attempt (input, config) = do
+      outcome <- try (call input config >>= evaluate)
+      pure (either BatchFailed BatchOk outcome)
+
+-- | Apply the batch mode to the results of a batch.
+settleBatch :: BatchMode -> [BatchResult o] -> IO [BatchResult o]
+settleBatch ReturnErrors results = pure results
+settleBatch RaiseOnError results =
+  case [failure | BatchFailed failure <- results] of
+    failure : _ -> throwIO failure
+    [] -> pure results
+
+-- | Run an action on every item on threads, at most @limit@ at once when a
+-- limit is given, and return the results in item order.
+forConcurrentlyBounded :: Maybe Int -> [a] -> (a -> IO b) -> IO [b]
+forConcurrentlyBounded limit items action = case limit of
+  Nothing -> forConcurrently items action
+  Just bound' -> do
+    semaphore <- newQSem (max 1 bound')
+    forConcurrently items (bracket_ (waitQSem semaphore) (signalQSem semaphore) . action)
+
+-- | The default stream over an invoke: one chunk holding the output.
+defaultStream :: (i -> RunnableConfig -> IO o) -> i -> RunnableConfig -> IO (Stream o)
+defaultStream call input config = do
+  output <- call input config
+  streamOfList [output]
+
+-- | The default transform over a stream function.
+--
+-- On the first read it consumes the whole input stream, adds its chunks with
+-- 'addChunks' while they are addable (keeping the later chunk when they are
+-- not) and streams the accumulated input. An empty input stream gives an empty
+-- output stream.
+defaultTransform :: AddChunks i => (i -> RunnableConfig -> IO (Stream o)) -> Stream i -> RunnableConfig -> IO (Stream o)
+defaultTransform streamFn source config =
+  lazyStream $ do
+    chunks <- streamToList source
+    case accumulateChunks chunks of
+      Nothing -> pure emptyStream
+      Just input -> streamFn input config
+
+-- | A stream that opens its source on the first read.
+lazyStream :: IO (Stream a) -> IO (Stream a)
+lazyStream open = do
+  opened <- newIORef Nothing
+  pure . Stream $ do
+    current <- readIORef opened
+    source <- case current of
+      Just source -> pure source
+      Nothing -> do
+        source <- open
+        writeIORef opened (Just source)
+        pure source
+    streamNext source
+
+-- The chain run of a call ----------------------------------------------------
+
+-- | Start the chain run of a configuration.
+--
+-- The callback manager is the one of the configuration. The run identifier of
+-- the configuration, when there is one, is the identifier of this run, not of
+-- its parent: the parent comes from the callbacks only. The run is named by the
+-- run name of the configuration, or else by the given name.
+startChainRun :: RunnableConfig -> Text -> Value -> IO RunManager
+startChainRun config name inputs =
+  onChainStart manager options (object ["name" .= runName]) inputs
+  where
+    manager = configCallbackManager config {rcRunId = Nothing}
+    runName = fromMaybe name (rcRunName config)
+    options =
+      defaultStartOptions
+        { startRunId = rcRunId config
+        , startRunName = Just runName
+        }
 
 -- | Run a body under one chain run of the callbacks of a configuration.
 --
--- The run is named by the given name and starts from the callbacks, tags,
--- metadata and run identifier of the configuration. The body receives the run
--- manager and the configuration of a child run: its callbacks are replaced by
--- the child manager of the run, with an optional tag, and its run identifier is
--- cleared so the child starts its own run. On success the output of the body is
--- reported with 'chainEnd'; on failure the failure is reported with
--- 'chainError' and rethrown, so the caller sees the same failure.
-withChainRun ::
-  ToJSON a =>
-  RunnableConfig CallbackHandler ->
+-- The run starts with the given name and inputs; the body receives its run
+-- manager, from which 'childConfig' builds the configuration of each nested
+-- call. The forced output of the body is reported with 'chainEnd' through the
+-- encoder; a failure is reported with 'chainError' and raised unchanged.
+withChainRun :: RunnableConfig -> Text -> Value -> (a -> Value) -> (RunManager -> IO a) -> IO a
+withChainRun config name inputs encode body = do
+  run <- startChainRun config name inputs
+  outcome <- try (body run >>= evaluate)
+  case outcome of
+    Right output -> do
+      chainEnd run (encode output)
+      pure output
+    Left failure -> do
+      chainError run (failure :: SomeException)
+      throwIO failure
+
+-- | Run a stream under one chain run of the callbacks of a configuration.
+--
+-- The run starts when the stream is opened. The chunks the stream yields are
+-- added with 'addChunks', and the accumulated output is reported with
+-- 'chainEnd' when the stream ends; a failure while opening or reading is
+-- reported with 'chainError' and raised, and the stream then ends.
+streamWithChainRun ::
+  AddChunks o =>
+  RunnableConfig ->
   Text ->
   Value ->
-  Maybe Text ->
-  (RunManager -> RunnableConfig CallbackHandler -> IO a) ->
-  IO a
-withChainRun config name inputs childTag body = do
-  manager <-
-    onChainStart
-      (configCallbackManager config)
-      startOptions
-      (object ["name" .= name])
-      inputs
-  let childConfig = config
-        { callbacks = managerHandlers (childManager manager childTag)
-        , runId = Nothing
-        }
-  outcome <- try (body manager childConfig)
-  case outcome of
-    Right result -> chainEnd manager (toJSON result) >> pure result
-    Left failure -> chainError manager failure >> throwIO failure
-  where
-    startOptions =
-      defaultStartOptions
-        { startRunId =
-            case runId config of
-              Just identifier -> Just (RunId identifier)
-              Nothing -> Nothing
-          }
+  (o -> Value) ->
+  (RunManager -> IO (Stream o)) ->
+  IO (Stream o)
+streamWithChainRun config name inputs encode body = do
+  run <- startChainRun config name inputs
+  opened <- try (body run)
+  case opened of
+    Left failure -> do
+      chainError run (failure :: SomeException)
+      throwIO failure
+    Right source -> do
+      state <- newIORef (Just Nothing)
+      pure . Stream $ do
+        current <- readIORef state
+        case current of
+          Nothing -> pure Nothing
+          Just accumulated -> do
+            item <- try (streamNext source)
+            case item of
+              Left failure -> do
+                writeIORef state Nothing
+                chainError run (failure :: SomeException)
+                throwIO failure
+              Right Nothing -> do
+                writeIORef state Nothing
+                chainEnd run (maybe Null encode accumulated)
+                pure Nothing
+              Right (Just chunk) -> do
+                let accumulated' = case accumulated of
+                      Nothing -> chunk
+                      Just acc -> fromMaybe chunk (addChunks acc chunk)
+                writeIORef state (Just (Just accumulated'))
+                pure (Just chunk)
 
--- | The record of one run, as received by the lifecycle listeners.
---
--- A run is identified by its @RunId@ and its name, and carries the input it was
--- started with, the output it produced when it ended, the failure it raised when
--- it failed, and the tags and metadata of its run. The output and the failure are
--- 'Nothing' until the run ends or fails.
-data Run = Run
-  { -- | The identifier of the run.
-    runIdentifier :: !RunId
-  , -- | The name of the run.
-    runName :: !Text
-  , -- | The input the run was started with.
-    runInput :: !Value
-  , -- | The output the run produced when it ended.
-    runOutput :: !(Maybe Value)
-  , -- | The failure the run raised when it failed.
-    runError :: !(Maybe SomeException)
-  , -- | The tags of the run.
-    runTags :: ![Text]
-  , -- | The metadata of the run.
-    runMetadata :: !(Map Text Value)
-  }
+-- | The configuration of a nested call: the configuration of the call with its
+-- callbacks replaced by the child manager of the run, with an optional tag
+-- that the child gets and does not pass on. The run name and the run
+-- identifier are cleared, so the nested call starts its own run.
+childConfig :: RunManager -> Maybe Text -> RunnableConfig -> RunnableConfig
+childConfig run tag = patchConfig (callbacksPatch run tag)
 
--- | The lifecycle listeners of a run.
---
--- Each listener receives the @Run@ of the run it is attached to: the start
--- listener before the run, the end listener with the output, and the error
--- listener with the failure. A listener is a function, so it can record the runs
--- it is given.
-data RootListeners = RootListeners
-  { -- | The listener called before the run starts.
-    onStart :: Run -> IO ()
-  , -- | The listener called after the run ends, with its output.
-    onEnd :: Run -> IO ()
-  , -- | The listener called when the run fails, with its failure.
-    onError :: Run -> IO ()
-  }
-
--- | Build the callback handler that fires the lifecycle listeners of the root
--- run of a run tree.
---
--- The tracer records the first run it sees and calls the start listener with it;
--- it then calls the end listener with the run and its output, or the error
--- listener with the run and its failure, only for that root run. Runs other than
--- the root (the children of the run tree) are ignored.
-rootListenersTracer :: RootListeners -> IO CallbackHandler
-rootListenersTracer listeners = do
-  rootRef <- newIORef (Nothing :: Maybe Run)
-  pure CallbackHandler
-    { handlerName = "rootListenersTracer"
-    , handlerIgnore = defaultHandlerIgnore
-    , handlerRaiseError = False
-    , handlerOn = \event ->
-        case event of
-          EvChainStart meta serialized input -> do
-            current <- readIORef rootRef
-            case current of
-              Nothing ->
-                let run =
-                      Run
-                        { runIdentifier = eventRunId meta
-                        , runName = runNameOf serialized
-                        , runInput = input
-                        , runOutput = Nothing
-                        , runError = Nothing
-                        , runTags = eventTags meta
-                        , runMetadata = eventMetadata meta
-                        }
-                in atomicModifyIORef' rootRef (\_ -> (Just run, Just run))
-                   >> onStart listeners run
-              Just _ -> pure ()
-          EvChainEnd meta output -> do
-            current <- readIORef rootRef
-            case current of
-              Just root
-                | eventRunId meta == runIdentifier root ->
-                    onEnd listeners (root { runOutput = Just output })
-              _ -> pure ()
-          EvChainError meta failure -> do
-            current <- readIORef rootRef
-            case current of
-              Just root
-                | eventRunId meta == runIdentifier root ->
-                    onError listeners (root { runError = Just failure })
-              _ -> pure ()
+-- | The patch that replaces the callbacks with a child manager.
+callbacksPatch :: RunManager -> Maybe Text -> ConfigPatch
+callbacksPatch run tag =
+  ConfigPatch
+    { patchCallbacks = Just (childManager run tag)
+    , patchRecursionLimit = Nothing
+    , patchMaxConcurrency = Nothing
+    , patchRunName = Nothing
+    , patchConfigurable = Map.empty
     }
-  where
-    -- | The name of a run, read from the serialized chain it was started with.
-    runNameOf :: Value -> Text
-    runNameOf (Object m) = case KeyMap.lookup (Key.fromText "name") m of
-      Just (String name) -> name
-      _ -> "unknown"
-    runNameOf _ = "unknown"
 
--- | Attach lifecycle listeners to a runnable, naming the run it wraps.
+-- | The JSON text of a value, for a message.
+jsonText :: ToJSON a => a -> Text
+jsonText = LazyText.toStrict . encodeToLazyText
+
+-- Lambdas and generators -----------------------------------------------------
+
+-- | What a lambda returns: a value; a runnable, which is invoked on the same
+-- input with the recursion limit decreased by one; or the chunks of a
+-- generator function, which are added up on invoke and yielded one by one on
+-- stream.
+data LambdaResult i o
+  = -- | The output.
+    LambdaValue o
+  | -- | A runnable to invoke on the same input.
+    LambdaRunnable (Runnable i o)
+  | -- | The chunks of a generator function, in order.
+    LambdaChunks [o]
+
+-- | Wrap a function of the input and the configuration as a runnable named
+-- @RunnableLambda@.
 --
--- The listeners are fired by the 'rootListenersTracer' attached to the
--- configuration of the run the wrapped runnable runs in: the start listener
--- before the call, the end listener with the output, and the error listener with
--- the failure. The tracer is appended to the callbacks of the configuration, so
--- the callbacks already present are kept. The run is started with the given name
--- and the wrapped runnable is invoked with the child configuration of the run, so
--- the listeners fire for the run of the whole wrapped runnable, and still inside
--- an existing chain group.
-withListeners ::
-  (ToJSON i, ToJSON o) =>
-  Text ->
-  RootListeners ->
-  Runnable i o CallbackHandler ->
-  Runnable i o CallbackHandler
-withListeners name listeners inner =
+-- The function receives the input and the configuration of a child of the
+-- lambda's run.
+runnableLambda ::
+  (ToJSON i, ToJSON o, AddChunks i, AddChunks o) =>
+  (i -> RunnableConfig -> IO o) ->
+  Runnable i o
+runnableLambda function = runnableLambdaResult (\input config -> LambdaValue <$> function input config)
+
+-- | Wrap a function that returns a 'LambdaResult' as a runnable named
+-- @RunnableLambda@, following @RunnableLambda@ of @runnables/base.py@.
+--
+-- A returned runnable is invoked on the same input with the recursion limit
+-- decreased by one; at a recursion limit of @0@ the call fails with
+-- 'RecursionLimitReached'. Returned chunks are added with 'addChunks' on
+-- invoke and yielded one by one on stream; no chunk fails with 'EmptyChunks'.
+runnableLambdaResult ::
+  (ToJSON i, ToJSON o, AddChunks i, AddChunks o) =>
+  (i -> RunnableConfig -> IO (LambdaResult i o)) ->
+  Runnable i o
+runnableLambdaResult function =
   Runnable
-    { run = Nothing
-    , step = \input config ->
-        unsafePerformIO $ do
-          tracer <- rootListenersTracer listeners
-          let listenerConfig = config { callbacks = callbacks config ++ [tracer] }
-          outcome <-
-            try
-              ( withChainRun listenerConfig name (toJSON input) Nothing
-                  (\_manager childConfig ->
-                   case invoke inner childConfig input of
-                     Right value -> pure value
-                     Left err -> throwIO err) )
-          case outcome of
-            Right value -> pure (Right value)
-            Left failure -> pure (Left (errorOf failure))
-    , stream = Nothing
-    , customBatch = Nothing
+    { runnableName = name
+    , runnableInvoke = call
+    , runnableBatch = defaultBatch call
+    , runnableStream = streamIt
+    , runnableTransform = defaultTransform streamIt
     }
+  where
+    name = "RunnableLambda"
+    call input config =
+      withChainRun config name (toJSON input) toJSON $ \run -> do
+        result <- function input (childConfig run Nothing config)
+        case result of
+          LambdaValue output -> pure output
+          LambdaRunnable inner -> do
+            config' <- recursionConfig run input config
+            runnableInvoke inner input config'
+          LambdaChunks chunks ->
+            maybe (throwIO (EmptyChunks name)) pure (accumulateChunks chunks)
+    streamIt input config =
+      streamWithChainRun config name (toJSON input) toJSON $ \run -> do
+        result <- function input (childConfig run Nothing config)
+        case result of
+          LambdaValue output -> streamOfList [output]
+          LambdaRunnable inner -> do
+            config' <- recursionConfig run input config
+            runnableStream inner input config'
+          LambdaChunks chunks -> streamOfList chunks
+    recursionConfig run input config = do
+      let limit = configRecursionLimit config
+      when (limit <= 0) $
+        throwIO (RecursionLimitReached name (jsonText input))
+      pure
+        ( patchConfig
+            (callbacksPatch run Nothing) {patchRecursionLimit = Just (limit - 1)}
+            config
+        )
 
--- | The runnable error carried by a failure of a listener run, or a default one
--- when the failure is not a runnable error.
-errorOf :: SomeException -> Error
-errorOf failure = case fromException failure of
-  Just err -> err
-  Nothing -> Error "Unknown listener failure"
-
--- | A @Runnable@ that takes and returns a 'Value'.
+-- | Wrap a stream function as a runnable named @RunnableGenerator@, following
+-- @RunnableGenerator@ of @runnables/base.py@.
 --
--- The 'Value' is the generic value of "aeson", which stands in for the generic
--- value of "data-data" (the original LangGraph type), since "data-data" is not
--- available to build this package here.
-type ValueRunnable = Runnable Value Value ()
+-- The function reads the input stream and returns the output stream; the
+-- transform hands it the input stream as it is, so it can emit a chunk before
+-- its input ends. The stream of one input gives the function a stream of that
+-- input, and the invocation adds every output chunk with 'LangChain.Core.Runnables.Utils.addValues'; no chunk
+-- fails with 'EmptyChunks'.
+runnableGenerator :: (Stream Value -> RunnableConfig -> IO (Stream Value)) -> ValueRunnable
+runnableGenerator generator =
+  Runnable
+    { runnableName = name
+    , runnableInvoke = call
+    , runnableBatch = defaultBatch call
+    , runnableStream = \input config -> do
+        source <- streamOfList [input]
+        transformIt input source config
+    , runnableTransform = transformIt Null
+    }
+  where
+    name = "RunnableGenerator"
+    transformIt reported source config =
+      streamWithChainRun config name reported id $ \run ->
+        generator source (childConfig run Nothing config)
+    call input config =
+      withChainRun config name input id $ \run -> do
+        source <- streamOfList [input]
+        output <- generator source (childConfig run Nothing config)
+        chunks <- streamToList output
+        maybe (throwIO (EmptyChunks name)) pure (accumulateChunks chunks)
 
--- | Convert a typed runnable into a 'ValueRunnable'.
+-- Values ---------------------------------------------------------------------
+
+-- | Convert a typed runnable into a runnable over JSON values.
 --
--- The 'ValueRunnable' takes and returns the generic value of "aeson": the input
--- value is parsed with the input type and the output is encoded with the output
--- type, so a typed step can enter a chain of values. For 'Value' itself the
--- "aeson" instances are the identity, so a chain of value steps pays nothing.
--- The optional configuration the runnable was created with is carried over to
--- the value runnable.
-toValue :: (FromJSON i, ToJSON o) => Runnable i o () -> ValueRunnable
+-- The input value is parsed with the input type, a value that does not parse
+-- failing with 'InputParse', and the output is encoded with the output type.
+-- The name, the batch and the stream of the typed runnable are kept; the
+-- transform adds the input values with 'LangChain.Core.Runnables.Utils.addValues' before parsing them.
+toValue :: (FromJSON i, ToJSON o) => Runnable i o -> ValueRunnable
 toValue runnable =
-  Runnable (run runnable) step (toValueStream (stream runnable)) Nothing
+  Runnable
+    { runnableName = runnableName runnable
+    , runnableInvoke = \value config -> do
+        input <- parseInput value
+        toJSON <$> runnableInvoke runnable input config
+    , runnableBatch = batchValues
+    , runnableStream = streamValue
+    , runnableTransform = defaultTransform streamValue
+    }
   where
-    step :: Value -> RunnableConfig () -> Either Error Value
-    step input config = case fromJSON input of
-      Success typedInput -> case invoke runnable config typedInput of
-        Right output -> Right (toJSON output)
-        Left err -> Left err
-      -- The input is not a JSON value of the input type of the runnable.
-      _ -> Left (Error "Cannot parse the input of the typed runnable.")
-    -- | Carry the optional custom stream over, adapted to the generic value: the
-    -- input value is parsed with the input type and every output chunk is encoded
-    -- with the output type.
-    toValueStream :: (FromJSON i, ToJSON o) => Maybe (RunnableConfig () -> i -> IO (Stream o))
-                  -> Maybe (RunnableConfig () -> Value -> IO (Stream Value))
-    toValueStream customStream = case customStream of
-      Nothing -> Nothing
-      Just customStreamFn -> Just $ \config value -> case fromJSON value of
-        Success typedInput -> do
-          stream <- customStreamFn config typedInput
-          pure (mapStream (\chunk -> toJSON chunk) stream)
-        -- The input is not a JSON value of the input type of the runnable.
-        _ -> streamOfList []
+    parseInput value = case fromJSON value of
+      Success input -> pure input
+      Error message -> throwIO (InputParse (runnableName runnable) (Text.pack message))
+    parseEither value = case fromJSON value of
+      Success input -> Right input
+      Error message -> Left (InputParse (runnableName runnable) (Text.pack message))
+    streamValue value config = do
+      input <- parseInput value
+      mapStream toJSON <$> runnableStream runnable input config
+    batchValues pairs mode =
+      case traverse (\(value, config) -> (,config) <$> parseEither value) pairs of
+        Right typed -> map (fmap toJSON) <$> runnableBatch runnable typed mode
+        Left _ -> do
+          let parsed = [(parseEither value, config) | (value, config) <- pairs]
+          results <- runnableBatch runnable [(input, config) | (Right input, config) <- parsed] ReturnErrors
+          settleBatch mode (mergeParsed parsed results)
+    mergeParsed ((Left failure, _) : rest) results =
+      BatchFailed (toException failure) : mergeParsed rest results
+    mergeParsed ((Right _, _) : rest) (result : results) =
+      fmap toJSON result : mergeParsed rest results
+    mergeParsed _ _ = []
 
--- | How a batch of values runs.
-data BatchMode
-  = -- | Run every input and, on the first failure, rethrow the error it raised,
-    -- in the order of the batch.
-    RaiseOnError
-  | -- | Run every input and keep each position, a failed position holding the
-    -- error it raised, so one failure leaves the others running.
-    ReturnErrors
-  deriving stock (Eq, Show)
+-- Sequences ------------------------------------------------------------------
 
--- | The result of one value in a batch.
---
--- A position holds the output of one value, and a failed position holds the error
--- that value raised, so a single failure leaves its position failed without
--- stopping the others.
-data BatchResult o
-  = -- | The output of the value.
-    BatchOk o
-  | -- | The error the value raised.
-    BatchFailed Error
-  deriving stock (Eq, Show)
+-- | A sequence of value runnables: the output of one step is the input of the
+-- next. A sequence has at least one step, so its first and last steps always
+-- exist; composing two sequences with 'sequenceConcat' (or '<>') flattens
+-- them into one.
+newtype RunnableSequence = RunnableSequence (NonEmpty ValueRunnable)
 
--- | The result of running a step on one value of a batch.
---
--- The output of the step is wrapped in 'BatchOk', or the error it raised in
--- 'BatchFailed', so a batch keeps one position per value whatever the outcome.
-runStep :: Runnable i o c -> RunnableConfig c -> i -> BatchResult o
-runStep runnable config input = case invoke runnable config input of
-  Right output -> BatchOk output
-  Left err -> BatchFailed err
+-- | Composing sequences flattens them.
+instance Semigroup RunnableSequence where
+  (<>) = sequenceConcat
 
--- | Run one chunk of a batch: the step on each (configuration, input) pair at once,
--- waiting for every pair to settle, so at most the chunk size runs concurrently.
-runChunk :: Runnable i o c -> [(RunnableConfig c, i)] -> IO [BatchResult o]
-runChunk runnable group = do
-  as <- mapM (\(cfg, input) -> async (pure (runStep runnable cfg input))) group
-  mapM wait as
+-- | Build a sequence from its steps, in the order they run.
+runnableSequence :: NonEmpty ValueRunnable -> RunnableSequence
+runnableSequence = RunnableSequence
 
--- | Split a list into chunks of at most @n@ elements, keeping the order.
-chunksOf :: Int -> [a] -> [[a]]
-chunksOf n = reverse . go []
-  where
-    go acc [] = acc
-    go acc rest =
-      let (g, rest') = splitAt n rest
-      in go (g : acc) rest'
-
--- | The primitive batch: it runs the runnable's step on every input, at most the
--- concurrency limit of the configuration at once, with the configuration of each
--- position, and returns one result per position, in the order of the inputs. A
--- failed step is a 'BatchFailed' at its position; the other steps still run. A
--- single input is invoked on the calling thread.
-defaultBatch :: Runnable i o c -> [RunnableConfig c] -> [i] -> IO [BatchResult o]
-defaultBatch runnable configs inputs =
-  case zip configs inputs of
-    [] -> pure []
-    [(cfg, input)] -> pure [runStep runnable cfg input]
-    _ -> do
-      limit <- case configs of
-        (cfg:_) -> pure (concurrencyLimit cfg)
-        [] -> pure Nothing
-      pairs <- pure (zip configs inputs)
-      chunk <- case limit of
-        Nothing -> pure (length pairs)
-        Just n -> pure (max 1 n)
-      go (chunksOf chunk pairs)
-      where
-        go cs = case cs of
-          [] -> pure []
-          (ch:chs) -> do
-            r <- runChunk runnable ch
-            rest <- go chs
-            pure (r ++ rest)
-
--- | The first error of a batch of results, in the order of the batch.
-firstBatchFailure :: [BatchResult o] -> Maybe Error
-firstBatchFailure = go
-  where
-    go [] = Nothing
-    go (BatchFailed err:_) = Just err
-    go (BatchOk _ : rest) = go rest
-
--- | Fold a batch of results into the outputs in order, or the first error raised.
-foldBatchResults :: [BatchResult o] -> Either Error [o]
-foldBatchResults = go []
-  where
-    go acc [] = Right (reverse acc)
-    go acc (BatchOk out : rest) = go (out : acc) rest
-    go _ (BatchFailed err : _) = Left err
-
--- | Run a batch with a configuration, in a mode. 'ReturnErrors' returns one slot
--- per input, in order, with a failed slot holding the error it raised;
--- @RaiseOnError@ rethrows the first failure, in the order of the batch. A
--- runnable that carries a custom batch, such as a sequence, runs it instead of the
--- default batch, so it can invoke the batch of each of its steps in order.
-batchResults :: Runnable i o c -> RunnableConfig c -> BatchMode -> [i] -> IO [BatchResult o]
-batchResults runnable config mode inputs = case customBatch runnable of
-  Just customBatch -> customBatch config mode inputs
-  Nothing -> do
-    results <- defaultBatch runnable (configsForBatch config inputs) inputs
-    case mode of
-      ReturnErrors -> pure results
-      RaiseOnError -> case firstBatchFailure results of
-        Nothing -> pure results
-        Just err -> throwIO err
-
--- | Run a batch and return the outputs in the order of the inputs, or the first
--- error the batch raised, on the left.
-batch :: Runnable i o c -> RunnableConfig c -> [i] -> IO (Either Error [o])
-batch runnable config inputs = do
-  results <- batchResults runnable config ReturnErrors inputs
-  pure (foldBatchResults results)
-
--- | Stream a @Runnable@ with a value and a configuration.
---
--- The default stream is one chunk holding the result of the invoke: the value is
--- passed to the runnable's step with the configuration, and the output is yielded
--- as the single chunk of the stream. A step that fails raises the error it
--- raised, as 'batch' does with @RaiseOnError@.
-runnableStream :: Runnable i o c -> RunnableConfig c -> i -> IO (Stream o)
-runnableStream runnable config input = case stream runnable of
-  Just customStream -> customStream config input
-  -- | The default stream is one chunk holding the result of the invoke.
-  Nothing -> case invoke runnable config input of
-    Right output -> streamOfList [output]
-    Left err -> throwIO err
-
--- | Transform a stream of values into a stream of outputs.
---
--- The default transform buffers the input stream and accumulates every chunk with
--- 'addValues', keeping the last chunk when the next one cannot be added, then
--- streams the accumulated value through 'runnableStream'. An empty stream yields
--- an empty stream. The input is of type 'Value' so the chunks can be added.
-runnableTransform :: Runnable Value o c -> RunnableConfig c -> Stream Value -> IO (Stream o)
-runnableTransform runnable config stream = do
-  chunks <- readStream stream
-  case chunks of
-    [] -> streamOfList []
-    _ -> runnableStream runnable config (accumulateValues chunks)
-
--- | Read every item of a stream, in order.
-readStream :: Stream a -> IO [a]
-readStream stream = do
-  item <- streamNext stream
-  case item of
-    Nothing -> pure []
-    Just x -> do
-      rest <- readStream stream
-      pure (x : rest)
-
--- | Build a stream that applies a function to every item of a stream.
---
--- The stream is a pull stream, so each read advances the input stream by one
--- item and applies the function to it, keeping the order and the end.
-mapStream :: (a -> b) -> Stream a -> Stream b
-mapStream function stream =
-  Stream (do
-    item <- streamNext stream
-    case item of
-      Nothing -> pure Nothing
-      Just x -> pure (Just (function x))
-    )
-
--- | Accumulate the chunks of a value stream into one value with 'addValues',
--- keeping the last chunk whenever the next one cannot be added.
-accumulateValues :: [Value] -> Value
-accumulateValues chunks = case foldl' addChunk (Nothing :: Maybe Value) chunks of
-  Nothing -> Null
-  Just value -> value
-  where
-    addChunk :: Maybe Value -> Value -> Maybe Value
-    addChunk acc chunk = case acc of
-      Nothing -> Just chunk
-      Just v -> case addValues v chunk of
-        Right summed -> Just summed
-        Left _ -> Just chunk
-
--- | A sequence of runnables: the output of one is the input of the next.
---
--- The steps of the sequence are the value runnables in the order they run; the
--- first step, the middle steps and the last step are derived from the list. The
--- type of the intermediate values is unknown to the top level, so every step
--- takes and returns the generic value, the way the middle steps of a sequence
--- do. The sequence is invoked by passing the output of each step to the next,
--- its batch invokes the batch of each step in order, and its stream pipes the
--- transform of each step into the next.
-data RunnableSequence = RunnableSequence
-  { -- | All the steps of the sequence, in the order they run.
-    sequenceSteps :: [ValueRunnable]
-  }
-
--- | Build a sequence from a list of value runnables.
---
--- The steps run in the order of the list. An empty list raises an error: a
--- sequence needs at least one step.
-runnableSequence :: [ValueRunnable] -> RunnableSequence
-runnableSequence steps = case steps of
-  [] -> error "runnableSequence: a sequence needs at least one step"
-  _ -> RunnableSequence steps
-
--- | The first step of the sequence.
-sequenceFirst :: RunnableSequence -> ValueRunnable
-sequenceFirst s = case sequenceSteps s of
-  (first : _) -> first
-  [] -> error "sequenceFirst: the sequence has no steps"
-
--- | The middle steps of the sequence, between the first and the last step.
-sequenceMiddle :: RunnableSequence -> [ValueRunnable]
-sequenceMiddle = init . drop 1 . sequenceSteps
-
--- | The last step of the sequence.
-sequenceLast :: RunnableSequence -> ValueRunnable
-sequenceLast = last . sequenceSteps
-
--- | Compose two sequences into one, the output of one being the input of the
--- next.
---
--- The two sequences are flattened into one, keeping the order: the steps of the
--- left sequence are followed by the steps of the right sequence, so the first
--- step is the first step of the left, the middle steps are the middle steps of
--- the left followed by the first and middle steps of the right, and the last
--- step is the last step of the right.
+-- | Compose two sequences into one: the first step is the first step of the
+-- left sequence, the middle steps are the middle steps of the left followed by
+-- the first and middle steps of the right, and the last step is the last step
+-- of the right.
 sequenceConcat :: RunnableSequence -> RunnableSequence -> RunnableSequence
-sequenceConcat left right = RunnableSequence (sequenceSteps left ++ sequenceSteps right)
+sequenceConcat (RunnableSequence left) (RunnableSequence right) =
+  RunnableSequence (left <> right)
 
--- | The value runnable of a sequence: it runs every step in order, passing the
--- output of each step to the next, and returns the output of the last step. Its
--- batch invokes the batch of each step in order, passing the outputs of one step
--- to the next, and its stream pipes the transform of each step into the next.
+-- | Every step of the sequence, in the order they run.
+sequenceSteps :: RunnableSequence -> NonEmpty ValueRunnable
+sequenceSteps (RunnableSequence steps) = steps
+
+-- | The first step.
+sequenceFirst :: RunnableSequence -> ValueRunnable
+sequenceFirst = NonEmpty.head . sequenceSteps
+
+-- | The steps between the first and the last; none for one or two steps.
+sequenceMiddle :: RunnableSequence -> [ValueRunnable]
+sequenceMiddle sequence' = case sequenceSteps sequence' of
+  _ :| rest -> take (length rest - 1) rest
+
+-- | The last step; the first step for a sequence of one step.
+sequenceLast :: RunnableSequence -> ValueRunnable
+sequenceLast = NonEmpty.last . sequenceSteps
+
+-- | The runnable of a sequence, named @RunnableSequence@.
+--
+-- The invoke opens one run and invokes each step in order with the tag
+-- @seq:step:<n>@, @n@ counted from one. The batch opens one run per input and
+-- invokes the batch of each step on the outputs of the previous one; a failed
+-- input keeps its failure and leaves the later steps, and with 'RaiseOnError'
+-- the first failure of a step ends the batch. The stream pipes the transform of
+-- each step into the next.
 sequenceToValue :: RunnableSequence -> ValueRunnable
-sequenceToValue s =
+sequenceToValue sequence' =
   Runnable
-    { run = Nothing
-    , step = \input config -> foldStepResults (sequenceSteps s) input config
-    , stream = Just (sequenceStream s)
-    , customBatch = Just (sequenceBatch s)
+    { runnableName = name
+    , runnableInvoke = call
+    , runnableBatch = batchSteps
+    , runnableStream = \input config -> do
+        source <- streamOfList [input]
+        pipe input source config
+    , runnableTransform = pipe Null
     }
   where
-    -- | Run the steps in order, passing the output of each step to the next,
-    -- returning the output of the last step or the first error a step raised.
-    foldStepResults :: [ValueRunnable] -> Value -> RunnableConfig () -> Either Error Value
-    foldStepResults [] input _config = Right input
-    foldStepResults (step : rest) input config =
-      case invoke step config input of
-        Right output -> foldStepResults rest output config
-        Left err -> Left err
+    name = "RunnableSequence"
+    steps = zip [1 :: Int ..] (toList (sequenceSteps sequence'))
+    stepTag n = Just ("seq:step:" <> Text.pack (show n))
+    call input config =
+      withChainRun config name input id $ \run ->
+        foldM
+          (\value (n, step) -> runnableInvoke step value (childConfig run (stepTag n) config))
+          input
+          steps
+    pipe reported source config =
+      streamWithChainRun config name reported id $ \run ->
+        foldM
+          (\current (n, step) -> runnableTransform step current (childConfig run (stepTag n) config))
+          source
+          steps
+    batchSteps pairs mode = do
+      runs <- forM pairs (\(input, config) -> startChainRun config name input)
+      let initial = [Right input | (input, _) <- pairs]
+      final <- runSteps runs (map snd pairs) mode initial steps
+      forM_ (zip runs final) $ \(run, outcome) -> case outcome of
+        Right output -> chainEnd run output
+        Left failure -> chainError run failure
+      settleBatch mode (map (either BatchFailed BatchOk) final)
+    runSteps _ _ _ states [] = pure states
+    runSteps runs configs mode states ((n, step) : rest) = do
+      let pending =
+            [ (value, childConfig run (stepTag n) config)
+            | (Right value, run, config) <- zip3 states runs configs
+            ]
+      results <- runnableBatch step pending ReturnErrors
+      let states' = mergeStep states results
+          failed = not (null [() | Left _ <- states'])
+      case mode of
+        RaiseOnError | failed -> pure states'
+        _ -> runSteps runs configs mode states' rest
+    mergeStep (Left failure : rest) results = Left failure : mergeStep rest results
+    mergeStep (Right _ : rest) (result : results) = batchResultEither result : mergeStep rest results
+    mergeStep _ _ = []
 
--- | Batch a sequence step by step: invoke the batch of each step in order,
--- passing the outputs of one step to the next, so every step receives every
--- input and the order of the batch is preserved. In 'ReturnErrors' mode a failed
--- input keeps its position with the error the first step that failed on it
--- raised, and the later steps only receive the inputs the earlier steps kept.
--- In @RaiseOnError@ mode the first failure a step raised is rethrown at once.
-sequenceBatch :: RunnableSequence -> RunnableConfig () -> BatchMode -> [Value] -> IO [BatchResult Value]
-sequenceBatch s config mode inputs =
-  go (sequenceSteps s) (map BatchOk inputs)
-  where
-    go [] state = pure state
-    go (step:rest) state = do
-      let okInputs = [value | BatchOk value <- state]
-      results <- batchResults step config mode okInputs
-      go rest (mergeState state results)
+-- Each element of a list -----------------------------------------------------
 
--- | Merge the results of one step of a sequence batch into the running state of
--- the batch: the positions the step failed on hold its errors, the positions it
--- kept hold its outputs, and the positions a previous step failed on are kept, so
--- one failure leaves its position failed without stopping the others.
-mergeState :: [BatchResult o] -> [BatchResult o] -> [BatchResult o]
-mergeState state results = reverse $ go state results []
-  where
-    go [] [] acc = acc
-    go (BatchFailed err: rest) restResults acc = go rest restResults (BatchFailed err : acc)
-    go (BatchOk _: rest) (result: restResults) acc = go rest restResults (result : acc)
-    go _ _ _ = error "mergeState: the results of a step do not match its inputs"
-
--- | Stream a sequence by piping the transform of each step into the next: the
--- input stream is the single input, and the transform of every step is applied
--- to the stream the previous step produced, so a step that can emit before its
--- input ends streams its chunks one by one.
-sequenceStream :: RunnableSequence -> RunnableConfig () -> Value -> IO (Stream Value)
-sequenceStream s config input = do
-  stream <- streamOfList [input]
-  go (sequenceSteps s) stream
-  where
-    go [] stream = pure stream
-    go (step:rest) stream = do
-      transformed <- runnableTransform step config stream
-      go rest transformed
-
--- | Map a runnable over a sequence of inputs.
+-- | Apply a runnable to each element of a list, following @RunnableEach@ of
+-- @runnables/base.py@.
 --
--- The bound runnable is applied to every element of the input list, and the
--- result is the list of outputs in the order of the inputs. Each element is
--- invoked through the bound runnable, so its configuration and errors are
--- preserved.
-runnableEach :: Runnable i o c -> Runnable [i] [o] c
-runnableEach bound =
-  Runnable
-    { run = Nothing
-    , step = \inputs config -> mapElements inputs config
-    , stream = Nothing
-    , customBatch = Nothing
-    }
+-- The runnable is named @RunnableEach\<name\>@. Its invoke opens one run and
+-- passes the elements to the batch of the bound runnable with a child
+-- configuration, so the bound runnable's own batch and the concurrency limit
+-- apply. An input that is not a list fails with 'NotASequence'.
+runnableEach :: ValueRunnable -> ValueRunnable
+runnableEach inner = mkRunnable name call
   where
-    -- | Invoke the bound runnable on every element, in order, returning the list
-    -- of outputs or the first error any element raised.
-    mapElements inputs config =
-      case inputs of
-        [] -> Right []
-        (input : rest) -> case invoke bound config input of
-          Right output -> case mapElements rest config of
-            Right outputs -> Right (output : outputs)
-            Left err -> Left err
-          Left err -> Left err
+    name = "RunnableEach<" <> runnableName inner <> ">"
+    call input config =
+      withChainRun config name input id $ \run -> case input of
+        Array elements -> do
+          let child = childConfig run Nothing config
+              items = toList elements
+          results <- runnableBatch inner (zip items (configsForBatch child (length items))) RaiseOnError
+          Array . Vector.fromList <$> traverse (either throwIO pure . batchResultEither) results
+        _ -> throwIO NotASequence
 
--- | A parallel map of runnables: it runs every entry on the same input and
--- returns an object mapping each entry key to the output of its runnable.
+-- Parallel maps --------------------------------------------------------------
+
+-- | A message from one entry of a parallel stream.
+data EntryMessage
+  = EntryChunk !Text !Value
+  | EntryDone
+  | EntryFailed !SomeException
+
+-- | Run a map of runnables on one input and return the map of their outputs,
+-- following @RunnableParallel@ of @runnables/base.py@.
 --
--- The entries are the value runnables of the map, in the order of the list, so
--- the output object keeps the keys of the map in that order. On an invoke the
--- entries are invoked one by one on the same input (the step of a runnable is
--- pure, so the entries cannot run concurrently there) and their outputs are
--- gathered into the object, returning the first error any entry raised. A batch
--- uses the default batch, so every input is handled by every entry at most the
--- concurrency limit of the configuration at once. On a stream every entry runs
--- concurrently, up to the concurrency limit of the configuration: each entry's
--- stream runs in the background, and once every entry is exhausted each chunk
--- an entry produces is emitted wrapped in an object holding only the entry's
--- key, so the chunks can be added together with 'addValues' to rebuild the final
--- map. An empty map returns an empty object.
+-- The runnable is named @RunnableParallel\<k1,k2,...\>@. Its invoke opens one
+-- run and runs every entry on the same input, concurrently under the maximum
+-- concurrency of the configuration, each with the tag @map:key:<key>@; the
+-- output map keeps the keys of the entries, and the failure of the first
+-- failed entry, in entry order, is raised. An empty map returns the empty map.
+-- Its stream runs every entry's stream on its own thread and emits each chunk
+-- as soon as it arrives, as a map holding only the entry's key, so
+-- 'LangChain.Core.Runnables.Utils.addValues' of the chunks rebuilds the final map.
 runnableParallel :: [(Text, ValueRunnable)] -> ValueRunnable
 runnableParallel entries =
   Runnable
-    { run = Nothing
-    , step = \input config -> parallelStep entries input config
-    , stream = Just (parallelStream entries)
-    , customBatch = Nothing
+    { runnableName = name
+    , runnableInvoke = call
+    , runnableBatch = defaultBatch call
+    , runnableStream = streamIt
+    , runnableTransform = defaultTransform streamIt
     }
   where
-    -- | Invoke every entry on the same input, in the order of the entries,
-    -- gathering the outputs into an object keyed by the entry keys, and
-    -- returning the first error any entry raised.
-    parallelStep :: [(Text, ValueRunnable)] -> Value -> RunnableConfig () -> Either Error Value
-    parallelStep entryList input config =
-      foldl' step (Right (object [])) entryList
-      where
-        step :: Either Error Value -> (Text, ValueRunnable) -> Either Error Value
-        step acc (key, entry) = case acc of
-          Left err -> Left err
-          Right cur -> case invoke entry config input of
-            Right output -> addValues cur (object [(Key.fromText key .= output)])
-            Left err -> Left err
+    name = "RunnableParallel<" <> Text.intercalate "," (map fst entries) <> ">"
+    keyTag key = Just ("map:key:" <> key)
+    call input config =
+      withChainRun config name input id $ \run -> do
+        outcomes <- forConcurrentlyBounded (rcMaxConcurrency config) entries $ \(key, entry) -> do
+          outcome <- try (runnableInvoke entry input (childConfig run (keyTag key) config) >>= evaluate)
+          pure (key, outcome)
+        outputs <- forM outcomes $ \(key, outcome) -> case outcome of
+          Right output -> pure (Key.fromText key, output)
+          Left failure -> throwIO (failure :: SomeException)
+        pure (Object (KeyMap.fromList outputs))
+    streamIt input config =
+      streamWithChainRun config name input id $ \run -> do
+        channel <- newChan
+        semaphore <- traverse (newQSem . max 1) (rcMaxConcurrency config)
+        let guarded action = case semaphore of
+              Nothing -> action
+              Just sem -> bracket_ (waitQSem sem) (signalQSem sem) action
+        threads <- forM entries $ \(key, entry) -> forkIO . guarded $ do
+          outcome <- try $ do
+            source <- runnableStream entry input (childConfig run (keyTag key) config)
+            let loop = do
+                  item <- streamNext source
+                  case item of
+                    Nothing -> pure ()
+                    Just chunk -> writeChan channel (EntryChunk key chunk) >> loop
+            loop
+          writeChan channel (either EntryFailed (const EntryDone) outcome)
+        remaining <- newIORef (length entries)
+        pure (Stream (nextChunk channel remaining threads))
+    nextChunk channel remaining threads = do
+      left <- readIORef remaining
+      if left <= 0
+        then pure Nothing
+        else do
+          message <- readChan channel
+          case message of
+            EntryChunk key chunk -> pure (Just (object [Key.fromText key .= chunk]))
+            EntryDone -> do
+              modifyIORef' remaining (subtract 1)
+              nextChunk channel remaining threads
+            EntryFailed failure -> do
+              writeIORef remaining 0
+              mapM_ killThread (threads :: [ThreadId])
+              throwIO failure
 
-    -- | Stream a parallel map by running every entry concurrently, up to the
-    -- concurrency limit: the entries of each group run in the background and
-    -- append every chunk they produce to a shared buffer, and once every entry
-    -- is exhausted the buffer is drained and every chunk is emitted, each
-    -- wrapped in an object holding only the entry's key. The stream ends when
-    -- every entry is exhausted.
-    parallelStream :: [(Text, ValueRunnable)] -> RunnableConfig () -> Value -> IO (Stream Value)
-    parallelStream entryList config input = do
-      buffer <- newMVar ([] :: [(Text, Value)])
-      limit <- case concurrencyLimit config of
-        Nothing -> pure (length entryList)
-        Just k  -> pure (max 1 k)
-      mapM_ (\group -> runGroup buffer group config input) (chunksOf limit entryList)
-      events <- modifyMVar buffer $ \es -> pure (es, es)
-      streamOfList (map wrap events)
+-- Coercion -------------------------------------------------------------------
 
-    -- | Run one group of entries at once: every entry of the group runs in the
-    -- background and appends its chunks to the buffer, and the group ends when
-    -- every entry of it is exhausted.
-    runGroup :: MVar [(Text, Value)] -> [(Text, ValueRunnable)] -> RunnableConfig () -> Value -> IO ()
-    runGroup buffer group config input = do
-      handles <- mapM (\(key, entry) -> async (runEntry buffer key entry config input)) group
-      mapM_ wait handles
-
-    -- | Run the stream of an entry: append every chunk it produces to the
-    -- buffer, until the stream is exhausted. An error the entry raises is
-    -- raised when its handle is waited on.
-    runEntry :: MVar [(Text, Value)] -> Text -> ValueRunnable -> RunnableConfig () -> Value -> IO ()
-    runEntry buffer key entry config input = do
-      entryStream <- runnableStream entry config input
-      go entryStream
-      where
-        -- | Read one chunk of the entry's stream and append it to the
-        -- buffer, until the stream is exhausted.
-        go :: Stream Value -> IO ()
-        go stream = do
-          item <- streamNext stream
-          case item of
-            Just chunk -> do
-              modifyMVar buffer $ \es -> pure (es ++ [(key, chunk)], ())
-              go stream
-            Nothing -> pure ()
-
-    -- | Wrap a chunk of an entry in an object holding only the entry's key.
-    wrap :: (Text, Value) -> Value
-    wrap (key, chunk) = object [(Key.fromText key, chunk)]
-
--- | Coerce a runnable-like value into a 'ValueRunnable'.
---
--- A runnable is coerced into a value runnable with 'toValue'; a map of runnables
--- is coerced into one parallel step (see 'runnableParallel'); and a callable is
--- coerced into a lambda that runs the function on the input (see 'fromFunction').
--- A generator function is not coerced by this class, because it is also a
--- callable and the two would overlap; coerce it with 'coerceGenerator' instead.
+-- | The values that coerce into a value runnable, following
+-- @coerce_to_runnable@: a runnable, a callable and a map of runnables. A
+-- generator function is coerced with 'coerceGenerator', because it is also a
+-- callable.
 class CoerceToRunnable a where
-  -- | Coerce the value into a 'ValueRunnable'.
+  -- | Coerce a value into a value runnable.
   coerceToRunnable :: a -> ValueRunnable
 
--- | A runnable coerces into a 'ValueRunnable' with 'toValue'.
-instance (FromJSON i, ToJSON o) => CoerceToRunnable (Runnable i o ()) where
+-- | A typed runnable is converted with 'toValue'.
+instance (FromJSON i, ToJSON o) => CoerceToRunnable (Runnable i o) where
   coerceToRunnable = toValue
 
--- | A map of runnables coerces into one parallel step.
+-- | A map of runnables becomes one parallel step.
 instance CoerceToRunnable (Map Text ValueRunnable) where
-  coerceToRunnable m = runnableParallel (Map.toList m)
+  coerceToRunnable entries = runnableParallel (Map.toList entries)
 
--- | A callable coerces into a lambda that runs the function on the input.
-instance (FromJSON i, ToJSON o) => CoerceToRunnable (i -> o) where
-  coerceToRunnable f = toValue (fromFunction f)
+-- | A function becomes a lambda.
+instance (FromJSON i, ToJSON i, AddChunks i, ToJSON o) => CoerceToRunnable (i -> o) where
+  coerceToRunnable function =
+    toValue (runnableLambda (\input _ -> pure (toJSON (function input))) :: Runnable i Value)
 
--- | Coerce a generator function into a 'ValueRunnable'.
+-- | Coerce a generator function, which reads its input stream and returns its
+-- output stream, into a generator runnable.
+coerceGenerator :: (Stream Value -> IO (Stream Value)) -> ValueRunnable
+coerceGenerator generator = runnableGenerator (\source _ -> generator source)
+
+-- Binding --------------------------------------------------------------------
+
+-- | A runnable with bound arguments and a bound configuration, following
+-- @RunnableBinding@ of @runnables/base.py@.
 --
--- A generator function is a callable that returns the list of chunks it yields;
--- it is coerced with 'runnableGenerator', which accumulates the chunks into the
--- output on an invoke and yields them one by one on a stream. It is a separate
--- function from the callable coercion because a generator function is also a
--- callable, so the two cannot be instances of the same type class without
--- overlapping.
-coerceGenerator :: (FromJSON i, ToJSON o, AddChunks o) => (i -> [o]) -> ValueRunnable
-coerceGenerator g = toValue (runnableGenerator g)
-
--- | The part of a configuration a binding carries: only the entries that were
--- set, so a merge can tell a set scalar from a default one.
---
--- The scalar entries are absent ('Nothing') when unset; tags, metadata and
--- callbacks combine on a merge.
-data ConfigPatch c = ConfigPatch
-  { -- | The recursion limit to apply, when set.
-    patchRecursionLimit :: !(Maybe Int)
-  , -- | The tags to add.
-    patchTags :: ![Text]
-  , -- | The metadata to add.
-    patchMetadata :: ![(Text, Text)]
-  , -- | The callbacks to add.
-    patchCallbacks :: ![c]
-  , -- | The concurrency limit to apply, when set.
-    patchConcurrencyLimit :: !(Maybe Int)
-  , -- | The run identifier to apply, when set.
-    patchRunId :: !(Maybe Text)
+-- The underlying runnable is built from the bound arguments, so every
+-- invoke, batch, stream and transform receives them.
+data Binding i o = Binding
+  { bindingArgs :: !(Map Text Value)
+  -- ^ The bound arguments.
+  , bindingConfig :: !RunnableConfig
+  -- ^ The bound configuration.
+  , bindingBase :: Map Text Value -> Runnable i o
+  -- ^ The underlying runnable built from the bound arguments.
   }
 
--- | A patch that sets nothing.
-emptyConfigPatch :: ConfigPatch c
-emptyConfigPatch = ConfigPatch Nothing [] [] [] Nothing Nothing
+-- | A binding with no argument and the default configuration over a runnable
+-- built from the bound arguments.
+mkBinding :: (Map Text Value -> Runnable i o) -> Binding i o
+mkBinding = Binding Map.empty defaultRunnableConfig
 
--- | Merge two patches: the later scalar wins, tags and callbacks combine in
--- order without repeating a tag, and the later metadata value wins per key.
-mergePatches :: ConfigPatch c -> ConfigPatch c -> ConfigPatch c
-mergePatches earlier later =
-  ConfigPatch
-    { patchRecursionLimit = patchRecursionLimit later `orElse` patchRecursionLimit earlier
-    , patchTags = mergeTags (patchTags earlier) (patchTags later)
-    , patchMetadata = mergeMetadata (patchMetadata earlier) (patchMetadata later)
-    , patchCallbacks = patchCallbacks earlier ++ patchCallbacks later
-    , patchConcurrencyLimit = patchConcurrencyLimit later `orElse` patchConcurrencyLimit earlier
-    , patchRunId = patchRunId later `orElse` patchRunId earlier
-    }
+-- | A binding over a runnable that takes no argument.
+bound :: Runnable i o -> Binding i o
+bound runnable = mkBinding (const runnable)
 
--- | The first value when present, else the second.
-orElse :: Maybe a -> Maybe a -> Maybe a
-orElse (Just x) _ = Just x
-orElse Nothing y = y
+-- | Bind arguments; a later value wins for a shared key.
+bind :: Map Text Value -> Binding i o -> Binding i o
+bind args binding = binding {bindingArgs = Map.union args (bindingArgs binding)}
 
--- | Combine two tag lists in order, dropping a tag already present.
-mergeTags :: [Text] -> [Text] -> [Text]
-mergeTags earlier later = earlier ++ filter (`notElem` earlier) later
+-- | Bind a configuration, merged after the one already bound.
+withConfig :: RunnableConfig -> Binding i o -> Binding i o
+withConfig config binding =
+  binding {bindingConfig = mergeBindingConfigs (bindingConfig binding) config}
 
--- | Combine two metadata lists, the later value winning for a shared key.
-mergeMetadata :: [(Text, Text)] -> [(Text, Text)] -> [(Text, Text)]
-mergeMetadata earlier later =
-  filter (\(k, _) -> k `notElem` map fst later) earlier ++ later
-
--- | Merge a bound patch with the configuration of a call.
+-- | Merge two configurations, the later one winning.
 --
--- The configuration of the call is the later one: its tags and metadata combine
--- with the bound ones, and its scalar wins when it differs from the default; a
--- scalar the call left at its default takes the bound value.
-applyPatch :: ConfigPatch c -> RunnableConfig c -> RunnableConfig c
-applyPatch patch config =
-  config
-    { recursionLimit =
-        if recursionLimit config /= recursionLimit defaultRunnableConfig
-          then recursionLimit config
-          else maybe (recursionLimit config) id (patchRecursionLimit patch)
-    , tags = mergeTags (patchTags patch) (tags config)
-    , metadata = mergeMetadata (patchMetadata patch) (metadata config)
-    , callbacks = patchCallbacks patch ++ callbacks config
-    , concurrencyLimit = concurrencyLimit config `orElse` patchConcurrencyLimit patch
-    , runId = runId config `orElse` patchRunId patch
+-- Tags and metadata combine with 'mergeConfigs'. A scalar of the later
+-- configuration wins when it is set, including a recursion limit of
+-- twenty-five: every scalar of a configuration is optional, so an unset value
+-- is 'Nothing' and needs no sentinel.
+mergeBindingConfigs :: RunnableConfig -> RunnableConfig -> RunnableConfig
+mergeBindingConfigs earlier later =
+  (mergeConfigs [earlier, later])
+    { rcRecursionLimit = rcRecursionLimit later <|> rcRecursionLimit earlier
     }
 
--- | A runnable with bound arguments and a bound configuration.
---
--- The underlying runnable is built from the bound arguments, so a step can read
--- them. The binding reports under the name of the underlying runnable.
-data Binding i o c = Binding
-  { -- | The name of the underlying runnable, which the binding reports under.
-    bindingName :: !Text
-  , -- | The bound arguments, passed to every invoke, batch and stream.
-    bindingArgs :: !(Map Text Value)
-  , bindingPatch :: !(ConfigPatch c)
-  , bindingBase :: Map Text Value -> Runnable i o c
-  }
-
--- | Build a binding with no argument and no configuration from the name of the
--- underlying runnable and a function from the bound arguments to it.
-mkBinding :: Text -> (Map Text Value -> Runnable i o c) -> Binding i o c
-mkBinding name base = Binding name Map.empty emptyConfigPatch base
-
--- | The one wrapper behind 'bind' and 'withConfig': merge arguments and a
--- configuration into a binding. The later argument wins for a shared key, and
--- the patches merge with the later scalar winning and tags and metadata combining.
-bindWith :: Map Text Value -> ConfigPatch c -> Binding i o c -> Binding i o c
-bindWith args patch binding =
-  binding
-    { bindingArgs = Map.union args (bindingArgs binding)
-    , bindingPatch = mergePatches (bindingPatch binding) patch
-    }
-
--- | Bind extra arguments to a runnable.
-bind :: Map Text Value -> Binding i o c -> Binding i o c
-bind args = bindWith args emptyConfigPatch
-
--- | Bind a configuration to a runnable.
-withConfig :: ConfigPatch c -> Binding i o c -> Binding i o c
-withConfig = bindWith Map.empty
-
--- | The runnable of a binding: every invoke, batch and stream passes the bound
--- arguments to the underlying runnable and merges the bound configuration with
--- the configuration of the call.
-bindingRunnable :: Binding i o c -> Runnable i o c
+-- | The runnable of a binding: each call merges the bound configuration with
+-- the configuration of the call (the call winning) and calls the underlying
+-- runnable, which reports under its own name.
+bindingRunnable :: Binding i o -> Runnable i o
 bindingRunnable binding =
   Runnable
-    { run = Nothing
-    , step = \input config -> invoke inner (merged config) input
-    , stream = Just (\config input -> runnableStream inner (merged config) input)
-    , customBatch = Just (\config mode inputs -> batchResults inner (merged config) mode inputs)
+    { runnableName = runnableName inner
+    , runnableInvoke = \input config -> runnableInvoke inner input (merged config)
+    , runnableBatch = \pairs -> runnableBatch inner [(input, merged config) | (input, config) <- pairs]
+    , runnableStream = \input config -> runnableStream inner input (merged config)
+    , runnableTransform = \source config -> runnableTransform inner source (merged config)
     }
   where
     inner = bindingBase binding (bindingArgs binding)
-    merged = applyPatch (bindingPatch binding)
+    merged = mergeBindingConfigs (bindingConfig binding)
+
+-- Lifecycle listeners --------------------------------------------------------
+
+-- | The listeners of the start, the end and the failure of a run.
+data Listeners = Listeners
+  { listenerStart :: Maybe (Run -> IO ())
+  -- ^ Called once with the run when it starts.
+  , listenerEnd :: Maybe (Run -> IO ())
+  -- ^ Called once with the run and its outputs when it ends.
+  , listenerError :: Maybe (Run -> IO ())
+  -- ^ Called once with the run and its error when it fails.
+  }
+
+-- | No listener.
+noListeners :: Listeners
+noListeners = Listeners Nothing Nothing Nothing
+
+-- | Attach lifecycle listeners to a runnable, following @with_listeners@ and
+-- @RootListenersTracer@ of Python.
+--
+-- Every call adds a fresh root-listener handler to the callbacks of its
+-- configuration, next to the callbacks already there, and calls the runnable.
+-- The handler treats the first run it sees, the runnable's own run, as the
+-- root: the start listener fires once when it starts, and the end or the error
+-- listener once when it ends. The runs of nested calls fire nothing. Because
+-- the handler travels in the configuration, the listeners also fire when the
+-- call runs inside a chain group.
+withListeners :: Listeners -> Runnable i o -> Runnable i o
+withListeners listeners runnable =
+  Runnable
+    { runnableName = runnableName runnable
+    , runnableInvoke = \input config -> attach config >>= runnableInvoke runnable input
+    , runnableBatch = \pairs mode -> do
+        pairs' <- forM pairs (\(input, config) -> (input,) <$> attach config)
+        runnableBatch runnable pairs' mode
+    , runnableStream = \input config -> attach config >>= runnableStream runnable input
+    , runnableTransform = \source config -> attach config >>= runnableTransform runnable source
+    }
+  where
+    attach config = do
+      handler <- rootListenerHandler listeners
+      pure (mergeConfigs [config, defaultRunnableConfig {rcCallbacks = HandlerList [handler]}])
+
+-- | The root-listener handler of one call.
+--
+-- The name is unique, because a callback manager keeps one handler per name.
+rootListenerHandler :: Listeners -> IO CallbackHandler
+rootListenerHandler listeners = do
+  identifier <- freshRunId
+  state <- newMVar (Nothing, False)
+  let start meta kind serialized inputs = do
+        fire <- modifyMVar state $ \current@(root, ended) -> case root of
+          Just _ -> pure (current, Nothing)
+          Nothing -> do
+            now <- getCurrentTime
+            let run =
+                  Run
+                    { runId = eventRunId meta
+                    , runName = fromMaybe (serializedName serialized) (eventName meta)
+                    , runType = kind
+                    , runStartTime = now
+                    , runEndTime = Nothing
+                    , runInputs = inputs
+                    , runOutputs = Nothing
+                    , runError = Nothing
+                    , runSerialized = Just serialized
+                    , runTags = eventTags meta
+                    , runExtra = metadataExtra (eventMetadata meta)
+                    , runEvents = []
+                    , runReferenceExampleId = Nothing
+                    , runParentId = eventParentRunId meta
+                    , runTraceId = eventRunId meta
+                    , runDottedOrder = Nothing
+                    , runChildRuns = []
+                    }
+            pure ((Just run, ended), Just run)
+        forM_ fire (fireWith (listenerStart listeners))
+      finish meta outcome = do
+        fire <- modifyMVar state $ \current@(root, ended) -> case root of
+          Just run
+            | runId run == eventRunId meta && not ended -> do
+                now <- getCurrentTime
+                let run' = case outcome of
+                      Right outputs -> run {runEndTime = Just now, runOutputs = Just outputs}
+                      Left failure ->
+                        run {runEndTime = Just now, runError = Just (Text.pack (displayException (failure :: SomeException)))}
+                pure ((Just run', True), Just (run', outcome))
+          _ -> pure (current, Nothing)
+        forM_ fire $ \(run', outcome') -> case outcome' of
+          Right _ -> fireWith (listenerEnd listeners) run'
+          Left _ -> fireWith (listenerError listeners) run'
+      onEvent = \case
+        EvChainStart meta serialized inputs -> start meta RunTypeChain serialized inputs
+        EvToolStart meta serialized text _ -> start meta RunTypeTool serialized (object ["input" .= text])
+        EvLlmStart meta serialized prompts -> start meta RunTypeLlm serialized (object ["prompts" .= prompts])
+        EvChatModelStart meta serialized _ prompts _ _ _ ->
+          start meta RunTypeChatModel serialized (object ["prompts" .= concat prompts])
+        EvRetrieverStart meta serialized query -> start meta RunTypeRetriever serialized (object ["query" .= query])
+        EvChainEnd meta outputs -> finish meta (Right outputs)
+        EvToolEnd meta output -> finish meta (Right output)
+        EvLlmEnd meta response -> finish meta (Right (llmResponseRaw response))
+        EvRetrieverEnd meta documents -> finish meta (Right (toJSON documents))
+        EvChainError meta failure -> finish meta (Left failure)
+        EvToolError meta failure -> finish meta (Left failure)
+        EvLlmError meta failure _ -> finish meta (Left failure)
+        EvRetrieverError meta failure -> finish meta (Left failure)
+        _ -> pure ()
+  pure
+    CallbackHandler
+      { handlerName = "RootListenersTracer:" <> unRunId identifier
+      , handlerIgnore = defaultHandlerIgnore
+      , handlerRaiseError = False
+      , handlerOn = onEvent
+      }
+  where
+    fireWith listener run = forM_ listener ($ run)
+    serializedName = \case
+      Object fields | Just (String name) <- KeyMap.lookup "name" fields -> name
+      _ -> "unnamed"
+    metadataExtra metadata
+      | Map.null metadata = Map.empty
+      | otherwise =
+          Map.singleton
+            "metadata"
+            (Object (KeyMap.fromList [(Key.fromText key, value) | (key, value) <- Map.toList metadata]))
+
+-- The drawable graph ---------------------------------------------------------
 
 -- | The drawable graph of a leaf runnable: the three-node chain of the input
--- schema, the runnable and the output schema, named after the runnable:
--- @<name>Input@, @<name>@ and @<name>Output@, with two edges between them.
---
--- The runnable node holds the runnable as a generic value, and the input and
--- output schema nodes carry the name of their schema. The graph is not
--- trimmed: a leaf keeps its input and output schema nodes.
-runnableGraph :: Text -> ValueRunnable -> Graph
-runnableGraph name _runnable =
+-- schema, the runnable and the output schema, named @\<name\>Input@,
+-- @\<name\>@ and @\<name\>Output@, with two edges between them.
+runnableGraph :: Runnable i o -> Graph
+runnableGraph runnable =
   Graph
-    { graphNodes = Map.fromList
-        [ (input, Node input input (Just (NodeSchema input)) Nothing)
-        , (name, Node name name (Just (NodeRunnable Null)) Nothing)
-        , (output, Node output output (Just (NodeSchema output)) Nothing)
-        ]
+    { graphNodes =
+        Map.fromList
+          [ (input, Node input input (Just (NodeSchema input)) Nothing)
+          , (name, Node name name (Just (NodeRunnable Null)) Nothing)
+          , (output, Node output output (Just (NodeSchema output)) Nothing)
+          ]
     , graphEdges = [Edge input name Nothing False, Edge name output Nothing False]
     }
   where
+    name = runnableName runnable
     input = name <> "Input"
     output = name <> "Output"
 
--- | The drawable graph of a sequence of runnables: the chain of the input
--- schema, the steps and the output schema, @<name>Input@, @<name>_1@, ...,
--- @<name>_n@, @<name>Output@, with one edge between consecutive nodes, trimmed
--- of its first and last schema nodes, so that the graph is the chain of the
--- steps @<name>_1@, ..., @<name>_n@.
---
--- The steps are named after the sequence, numbered from one in the order they
--- run, and hold the runnable as a generic value. The input and output schema
--- nodes are trimmed when they have a single edge to their neighbour, so a
--- sequence of one step is a single node.
+-- | The drawable graph of a sequence: the chain of the input schema, the
+-- steps @\<name\>_1@ to @\<name\>_n@ and the output schema, trimmed of its
+-- schema nodes when each has a single edge to its neighbour.
 sequenceGraph :: Text -> RunnableSequence -> Graph
-sequenceGraph name sequence' =trimLast . trimFirst $
-  Graph
-    { graphNodes = Map.fromList $
-        [ (input, Node input input (Just (NodeSchema input)) Nothing)
-        , (output, Node output output (Just (NodeSchema output)) Nothing)
-        ]
-          ++ [ (step i, Node (step i) (step i) (Just (NodeRunnable Null)) Nothing)
-             | i <- [1 .. length steps]
-             ]
-    , graphEdges = [Edge input (step 1) Nothing False]
-        ++ [Edge (step i) (step (i + 1)) Nothing False | i <- [1 .. length steps - 1]]
-        ++ [Edge (step (length steps)) output Nothing False]
-    }
+sequenceGraph name sequence' =
+  trimLast . trimFirst $
+    Graph
+      { graphNodes =
+          Map.fromList $
+            [ (input, Node input input (Just (NodeSchema input)) Nothing)
+            , (output, Node output output (Just (NodeSchema output)) Nothing)
+            ]
+              <> [ (stepId i, Node (stepId i) (stepId i) (Just (NodeRunnable Null)) Nothing)
+                 | i <- [1 .. count]
+                 ]
+      , graphEdges =
+          [Edge input (stepId 1) Nothing False]
+            <> [Edge (stepId i) (stepId (i + 1)) Nothing False | i <- [1 .. count - 1]]
+            <> [Edge (stepId count) output Nothing False]
+      }
   where
     input = name <> "Input"
     output = name <> "Output"
-    step :: Int -> Text
-    step i = name <> "_" <> T.pack (show i)
-    steps = sequenceSteps sequence'
+    stepId :: Int -> Text
+    stepId i = name <> "_" <> Text.pack (show i)
+    count = length (sequenceSteps sequence')
 
--- | The drawable graph of a parallel map of runnables: the fan-in and fan-out
--- of the input schema to every entry and of every entry to the output schema:
--- @Parallel\<k1,k2,...\>Input@, the entries named after their keys, and
--- @Parallel\<k1,k2,...\>Output@, with one edge from the input to each entry
--- and one edge from each entry to the output.
---
--- The entries hold the runnable as a generic value. The input and output
--- schema nodes are trimmed when they have a single edge to their neighbour,
--- which is never the case for more than one entry, so the graph keeps them.
+-- | The drawable graph of a parallel map: a shared input node
+-- @Parallel\<k1,k2,...\>Input@, one node per entry key and a shared output
+-- node @Parallel\<k1,k2,...\>Output@, trimmed of a schema node that has a
+-- single edge.
 parallelGraph :: [(Text, ValueRunnable)] -> Graph
-parallelGraph entries = trimLast . trimFirst $
-  Graph
-    { graphNodes = Map.fromList $
-        [ (input, Node input input (Just (NodeSchema input)) Nothing)
-        , (output, Node output output (Just (NodeSchema output)) Nothing)
-        ]
-          ++ [ (key, Node key key (Just (NodeRunnable Null)) Nothing)
-             | (key, _) <- entries
-             ]
-    , graphEdges = [Edge input key Nothing False | (key, _) <- entries]
-        ++ [Edge key output Nothing False | (key, _) <- entries]
-    }
+parallelGraph entries =
+  trimLast . trimFirst $
+    Graph
+      { graphNodes =
+          Map.fromList $
+            [ (input, Node input input (Just (NodeSchema input)) Nothing)
+            , (output, Node output output (Just (NodeSchema output)) Nothing)
+            ]
+              <> [(key, Node key key (Just (NodeRunnable Null)) Nothing) | (key, _) <- entries]
+      , graphEdges =
+          [Edge input key Nothing False | (key, _) <- entries]
+            <> [Edge key output Nothing False | (key, _) <- entries]
+      }
   where
-    name = "Parallel<" <> T.intercalate "," (map fst entries) <> ">"
+    name = "Parallel<" <> Text.intercalate "," (map fst entries) <> ">"
     input = name <> "Input"
     output = name <> "Output"

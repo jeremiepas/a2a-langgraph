@@ -1,7 +1,8 @@
 -- Copyright (c) 2024 LangChain, Inc.
--- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
+-- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
 --
+
 -- | The Mermaid export of a drawable graph.
 --
 -- Follows @draw_mermaid@ of @langchain_core/runnables/graph_mermaid.py@: the

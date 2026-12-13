@@ -1,21 +1,25 @@
 -- Copyright (c) 2024 LangChain, Inc.
--- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
+-- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
 --
+
 -- | The value helpers of the runnable layer.
 --
 -- Holds 'addValues', which adds two values the way Python's @AddableDict@ adds
 -- them: objects merge key by key, a key absent from the left or whose left value
 -- is null takes the right value, a null right value keeps the left, and the
 -- shared values are added recursively; numbers, strings and arrays add directly;
--- any other pair fails with a typed error. The default
--- @runnableTransform@ of 'LangChain.Core.Runnables.Base' accumulates a stream
--- of chunks with it. 'indentLinesAfterFirst' indents the lines of a text after
+-- any other pair fails with 'IncompatibleChunks'. 'AddChunks' is the chunk @+@
+-- of a typed runnable: the default transform of
+-- "LangChain.Core.Runnables.Base" accumulates its input chunks with it, and a
+-- generator accumulates its output chunks with it. 'indentLinesAfterFirst' indents the lines of a text after
 -- the first one with as many spaces as the prefix has characters, and
 -- 'nodeNameFrom' gives the name of a node from its identifier: the part after
 -- the last colon, the way Python's graph rendering does.
 module LangChain.Core.Runnables.Utils
   ( addValues
+  , AddChunks (..)
+  , accumulateChunks
   , indentLinesAfterFirst
   , nodeNameFrom
   ) where
@@ -25,9 +29,54 @@ import Data.Aeson.Key (Key)
 import Data.Aeson.KeyMap (KeyMap)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
+import Data.Maybe (fromMaybe)
 import Data.Text (Text, splitOn)
 import qualified Data.Text as T
-import LangChain.Core.Runnables.Config (Error (..))
+import LangChain.Core.Runnables.Types (RunnablesError (..))
+
+-- | The chunk @+@ of a type, following the @+@ that Python's
+-- @_ChunkAccumulator@ applies to the chunks of a stream.
+--
+-- 'addChunks' adds a chunk to an accumulator, or answers 'Nothing' when the
+-- two cannot be added; the accumulation then keeps the later chunk. The
+-- default instance method adds nothing, so a type without a @+@ keeps the
+-- last chunk of a stream.
+class AddChunks a where
+  -- | Add a chunk to an accumulator, or 'Nothing' when they cannot be added.
+  addChunks :: a -> a -> Maybe a
+  addChunks _ _ = Nothing
+
+-- | Values add with 'addValues'.
+instance AddChunks Value where
+  addChunks left right = either (const Nothing) Just (addValues left right)
+
+-- | Texts concatenate.
+instance AddChunks Text where
+  addChunks left right = Just (left <> right)
+
+-- | Integers add.
+instance AddChunks Int where
+  addChunks left right = Just (left + right)
+
+-- | Integers add.
+instance AddChunks Integer where
+  addChunks left right = Just (left + right)
+
+-- | Doubles add.
+instance AddChunks Double where
+  addChunks left right = Just (left + right)
+
+-- | Lists concatenate.
+instance AddChunks [a] where
+  addChunks left right = Just (left <> right)
+
+-- | Accumulate chunks from left to right with 'addChunks', keeping the later
+-- chunk when two chunks cannot be added. No chunk gives 'Nothing'.
+accumulateChunks :: AddChunks a => [a] -> Maybe a
+accumulateChunks = foldl' step Nothing
+  where
+    step Nothing chunk = Just chunk
+    step (Just acc) chunk = Just (fromMaybe chunk (addChunks acc chunk))
 
 -- | Add two values, the way Python's @AddableDict@ adds them.
 --
@@ -36,23 +85,23 @@ import LangChain.Core.Runnables.Config (Error (..))
 -- value is null, takes the right value; a null right value keeps the left;
 -- otherwise the two values are added recursively and a failure propagates.
 -- Numbers, strings and arrays add directly. Any other pair of values fails
--- with a typed error naming the kinds of both values.
-addValues :: Value -> Value -> Either Error Value
+-- with 'IncompatibleChunks' naming the kinds of both values.
+addValues :: Value -> Value -> Either RunnablesError Value
 addValues left right =
   case (left, right) of
     (Object l, Object r) -> fmap Object (mergeObjects l r)
     (Number l, Number r) -> Right (Number (l + r))
     (String l, String r) -> Right (String (l <> r))
     (Array l, Array r) -> Right (Array (l <> r))
-    _ -> Left (Error (incompatibleMsg left right))
+    _ -> Left (IncompatibleChunks (incompatibleMsg left right))
 
 -- | Merge two objects into one, following the per-key rules of Python's
 -- 'AddableDict.__add__': the keys of the left object are copied, then the keys
 -- of the right object are folded in, and a value that cannot be added fails.
-mergeObjects :: KeyMap Value -> KeyMap Value -> Either Error (KeyMap Value)
+mergeObjects :: KeyMap Value -> KeyMap Value -> Either RunnablesError (KeyMap Value)
 mergeObjects l r = foldl' step (Right l) (KeyMap.toList r)
   where
-    step :: Either Error (KeyMap Value) -> (Key, Value) -> Either Error (KeyMap Value)
+    step :: Either RunnablesError (KeyMap Value) -> (Key, Value) -> Either RunnablesError (KeyMap Value)
     step acc (k, v) = case acc of
       Left err -> Left err
       Right cur ->
@@ -65,7 +114,7 @@ mergeObjects l r = foldl' step (Right l) (KeyMap.toList r)
               (_, _) ->
                 case addValues lv v of
                   Right summed -> Right (KeyMap.insert k summed cur)
-                  Left _ -> Left (Error (incompatibleKeyMsg (Key.toText k) lv v))
+                  Left _ -> Left (IncompatibleChunks (incompatibleKeyMsg (Key.toText k) lv v))
 
 -- | The name of the kind of a value, in the style of Python type names, for
 -- the error messages of 'addValues'.

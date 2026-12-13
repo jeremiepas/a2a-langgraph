@@ -1,21 +1,25 @@
 -- Copyright (c) 2024 LangChain, Inc.
--- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
+-- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
 --
+
 -- | The iterator helpers of the stream path.
 --
--- Holds the pull stream @Stream@ that the event stream reads, the tee that
--- splits one source into several peers ('tee', 'peer' and 'closeTee'), and the
--- two batching helpers 'batchIterate' and 'batchStream', which cut an iterable
--- into lists of a requested size; they follow @batch_iterate@ and the 'tee' of
--- 'langchain_core/utils/iter.py'. The @Stream@ is the stand-in for
--- 'LangChain.Core.Tracers.Stream.Source.Stream', which is not written yet in
--- this change; the error a non-positive batch size raises lives in
--- 'LangChain.Core.Runnables.Config'.
+-- Holds the tee that splits one source into several peers ('tee', 'peer' and
+-- 'closeTee'), the two batching helpers 'batchIterate' and 'batchStream', which
+-- cut an iterable into lists of a requested size, and the small stream helpers
+-- the runnable layer uses. They follow @batch_iterate@ and the @Tee@ of
+-- @langchain_core/utils/iter.py@. The pull stream is the
+-- 'LangChain.Core.Tracers.Stream.Source.Stream' of the event-stream layer,
+-- re-exported here, so the runnable layer and the event stream read the same
+-- stream type. A non-positive batch size fails with 'BatchSize'.
 module LangChain.Core.Runnables.Iter
   ( -- * The pull stream
     Stream (..)
   , streamOfList
+  , streamToList
+  , mapStream
+  , emptyStream
   , -- * The tee
     TeeSource (..)
   , teeSourceOfList
@@ -31,14 +35,28 @@ module LangChain.Core.Runnables.Iter
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import Data.IORef (newIORef, readIORef, writeIORef)
-import Data.List (uncons)
-import Data.Text qualified as T
-import LangChain.Core.Runnables.Config (Error (..))
+import Control.Exception (throwIO)
+import LangChain.Core.Runnables.Types (RunnablesError (..))
 import LangChain.Core.Tracers.Stream.Source (Stream (..), streamOfList)
 
--- The pull stream is 'LangChain.Core.Tracers.Stream.Source.Stream', re-exported
--- here with 'streamOfList': the runnable layer and the event stream tap the same
--- stream type, so a caller reads both the same way.
+-- | Read every item of a stream, in order, until its end.
+streamToList :: Stream a -> IO [a]
+streamToList source = go []
+  where
+    go acc = do
+      item <- streamNext source
+      case item of
+        Nothing -> pure (reverse acc)
+        Just x -> go (x : acc)
+
+-- | Apply a function to every item of a stream. Each read of the result reads
+-- one item of the source.
+mapStream :: (a -> b) -> Stream a -> Stream b
+mapStream function source = Stream (fmap function <$> streamNext source)
+
+-- | The stream that ends at once.
+emptyStream :: Stream a
+emptyStream = Stream (pure Nothing)
 
 -- | The source of a @Tee@: a pull stream plus the action that closes it.
 --
@@ -137,34 +155,31 @@ closeTee tee' = modifyMVar (teeState tee') $ \state -> do
 -- source at a time; the item is buffered in every peer before any of them
 -- yields it.
 peerNext :: Tee a -> Int -> IO (Maybe a)
-peerNext tee' i = modifyMVar (teeState tee') $ \state -> do
-  case tsActive state of
-    active
-      | not (active !! i) -> pure (state, Nothing)
-      | otherwise -> do
-        let buffers = tsBuffers state
-            buffer = if null buffers then [] else buffers !! i
-        if null buffer then
-          do
-            item <- readSource (tsSource state)
-            case item of
-              Just x ->
-                let buffers' = map (\b -> b ++ [x]) buffers
-                    (first, rest) = popFront (buffers' !! i)
-                in pure
-                     ( TeeState (tsSource state) (setI buffers' i rest) (tsActive state)
-                     , Just first
-                     )
-              Nothing -> do
-                active' <- endPeer (tsSource state) (tsActive state) i
-                pure (TeeState (tsSource state) buffers active', Nothing)
-        else
-          do
-            let (first, rest) = popFront buffer
-            pure
-              ( TeeState (tsSource state) (setI buffers i rest) (tsActive state)
-              , Just first
-              )
+peerNext tee' i = modifyMVar (teeState tee') $ \state ->
+  case (elementAt i (tsActive state), elementAt i (tsBuffers state)) of
+    (Just True, Just (first : rest)) ->
+      pure (state {tsBuffers = setI (tsBuffers state) i rest}, Just first)
+    (Just True, Just []) -> do
+      item <- readSource (tsSource state)
+      case item of
+        Just x ->
+          let buffers' =
+                [ if j /= i && active then buffer ++ [x] else buffer
+                | (j, buffer, active) <- zip3 [0 ..] (tsBuffers state) (tsActive state)
+                ]
+           in pure (state {tsBuffers = buffers'}, Just x)
+        Nothing -> do
+          active' <- endPeer (tsSource state) (tsActive state) i
+          pure (state {tsActive = active'}, Nothing)
+    _ -> pure (state, Nothing)
+
+-- | The @i@-th element of a list, when there is one.
+elementAt :: Int -> [a] -> Maybe a
+elementAt i xs
+  | i < 0 = Nothing
+  | otherwise = case drop i xs of
+      (x : _) -> Just x
+      [] -> Nothing
 
 -- | Read the next item of the source, or 'Nothing' once the source is closed
 -- or exhausted.
@@ -184,12 +199,6 @@ endPeer source active i = do
         teeSourceClose s
         pure active'
     else pure active'
-
--- | Pop the first element of a non-empty list.
-popFront :: [a] -> (a, [a])
-popFront xs = case uncons xs of
-  Just (first, rest) -> (first, rest)
-  Nothing -> error "popFront: empty list"
 
 -- | Replace the @i@-th element of a list.
 setI :: [a] -> Int -> a -> [a]
@@ -213,19 +222,19 @@ batchCut size xs = go xs
 -- 'Batch size must be a positive integer, got <size>.'; otherwise the list is
 -- cut into consecutive batches of @size@ elements, the last one holding the
 -- remainder.
-batchIterate :: Maybe Int -> [a] -> Either Error [[a]]
+batchIterate :: Maybe Int -> [a] -> Either RunnablesError [[a]]
 batchIterate size xs = case size of
   Nothing ->
     if null xs then Right [] else Right [xs]
   Just n
-    | n <= 0 -> Left (Error $ "Batch size must be a positive integer, got " <> T.show n <> ".")
+    | n <= 0 -> Left (BatchSize n)
   Just n -> Right (batchCut n xs)
 
 -- | Batch a stream into lists of the given size.
 --
 -- A size of 'Nothing' gives one batch holding every item of the stream; a size
--- of zero or less fails with 'Batch size must be a positive integer, got
--- <size>.' on the first read, because a stream cannot fail before it is read;
+-- of zero or less raises 'BatchSize' on the first read, because a stream
+-- cannot fail before it is read;
 -- otherwise the stream is read in batches of @size@ elements, the last one
 -- holding the remainder.
 batchStream :: Maybe Int -> Stream a -> Stream [a]
@@ -234,7 +243,7 @@ batchStream size stream = Stream (nextBatch [])
     nextBatch acc = do
       case size of
         Just n
-          | n <= 0 -> error ("Batch size must be a positive integer, got " ++ show n ++ ".")
+          | n <= 0 -> throwIO (BatchSize n)
         _ -> readBatch acc
     readBatch acc = do
       item <- streamNext stream

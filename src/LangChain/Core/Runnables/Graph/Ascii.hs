@@ -1,15 +1,21 @@
 -- Copyright (c) 2024 LangChain, Inc.
--- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
+-- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
 --
+
 -- | The ASCII export of a drawable graph.
 --
 -- Follows @draw_ascii@ of @langchain_core/runnables/graph_ascii.py@: every node
 -- is a box three lines high, an unconditional edge is drawn with @*@ and a
 -- conditional edge with @.@, boxes are drawn over the edges, and the drawing is a
 -- rectangular canvas of single characters padded with spaces. The layered layout
--- is a longest-path layering written without @grandalf@, so the placement of
--- nodes within a layer may differ from the Python drawing.
+-- is a longest-path layering written without @grandalf@: each layer is a row of
+-- boxes two columns apart centred on one axis, and the canvas width and the box
+-- positions follow Python's formulas (rounding half to even). For a chain this
+-- reproduces the Python drawing of @test_graph_sequence[ascii]@ exactly; where
+-- @grandalf@ shifts a box off the axis, as for the middle box of
+-- @test_graph_single_runnable[ascii]@, the drawing differs by one column, and
+-- the placement of several nodes within a layer may differ as well.
 module LangChain.Core.Runnables.Graph.Ascii
   ( drawAscii
   ) where
@@ -26,12 +32,26 @@ import LangChain.Core.Runnables.Graph.Types
   , Node (..)
   )
 
--- | The position of a box: left column, top row and width.
+-- | The position of a box: left column, top row, width and the column its
+-- edges leave from and arrive at.
 data Box = Box
-  { boxLeft :: !Int
+  { _boxLeft :: !Int
   , boxTop :: !Int
-  , boxWidth :: !Int
+  , _boxWidth :: !Int
+  , boxCentre :: !Int
   }
+
+-- | Half of a doubled coordinate, rounded half to even like Python's @round@.
+roundHalf :: Int -> Int
+roundHalf doubled = round (fromIntegral doubled / 2 :: Double)
+
+-- | The floor of half of a doubled coordinate.
+floorHalf :: Int -> Int
+floorHalf doubled = doubled `div` 2
+
+-- | The ceiling of half of a doubled coordinate.
+ceilingHalf :: Int -> Int
+ceilingHalf doubled = negate (negate doubled `div` 2)
 
 -- | Draw a graph as ASCII art: one three-line box per node, placed by a layered
 -- layout, joined by @*@ edges (@.@ when conditional), on a rectangular canvas
@@ -47,16 +67,28 @@ drawAscii g
     groups :: Map Int [Node]
     groups = Map.fromListWith (flip (++)) [(Map.findWithDefault 0 (nodeId n) layers, [n]) | n <- nodes]
     nameWidth n = T.length (nodeName n) + 4
+    -- Every layer is a row of boxes two columns apart, centred on the column
+    -- zero. The coordinates are doubled so a half column stays an integer.
     rowWidth ns = sum (map nameWidth ns) + 2 * (length ns - 1)
-    width = maximum (map rowWidth (Map.elems groups))
+    doubledLefts :: [(Text, Int, Int)]
+    doubledLefts =
+      [ (nodeId n, layer, left2)
+      | (layer, ns) <- Map.toList groups
+      , (n, left2) <- zip ns (scanl (\x n -> x + 2 * (nameWidth n + 2)) (negate (rowWidth ns)) ns)
+      ]
+    widthOf i = maybe 0 nameWidth (Map.lookup i (graphNodes g))
+    minX2 = minimum [left2 | (_, _, left2) <- doubledLefts]
+    maxX2 = maximum [left2 + 2 * widthOf i | (i, _, left2) <- doubledLefts]
+    -- Python's canvas: the columns from the floor of the leftmost edge to the
+    -- ceiling of the rightmost one, plus one; positions are rounded half to
+    -- even, as Python's round does.
+    width = ceilingHalf maxX2 - floorHalf minX2 + 1
     height = 6 * (maximum (Map.keys groups) + 1) - 3
     boxes :: Map Text Box
     boxes = Map.fromList
-      [ (nodeId n, Box left (6 * layer) (nameWidth n))
-      | (layer, ns) <- Map.toList groups
-      , (n, left) <- zip ns (lefts (rowWidth ns) ns)
+      [ (i, Box (roundHalf (left2 - minX2)) (6 * layer) (widthOf i) (roundHalf (left2 + widthOf i - minX2)))
+      | (i, layer, left2) <- doubledLefts
       ]
-    lefts total = scanl (\x n -> x + nameWidth n + 2) ((width - total) `div` 2)
     canvas :: Map (Int, Int) Char
     canvas = Map.union (Map.fromList boxCells) (Map.fromList edgeCells)
     boxCells = concat [boxChars n b | n <- nodes, Just b <- [Map.lookup (nodeId n) boxes]]
@@ -65,7 +97,7 @@ drawAscii g
 
 -- | The cells of the box of a node.
 boxChars :: Node -> Box -> [((Int, Int), Char)]
-boxChars n (Box left top w) =
+boxChars n (Box left top w _) =
   [((top, left + i), ch) | (i, ch) <- zip [0 ..] border]
     ++ [((top + 1, left + i), ch) | (i, ch) <- zip [0 ..] ("| " ++ T.unpack (nodeName n) ++ " |")]
     ++ [((top + 2, left + i), ch) | (i, ch) <- zip [0 ..] border]
@@ -81,8 +113,8 @@ edgeChars boxes e = case (Map.lookup (edgeSource e) boxes, Map.lookup (edgeTarge
         let (up, down) = if boxTop a <= boxTop b then (a, b) else (b, a)
             r0 = boxTop up + 3
             r1 = boxTop down - 1
-            xs = boxLeft up + boxWidth up `div` 2
-            xt = boxLeft down + boxWidth down `div` 2
+            xs = boxCentre up
+            xt = boxCentre down
             ch = if edgeConditional e then '.' else '*'
             colAt r
               | r1 == r0 = xs

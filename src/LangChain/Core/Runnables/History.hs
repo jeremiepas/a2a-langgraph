@@ -1,226 +1,202 @@
 -- Copyright (c) 2024 LangChain, Inc.
--- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
+-- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
 --
--- | The message history of a runnable and the options that configure it.
+
+-- | The message history of a runnable, following @RunnableWithMessageHistory@
+-- of @runnables/history.py@.
 --
--- Holds @MessageHistory@, the read/write/clear interface of a conversation store,
--- and @HistoryOptions@, the fields that drive how a runnable wraps a
--- @MessageHistory@ into a conversation-aware step. The message type is generic,
--- so this module builds before 'LangChain.Core.Messages' is part of the change;
--- a concrete store is instantiated over its message type once that module exists
--- (or over 'Data.Aeson.Value' for the value-based runnables).
+-- A 'MessageHistory' reads, appends and clears the 'Message's of one
+-- conversation. 'runnableWithMessageHistory' wraps a value runnable so that the
+-- conversation is read before the call and written after it. The store comes
+-- from a factory that receives the declared configurable values of the call
+-- (by default @session_id@), read from 'rcConfigurable'. Messages cross the
+-- value boundary of the wrapped runnable in their Python JSON form
+-- ('messageToValue' and 'messageFromValue').
+--
+-- Python deprecates this wrapper in favour of LangGraph's own persistence; the
+-- port keeps it without the warning.
 module LangChain.Core.Runnables.History
-  ( -- * A conversation store
-    MessageHistory (..)
-  , -- * The options of a history-wrapped runnable
-    HistoryOptions (..)
+  ( MessageHistory (..)
+  , inMemoryHistory
+  , HistoryOptions (..)
   , defaultHistoryOptions
-  , -- * The history-wrapped runnable
-    runnableWithMessageHistory
-  , -- * Messages as values
-    humanMessage
-  , aiMessage
+  , runnableWithMessageHistory
   ) where
 
-import Data.Aeson (Value (..), object, toJSON, (.=))
+import Control.Exception (throwIO)
+import Control.Monad (forM)
+import Data.Aeson (Value (..), toJSON)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Foldable (toList)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sort)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust)
 import Data.Text (Text)
-import qualified Data.Text as T
-import LangChain.Core.Runnables.Base (Runnable (..), ValueRunnable, invoke)
-import LangChain.Core.Runnables.Config (Error (..), RunnableConfig (..))
-import System.IO.Unsafe (unsafePerformIO)
+import LangChain.Core.Callbacks.Config (RunnableConfig (..))
+import LangChain.Core.Messages
+  ( Content (..)
+  , Message (..)
+  , aiMessage
+  , humanMessage
+  , messageFromValue
+  , messageToValue
+  )
+import LangChain.Core.Runnables.Base (childConfig, mkRunnable, withChainRun)
+import LangChain.Core.Runnables.Types
+  ( Runnable (..)
+  , RunnablesError (..)
+  , ValueRunnable
+  )
 
--- | The read/write/clear interface of a conversation store.
---
--- A @MessageHistory@ holds the messages of one conversation and exposes three
--- operations: read the stored messages, append new messages, and clear the store.
--- The message type @m@ is generic so this module does not depend on
--- 'LangChain.Core.Messages', which is not part of this change; a concrete store
--- is built over an in-memory list, a database, or any other persistence, with
--- @m@ the type of its messages.
-data MessageHistory m = MessageHistory
-  { -- | Read the stored messages, in the order they were added.
-    historyMessages :: IO [m]
-  , -- | Append the messages to the store.
-    historyAddMessages :: [m] -> IO ()
-  , -- | Clear the store, removing every stored message.
-    historyClear :: IO ()
+-- | The store of one conversation.
+data MessageHistory = MessageHistory
+  { historyMessages :: IO [Message]
+  -- ^ Read the stored messages, oldest first.
+  , historyAddMessages :: [Message] -> IO ()
+  -- ^ Append messages to the store.
+  , historyClear :: IO ()
+  -- ^ Remove every stored message.
   }
 
--- | The options that configure how a runnable wraps a @MessageHistory@ into a
--- conversation-aware step.
+-- | A store kept in memory, empty at first.
+inMemoryHistory :: IO MessageHistory
+inMemoryHistory = do
+  ref <- newIORef []
+  pure
+    MessageHistory
+      { historyMessages = readIORef ref
+      , historyAddMessages = \messages -> atomicModifyIORef' ref (\stored -> (stored <> messages, ()))
+      , historyClear = writeIORef ref []
+      }
+
+-- | How the wrapper reads the configuration, the input and the output.
 data HistoryOptions = HistoryOptions
-  { -- | The configuration field that names the session, by default "session_id".
-    historySessionField :: Text
-  , -- | The configuration fields, by identifier, read from the configurable
-    -- configuration and passed to the history factory.
-    historyFields :: [Text]
-  , -- | The key of the input that holds the new messages, when the input is a map.
-    historyInputKey :: Maybe Text
-  , -- | The key of the output that holds the new messages, when the output is a map.
-    historyOutputKey :: Maybe Text
-  , -- | The key of the input that holds the historical messages, when the input is
-    -- a map and the history is placed under a separate key.
-    historyMessagesKey :: Maybe Text
+  { historyFields :: [Text]
+  -- ^ The configurable keys passed to the history factory; @["session_id"]@
+  -- by default.
+  , historyInputKey :: Maybe Text
+  -- ^ The key of a map input that holds the new messages.
+  , historyOutputKey :: Maybe Text
+  -- ^ The key of a map output that holds the output messages.
+  , historyMessagesKey :: Maybe Text
+  -- ^ The key under which the stored messages are given to the wrapped
+  -- runnable, when they are not prepended to the input messages.
   }
   deriving stock (Eq, Show)
 
--- | The default options: the session is named by @session_id@, and no input,
--- output or history key is set.
+-- | The options of Python's defaults: the factory takes @session_id@ and no
+-- key is set.
 defaultHistoryOptions :: HistoryOptions
 defaultHistoryOptions =
   HistoryOptions
-    { historySessionField = "session_id"
-    , historyFields = ["session_id"]
+    { historyFields = ["session_id"]
     , historyInputKey = Nothing
     , historyOutputKey = Nothing
     , historyMessagesKey = Nothing
     }
 
--- | A human message as a value: an object with the type @human@ and its content.
-humanMessage :: Text -> Value
-humanMessage content = object ["type" .= ("human" :: Text), "content" .= content]
-
--- | An AI message as a value: an object with the type @ai@ and its content.
-aiMessage :: Text -> Value
-aiMessage content = object ["type" .= ("ai" :: Text), "content" .= content]
-
--- | Wrap a runnable so that a conversation is read before the call and written
--- after it.
+-- | Wrap a value runnable so that a conversation is read before the call and
+-- written after it.
 --
--- The factory receives the values of the declared fields ('historyFields', read
--- from the metadata of the configuration) and returns the @MessageHistory@ of the
--- session; a missing field fails with a message listing the missing keys and an
--- example configuration. The stored messages are loaded and either placed under
--- the 'historyMessagesKey' of the input map or prepended to the input messages,
--- which are read from the input (a string is a human message, a message is a
--- one-element list, a list is itself; a map is read at the 'historyInputKey', its
--- only key, or @input@). After a successful call the input messages (without the
--- stored history) and the output messages are appended to the store; a string
--- output is an AI message, a message a one-element list, and a map is read at the
--- 'historyOutputKey', its only key, or @output@. A failing call writes nothing.
+-- The wrapper opens one chain run named @RunnableWithMessageHistory@. The
+-- factory receives the declared configurable values; a missing one fails with
+-- 'MissingHistoryKeys', whose message lists the missing keys and shows an
+-- example configuration. The new input messages are read from the input (a
+-- string is a human message, a message is a one-element list, a list of
+-- messages is itself; a map is read at the input key, at its only key or at
+-- @input@). The wrapped runnable then receives:
+--
+-- * with a history key, the input map with the stored messages under that key;
+-- * with an input key only, the input map with that key replaced by the stored
+--   messages followed by the new ones;
+-- * otherwise, the list of the stored messages followed by the new ones.
+--
+-- After a successful call the new input messages and the output messages are
+-- appended to the store; a string output is an AI message, a message a
+-- one-element list, and a map is read at the output key, at its only key or at
+-- @output@. A failing call writes nothing.
 runnableWithMessageHistory ::
   HistoryOptions ->
-  ([(Text, Text)] -> IO (MessageHistory Value)) ->
+  (Map Text Value -> IO MessageHistory) ->
   ValueRunnable ->
   ValueRunnable
-runnableWithMessageHistory opts factory inner =
-  Runnable
-    { run = Nothing
-    , step = \input config -> unsafePerformIO (historyStep input config)
-    , stream = Nothing
-    , customBatch = Nothing
-    }
+runnableWithMessageHistory options factory inner = mkRunnable name call
   where
-    historyStep :: Value -> RunnableConfig () -> IO (Either Error Value)
-    historyStep input config =
-      case (fieldValues config, inputMessages opts input) of
-        (Left err, _) -> pure (Left err)
-        (_, Left err) -> pure (Left err)
-        (Right values, Right newMessages) -> do
-          store <- factory values
-          stored <- historyMessages store
-          case wrapInput stored newMessages of
-            Left err -> pure (Left err)
-            Right wrapped -> case invoke inner config wrapped of
-              Left err -> pure (Left err)
-              Right output -> case outputMessages opts output of
-                Left err -> pure (Left err)
-                Right outMessages -> do
-                  historyAddMessages store (newMessages ++ outMessages)
-                  pure (Right output)
-      where
-        wrapInput :: [Value] -> [Value] -> Either Error Value
-        wrapInput stored newMessages = case historyMessagesKey opts of
-          Nothing -> Right (toJSON (stored ++ newMessages))
-          Just key -> case input of
-            Object m -> Right (Object (KeyMap.insert (Key.fromText key) (toJSON stored) m))
-            _ -> Left (Error "A history key requires the input to be a dict.")
+    name = "RunnableWithMessageHistory"
+    call input config = do
+      values <- either throwIO pure (factoryValues options config)
+      newMessages <- either throwIO pure (inputMessages options input)
+      store <- factory values
+      stored <- historyMessages store
+      wrapped <- either throwIO pure (wrapInput options input stored newMessages)
+      withChainRun config name input id $ \run -> do
+        output <- runnableInvoke inner wrapped (childConfig run Nothing config)
+        outputs <- either throwIO pure (outputMessages options output)
+        historyAddMessages store (newMessages <> outputs)
+        pure output
 
-    fieldValues :: RunnableConfig () -> Either Error [(Text, Text)]
-    fieldValues config =
-      let fields = historyFields opts
-          found = [(f, v) | f <- fields, Just v <- [lookup f (metadata config)]]
-          missing = [f | f <- fields, f `notElem` map fst found]
-          exampleInput = case historyInputKey opts of
-            Nothing -> "{None: " <> pyString "foo" <> "}"
-            Just key -> pyDict [(key, "foo")]
-          exampleConfigurable = pyDict [(f, "[your-value-here]") | f <- sort missing]
-      in if null missing
-           then Right found
-           else
-             Left
-               ( Error
-                   ( "Missing keys "
-                       <> pyList (sort missing)
-                       <> " in config['configurable'] "
-                       <> "Expected keys are "
-                       <> pyList (sort fields)
-                       <> ".When using via .invoke() or .stream(), pass in a config; "
-                       <> "e.g., chain.invoke("
-                       <> exampleInput
-                       <> ", "
-                       <> "{"
-                       <> pyString "configurable"
-                       <> ": "
-                       <> exampleConfigurable
-                       <> "}"
-                       <> ")"
-                   )
-               )
-
--- | The Python representation of a string: single-quoted.
-pyString :: Text -> Text
-pyString s = "'" <> s <> "'"
-
--- | The Python representation of a list of strings.
-pyList :: [Text] -> Text
-pyList xs = "[" <> T.intercalate ", " (map pyString xs) <> "]"
-
--- | The Python representation of a dict of strings to strings.
-pyDict :: [(Text, Text)] -> Text
-pyDict pairs =
-  "{"
-  <> T.intercalate ", " (map (\(k, v) -> pyString k <> ": " <> pyString v) pairs)
-  <> "}"
-
--- | The messages of a value: a string is a human message, a message object a
--- one-element list, and an array itself. The text of a string is wrapped with
--- the given constructor.
-toMessages :: (Text -> Value) -> Value -> Either Error [Value]
-toMessages fromText value = case value of
-  String t -> Right [fromText t]
-  Object _ -> Right [value]
-  Array items -> Right (toList items)
-  _ -> Left (Error "Expected a string, a message or a list of messages.")
-
--- | The value at the key of a map, the only key of a map, or the default key.
-mapEntry :: Maybe Text -> Text -> Value -> Either Error Value
-mapEntry configured fallback (Object m) =
-  case (configured, KeyMap.toList m) of
-    (Just key, _) -> look key
-    (Nothing, [(_, v)]) -> Right v
-    (Nothing, _) -> look fallback
+-- | The configurable values the factory receives, or the missing-keys failure.
+factoryValues :: HistoryOptions -> RunnableConfig -> Either RunnablesError (Map Text Value)
+factoryValues options config
+  | null missing = Right (Map.fromList found)
+  | otherwise =
+      Left (MissingHistoryKeys (sort missing) (sort fields) exampleInput)
   where
-    look key = maybe (Left (Error ("Missing key " <> key <> " in the dict."))) Right (KeyMap.lookup (Key.fromText key) m)
-mapEntry _ _ value = Right value
+    fields = historyFields options
+    found = [(field, value) | field <- fields, Just value <- [Map.lookup field (rcConfigurable config)]]
+    missing = [field | field <- fields, not (isJust (lookup field found))]
+    exampleInput = case historyInputKey options of
+      Nothing -> "{None: 'foo'}"
+      Just key -> "{'" <> key <> "': 'foo'}"
 
--- | The input messages of an input value; a map is read at its message key.
-inputMessages :: HistoryOptions -> Value -> Either Error [Value]
-inputMessages opts input = case input of
-  Object o | not (isMessage o) -> mapEntry (historyInputKey opts) "input" input >>= toMessages humanMessage
-  _ -> toMessages humanMessage input
+-- | The input the wrapped runnable receives.
+wrapInput :: HistoryOptions -> Value -> [Message] -> [Message] -> Either RunnablesError Value
+wrapInput options input stored newMessages =
+  case (historyMessagesKey options, historyInputKey options, input) of
+    (Just key, _, Object fields) -> Right (Object (KeyMap.insert (Key.fromText key) (messagesValue stored) fields))
+    (Just _, _, _) -> Left NotAMap
+    (Nothing, Just key, Object fields) ->
+      Right (Object (KeyMap.insert (Key.fromText key) (messagesValue (stored <> newMessages)) fields))
+    (Nothing, Just _, _) -> Left NotAMap
+    (Nothing, Nothing, _) -> Right (messagesValue (stored <> newMessages))
+  where
+    messagesValue messages = toJSON (map messageToValue messages)
 
--- | The output messages of an output value; a map is read at its message key.
-outputMessages :: HistoryOptions -> Value -> Either Error [Value]
-outputMessages opts output = case output of
-  Object o | not (isMessage o) -> mapEntry (historyOutputKey opts) "output" output >>= toMessages aiMessage
-  _ -> toMessages aiMessage output
+-- | The new messages of an input.
+inputMessages :: HistoryOptions -> Value -> Either RunnablesError [Message]
+inputMessages options = messagesOf (historyInputKey options) "input" human
+  where
+    human text = MessageHuman (humanMessage (TextContent text))
 
--- | Whether a map is a message object, with a type and a content.
-isMessage :: KeyMap.KeyMap Value -> Bool
-isMessage o = KeyMap.member "type" o && KeyMap.member "content" o
+-- | The messages of an output.
+outputMessages :: HistoryOptions -> Value -> Either RunnablesError [Message]
+outputMessages options = messagesOf (historyOutputKey options) "output" ai
+  where
+    ai text = MessageAI (aiMessage (TextContent text))
+
+-- | The messages of a value: a text becomes one message, a message object a
+-- one-element list and an array of messages itself; a map that is not a
+-- message is read at the given key, at its only key or at the fallback key.
+messagesOf :: Maybe Text -> Text -> (Text -> Message) -> Value -> Either RunnablesError [Message]
+messagesOf key fallback fromText value = case value of
+  String text -> Right [fromText text]
+  Array items -> forM (toList items) single
+  Object fields
+    | Just message <- messageFromValue value -> Right [message]
+    | otherwise -> case lookupKey fields of
+        Just inner -> messagesOf Nothing fallback fromText inner
+        Nothing -> Left (NotMessages ("Expected a message key in " <> keysText fields <> "."))
+  _ -> Left (NotMessages "Expected a string, a message or a list of messages.")
+  where
+    single item = case item of
+      String text -> Right (fromText text)
+      _ -> maybe (Left (NotMessages "Expected a list of messages.")) Right (messageFromValue item)
+    lookupKey fields = case (key, KeyMap.toList fields) of
+      (Just name, _) -> KeyMap.lookup (Key.fromText name) fields
+      (Nothing, [(_, only)]) -> Just only
+      (Nothing, _) -> KeyMap.lookup (Key.fromText fallback) fields
+    keysText fields = "{" <> mconcat [Key.toText k <> ";" | k <- KeyMap.keys fields] <> "}"

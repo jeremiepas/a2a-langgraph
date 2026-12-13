@@ -1,67 +1,59 @@
 -- Copyright (c) 2024 LangChain, Inc.
--- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
+-- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
 --
--- | The router runnable, which selects a runnable by the key of its input.
---
--- Holds 'routerRunnable', which takes a map of runnables and routes an input of
--- the form @{"key": k, "input": x}@ to the runnable registered under @k@, which
--- receives @x@.
+
+-- | The router runnable, which selects a runnable by the key of its input,
+-- following @RouterRunnable@ of @runnables/router.py@.
 module LangChain.Core.Runnables.Router
   ( routerRunnable
   ) where
 
 import Control.Exception (throwIO)
 import Data.Aeson (Value (..))
-import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
-import LangChain.Core.Runnables.Base
-  ( BatchMode (..)
-  , Runnable (..)
+import LangChain.Core.Runnables.Base (childConfig, defaultBatch, defaultStream, defaultTransform, withChainRun)
+import LangChain.Core.Runnables.Types
+  ( Runnable (..)
+  , RunnablesError (..)
   , ValueRunnable
-  , defaultBatch
-  , firstBatchFailure
-  , invoke
   )
-import LangChain.Core.Runnables.Config (Error (..), configsForBatch)
 
--- | Build a router from a map of runnables.
+-- | Build a router named @RouterRunnable@ from its runnables by key.
 --
--- An invoke reads the @key@ and the @input@ of the input map and invokes the
--- runnable registered under the key on the input; an unknown key fails with
--- @No runnable associated with key '<key>'@. A batch routes each element to its
--- own runnable, refuses the whole batch with that failure before invoking any
--- runnable when one key is unknown, and honours 'ReturnErrors' for the failures
--- of the routed runnables.
+-- An input is a map @{"key": k, "input": x}@: the invoke opens one chain run
+-- and invokes the runnable of @k@ on @x@ as a child of that run. An unknown key
+-- fails with 'UnknownRouterKey' (@No runnable associated with key '<key>'@),
+-- and an input of another shape with 'RouterInputShape'. A batch checks every
+-- key before invoking any runnable and fails with 'UnknownRouterKeys' when one
+-- is unknown; it then invokes each element under the concurrency limit and
+-- honours 'LangChain.Core.Runnables.Types.ReturnErrors'.
 routerRunnable :: [(Text, ValueRunnable)] -> ValueRunnable
-routerRunnable runnables = routed
+routerRunnable runnables =
+  Runnable
+    { runnableName = name
+    , runnableInvoke = call
+    , runnableBatch = \pairs mode -> do
+        case traverse (route . fst) pairs of
+          Right _ -> pure ()
+          Left UnknownRouterKey {} -> throwIO UnknownRouterKeys
+          Left failure -> throwIO failure
+        defaultBatch call pairs mode
+    , runnableStream = defaultStream call
+    , runnableTransform = defaultTransform (defaultStream call)
+    }
   where
-    routed =
-      Runnable
-        { run = Nothing
-        , step = \input config -> routeOne input >>= \(r, x) -> invoke r config x
-        , stream = Nothing
-        , customBatch = Just batchRoutes
-        }
-
-    -- | The runnable and the input selected by one routing map.
-    routeOne :: Value -> Either Error (ValueRunnable, Value)
-    routeOne input = case input of
-      Object o -> case KeyMap.lookup (Key.fromText "key") o of
-        Just (String k) -> case lookup k runnables of
-          Just r -> Right (r, maybe Null id (KeyMap.lookup (Key.fromText "input") o))
-          Nothing -> Left (Error ("No runnable associated with key '" <> k <> "'"))
-        _ -> Left (Error "The input of a router must hold a string key")
-      _ -> Left (Error "The input of a router must be a map")
-
-    -- | Route each element, checking every key before any runnable is invoked.
-    batchRoutes config mode inputs = case traverse routeOne inputs of
-      Left err -> throwIO err
-      Right _ -> do
-        results <- defaultBatch routed (configsForBatch config inputs) inputs
-        case mode of
-          ReturnErrors -> pure results
-          RaiseOnError -> case firstBatchFailure results of
-            Nothing -> pure results
-            Just err -> throwIO err
+    name = "RouterRunnable"
+    call input config = do
+      (runnable, actual) <- either throwIO pure (route input)
+      withChainRun config name input id $ \run ->
+        runnableInvoke runnable actual (childConfig run Nothing config)
+    route = \case
+      Object fields -> case KeyMap.lookup "key" fields of
+        Just (String key) -> case lookup key runnables of
+          Just runnable -> Right (runnable, fromMaybe Null (KeyMap.lookup "input" fields))
+          Nothing -> Left (UnknownRouterKey key)
+        _ -> Left RouterInputShape
+      _ -> Left RouterInputShape

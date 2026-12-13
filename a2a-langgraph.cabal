@@ -30,7 +30,6 @@ common shared
   default-extensions: DerivingStrategies
                       LambdaCase
                       OverloadedStrings
-                      ImpredicativeTypes
   ghc-options:        -Wall -Wcompat -Wincomplete-uni-patterns -Wincomplete-record-updates
                       -Wredundant-constraints -Wmissing-export-lists
 
@@ -179,22 +178,20 @@ library
                   , Network.A2A.Server
                   , Network.A2A.TaskStore
                   , Network.A2A.Types
-                   , LangChain.Core.Runnables
-                   , LangChain.Core.Runnables.Base
-                    , LangChain.Core.Runnables.Callbacks
-                   , LangChain.Core.Runnables.Branch
-                    , LangChain.Core.Runnables.Config
-                   , LangChain.Core.Runnables.Fallbacks
-                   , LangChain.Core.Runnables.Graph.Ascii
-                   , LangChain.Core.Runnables.Graph.Mermaid
-                   , LangChain.Core.Runnables.Graph.Types
-                   , LangChain.Core.Runnables.History
-                   , LangChain.Core.Runnables.Iter
-                   , LangChain.Core.Runnables.Node
-                   , LangChain.Core.Runnables.Retry
-                   , LangChain.Core.Runnables.Router
-                   , LangChain.Core.Runnables.Types
-                   , LangChain.Core.Runnables.Utils
+                  , LangChain.Core.Runnables
+                  , LangChain.Core.Runnables.Base
+                  , LangChain.Core.Runnables.Branch
+                  , LangChain.Core.Runnables.Fallbacks
+                  , LangChain.Core.Runnables.Graph.Ascii
+                  , LangChain.Core.Runnables.Graph.Mermaid
+                  , LangChain.Core.Runnables.Graph.Types
+                  , LangChain.Core.Runnables.History
+                  , LangChain.Core.Runnables.Iter
+                  , LangChain.Core.Runnables.Node
+                  , LangChain.Core.Runnables.Retry
+                  , LangChain.Core.Runnables.Router
+                  , LangChain.Core.Runnables.Types
+                  , LangChain.Core.Runnables.Utils
   other-modules:    LangGraph.Checkpoint.Conformance.Check
                   , LangGraph.Checkpoint.Conformance.Spec.CopyThread
                   , LangGraph.Checkpoint.Conformance.Spec.DeleteForRuns
@@ -371,6 +368,7 @@ test-suite spec
                   , LangChain.Core.Runnables.GraphSpec
                   , LangChain.Core.Runnables.HistorySpec
                   , LangChain.Core.Runnables.IterSpec
+                  , LangChain.Core.Runnables.LicenseSpec
                   , LangChain.Core.Runnables.ListenersSpec
                   , LangChain.Core.Runnables.MermaidSpec
                   , LangChain.Core.Runnables.PassthroughSpec
@@ -379,6 +377,7 @@ test-suite spec
   ghc-options:      -threaded
   build-depends:    base
                   , a2a-langgraph
+                  , QuickCheck >=2.14 && <3
                   , aeson >=2.2 && <2.4
                   , async >=2.2 && <2.3
                   , bytestring >=0.11 && <0.13

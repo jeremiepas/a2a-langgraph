@@ -1,133 +1,128 @@
 -- Copyright (c) 2024 LangChain, Inc.
--- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
+-- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
 --
--- | The passthrough runnable and its assignment and picking variants.
+
+-- | The passthrough runnable and its assignment and picking variants, following
+-- @RunnablePassthrough@, @RunnableAssign@ and @RunnablePick@ of
+-- @runnables/passthrough.py@.
 --
--- Holds 'runnablePassthrough', the identity runnable that passes its input
--- through unchanged; 'passthroughTap', which runs a side function once with the
--- input and then returns the input; 'runnableAssign', which merges the output of
--- a parallel map of runnables into a dictionary input; and 'runnablePick', which
--- picks the values of one or more keys from a dictionary input.
--- 'RunnablePick' is the serializable identity of a pick (serialization change):
--- the writer records the picked keys and the reader builds the value back.
+-- 'runnablePassthrough' returns its input; 'passthroughTap' calls a side
+-- function once with the input and then returns it; 'runnableAssign' runs a
+-- parallel map on a map input and merges its output into the input, the new
+-- keys winning; 'pickRunnable' picks one or several keys of a map input. Each
+-- call opens one chain run. 'RunnablePick' is also the serializable identity
+-- of a pick: the writer records the picked keys and the reader builds the
+-- value back.
 module LangChain.Core.Runnables.Passthrough
   ( runnablePassthrough
   , passthroughTap
   , runnableAssign
-  , runnablePick
   , RunnablePick (..)
+  , runnablePick
+  , pickRunnable
   ) where
 
-import Data.Aeson (Value (..), object)
-import qualified Data.Map.Strict as Map
+import Control.Exception (throwIO)
+import Data.Aeson (Value (..))
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
+import qualified Data.Text as Text
+import LangChain.Core.Callbacks.Config (RunnableConfig)
 import LangChain.Core.Load.Serializable
   ( LCField (..)
-  , LCValue (..)
   , LCSerializable (..)
+  , LCValue (..)
   , LoadError (..)
   , Loaded (..)
   , objectFields
   )
 import LangChain.Core.Runnables.Base
-  (Runnable (..), ValueRunnable, fromFunction, invoke, runnableParallel)
-import LangChain.Core.Runnables.Config (Error (..))
-import LangChain.Core.Runnables.Utils (addValues)
+  ( childConfig
+  , mkRunnable
+  , runnableParallel
+  , withChainRun
+  )
+import LangChain.Core.Runnables.Types
+  ( Runnable (..)
+  , RunnablesError (..)
+  , ValueRunnable
+  )
 
--- | The runnable that passes its input through unchanged.
---
--- It is the identity on values: the input is returned as the output, so it can
--- be used alongside other runnables of a parallel map to keep one branch of the
--- input while the others transform it.
+-- | The runnable that returns its input unchanged, named
+-- @RunnablePassthrough@.
 runnablePassthrough :: ValueRunnable
-runnablePassthrough = fromFunction id
+runnablePassthrough = passthroughTap (\_ _ -> pure ())
 
--- | A passthrough runnable that runs a side function once with the input.
---
--- The side function is called once with the input, and its result is discarded;
--- the output of the runnable is the input, unchanged. The step of a runnable is
--- pure, so the side function is pure as well: a test that wants to observe the
--- call records the input in an @IORef@ through the closure it passes.
-passthroughTap :: (Value -> ()) -> ValueRunnable
-passthroughTap tap =
-  Runnable
-    { run = Nothing
-    , step = \input _config -> (tap input) `seq` (Right input)
-    , stream = Nothing
-    , customBatch = Nothing
-    }
-
--- | A runnable that merges the output of a parallel map into a dictionary input.
---
--- The entries are the value runnables of the parallel map, in the order of the
--- list. On an invoke the input must be a dictionary; otherwise the error
--- "The input to RunnablePassthrough.assign() must be a dict." is raised. When it
--- is a dictionary, the entries are invoked on the input and their gathered
--- output is added to the input with 'addValues', so the output keeps the keys of
--- the input and gains the keys of the map.
-runnableAssign :: [(Text, ValueRunnable)] -> ValueRunnable
-runnableAssign entries =
-  let mapper = runnableParallel entries
-  in Runnable
-    { run = Nothing
-    , step = \input config -> case input of
-        Object _ -> case invoke mapper config input of
-          Right mapOutput -> addValues input mapOutput
-          Left err -> Left err
-        _ -> Left (Error "The input to RunnablePassthrough.assign() must be a dict.")
-    , stream = Nothing
-    , customBatch = Nothing
-    }
-
--- | A runnable that picks the values of one or more keys from a dictionary input.
---
--- A single key picks the value of that key, or 'Null' when the key is absent.
--- Several keys pick the object of the keys that are present in the input, or
--- 'Null' when none of them is present. When the input is not a dictionary the
--- error "The input to RunnablePassthrough.assign() must be a dict." is raised.
-runnablePick :: [Text] -> ValueRunnable
-runnablePick keys =
-  Runnable
-    { run = Nothing
-    , step = \input _config -> pickStep input
-    , stream = Nothing
-    , customBatch = Nothing
-    }
+-- | A passthrough that calls a side function once with the input and the
+-- configuration of a child of its run, then returns the input unchanged.
+passthroughTap :: (Value -> RunnableConfig -> IO ()) -> ValueRunnable
+passthroughTap tap = mkRunnable name call
   where
-    -- | Pick the keys of a dictionary input, following the single-key and
-    -- multi-key rules of Python's 'RunnablePick'.
-    pickStep :: Value -> Either Error Value
-    pickStep input = case input of
-      Object m -> case keys of
-        [] -> Right Null
-        [k] ->
-          case KeyMap.lookup (Key.fromText k) m of
-            Just v -> Right v
-            Nothing -> Right Null
-        _ ->
-          let picked =
-                [ (Key.fromText k, v)
-                | k <- keys
-                , Just v <- [KeyMap.lookup (Key.fromText k) m]
-                ]
-          in case picked of
-            [] -> Right Null
-            _ -> Right (object picked)
-      _ -> Left (Error "The input to RunnablePassthrough.assign() must be a dict.")
+    name = "RunnablePassthrough"
+    call input config =
+      withChainRun config name input id $ \run -> do
+        tap input (childConfig run Nothing config)
+        pure input
 
--- | A runnable that picks keys from a dictionary input.
+-- | Run a parallel map on a map input and merge its output into the input,
+-- the keys of the map output winning over the keys of the input.
 --
--- The keys are kept in the order the caller declared them. A single key picks
--- the value of that key; several keys pick the subset of the input that holds
--- them, following the Python @RunnablePick@.
+-- The runnable is named @RunnableAssign\<k1,k2,...\>@; the parallel map runs
+-- with the configuration of a child of its run. An input that is not a map
+-- fails with 'NotAMap'.
+runnableAssign :: [(Text, ValueRunnable)] -> ValueRunnable
+runnableAssign entries = mkRunnable name call
+  where
+    name = "RunnableAssign<" <> Text.intercalate "," (map fst entries) <> ">"
+    mapper = runnableParallel entries
+    call input config =
+      withChainRun config name input id $ \run -> case input of
+        Object fields -> do
+          output <- runnableInvoke mapper input (childConfig run Nothing config)
+          case output of
+            Object assigned -> pure (Object (KeyMap.union assigned fields))
+            _ -> pure (Object fields)
+        _ -> throwIO NotAMap
+
+-- | The keys a pick selects, in the order the caller declared them.
+--
+-- A single key picks the value of that key; several keys pick the subset of
+-- the input that holds them, following the Python @RunnablePick@.
 newtype RunnablePick = RunnablePick
   { -- | The keys the runnable picks, in order.
     runnablePickKeys :: [Text]
   }
   deriving stock (Eq, Show)
+
+-- | Build a pick from the keys it selects.
+runnablePick :: [Text] -> RunnablePick
+runnablePick = RunnablePick
+
+-- | The runnable of a pick, named @RunnablePick\<k1,k2,...\>@.
+--
+-- A single key returns the value of that key, or 'Null' when it is absent.
+-- Several keys return the map of the keys that are present, or 'Null' when
+-- none is. An input that is not a map fails with 'NotAMap'.
+pickRunnable :: RunnablePick -> ValueRunnable
+pickRunnable (RunnablePick keys) = mkRunnable name call
+  where
+    name = "RunnablePick<" <> Text.intercalate "," keys <> ">"
+    call input config =
+      withChainRun config name input id $ \_ -> case input of
+        Object fields -> pure (pick fields)
+        _ -> throwIO NotAMap
+    pick fields = case keys of
+      [key] -> maybe Null id (KeyMap.lookup (Key.fromText key) fields)
+      _ ->
+        let picked =
+              [ (Key.fromText key, value)
+              | key <- keys
+              , Just value <- [KeyMap.lookup (Key.fromText key) fields]
+              ]
+         in if null picked then Null else Object (KeyMap.fromList picked)
 
 -- | The LangChain identifier and constructor arguments of a runnable pick.
 --

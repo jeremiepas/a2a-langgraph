@@ -1,120 +1,115 @@
 -- Copyright (c) 2024 LangChain, Inc.
--- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
+-- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
 --
--- | The umbrella of the runnable layer, following @runnables/__init__.py@ of
--- @langchain_core@: the call interface, the combinators (sequence, parallel
--- map, lambda, generator, each, binding), passthrough, assignment and picking,
--- branches, routers, retries, fallbacks, lifecycle listeners, the message
--- history, the run configuration, the drawable graph with its Mermaid and ASCII
--- exports, and the iterator helpers of the stream path. The configurable
--- runnables and the PNG export of Python are not ported.
+
+-- | The umbrella of the runnable layer, following the @__all__@ of
+-- @runnables/__init__.py@: the runnable record and its call interface, the
+-- run configuration, the combinators (lambda, generator, sequence, parallel
+-- map, each, binding), passthrough, assignment and picking, branches, routers,
+-- retries, fallbacks, lifecycle listeners, the message history and the chunk
+-- @+@.
+--
+-- Every call reads: the runnable, then the input, then the optional
+-- configuration. The helpers a new combinator needs ('withChainRun',
+-- 'LangChain.Core.Runnables.Base.childConfig', the default batch and stream)
+-- stay in "LangChain.Core.Runnables.Base"; the drawable graph and its Mermaid
+-- and ASCII exports stay in the @LangChain.Core.Runnables.Graph@ modules, and
+-- the tee and batching helpers in "LangChain.Core.Runnables.Iter". The
+-- configurable runnables and the PNG export of Python are not ported.
 module LangChain.Core.Runnables
-  ( -- * The call interface
+  ( -- * The runnable record
     Runnable (..)
-  , fromFunction
-  , invoke
   , ValueRunnable
-  , toValue
   , BatchMode (..)
   , BatchResult (..)
-  , defaultBatch
-  , batchResults
+  , RunnablesError (..)
+    -- * The call interface
+  , invoke
   , batch
-  , runnableStream
-  , runnableTransform
-  , withChainRun
+  , batchResults
+  , batchWithConfigs
+  , stream
+  , transform
   , runnableCall
-  , -- * The run configuration
-    RunnableConfig (..)
+  , toValue
+  , withName
+    -- * The run configuration
+  , RunnableConfig (..)
   , defaultRunnableConfig
   , ensureConfig
-  , configsForBatch
-  , configCallbackManager
-  , Error (..)
-  , -- * Combinators
-    RunnableSequence
-  , runnableSequence
-  , sequenceConcat
-  , runnableParallel
+    -- * Lambdas and generators
   , runnableLambda
   , LambdaResult (..)
+  , runnableLambdaResult
   , runnableGenerator
+    -- * Composition
+  , RunnableSequence
+  , runnableSequence
+  , sequenceConcat
+  , sequenceSteps
+  , sequenceToValue
+  , runnableParallel
   , runnableEach
-  , CoerceToRunnable (coerceToRunnable)
+  , CoerceToRunnable (..)
   , coerceGenerator
   , Binding
-  , ConfigPatch (..)
-  , emptyConfigPatch
+  , mkBinding
+  , bound
   , bind
   , withConfig
-  , -- * Passthrough, assignment and picking
-    runnablePassthrough
+  , bindingRunnable
+    -- * Passthrough, assignment and picking
+  , runnablePassthrough
   , passthroughTap
   , runnableAssign
+  , RunnablePick (..)
   , runnablePick
-  , -- * Branch and router
-    BranchArm
+  , pickRunnable
+    -- * Branch and router
+  , runnableBranch
+  , BranchArm
   , branchCase
   , branchDefault
-  , runnableBranch
+  , runnableBranchFrom
   , routerRunnable
-  , -- * Retry, fallbacks and listeners
-    withRetry
+    -- * Retry, fallbacks and listeners
+  , withRetry
   , RetrySettings (..)
   , defaultRetrySettings
   , withFallbacks
   , FallbackSettings (..)
   , defaultFallbackSettings
+  , Listeners (..)
+  , noListeners
   , withListeners
-  , RootListeners (..)
-  , Run (..)
-  , -- * Message history
-    MessageHistory (..)
+    -- * Message history
+  , MessageHistory (..)
+  , inMemoryHistory
   , HistoryOptions (..)
   , defaultHistoryOptions
   , runnableWithMessageHistory
-  , -- * The drawable graph
-    Graph (..)
-  , Node (..)
-  , NodeData (..)
-  , Edge (..)
-  , CurveStyle (..)
-  , NodeStyles (..)
-  , defaultNodeStyles
-  , emptyGraph
-  , addNode
-  , addEdge
-  , extend
-  , reid
-  , firstNode
-  , lastNode
-  , trimFirst
-  , trimLast
+    -- * The drawable graph of a runnable
+  , Graph
   , runnableGraph
-  , MermaidOptions (..)
-  , defaultMermaidOptions
-  , drawMermaid
-  , drawMermaidGraph
-  , drawAscii
-  , -- * Chunks and iterator helpers
-    addValues
+    -- * Chunks and streams
+  , addValues
+  , AddChunks (..)
   , Stream (..)
   , streamOfList
-  , batchIterate
+  , streamToList
   ) where
 
+import LangChain.Core.Callbacks.Config (RunnableConfig (..), defaultRunnableConfig, ensureConfig)
 import LangChain.Core.Runnables.Base
 import LangChain.Core.Runnables.Branch
-import LangChain.Core.Runnables.Config
-import LangChain.Core.Runnables.Fallbacks
-import LangChain.Core.Runnables.Graph.Ascii
-import LangChain.Core.Runnables.Graph.Mermaid
-import LangChain.Core.Runnables.Graph.Types
+import LangChain.Core.Runnables.Fallbacks (FallbackSettings (..), defaultFallbackSettings, withFallbacks)
+import LangChain.Core.Runnables.Graph.Types (Graph)
 import LangChain.Core.Runnables.History
-import LangChain.Core.Runnables.Iter (Stream (..), batchIterate, streamOfList)
-import LangChain.Core.Runnables.Node
+import LangChain.Core.Runnables.Iter (Stream (..), streamOfList, streamToList)
+import LangChain.Core.Runnables.Node (runnableCall)
 import LangChain.Core.Runnables.Passthrough
 import LangChain.Core.Runnables.Retry
 import LangChain.Core.Runnables.Router
-import LangChain.Core.Runnables.Utils (addValues)
+import LangChain.Core.Runnables.Types
+import LangChain.Core.Runnables.Utils (AddChunks (..), addValues)

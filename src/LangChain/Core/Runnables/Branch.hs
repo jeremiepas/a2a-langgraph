@@ -1,34 +1,53 @@
 -- Copyright (c) 2024 LangChain, Inc.
--- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
+-- Adapted from langchain-core <https://github.com/langchain-ai/langchain>, commit b76f7c3.
 -- Licensed under the MIT License; see LICENSE.
 --
--- | The branch runnable, which selects one of several runnables by conditions.
+
+-- | The branch runnable, which selects one of several runnables by conditions,
+-- following @RunnableBranch@ of @runnables/branch.py@.
 --
--- Holds 'runnableBranch', which is built from condition and body arms followed by
--- a default body, evaluates the conditions in order, and runs the body of the
--- first condition that holds on the original input, or the default when none
--- holds. The arms are written with 'branchCase' and 'branchDefault', which coerce
--- a runnable or a callable into a 'ValueRunnable'.
+-- 'runnableBranch' takes at least one condition and body pair and a default
+-- body, so it cannot be built with too few branches. 'runnableBranchFrom'
+-- takes the arguments the way Python does, as a list whose last element is the
+-- default, and refuses fewer than two with 'BranchArity'. The arms are written
+-- with 'branchCase' and 'branchDefault', which coerce a runnable or a callable.
+--
+-- The branch opens one chain run named @RunnableBranch@. It evaluates the
+-- conditions in order, each as a child of that run with the tag
+-- @condition:<n>@; the first condition that holds selects its body, which runs
+-- on the original input with the tag @branch:<n>@; the default runs with the
+-- tag @branch:default@ when no condition holds. A condition holds when its
+-- output is truthy in the Python sense. The failure of a condition or of the
+-- selected body is raised unchanged.
 module LangChain.Core.Runnables.Branch
-  ( BranchArm
+  ( runnableBranch
+  , BranchArm
   , branchCase
   , branchDefault
-  , runnableBranch
+  , runnableBranchFrom
   ) where
 
 import Data.Aeson (Value (..))
 import qualified Data.Aeson.KeyMap as KeyMap
-import qualified Data.Text as T
+import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as NonEmpty
+import qualified Data.Text as Text
 import LangChain.Core.Runnables.Base
-  (CoerceToRunnable (coerceToRunnable), Runnable (..), ValueRunnable, invoke)
-import LangChain.Core.Runnables.Config (Error (..), RunnableConfig (..))
+  ( CoerceToRunnable (..)
+  , childConfig
+  , mkRunnable
+  , withChainRun
+  )
+import LangChain.Core.Runnables.Types
+  ( Runnable (..)
+  , RunnablesError (..)
+  , ValueRunnable
+  )
 
 -- | One argument of a branch: a condition with its body, or the default body.
 data BranchArm
-  = -- | A condition and the body it selects.
-    BranchCase ValueRunnable ValueRunnable
-  | -- | The default body, run when no condition holds.
-    BranchDefault ValueRunnable
+  = BranchCase ValueRunnable ValueRunnable
+  | BranchDefault ValueRunnable
 
 -- | A condition and its body, each coerced from a runnable or a callable.
 branchCase :: (CoerceToRunnable c, CoerceToRunnable b) => c -> b -> BranchArm
@@ -38,57 +57,47 @@ branchCase condition body = BranchCase (coerceToRunnable condition) (coerceToRun
 branchDefault :: CoerceToRunnable b => b -> BranchArm
 branchDefault = BranchDefault . coerceToRunnable
 
--- | Build a branch from its arms, the last one being the default.
+-- | Build a branch the way Python does, from its arguments, the last one being
+-- the default.
 --
--- At least two arms are required, and the last one must be the default made with
--- 'branchDefault'; otherwise the construction fails with
--- "RunnableBranch requires at least two branches" or
--- "RunnableBranch default must be a runnable, callable or mapping". On an invoke
--- the conditions are evaluated in order, each with the tag @condition:n@ counted
--- from 1; the first one that holds selects its body, which receives the original
--- input with the tag @branch:n@; later conditions are not evaluated. The default
--- runs with the tag @branch:default@ when no condition holds. The error of a
--- condition or of the selected body is returned unchanged.
-runnableBranch :: [BranchArm] -> Either Error ValueRunnable
-runnableBranch arms
-  | length arms < 2 = Left (Error "RunnableBranch requires at least two branches")
-  | otherwise = case (init arms, last arms) of
-      (cases, BranchDefault defaultBody) ->
-        case traverse caseOf cases of
-          Just pairs -> Right (branchRunnable pairs defaultBody)
-          Nothing -> Left (Error "RunnableBranch branches must be (condition, runnable) pairs")
-      _ -> Left (Error "RunnableBranch default must be a runnable, callable or mapping")
+-- Fewer than two arguments fail with 'BranchArity'
+-- (@RunnableBranch requires at least two branches@), and so does a list whose
+-- last argument is not the default or whose other arguments are not pairs.
+runnableBranchFrom :: [BranchArm] -> Either RunnablesError ValueRunnable
+runnableBranchFrom arms = case reverse arms of
+  BranchDefault defaultBody : earlier ->
+    case traverse caseOf (reverse earlier) of
+      Just (first : rest) -> Right (runnableBranch (first :| rest) defaultBody)
+      _ -> Left BranchArity
+  _ -> Left BranchArity
   where
-    caseOf (BranchCase c b) = Just (c, b)
+    caseOf (BranchCase condition body) = Just (condition, body)
     caseOf (BranchDefault _) = Nothing
 
--- | The runnable that evaluates the pairs in order and falls back to the default.
-branchRunnable :: [(ValueRunnable, ValueRunnable)] -> ValueRunnable -> ValueRunnable
-branchRunnable pairs defaultBody =
-  Runnable
-    { run = Nothing
-    , step = \input config -> select (zip [1 :: Int ..] pairs) input config
-    , stream = Nothing
-    , customBatch = Nothing
-    }
+-- | Build a branch from its condition and body pairs and its default body.
+runnableBranch :: NonEmpty (ValueRunnable, ValueRunnable) -> ValueRunnable -> ValueRunnable
+runnableBranch pairs defaultBody = mkRunnable name call
   where
-    -- | Evaluate the remaining conditions in order and run the first selected body.
-    select [] input config =
-      invoke defaultBody (tagged "branch:default" config) input
-    select ((n, (condition, body)) : rest) input config =
-      case invoke condition (tagged ("condition:" <> T.pack (show n)) config) input of
-        Left err -> Left err
-        Right result
-          | truthy result -> invoke body (tagged ("branch:" <> T.pack (show n)) config) input
-          | otherwise -> select rest input config
-    tagged tag config = config { tags = tags config ++ [tag] }
+    name = "RunnableBranch"
+    numbered = zip [1 :: Int ..] (NonEmpty.toList pairs)
+    tag prefix n = Just (prefix <> Text.pack (show n))
+    call input config =
+      withChainRun config name input id $ \run ->
+        let select [] =
+              runnableInvoke defaultBody input (childConfig run (Just "branch:default") config)
+            select ((n, (condition, body)) : rest) = do
+              holds <- runnableInvoke condition input (childConfig run (tag "condition:" n) config)
+              if truthy holds
+                then runnableInvoke body input (childConfig run (tag "branch:" n) config)
+                else select rest
+         in select numbered
 
--- | Whether a condition result holds, following the truthiness of Python.
+-- | Whether a condition output holds, following the truthiness of Python.
 truthy :: Value -> Bool
-truthy value = case value of
+truthy = \case
   Bool b -> b
   Null -> False
   Number n -> n /= 0
-  String s -> not (T.null s)
+  String s -> not (Text.null s)
   Array a -> not (null a)
   Object o -> not (KeyMap.null o)
