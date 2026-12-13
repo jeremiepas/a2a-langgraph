@@ -636,119 +636,118 @@ appear in a search with a query.
 
 ## Runnables
 
-The runnable layer builds graphs of composable steps, invokes and batches them, streams and transforms
-their outputs, and renders their structure to diagrams. It lives in twenty modules under the
-`LangChain.Core.Runnables` umbrella:
+The runnable layer is the `Runnable` interface of `langchain-core` 1.8.6: one unit of work that can be
+invoked on one input, batched under a concurrency limit, streamed and transformed, that reports to the
+callbacks of its run configuration, and that composes with sequences, parallel maps, lambdas,
+generators, passthrough, branches, routers, retries, fallbacks, lifecycle listeners and message
+history, plus the drawable graph of a composition and its Mermaid and ASCII exports. The umbrella
+`LangChain.Core.Runnables` re-exports the call interface and the combinators; the modules are:
 
-- `LangChain.Core.Runnables.Types`: the `Runnable` record, its `invoke`, `batch`, `stream` and `transform`
-  operations, the configuration, the `AddableDict` accumulator and `addValues`, and the recursion and
-  concurrency limits.
-- `LangChain.Core.Runnables.Utils`: the helpers the combinators build on.
-- `LangChain.Core.Runnables.Lambda`: a Runnable from a function, recursing through generators.
-- `LangChain.Core.Runnables.Sequence`: joining steps with `.|.`.
-- `LangChain.Core.Runnables.Parallel`: running steps together.
-- `LangChain.Core.Runnables.Binding`: binding configuration and values into a Runnable.
-- `LangChain.Core.Runnables.Passthrough`: passing values through, `assign`-ing and `pick`-ing fields.
-- `LangChain.Core.Runnables.Branch`: the first matching branch.
-- `LangChain.Core.Runnables.Router`: routing a value by a key.
-- `LangChain.Core.Runnables.Retry`: retrying a step and tagging its attempts.
-- `LangChain.Core.Runnables.Fallbacks`: falling back on an error.
-- `LangChain.Core.Runnables.Listeners`: the listener registry.
-- `LangChain.Core.Runnables.History`: a message history.
-- `LangChain.Core.Runnables.Graph.Types`: the graph types.
-- `LangChain.Core.Runnables.Graph`: the graph, its nodes and edges.
-- `LangChain.Core.Runnables.Graph.Mermaid`: a Mermaid diagram of a graph.
-- `LangChain.Core.Runnables.Graph.Ascii`: an ASCII diagram of a graph.
-- `LangChain.Core.Runnables.Iter`: iterator helpers.
-- `LangChain.Core.Runnables.Node`: a graph node.
+- `LangChain.Core.Runnables.Types`: the `Runnable` record, `ValueRunnable`, `BatchMode`, `BatchResult`
+  and the `RunnablesError` failures.
+- `LangChain.Core.Runnables.Base`: `invoke`, `batch`, `stream` and `transform`, the chain run of a call
+  (`withChainRun`, `childConfig`), lambdas, generators, sequences, parallel maps, `runnableEach`,
+  coercion, binding and the lifecycle listeners.
+- `LangChain.Core.Runnables.Passthrough`, `.Branch`, `.Router`, `.Retry`, `.Fallbacks` and `.History`:
+  the wrappers named after their Python classes.
+- `LangChain.Core.Runnables.Graph.Types`, `.Graph.Mermaid` and `.Graph.Ascii`: the drawable graph and
+  its exports.
+- `LangChain.Core.Runnables.Iter`: the tee and the batching helpers of the stream path.
+- `LangChain.Core.Runnables.Utils`: the chunk `+` (`addValues`, `AddChunks`) and two text helpers.
+- `LangChain.Core.Runnables.Node`: `runnableCall`, the adapter a graph-engine node body calls.
 
-### The Runnable
+The run configuration is the `RunnableConfig` of `LangChain.Core.Callbacks.Config`, and the callback
+manager, the retry loop and the `Run` record are the ones of the callbacks and tracers layers; the
+runnable layer does not redefine them.
 
-A `Runnable` is one step of a graph: it takes a value, or a stream of them, and produces a value, or a
-stream. It is one record of four operations — `invoke` over a single value, `batch` over a list, and
-`stream` and `transform` over a stream — plus the combinators that build other Runnables from it. A call
-passes an optional configuration and `ensureConfig` fills in a default one, so the common case needs
-none.
+### Calling a runnable
 
-A Runnable's recursion is bounded to stop a runaway graph: a chain that goes deeper than the limit of
-`25` fails. A batch or a stream also has a concurrency limit; the default is no limit, and a Runnable
-lowers it to bound its parallel work.
+A `Runnable i o` is one record of `IO` functions. Every call reads the runnable, then the input, then
+an optional configuration, which `ensureConfig` completes, so a call always sees tags, metadata,
+callbacks, the recursion limit of `25` and no concurrency limit unless the caller sets one. A failure
+is an exception and reaches the caller unchanged, so a retry or a fallback matches on the real
+exception type.
 
-### Invoking and batching
+```haskell
+import LangChain.Core.Runnables
 
-`invoke` takes a value and returns its result, or an error. `batch` takes a list of values and returns
-one result per value in the same order, so the caller can rely on position even when the work runs
-concurrently. One Runnable failing leaves its slot failed and does not stop the others.
+addOne :: Runnable Int Int
+addOne = runnableLambda (\x _config -> pure (x + 1))
 
-Batches take a size that bounds the concurrent work; a size below one fails with
-`Batch size must be a positive integer, got <size>.`
+main :: IO ()
+main = do
+  print =<< invoke addOne 1 Nothing                                        -- 2
+  print =<< batch addOne [1, 2, 3] (Just defaultRunnableConfig {rcMaxConcurrency = Just 2})
+```
 
-### Streaming and transforming
+`batch` runs its inputs on threads, at most the maximum concurrency of the configuration at once,
+and returns the outputs in input order; it raises the failure of the first failed input once every
+input has run. `batchResults` keeps each failure at its position instead. A configuration is copied
+for each input, and its run identifier applies to the first input only.
 
-`stream` and `transform` process a stream of values rather than one. Each output is a value merged with
-a partial update through `addValues`, which writes into an `AddableDict`: the existing entries win and
-the new ones are added, so a step sees the whole value together with what it changed.
+`stream` yields the output of one input as chunks; the default is one chunk. `transform` turns a
+stream of inputs into a stream of outputs; the default adds the input chunks with `addChunks` (the
+`AddableDict` `+` for JSON values) and streams the result. A generator overrides it and emits each
+chunk before its input ends.
+
+### Callbacks
+
+Every combinator opens one chain run on the callback manager of its configuration, named after the
+configuration's run name or the runnable, reports the output or the failure, and gives each nested
+call a configuration whose callbacks are a child manager of that run. A sequence step gets the tag
+`seq:step:<n>`, a parallel entry `map:key:<key>`, a branch condition `condition:<n>`, a branch body
+`branch:<n>` or `branch:default`, and a retry attempt after the first `retry:attempt:<n>`; a tag is
+given to the child only and is not inherited further. A run identifier in a configuration is the
+identifier of the run that configuration starts.
 
 ### Combinators
 
-`LangChain.Core.Runnables.Sequence` joins two Runnables with `.|.`: the first runs, its output is flattened,
-and the second runs once per piece. `LangChain.Core.Runnables.Parallel` runs several Runnables at once, and a
-stream split across them comes back in one-key chunks grouped by the key each one wrote.
-`LangChain.Core.Runnables.Lambda` wraps a function as a Runnable, and a function or generator that calls
-other Runnables recurses up to the limit.
+Composition happens at `ValueRunnable = Runnable Value Value`; `toValue` converts a typed runnable,
+parsing its input and encoding its output. `runnableSequence` takes a non-empty list of steps and
+`<>` flattens two sequences into one; `sequenceToValue` runs them in order, batches each step over
+all inputs and pipes the transform of each step into the next. `runnableParallel` runs its entries
+concurrently on the same input and returns the map of their outputs; its stream emits one-key chunks
+as each entry produces them. `runnableLambda` and `runnableLambdaResult` wrap a function, which may
+return a further runnable (invoked with the recursion limit lowered by one) or the chunks of a
+generator function. `runnableGenerator` wraps a stream function. `runnableEach` applies a runnable to
+each element of a list through that runnable's own batch. `bind` and `withConfig` build a `Binding`
+whose arguments and configuration are merged into every call, the later value winning.
 
-`each` runs a Runnable once per element of a list input. `bind` and `withConfig` attach a configuration,
-and `withConfig` merges the new one over the old, so nested calls add to rather than replace it.
+`runnablePassthrough` returns its input and `passthroughTap` calls an `IO` side function first;
+`runnableAssign` merges the output of a parallel map into a map input, the new keys winning; a pick
+returns one key or the map of several. Both fail on an input that is not a map with
+`The input to RunnablePassthrough.assign() must be a dict.` `runnableBranch` evaluates its conditions
+in order and runs the body of the first that holds, or the default; `runnableBranchFrom` takes the
+Python argument list and refuses fewer than two with `RunnableBranch requires at least two branches`.
+`routerRunnable` selects a runnable by the `key` of a map input and fails on an unknown key with
+`No runnable associated with key '<key>'`.
 
-### Passthrough, branch and router
+### Retry, fallbacks, listeners and history
 
-`LangChain.Core.Runnables.Passthrough` passes a value through unchanged, `assign` adds or overrides the fields
-of a dictionary and `pick` keeps only named fields. `assign` needs a dictionary as its input; anything
-else fails with `The input to RunnablePassthrough.assign() must be a dict.`
-
-`LangChain.Core.Runnables.Branch` runs the first of its branches whose condition matches, reading the input
-once. It needs at least two branches, and one or fewer fails with
-`RunnableBranch requires at least two branches`; the first truthy match wins.
-
-`LangChain.Core.Runnables.Router` sends a value to a Runnable by a key. A value whose key has no Runnable
-associated with it fails with `No runnable associated with key '<key>'`.
-
-### Retrying and falling back
-
-`LangChain.Core.Runnables.Retry` runs a step again until it succeeds, tagging each attempt with
-`retry:attempt:<n>` so a step can see how far along it is.
-
-`LangChain.Core.Runnables.Fallbacks` runs a fallback when a step raises a listed exception, trying the
-fallbacks in order and returning the first error one handles.
-
-### Listeners and history
-
-`LangChain.Core.Runnables.Listeners` holds the listener registry: registering a listener returns an action
-that unregisters it, and the events a run emits go to every listener.
-
-`LangChain.Core.Runnables.History` carries a message history through a run, so a Runnable can read and append
-the messages it has seen.
+`withRetry` retries a failing call under the `RetrySettings` of `LangChain.Core.Callbacks.Retry`: a
+predicate on the exception, a maximum of attempts and an exponential wait. `withFallbacks` tries a
+runnable then its fallbacks in order, moves on only for a handled failure, raises the first handled
+failure when all fail, and with an exception key passes the last failure to the next attempt; its
+stream moves to the next runnable when one fails before its first chunk. `withListeners` calls a
+start, end and error listener once with the `Run` of the wrapped runnable, also inside a chain group.
+`runnableWithMessageHistory` reads a conversation from a `MessageHistory` before the call and appends
+the new input and output messages after a successful one; the store comes from a factory that
+receives the `session_id` configurable value.
 
 ### The graph
 
-`LangChain.Core.Runnables.Graph.Types` and `LangChain.Core.Runnables.Graph` build a graph from nodes and edges. A
-`Node` is a node id paired with its Runnable; adding a node whose id already exists fails with
-`Node with id <id> already exists`. `firstNode` and `lastNode` find the entry and exit of a graph, and
-trimming removes the nodes and edges that are not on a path between them. `extend` adds the nodes of
-another graph and `reid` renames its ids.
+`Graph`, `Node` and `Edge` follow `graph.py`: adding an identifier twice fails with
+`Node with id <id> already exists`, `firstNode` and `lastNode` are the single node without an incoming
+(or outgoing) edge, and the trims remove them only when another candidate exists. `drawMermaid`
+follows `graph_mermaid.py` line for line, with the frontmatter, the node shapes, the escaping, the
+subgraphs and the three `classDef` lines. `drawAscii` draws three-line boxes on a layered layout with
+`*` edges and `.` conditional edges; it is written without `grandalf` and reproduces the Python
+drawings of a chain.
 
-### Diagrams
+### Not ported
 
-`LangChain.Core.Runnables.Graph.Mermaid` renders a graph as a Mermaid flowchart. A node's kind is a
-`classDef` of `default`, `first` or `last`, so the entry and exit nodes style differently.
-
-`LangChain.Core.Runnables.Graph.Ascii` renders a graph as text; a forward edge is drawn with `*` and a
-backward edge with `.`.
-
-### Iterators
-
-`LangChain.Core.Runnables.Iter` provides iterator helpers. `tee` splits one iterator into independent copies,
-and `batchIterate` groups an iterator into batches.
+The configurable fields and alternatives, the schema introspection, the PNG export, the async twins
+and `as_tool` are not ported; the design of the change gives the reason for each.
 
 ## Messages
 
