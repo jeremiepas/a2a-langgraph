@@ -6,7 +6,7 @@
 -- | The message history of a runnable, following @RunnableWithMessageHistory@
 -- of @runnables/history.py@.
 --
--- A 'MessageHistory' reads, appends and clears the 'Message's of one
+-- A t'MessageHistory' reads, appends and clears the 'Message's of one
 -- conversation. 'runnableWithMessageHistory' wraps a value runnable so that the
 -- conversation is read before the call and written after it. The store comes
 -- from a factory that receives the declared configurable values of the call

@@ -7,7 +7,7 @@
 -- @runnables/retry.py@.
 --
 -- 'withRetry' wraps a runnable so that a failing call is tried again under the
--- 'RetrySettings' of "LangChain.Core.Callbacks.Retry": the predicate on the
+-- t'RetrySettings' of "LangChain.Core.Callbacks.Retry": the predicate on the
 -- real exception that decides whether a failure is retried, the maximum number
 -- of attempts and the exponential wait between attempts. A failure the
 -- predicate refuses is raised after the first attempt.

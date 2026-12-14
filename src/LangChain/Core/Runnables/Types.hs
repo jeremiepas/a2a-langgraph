@@ -6,7 +6,7 @@
 -- | The record of a runnable, its batch types and the failures of the
 -- runnable layer.
 --
--- A 'Runnable' is one record of 'IO' functions, following the @Runnable@ class
+-- A t'Runnable' is one record of 'IO' functions, following the @Runnable@ class
 -- of @runnables/base.py@: invoke one input, batch several inputs, stream the
 -- output of one input and transform a stream of inputs. Every field receives a
 -- configuration that 'LangChain.Core.Runnables.Base.invoke' has already

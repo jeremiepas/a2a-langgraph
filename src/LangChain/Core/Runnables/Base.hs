@@ -7,7 +7,7 @@
 --
 -- 'invoke', 'batch', 'stream' and 'transform' take an optional configuration
 -- and complete it with 'ensureConfig' before calling the field of the
--- 'Runnable' record, so every call sees tags, metadata, callbacks, a recursion
+-- t'Runnable' record, so every call sees tags, metadata, callbacks, a recursion
 -- limit and a maximum concurrency. Every argument list reads: the runnable,
 -- then the input, then the configuration.
 --
@@ -22,7 +22,7 @@
 -- so it is not inherited by the grandchildren. A run identifier in a
 -- configuration is the identifier of the run that configuration starts.
 --
--- A batch runs its inputs on threads under a 'QSem' of the configuration's
+-- A batch runs its inputs on threads under a 'Control.Concurrent.QSem.QSem' of the configuration's
 -- maximum concurrency and keeps the input order; a parallel map runs its
 -- entries the same way, and its stream emits the chunks of every entry as they
 -- arrive.

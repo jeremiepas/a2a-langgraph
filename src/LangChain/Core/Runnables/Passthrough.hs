@@ -11,7 +11,7 @@
 -- function once with the input and then returns it; 'runnableAssign' runs a
 -- parallel map on a map input and merges its output into the input, the new
 -- keys winning; 'pickRunnable' picks one or several keys of a map input. Each
--- call opens one chain run. 'RunnablePick' is also the serializable identity
+-- call opens one chain run. t'RunnablePick' is also the serializable identity
 -- of a pick: the writer records the picked keys and the reader builds the
 -- value back.
 module LangChain.Core.Runnables.Passthrough
