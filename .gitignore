@@ -12,6 +12,5 @@ cabal.project.local~
 # working files of the build agents; never part of the library
 .opencode/
 libci-*.log
+build.log
 
-# agent runner state
-.opencode/

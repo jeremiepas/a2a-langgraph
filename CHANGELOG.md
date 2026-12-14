@@ -8,6 +8,7 @@ breaks, `C` when something is added and `D` for a fix.
 
 - Add the event-stream and run-log streaming APIs in `LangChain.Core.Tracers.Stream` and `LangChain.Core.Utils.Uuid`.
 - First version, extracted from two applications that each had their own copy of this code.
+- Add `LangChain.Core.Runnables`: the runnable interface of `langchain-core` 1.8.6 (invoke, batch under a concurrency limit, stream and transform, reporting to the callbacks of the run configuration), its combinators and wrappers, the drawable graph and its Mermaid and ASCII exports.
 - Add the checkpoint model, the saver interface and the in-memory saver.
 - Add the long-term store, its in-memory implementation and its SQLite implementation.
 - Add the A2A 1.0 protocol over JSON-RPC: the data model, the client, the WAI server and the in-memory task store.

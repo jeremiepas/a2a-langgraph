@@ -123,6 +123,19 @@ import Network.A2A.JsonRpcSpec qualified as JsonRpcSpec
 import Network.A2A.ServerSpec qualified as ServerSpec
 import Network.A2A.TaskStoreSpec qualified as TaskStoreSpec
 import Network.A2A.TypesSpec qualified as TypesSpec
+import LangChain.Core.Runnables.AsciiSpec qualified as RunnablesAsciiSpec
+import LangChain.Core.Runnables.BranchRouterSpec qualified as RunnablesBranchRouterSpec
+import LangChain.Core.Runnables.CallbacksSpec qualified as RunnablesCallbacksSpec
+import LangChain.Core.Runnables.FallbacksSpec qualified as RunnablesFallbacksSpec
+import LangChain.Core.Runnables.GraphSpec qualified as RunnablesGraphSpec
+import LangChain.Core.Runnables.HistorySpec qualified as RunnablesHistorySpec
+import LangChain.Core.Runnables.IterSpec qualified as RunnablesIterSpec
+import LangChain.Core.Runnables.LicenseSpec qualified as RunnablesLicenseSpec
+import LangChain.Core.Runnables.ListenersSpec qualified as RunnablesListenersSpec
+import LangChain.Core.Runnables.MermaidSpec qualified as RunnablesMermaidSpec
+import LangChain.Core.Runnables.PassthroughSpec qualified as RunnablesPassthroughSpec
+import LangChain.Core.Runnables.RetrySpec qualified as RunnablesRetrySpec
+import LangChain.Core.Runnables.RunnablesSpec qualified as RunnablesSpec
 import Test.Hspec (hspec)
 
 main :: IO ()
@@ -250,3 +263,16 @@ main = hspec $ do
   ServerSpec.spec
   TaskStoreSpec.spec
   TypesSpec.spec
+  RunnablesAsciiSpec.spec
+  RunnablesBranchRouterSpec.spec
+  RunnablesCallbacksSpec.spec
+  RunnablesFallbacksSpec.spec
+  RunnablesGraphSpec.spec
+  RunnablesHistorySpec.spec
+  RunnablesIterSpec.spec
+  RunnablesLicenseSpec.spec
+  RunnablesListenersSpec.spec
+  RunnablesMermaidSpec.spec
+  RunnablesPassthroughSpec.spec
+  RunnablesRetrySpec.spec
+  RunnablesSpec.spec
