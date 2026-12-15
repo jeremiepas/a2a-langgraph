@@ -1,11 +1,11 @@
 module LangGraph.Types.TypesSpec (spec) where
 
-import Control.Exception (catch, throw)
+import Control.Exception (catch, toException, throw)
 import Control.Monad (forM_)
 import Data.Aeson (decode, toJSON)
 import Data.ByteString (empty)
 import Data.List (isInfixOf, nub)
-import Data.Map (singleton)
+import Data.Map (Map, fromList, singleton)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
@@ -17,12 +17,15 @@ import LangGraph.Types
    GraphError (GraphRecursionError, GraphInterrupt, InvalidUpdateError, NodeTimeoutError),
    Interrupt (..),
    Overwrite (..),
+   PathSegment (PathInt, PathText, PathTuple),
    RefreshMode (RefreshAuto, RefreshHeartbeat),
    Send (..),
    Goto (GotoNodes, GotoSends),
    ResumeValue (ResumeById, ResumeOne),
    CommandTarget (..),
    Command (..),
+   PregelTask (..),
+   StateSnapshot (..),
    StateUpdate (..),
    StreamMode (StreamCheckpoints, StreamCustom, StreamDebug, StreamMessages, StreamTasks,
      StreamTools, StreamUpdates, StreamValues),
@@ -31,10 +34,14 @@ import LangGraph.Types
    CacheKey (..),
    CachePolicy (..),
    RetryPolicy (..),
+   RunConfig (..),
+   TaskState (..),
    Value,
    defaultDurability,
+   eqTask,
    mkTimeoutPolicy,
    overwriteUpdate)
+import LangGraph.Types.Config (defaultRunConfig)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldNotBe)
 
 -- | The tests of the shared types of the LangGraph graph.
@@ -235,3 +242,135 @@ spec = describe "LangGraph.Types" $ do
     it "checks the recursion message names the limit" $ do
       let limit = 100
       show limit `isInfixOf` show (GraphRecursionError limit)
+  describe "PregelTask and StateSnapshot" $ do
+    it "builds a snapshot with one successful and one failed task and compares it to itself with eqTask" $ do
+      let config = defaultRunConfig
+          values = toJSON (fromList [("value", 2 :: Int)] :: Map Text Int)
+          successful =
+            PregelTask
+              { pregelTaskId = "task-1"
+              , pregelTaskName = "node-1"
+              , pregelTaskPath = [PathText "node-1"]
+              , pregelTaskError = Nothing
+              , pregelTaskInterrupts = []
+              , pregelTaskState = Nothing
+              , pregelTaskResult = Just (toJSON (1 :: Int))
+              }
+          failed =
+            PregelTask
+              { pregelTaskId = "task-2"
+              , pregelTaskName = "node-2"
+              , pregelTaskPath = [PathText "node-2", PathInt 0, PathTuple [PathText "child"]]
+              , pregelTaskError = Just (toException (GraphRecursionError 100))
+              , pregelTaskInterrupts = []
+              , pregelTaskState = Nothing
+              , pregelTaskResult = Nothing
+              }
+          -- The same failed task, but its exception is another instance of the
+          -- same error.
+          failedOther =
+            PregelTask
+              { pregelTaskId = "task-2"
+              , pregelTaskName = "node-2"
+              , pregelTaskPath = [PathText "node-2", PathInt 0, PathTuple [PathText "child"]]
+              , pregelTaskError = Just (toException (GraphRecursionError 100))
+              , pregelTaskInterrupts = []
+              , pregelTaskState = Nothing
+              , pregelTaskResult = Nothing
+              }
+          snapshot =
+            StateSnapshot
+              { stateSnapshotValues = values
+              , stateSnapshotNext = ["node-1", "node-2"]
+              , stateSnapshotConfig = config
+              , stateSnapshotMetadata = Nothing
+              , stateSnapshotCreatedAt = Nothing
+              , stateSnapshotParentConfig = Nothing
+              , stateSnapshotTasks = [successful, failed]
+              , stateSnapshotInterrupts = []
+              }
+          snapshotOther =
+            StateSnapshot
+              { stateSnapshotValues = values
+              , stateSnapshotNext = ["node-1", "node-2"]
+              , stateSnapshotConfig = config
+              , stateSnapshotMetadata = Nothing
+              , stateSnapshotCreatedAt = Nothing
+              , stateSnapshotParentConfig = Nothing
+              , stateSnapshotTasks = [successful, failedOther]
+              , stateSnapshotInterrupts = []
+              }
+      stateSnapshotValues snapshot `shouldBe` values
+      stateSnapshotNext snapshot `shouldBe` ["node-1", "node-2"]
+      stateSnapshotMetadata snapshot `shouldBe` Nothing
+      stateSnapshotCreatedAt snapshot `shouldBe` Nothing
+      stateSnapshotInterrupts snapshot `shouldBe` []
+      -- The other snapshot carries the same tasks, except the failed task
+      -- carries a different instance of the same exception.
+      stateSnapshotValues snapshotOther `shouldBe` values
+      stateSnapshotNext snapshotOther `shouldBe` ["node-1", "node-2"]
+      stateSnapshotInterrupts snapshotOther `shouldBe` []
+      -- The successful task of the snapshot compares equal to itself.
+      eqTask successful successful `shouldBe` True
+      -- The failed task of the snapshot compares equal to the same task when
+      -- the exception is another instance of the same error.
+      eqTask failed failedOther `shouldBe` True
+      -- The successful and the failed tasks do not compare equal.
+      eqTask successful failed `shouldBe` False
+    it "compares two tasks that differ only by their exception value with eqTask" $ do
+      let makeTask taskError =
+            PregelTask
+              { pregelTaskId = "task-2"
+              , pregelTaskName = "node-2"
+              , pregelTaskPath = [PathText "node-2", PathInt 0]
+              , pregelTaskError = taskError
+              , pregelTaskInterrupts = []
+              , pregelTaskState = Nothing
+              , pregelTaskResult = Nothing
+              }
+      -- Two instances of the same error compare equal even when they are
+      -- different exception objects.
+      eqTask (makeTask (Just (toException (GraphRecursionError 100))))
+               (makeTask (Just (toException (GraphRecursionError 100)))) `shouldBe` True
+      -- Tasks that failed with different errors do not compare equal.
+      eqTask (makeTask (Just (toException (GraphRecursionError 100))))
+               (makeTask (Just (toException (GraphRecursionError 200)))) `shouldBe` False
+      -- A task with an error and a task without one do not compare equal.
+      eqTask (makeTask (Just (toException (GraphRecursionError 100))))
+               (makeTask Nothing) `shouldBe` False
+      -- Tasks that carry the same kind of state compare equal even when the
+      -- payload differs, because the payload is not comparable.
+      let statefulConfig =
+            PregelTask
+              { pregelTaskId = "task-3"
+              , pregelTaskName = "node-3"
+              , pregelTaskPath = [PathText "node-3"]
+              , pregelTaskError = Nothing
+              , pregelTaskInterrupts = []
+              , pregelTaskState = Just (TaskConfig defaultRunConfig)
+              , pregelTaskResult = Nothing
+              }
+          statefulConfigOther =
+            PregelTask
+              { pregelTaskId = "task-3"
+              , pregelTaskName = "node-3"
+              , pregelTaskPath = [PathText "node-3"]
+              , pregelTaskError = Nothing
+              , pregelTaskInterrupts = []
+              , pregelTaskState = Just (TaskConfig (defaultRunConfig { configTags = ["other"] }))
+              , pregelTaskResult = Nothing
+              }
+      eqTask statefulConfig statefulConfigOther `shouldBe` True
+      -- A task that carries state and one that carries none do not compare
+      -- equal.
+      let statelessTask3 =
+            PregelTask
+              { pregelTaskId = "task-3"
+              , pregelTaskName = "node-3"
+              , pregelTaskPath = [PathText "node-3"]
+              , pregelTaskError = Nothing
+              , pregelTaskInterrupts = []
+              , pregelTaskState = Nothing
+              , pregelTaskResult = Nothing
+              }
+      eqTask statefulConfig statelessTask3 `shouldBe` False

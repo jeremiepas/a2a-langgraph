@@ -23,6 +23,11 @@ module LangGraph.Types (
     Command (..),
     GraphError (..),
     overwriteUpdate,
+    PathSegment (..),
+    TaskState (..),
+    PregelTask (..),
+    StateSnapshot (..),
+    eqTask,
     RetryPolicy (..),
     CachePolicy (..),
     CacheKey (..),
@@ -37,7 +42,7 @@ import Data.ByteString (ByteString)
 import Data.Map (Map)
 import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
-import LangGraph.Checkpoint.Base (MetadataValue)
+import LangGraph.Checkpoint.Base (CheckpointMetadata, MetadataValue)
 import LangGraph.Checkpoint.Serde.Base (TypedValue)
 import LangGraph.Store.Base (Store)
 
@@ -420,3 +425,116 @@ data RunConfig = RunConfig
   , -- | The writer of the streamed events of the run, called with each event.
     configStreamWriter :: Value -> IO ()
   }
+
+-- | One segment of a task's path.
+--
+-- The path of a task mirrors the Python @path@ of @PregelTask@, a sequence of
+-- segments that are either a node name (text), an index into a list of nodes
+-- (integer), or a nested path (tuple).
+data PathSegment
+  = -- | A text segment, the name of a node in the path.
+    PathText Text
+  | -- | An integer segment, the index of a node in a list of nodes.
+    PathInt Int
+  | -- | A tuple segment, a nested path made of its own segments.
+    PathTuple [PathSegment]
+  deriving stock (Eq, Show)
+
+-- | The state carried by a task.
+--
+-- A task may carry either the run configuration of the graph it runs in
+-- (@TaskConfig@) or the state snapshot of the subgraph it runs
+-- (@TaskSnapshot@). This mirrors the Python @state@ field of @PregelTask@,
+-- @None | RunnableConfig | StateSnapshot@.
+data TaskState
+  = -- | The task carries the run configuration of the graph it runs in.
+    TaskConfig RunConfig
+  | -- | The task carries the state snapshot of the subgraph it runs.
+    TaskSnapshot StateSnapshot
+
+-- | A task of a step of the graph.
+--
+-- This mirrors the Python @PregelTask@ named tuple: the identifier, the node
+-- name, the path of the task, an optional error (a failed task carries its
+-- error), the interrupts the task raised, an optional state and an optional
+-- result (a successful task carries its result).
+data PregelTask = PregelTask
+  { -- | The identifier of the task.
+    pregelTaskId :: Text
+  , -- | The name of the node the task runs.
+    pregelTaskName :: Text
+  , -- | The path of the task in the graph, as a sequence of path segments.
+    pregelTaskPath :: [PathSegment]
+  , -- | The error of the task, or 'Nothing' when the task did not fail. A
+    --   failed task carries its error.
+    pregelTaskError :: Maybe SomeException
+  , -- | The interrupts the task raised, in call order.
+    pregelTaskInterrupts :: [Interrupt]
+  , -- | The state the task carries, or 'Nothing' when it carries none.
+    pregelTaskState :: Maybe TaskState
+  , -- | The result of the task, or 'Nothing' when the task did not produce
+    --   one. A successful task carries its result.
+    pregelTaskResult :: Maybe Value
+  }
+
+-- | A snapshot of the state of the graph at the beginning of a step.
+--
+-- This mirrors the Python @StateSnapshot@ named tuple: the current values of
+-- the channels, the names of the nodes to run next, the configuration that
+-- identifies the snapshot, optional checkpoint metadata, an optional creation
+-- time, an optional parent configuration, the tasks of the step and the
+-- interrupts waiting for an answer.
+data StateSnapshot = StateSnapshot
+  { -- | The current values of the channels.
+    stateSnapshotValues :: Value
+  , -- | The names of the nodes to execute in each task for this step.
+    stateSnapshotNext :: [Text]
+  , -- | The configuration used to fetch this snapshot.
+    stateSnapshotConfig :: RunConfig
+  , -- | The metadata associated with this snapshot, if any.
+    stateSnapshotMetadata :: Maybe CheckpointMetadata
+  , -- | The timestamp of snapshot creation, or 'Nothing' when unknown.
+    stateSnapshotCreatedAt :: Maybe Text
+  , -- | The configuration used to fetch the parent snapshot, if any.
+    stateSnapshotParentConfig :: Maybe RunConfig
+  , -- | The tasks to execute in this step. If already attempted, a task may
+    --   contain an error.
+    stateSnapshotTasks :: [PregelTask]
+  , -- | The interrupts that occurred in this step and are waiting for an
+    --   answer.
+    stateSnapshotInterrupts :: [Interrupt]
+  }
+
+-- | Compare two tasks, ignoring the identity of the exception.
+--
+-- The fields are compared structurally. The error field, which is an
+-- exception that does not implement 'Eq', is compared by its message, so two
+-- tasks that failed with the same error compare as equal even when the
+-- exceptions are different instances. The state field is compared by presence
+-- and kind, because the run configuration and the state snapshot carry
+-- functions and stores and are not comparable.
+eqTask :: PregelTask -> PregelTask -> Bool
+eqTask task1 task2 =
+  pregelTaskId task1 == pregelTaskId task2
+  && pregelTaskName task1 == pregelTaskName task2
+  && pregelTaskPath task1 == pregelTaskPath task2
+  && taskErrorEq (pregelTaskError task1) (pregelTaskError task2)
+  && pregelTaskInterrupts task1 == pregelTaskInterrupts task2
+  && taskStateEq (pregelTaskState task1) (pregelTaskState task2)
+  && pregelTaskResult task1 == pregelTaskResult task2
+  where
+    -- | Whether two task errors are the same, ignoring the identity of the
+    --   exception and comparing by its message.
+    taskErrorEq taskError taskOther =
+      case (taskError, taskOther) of
+        (Nothing, Nothing) -> True
+        (Just err, Just otherErr) -> show err == show otherErr
+        _ -> False
+    -- | Whether two task states are the same kind, ignoring their payload,
+    --   which is not comparable.
+    taskStateEq state1 state2 =
+      case (state1, state2) of
+        (Nothing, Nothing) -> True
+        (Just (TaskConfig _), Just (TaskConfig _)) -> True
+        (Just (TaskSnapshot _), Just (TaskSnapshot _)) -> True
+        _ -> False
