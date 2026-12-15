@@ -4,6 +4,7 @@ import Control.Exception (catch, throw)
 import Control.Monad (forM_)
 import Data.Aeson (decode, toJSON)
 import Data.List (isInfixOf, nub)
+import Data.Map (singleton)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
@@ -17,6 +18,10 @@ import LangGraph.Types
    Overwrite (..),
    RefreshMode (RefreshAuto, RefreshHeartbeat),
    Send (..),
+   Goto (GotoNodes, GotoSends),
+   ResumeValue (ResumeById, ResumeOne),
+   CommandTarget (..),
+   Command (..),
    StateUpdate (..),
    StreamMode (StreamCheckpoints, StreamCustom, StreamDebug, StreamMessages, StreamTasks,
      StreamTools, StreamUpdates, StreamValues),
@@ -26,7 +31,7 @@ import LangGraph.Types
    defaultDurability,
    mkTimeoutPolicy,
    overwriteUpdate)
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldNotBe)
 
 -- | The tests of the shared types of the LangGraph graph.
 spec :: Spec
@@ -149,6 +154,34 @@ spec = describe "LangGraph.Types" $ do
     it "rejects a payload with the wrong number of fields" $ do
       (serdeDecode (encodeField (serdeEncode ("agent" :: Text))) :: Either Text (Send Int))
         `shouldBe` Left "Send payload must contain two or three fields"
+  describe "Command" $ do
+    it "builds a command with all fields set and with all fields absent and compares both values" $ do
+      let sends =
+            [ Send "b" (toJSON ("argument" :: Text)) Nothing
+            , Send "c" (toJSON (2 :: Int)) Nothing
+            ]
+          full = Command
+            { commandGraph = Just ParentGraph
+            , commandUpdate = Just (toJSON (1 :: Int))
+            , commandResume = Just (ResumeOne (toJSON ("resume" :: Text)))
+            , commandGoto = GotoSends sends
+            }
+          absent = Command
+            { commandGraph = Nothing
+            , commandUpdate = Nothing
+            , commandResume = Nothing
+            , commandGoto = GotoNodes []
+            }
+      commandGraph full `shouldBe` Just ParentGraph
+      commandUpdate full `shouldBe` Just (toJSON (1 :: Int))
+      commandResume full `shouldBe` Just (ResumeOne (toJSON ("resume" :: Text)))
+      commandGoto full `shouldBe` GotoSends sends
+      full `shouldNotBe` absent
+      full `shouldBe` Command (Just ParentGraph) (Just (toJSON (1 :: Int)))
+        (Just (ResumeOne (toJSON ("resume" :: Text)))) (GotoSends sends)
+      absent `shouldBe` Command Nothing Nothing Nothing (GotoNodes [])
+      ResumeById (singleton "x" (toJSON ("v" :: Text))) `shouldBe`
+        ResumeById (singleton "x" (toJSON ("v" :: Text)))
     it "keeps the stable serializer tag of Send" $ do
       serdeTag (Proxy @(Send Int))
         `shouldBe` TypeTag "LangGraph.Checkpoint.Serde.Types.Send"

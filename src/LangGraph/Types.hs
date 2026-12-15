@@ -17,6 +17,10 @@ module LangGraph.Types (
     RefreshMode (..),
     TimeoutPolicy (..),
     mkTimeoutPolicy,
+    Goto (..),
+    ResumeValue (..),
+    CommandTarget (..),
+    Command (..),
     GraphError (..),
     overwriteUpdate
   ) where
@@ -189,6 +193,64 @@ data Send a
     sendTimeout :: Maybe TimeoutPolicy
   }
   deriving stock (Eq, Ord, Show)
+
+-- | Where a command returned by a node is applied: the current graph or the
+--   closest parent graph.
+--
+-- The Python source names the parent graph with the @__parent__@ sentinel
+-- (@Command.PARENT@).
+data CommandTarget
+  = -- | Apply the command to the current graph.
+    CurrentGraph
+  | -- | Apply the command to the closest parent graph.
+    ParentGraph
+  deriving stock (Eq, Ord, Show, Enum, Bounded)
+
+-- | The goto target of a command: the nodes or pushed tasks to run next.
+--
+-- The Python @goto@ accepts a node name, a sequence of node names, a @Send@,
+-- or a sequence of @Send@ and node names; a sequence mixing node names and
+-- sends is stored as 'GotoSends' after the node names are converted to sends.
+data Goto
+  = -- | Navigate to one or more node names of the target graph.
+    GotoNodes [Text]
+  | -- | Navigate to one or more @Send@ instructions of the target graph.
+    GotoSends [Send Value]
+  deriving stock (Eq, Show)
+
+-- | The value a caller resumes a paused graph with, supplied through a
+--   'Command'.
+--
+-- A single value is matched to the next interrupt in call order; a map from
+-- interrupt identifier to value matches each interrupt by its identifier.
+data ResumeValue
+  = -- | Resume the next interrupt with one value.
+    ResumeOne Value
+  | -- | Resume interrupts by identifier, with one value per identifier.
+    ResumeById (Map Text Value)
+  deriving stock (Eq, Show)
+
+-- | One or more commands to update the graph's state and route to nodes,
+--   returned by a node instead of a plain state update.
+--
+-- All four fields are optional (@graph@, @update@, @resume@ and @goto@); a
+-- command returned by a node applies its update and routes to its goto target
+-- in the same step.
+data Command = Command
+  { -- | The graph the command is applied to, or 'Nothing' for the current
+    --   graph.
+    commandGraph :: Maybe CommandTarget
+  , -- | The update to apply to the graph's state, or 'Nothing' when the
+    --   command changes no state.
+    commandUpdate :: Maybe Value
+  , -- | The value to resume execution with, or 'Nothing' when the command
+    --   resumes nothing.
+    commandResume :: Maybe ResumeValue
+  , -- | The nodes or sends to navigate to next, 'GotoNodes []' when the
+    --   command routes nowhere.
+    commandGoto :: Goto
+  }
+  deriving stock (Eq, Show)
 
 -- | An error of the graph.
 --
