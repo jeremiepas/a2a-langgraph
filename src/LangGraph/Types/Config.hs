@@ -6,9 +6,12 @@
 -- operations on the run configuration.
 module LangGraph.Types.Config
   ( RunConfig (..)
+  , ConfigPatch (..)
   , defaultRunConfig
   , mergeConfigs
   , ensureConfig
+  , patchConfig
+  , patchConfigurable
   ) where
 
 import Data.Map (Map, empty)
@@ -22,6 +25,22 @@ import LangGraph.Types
   , RecursionLimit (RecursionLimitDefault)
   , RunConfig (..)
   )
+
+-- | A partial update of the scalar fields of a run configuration.
+--
+-- Each field is optional: a 'Just' value replaces the corresponding field of the
+-- patched configuration, while a 'Nothing' field leaves it untouched. The
+-- @configurable@ map is patched separately with 'patchConfigurable'.
+data ConfigPatch
+  = ConfigPatch
+  { -- | The name of the run to set, or 'Nothing' when it is unchanged.
+    configPatchRunName :: Maybe Text
+  , -- | The identifier of the run to set, or 'Nothing' when it is unchanged.
+    configPatchRunId :: Maybe Text
+  , -- | The maximum concurrency to set, or 'Nothing' when it is unchanged.
+    configPatchMaxConcurrency :: Maybe Int
+  }
+  deriving stock (Eq, Show)
 
 -- | The default run configuration: empty tags, metadata and configurable, the
 -- default recursion limit, no run name, run identifier, maximum concurrency or
@@ -70,6 +89,34 @@ mergeConfigs (first : rest) = foldl mergeConfig first rest
 ensureConfig :: Maybe RunConfig -> [RunConfig] -> RunConfig
 ensureConfig parent configs =
   foldl inheritConfig (fromMaybe defaultRunConfig parent) configs
+
+-- | Patch a run configuration with a partial update.
+--
+-- The fields set in the patch replace the corresponding fields of the
+-- configuration; the fields left as 'Nothing' in the patch are left untouched.
+-- This mirrors the Python @patch_config@, except for the callbacks and the
+-- @configurable@ map, which is patched with 'patchConfigurable'.
+patchConfig :: ConfigPatch -> RunConfig -> RunConfig
+patchConfig patch config =
+  config
+    { configRunName =
+        mergeOption (configRunName config) (configPatchRunName patch)
+    , configRunId = mergeOption (configRunId config) (configPatchRunId patch)
+    , configMaxConcurrency =
+        mergeOption (configMaxConcurrency config) (configPatchMaxConcurrency patch)
+    }
+
+-- | Patch the @configurable@ map of a run configuration with a partial update.
+--
+-- The keys of the patch replace the values of the configuration for the same
+-- key; the keys absent from the patch are left untouched. This mirrors the
+-- Python @patch_configurable@.
+patchConfigurable :: Map Text ConfigValue -> RunConfig -> RunConfig
+patchConfigurable values config =
+  config
+    { configConfigurable =
+        mergeConfigurable (configConfigurable config) values
+    }
 
 -- | Merge two run configurations: the fields of the later configuration win
 -- over the fields of the earlier one, unless they are absent, an empty list,

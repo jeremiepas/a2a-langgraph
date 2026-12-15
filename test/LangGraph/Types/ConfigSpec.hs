@@ -1,15 +1,25 @@
 module LangGraph.Types.ConfigSpec (spec) where
 
+import qualified Data.Aeson as Aeson
+import Data.IORef (newIORef, readIORef, modifyIORef)
 import Data.Maybe (isNothing)
 import qualified Data.Map as Map
 import LangGraph.Checkpoint.Base (MetadataValue (MetaMap, MetaText))
 import LangGraph.Types
   ( ConfigValue (ConfigText)
   , Durability (DurabilityAsync)
-  , RecursionLimit (RecursionLimitDefault)
+  , RecursionLimit (RecursionLimitDefault, RecursionLimitExplicit)
   , RunConfig (..)
+  , Value
   )
-import LangGraph.Types.Config (defaultRunConfig, ensureConfig, mergeConfigs)
+import LangGraph.Types.Config
+  ( ConfigPatch (..)
+  , defaultRunConfig
+  , ensureConfig
+  , mergeConfigs
+  , patchConfig
+  , patchConfigurable
+  )
 import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn)
 
 -- | The tests of the run configuration.
@@ -134,3 +144,49 @@ spec = describe "LangGraph.Types.Config" $ do
         [ ("thread_id", ConfigText "parent")
         , ("checkpoint_ns", ConfigText "p:parent-task")
         , ("ls_agent_type", ConfigText "subagent") ]
+  it "patches one scalar field and one configurable key and leaves every other field untouched" $ do
+    -- A stream writer that records every value it receives.
+    written <- newIORef ([] :: [Value])
+    let
+      writer :: Value -> IO ()
+      writer v = modifyIORef written ((:) v)
+      base = defaultRunConfig
+        { configTags = ["alpha"]
+        , configMetadata = Map.singleton "user_id" (MetaText "U1")
+        , configRecursionLimit = RecursionLimitExplicit 50
+        , configConfigurable =
+            Map.fromList [ ("ls_agent_type", ConfigText "root")
+                         , ("thread_id", ConfigText "T1") ]
+        , configRunName = Just "name"
+        , configRunId = Just "id"
+        , configMaxConcurrency = Just 4
+        , configDurability = Just DurabilityAsync
+        , configStreamWriter = writer
+        }
+    -- Patch one scalar field (the run id) and one configurable key.
+    let patched =
+          patchConfigurable (Map.singleton "ls_agent_type" (ConfigText "child"))
+            $ patchConfig
+                (ConfigPatch
+                  { configPatchRunName = Nothing
+                  , configPatchRunId = Just "new-id"
+                  , configPatchMaxConcurrency = Nothing })
+                base
+    -- The patched fields.
+    configRunId patched `shouldBe` Just "new-id"
+    Map.lookup "ls_agent_type" (configConfigurable patched)
+      `shouldBe` Just (ConfigText "child")
+    -- Every other field is untouched.
+    configRunName patched `shouldBe` Just "name"
+    configMaxConcurrency patched `shouldBe` Just 4
+    configTags patched `shouldBe` ["alpha"]
+    configMetadata patched `shouldBe` Map.singleton "user_id" (MetaText "U1")
+    configRecursionLimit patched `shouldBe` RecursionLimitExplicit 50
+    configDurability patched `shouldBe` Just DurabilityAsync
+    configConfigurable patched
+      `shouldBe` Map.fromList [ ("ls_agent_type", ConfigText "child")
+                             , ("thread_id", ConfigText "T1") ]
+    isNothing (configStore patched) `shouldBe` True
+    -- The stream writer is untouched: it still records its argument.
+    configStreamWriter patched (Aeson.String "hello") `shouldReturn` ()
+    readIORef written `shouldReturn` [Aeson.String "hello"]
