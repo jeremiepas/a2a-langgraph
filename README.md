@@ -634,6 +634,73 @@ vector of 32-bit floats per indexed text, stores no vector for an item put with 
 and deletes the vectors of an item when the item is deleted. Only items that have at least one vector
 appear in a search with a query.
 
+## Types and run configuration
+
+The core types and the run configuration of the graph engine live in five modules:
+
+- `LangGraph.Types`: the core value types of a run, the stream modes, `Command`, `Send`, the state
+  snapshot and the superstep tasks.
+- `LangGraph.Types.Config`: the run configuration, with its merge, ensure and patch semantics, and
+  its recursion limit, store and stream-writer access, overwrite, durability and timeout settings.
+- `LangGraph.Retry`: the retry policy and the classification of a failure as retryable or not.
+- `LangGraph.Cache.Key`: the cache policy and the key under which a node's output is cached.
+- `LangGraph.Interrupt`: the interrupt that pauses a run and the value used to resume it.
+
+### Stream modes
+
+The mode of a stream selects which events reach the caller while the run executes. The `values` mode
+emits the state after each node step, the `events` mode emits every event the runtime produces, and
+the `debug` mode emits every event including the internal superstep events, so it is the most
+verbose and the one to use when tracing a run.
+
+### Commands and sends
+
+A `Command` redirects the run to a specific node: it carries the name of the node to run and the
+value to pass to it, so a node's output can be aimed at the next node instead of following the graph's
+normal edges. A `Send` is the same idea at the checkpoint layer: it pairs a node name with an
+argument, and is the value stored in the `__pregel_tasks__` channel so the runtime knows which nodes
+to call in the next superstep. The node name and the argument of a `Command` match those of the
+`Send` it is serialized to.
+
+### Interrupts
+
+An interrupt pauses a run at a node and hands a value to the caller, so a human or another system can
+react. The interrupt value is written to the `__interrupt__` channel, and to resume the caller
+provides a value, which is written to the `__resume__` channel; the run then continues from the
+paused node with the value made available to it.
+
+### Retry
+
+A retry policy decides how often a node may be retried after it fails, and the failure classification
+decides whether a given failure is retryable at all. The policy carries the maximum number of attempts
+and the delay between attempts. When a node fails, the runtime classifies the failure; only a
+retryable failure is retried, up to the maximum number of attempts, and a non-retryable failure or an
+exhausted retry count stops the run.
+
+### Cache policy and keys
+
+A cache policy decides whether a node's output is cached and for how long. The cache key is derived
+from the node name and its input, so two calls of the same node with the same input share one cached
+value, and it is used with the cache contract to store and read the serialized output.
+
+### Run configuration
+
+The run configuration describes how a run is executed and is combined with the defaults by three
+semantics: `merge` overlays the caller's values on the defaults so a missing key falls back to its
+default, `ensure` fills a missing key with a default without overwriting a key that is present, and
+`patch` applies a partial update that replaces only the keys it names. The configuration carries the
+recursion limit, the maximum number of steps before the run is considered recursive, the store and
+stream writer the run reads from and writes to, an overwrite flag that replaces a run instead of
+appending to it, a durability setting that controls how writes are persisted, and a timeout policy
+that bounds how long the run runs.
+
+### State snapshot and tasks
+
+The state snapshot is the graph's state at a point in the run, and the superstep tasks are the tasks
+scheduled for the next step. The tasks are stored in the `__pregel_tasks__` channel, and a snapshot
+with its tasks describes where the run is and what it will do next, so a run can be resumed, replayed
+or forked from a checkpoint that stores both.
+
 ## Runnables
 
 The runnable layer is the `Runnable` interface of `langchain-core` 1.8.6: one unit of work that can be

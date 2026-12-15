@@ -36,6 +36,9 @@ newtype DeltaSnapshot v
   deriving stock (Eq, Ord, Show)
 
 -- | A value sent to a node: the node name and the argument it receives.
+--
+-- A @Send@ is stored in the @__pregel_tasks__@ channel so the runtime knows which nodes to call in
+-- the next superstep.
 data Send a
   = -- | Send an argument to a node.
     Send
