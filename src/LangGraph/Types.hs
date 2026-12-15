@@ -7,10 +7,18 @@ module LangGraph.Types (
     Value,
     StreamMode (..),
     Durability (..),
-    defaultDurability
+    defaultDurability,
+    Interrupt (..),
+    Overwrite (..),
+    StateUpdate (..),
+    ChannelUpdate (..),
+    InvalidUpdateError (..),
+    overwriteUpdate
   ) where
 
 import qualified Data.Aeson as Aeson
+import Data.Map (Map)
+import Data.Text (Text)
 
 -- | A JSON value carried by the graph. An alias of Data.Aeson.Value.
 type Value = Aeson.Value
@@ -52,3 +60,85 @@ data Durability
 --   while the next step executes.
 defaultDurability :: Durability
 defaultDurability = DurabilityAsync
+
+-- | Information about an interrupt that occurred in a node.
+--
+-- The interrupt carries the value surfaced to the client, an optional
+-- identifier that can be used to resume the interrupt directly, and an
+-- optional schema for the value expected when resuming the interrupt.
+data Interrupt = Interrupt
+  { -- | The value associated with the interrupt.
+    interruptValue :: Value
+  , -- | The ID of the interrupt, or 'Nothing' when no ID was given.
+    interruptId :: Maybe Text
+  , -- | The schema for the value expected when resuming this interrupt, as a
+    --   JSON schema object, or 'Nothing' when the graph provided none.
+    interruptResponseSchema :: Maybe (Map Text Value)
+  }
+  deriving stock (Eq, Show)
+
+-- | A value that bypasses a reducer and is written directly to a channel.
+--
+-- Receiving multiple 'Overwrite' values for the same channel in a single
+-- super-step is an invalid update.
+data Overwrite = Overwrite
+  { -- | The value to write directly to the channel, bypassing any reducer.
+    overwriteValue :: Value
+  }
+  deriving stock (Eq, Show)
+
+-- | An update to the graph state, optionally attributed to a node or a task.
+data StateUpdate = StateUpdate
+  { -- | The values to update, or 'Nothing' when there are none.
+    stateUpdateValues :: Maybe (Map Text Value)
+  , -- | The name of the node the update is attributed to, if any.
+    stateUpdateAsNode :: Maybe Text
+  , -- | The identifier of the task the update is attributed to, if any.
+    stateUpdateTaskId :: Maybe Text
+  }
+  deriving stock (Eq, Show)
+
+-- | A value written to a channel in one superstep.
+--
+-- A plain value is reduced with the channel operator; an overwrite replaces
+-- the channel value.
+data ChannelUpdate a
+  = -- | A plain value, reduced with the channel operator.
+    ChannelUpdateValue a
+  | -- | An overwrite of the channel value.
+    ChannelUpdateOverwrite a
+  deriving stock (Eq, Show)
+
+-- | A failure to update a channel with an invalid set of updates.
+--
+-- Failures are returned as values; a channel update never throws an exception
+-- through the interface.
+data InvalidUpdateError = InvalidUpdateError !Text
+  deriving stock (Eq, Show)
+
+-- | Reduce the values written to one channel in one superstep.
+--
+-- The values are reduced in order with the channel operator. A single overwrite
+-- replaces the channel value and the later plain values of the same superstep
+-- are skipped; two overwrites in one superstep return an
+-- 'InvalidUpdateError', matching the reducer of the Python binary operator
+-- channels.
+overwriteUpdate ::
+  (a -> a -> a) ->
+  a ->
+  [ChannelUpdate a] ->
+  Either InvalidUpdateError a
+overwriteUpdate operator current updates = go current updates False
+  where
+    go value [] _ = Right value
+    go value (update:rest) seenOverwrite
+      | seenOverwrite =
+          case update of
+            ChannelUpdateOverwrite _ ->
+              Left
+                (InvalidUpdateError "Can receive only one Overwrite value per super-step.")
+            ChannelUpdateValue _ -> go value rest seenOverwrite
+      | otherwise =
+          case update of
+            ChannelUpdateValue v -> go (operator value v) rest False
+            ChannelUpdateOverwrite v -> go v rest True

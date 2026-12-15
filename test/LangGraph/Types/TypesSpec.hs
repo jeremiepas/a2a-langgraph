@@ -3,11 +3,17 @@ module LangGraph.Types.TypesSpec (spec) where
 import Data.Aeson (decode, toJSON)
 import Data.List (nub)
 import LangGraph.Types
-  (Durability (DurabilityAsync, DurabilityExit, DurabilitySync),
+  (ChannelUpdate (ChannelUpdateOverwrite, ChannelUpdateValue),
+   Durability (DurabilityAsync, DurabilityExit, DurabilitySync),
+   InvalidUpdateError (InvalidUpdateError),
+   Interrupt (..),
+   Overwrite (..),
+   StateUpdate (..),
    StreamMode (StreamCheckpoints, StreamCustom, StreamDebug, StreamMessages, StreamTasks,
      StreamTools, StreamUpdates, StreamValues),
    Value,
-   defaultDurability)
+   defaultDurability,
+   overwriteUpdate)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | The tests of the shared types of the LangGraph graph.
@@ -41,3 +47,34 @@ spec = describe "LangGraph.Types" $ do
       durabilities `shouldBe` [DurabilitySync, DurabilityAsync, DurabilityExit]
     it "defaults to the async durability" $ do
       defaultDurability `shouldBe` DurabilityAsync
+  describe "Interrupt" $ do
+    it "constructs an interrupt and checks the optional fields are Nothing when omitted" $ do
+      let interrupt = Interrupt
+            { interruptValue = toJSON (1 :: Int)
+            , interruptId = Nothing
+            , interruptResponseSchema = Nothing
+            }
+      interruptValue interrupt `shouldBe` toJSON (1 :: Int)
+      interruptId interrupt `shouldBe` Nothing
+      interruptResponseSchema interrupt `shouldBe` Nothing
+  describe "Overwrite" $ do
+    it "constructs an overwrite and checks the optional fields are Nothing when omitted" $ do
+      let overwrite = Overwrite { overwriteValue = toJSON (1 :: Int) }
+      overwriteValue overwrite `shouldBe` toJSON (1 :: Int)
+  describe "StateUpdate" $ do
+    it "constructs a state update and checks the optional fields are Nothing when omitted" $ do
+      let stateUpdate = StateUpdate
+            { stateUpdateValues = Nothing
+            , stateUpdateAsNode = Nothing
+            , stateUpdateTaskId = Nothing
+            }
+      stateUpdateValues stateUpdate `shouldBe` Nothing
+      stateUpdateAsNode stateUpdate `shouldBe` Nothing
+      stateUpdateTaskId stateUpdate `shouldBe` Nothing
+  describe "overwriteUpdate" $ do
+    it "replaces the reduced value with an overwrite" $ do
+      overwriteUpdate (+) (1 :: Int) [ChannelUpdateValue 2, ChannelUpdateOverwrite 10]
+        `shouldBe` Right 10
+    it "rejects two overwrites of the same channel in one superstep with an invalid-update error" $ do
+      overwriteUpdate (+) (1 :: Int) [ChannelUpdateOverwrite 2, ChannelUpdateOverwrite 10]
+        `shouldBe` Left (InvalidUpdateError "Can receive only one Overwrite value per super-step.")
