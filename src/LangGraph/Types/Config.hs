@@ -7,11 +7,16 @@
 module LangGraph.Types.Config
   ( RunConfig (..)
   , defaultRunConfig
+  , mergeConfigs
   ) where
 
-import Data.Map (empty)
+import Data.Map (Map, empty)
+import Data.Map qualified as Map
+import Data.Text (Text)
+import LangGraph.Checkpoint.Base (MetadataValue)
 import LangGraph.Types
-  ( Durability (DurabilityAsync)
+  ( ConfigValue
+  , Durability (DurabilityAsync)
   , RecursionLimit (RecursionLimitDefault)
   , RunConfig (..)
   )
@@ -32,3 +37,71 @@ defaultRunConfig = RunConfig
   , configStore = Nothing
   , configStreamWriter = \_ -> return ()
   }
+
+-- | Merge several run configurations from left to right.
+--
+-- The first configuration is the base and each following one overrides it:
+-- the tags concatenate keeping their duplicates, the metadata and the
+-- configurable values merge per key with the later value winning, a later
+-- recursion limit replaces the earlier one unless it is the default, and a
+-- later run name, run identifier, maximum concurrency, durability or store
+-- replaces the earlier one when it is set. An absent value, an empty list or
+-- an empty map is skipped, while an empty text counts as a value. The empty
+-- list gives the default configuration, so the defaults are not injected into
+-- a merge of configurations.
+mergeConfigs :: [RunConfig] -> RunConfig
+mergeConfigs [] = defaultRunConfig
+mergeConfigs (first : rest) = foldl mergeConfig first rest
+
+-- | Merge two run configurations: the fields of the later configuration win
+-- over the fields of the earlier one, unless they are absent, an empty list,
+-- an empty map or the default recursion limit.
+mergeConfig :: RunConfig -> RunConfig -> RunConfig
+mergeConfig left right =
+  left
+    { configTags = mergeTags (configTags left) (configTags right)
+    , configMetadata = mergeMetadata (configMetadata left) (configMetadata right)
+    , configRecursionLimit =
+        mergeRecursionLimit (configRecursionLimit left) (configRecursionLimit right)
+    , configConfigurable =
+        mergeConfigurable (configConfigurable left) (configConfigurable right)
+    , configRunName = mergeOption (configRunName left) (configRunName right)
+    , configRunId = mergeOption (configRunId left) (configRunId right)
+    , configMaxConcurrency =
+        mergeOption (configMaxConcurrency left) (configMaxConcurrency right)
+    , configDurability = mergeOption (configDurability left) (configDurability right)
+    , configStore = mergeOption (configStore left) (configStore right)
+    , configStreamWriter = configStreamWriter right
+    }
+
+-- | Merge two tag lists: the tags of the later run are appended after the
+-- tags of the earlier run, keeping duplicates. An empty list is skipped,
+-- because appending it leaves the other list unchanged.
+mergeTags :: [Text] -> [Text] -> [Text]
+mergeTags left right = left <> right
+
+-- | Merge two metadata maps, with the later value winning per key.
+--
+-- An empty map is skipped, so the values of the other map survive; an empty
+-- text counts as a value.
+mergeMetadata :: Map Text MetadataValue -> Map Text MetadataValue -> Map Text MetadataValue
+mergeMetadata left right = Map.union right left
+
+-- | Merge two configurable maps, with the later value winning per key.
+--
+-- An empty map is skipped, so the values of the other map survive; an empty
+-- text counts as a value.
+mergeConfigurable :: Map Text ConfigValue -> Map Text ConfigValue -> Map Text ConfigValue
+mergeConfigurable left right = Map.union right left
+
+-- | Merge two recursion limits: a later limit replaces the earlier one unless
+-- it is the default, so the default does not erase an explicit limit.
+mergeRecursionLimit :: RecursionLimit -> RecursionLimit -> RecursionLimit
+mergeRecursionLimit left RecursionLimitDefault = left
+mergeRecursionLimit _ right = right
+
+-- | Merge two optional fields: the later value wins when it is set, and the
+-- earlier value is kept when the later one is absent.
+mergeOption :: Maybe a -> Maybe a -> Maybe a
+mergeOption _ (Just value) = Just value
+mergeOption left Nothing = left
