@@ -1,16 +1,20 @@
 module LangGraph.Types.TypesSpec (spec) where
 
+import Control.Exception (catch, throw)
+import Control.Monad (forM_)
 import Data.Aeson (decode, toJSON)
-import Data.List (nub)
+import Data.List (isInfixOf, nub)
+import Data.Time.Clock (NominalDiffTime)
 import LangGraph.Types
   (ChannelUpdate (ChannelUpdateOverwrite, ChannelUpdateValue),
    Durability (DurabilityAsync, DurabilityExit, DurabilitySync),
-   InvalidUpdateError (InvalidUpdateError),
+   GraphError (GraphRecursionError, GraphInterrupt, InvalidUpdateError, NodeTimeoutError),
    Interrupt (..),
    Overwrite (..),
    StateUpdate (..),
    StreamMode (StreamCheckpoints, StreamCustom, StreamDebug, StreamMessages, StreamTasks,
      StreamTools, StreamUpdates, StreamValues),
+   TimeoutKind (TimeoutRun),
    Value,
    defaultDurability,
    overwriteUpdate)
@@ -78,3 +82,21 @@ spec = describe "LangGraph.Types" $ do
     it "rejects two overwrites of the same channel in one superstep with an invalid-update error" $ do
       overwriteUpdate (+) (1 :: Int) [ChannelUpdateOverwrite 2, ChannelUpdateOverwrite 10]
         `shouldBe` Left (InvalidUpdateError "Can receive only one Overwrite value per super-step.")
+  describe "GraphError" $ do
+    it "throws and catches each GraphError constructor" $ do
+      let interrupt = Interrupt
+            { interruptValue = toJSON (1 :: Int)
+            , interruptId = Nothing
+            , interruptResponseSchema = Nothing
+            }
+      let errors :: [GraphError] = [ GraphRecursionError 100
+                                  , GraphInterrupt [interrupt]
+                                  , NodeTimeoutError "node" (1.0 :: NominalDiffTime) TimeoutRun
+                                  , InvalidUpdateError "Can receive only one Overwrite value per super-step."
+                                  ]
+      forM_ errors $ \err -> do
+        caught :: GraphError <- catch (throw err) (\c -> return c)
+        caught `shouldBe` err
+    it "checks the recursion message names the limit" $ do
+      let limit = 100
+      show limit `isInfixOf` show (GraphRecursionError limit)

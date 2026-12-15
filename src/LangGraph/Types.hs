@@ -12,13 +12,16 @@ module LangGraph.Types (
     Overwrite (..),
     StateUpdate (..),
     ChannelUpdate (..),
-    InvalidUpdateError (..),
+    TimeoutKind (..),
+    GraphError (..),
     overwriteUpdate
   ) where
 
+import Control.Exception (Exception)
 import qualified Data.Aeson as Aeson
 import Data.Map (Map)
 import Data.Text (Text)
+import Data.Time.Clock (NominalDiffTime)
 
 -- | A JSON value carried by the graph. An alias of Data.Aeson.Value.
 type Value = Aeson.Value
@@ -109,25 +112,53 @@ data ChannelUpdate a
     ChannelUpdateOverwrite a
   deriving stock (Eq, Show)
 
--- | A failure to update a channel with an invalid set of updates.
+-- | The kind of timeout that triggered a node timeout error.
+data TimeoutKind
+  = -- | The timeout expired while the node was running.
+    TimeoutRun
+  | -- | The timeout expired while the node was idle.
+    TimeoutIdle
+  deriving stock (Eq, Ord, Show, Enum, Bounded)
+
+-- | An error of the graph.
 --
--- Failures are returned as values; a channel update never throws an exception
--- through the interface.
-data InvalidUpdateError = InvalidUpdateError !Text
-  deriving stock (Eq, Show)
+-- The errors are thrown by the graph; they can be caught with 'catch' from the
+-- 'Exceptions' module.
+data GraphError
+  = -- | The graph exceeded its recursion limit.
+    GraphRecursionError !Int
+  | -- | A node interrupted the graph, with the list of interrupts.
+    GraphInterrupt [Interrupt]
+  | -- | A node timed out after the given duration, of the given kind.
+    NodeTimeoutError !Text !NominalDiffTime TimeoutKind
+  | -- | A failure to update a channel with an invalid set of updates.
+    InvalidUpdateError !Text
+  deriving stock (Eq)
+
+-- | Show the Python message of a graph error.
+instance Show GraphError where
+  show (GraphRecursionError limit) =
+    "Maximum recursion limit of " ++ show limit ++ " exceeded."
+  show (GraphInterrupt interrupts) =
+    "Interrupted with " ++ show (length interrupts) ++ " interrupt(s)"
+  show (NodeTimeoutError name timeout kind) =
+    show name ++ " timed out after " ++ show timeout ++ " (" ++ show kind ++ ")"
+  show (InvalidUpdateError message) = show message
+
+-- | A graph error can abort a run.
+instance Exception GraphError
 
 -- | Reduce the values written to one channel in one superstep.
 --
 -- The values are reduced in order with the channel operator. A single overwrite
 -- replaces the channel value and the later plain values of the same superstep
--- are skipped; two overwrites in one superstep return an
--- 'InvalidUpdateError', matching the reducer of the Python binary operator
--- channels.
+-- are skipped; two overwrites in one superstep return a 'GraphError', matching
+-- the reducer of the Python binary operator channels.
 overwriteUpdate ::
   (a -> a -> a) ->
   a ->
   [ChannelUpdate a] ->
-  Either InvalidUpdateError a
+  Either GraphError a
 overwriteUpdate operator current updates = go current updates False
   where
     go value [] _ = Right value
