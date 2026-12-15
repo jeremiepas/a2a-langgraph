@@ -1,11 +1,20 @@
 module LangGraph.Types.ConfigSpec (spec) where
 
 import Control.Exception (throwIO)
+import Data.Aeson (object, (.=))
 import qualified Data.Aeson as Aeson
 import Data.IORef (newIORef, readIORef, modifyIORef)
 import Data.Maybe (isNothing)
 import qualified Data.Map as Map
 import LangGraph.Checkpoint.Base (MetadataValue (MetaMap, MetaText))
+import LangGraph.Store.Base
+  ( IndexSpec (IndexDefault)
+  , Item (itemValue)
+  , Namespace (..)
+  , storeGet
+  , storePut
+  )
+import LangGraph.Store.Memory (MemoryStore (..), newMemoryStore)
 import LangGraph.Types
   ( ConfigValue (ConfigText)
   , Durability (DurabilityAsync)
@@ -19,13 +28,23 @@ import LangGraph.Types.Config
   , defaultRecursionLimit
   , defaultRunConfig
   , ensureConfig
+  , getStore
+  , getStreamWriter
   , mergeConfigs
   , patchConfig
   , patchConfigurable
   , recursionLimitValue
   , resolveDefaultRecursionLimit
   )
-import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn, shouldThrow)
+import Test.Hspec
+  ( Spec
+  , describe
+  , expectationFailure
+  , it
+  , shouldBe
+  , shouldReturn
+  , shouldThrow
+  )
 
 -- | The tests of the run configuration.
 spec :: Spec
@@ -226,3 +245,33 @@ spec = describe "LangGraph.Types.Config" $ do
           | n >= 2 = pure ()
           | otherwise = runSteps (n + 1)
     runSteps 0 `shouldThrow` (== GraphRecursionError 1)
+  it "reads the store through getStore and writes a custom part through getStreamWriter" $ do
+    memory <- newMemoryStore Nothing
+    let store = memoryStore memory
+        namespace = Namespace ["values"]
+        value = object ["bar" .= (2 :: Int)]
+    _ <- storePut store namespace "foo" value IndexDefault Nothing
+    written <- newIORef ([] :: [Value])
+    let
+      writer :: Value -> IO ()
+      writer v = modifyIORef written ((:) v)
+      config = defaultRunConfig
+        { configStore = Just store
+        , configStreamWriter = writer
+        }
+    case getStore config of
+      Just configStore -> do
+        result <- storeGet configStore namespace "foo" Nothing
+        case result of
+          Right (Just item) -> itemValue item `shouldBe` value
+          Right Nothing -> expectationFailure "expected the stored item, got nothing"
+          Left failure -> expectationFailure ("expected a successful result, got " <> show failure)
+      Nothing -> expectationFailure "expected the configuration to carry a store"
+    let custom = Aeson.String "Hello!"
+    getStreamWriter config custom `shouldReturn` ()
+    readIORef written `shouldReturn` [custom]
+  it "returns Nothing from getStore when the configuration has no store and the no-op writer accepts and discards a value" $ do
+    let config = defaultRunConfig
+    isNothing (getStore config) `shouldBe` True
+    getStreamWriter config undefined `shouldReturn` ()
+

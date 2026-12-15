@@ -14,6 +14,8 @@ module LangGraph.Types.Config
   , patchConfig
   , patchConfigurable
   , recursionLimitValue
+  , getStore
+  , getStreamWriter
   , resolveDefaultRecursionLimit
   ) where
 
@@ -23,11 +25,13 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import LangGraph.Checkpoint.Base (MetadataValue (MetaMap))
+import LangGraph.Store.Base (Store)
 import LangGraph.Types
   ( ConfigValue
   , Durability (DurabilityAsync)
   , RecursionLimit (RecursionLimitDefault, RecursionLimitExplicit)
   , RunConfig (..)
+  , Value
   )
 import System.Environment (lookupEnv)
 import System.IO.Unsafe (unsafePerformIO)
@@ -227,6 +231,23 @@ recursionLimitValue config =
   case configRecursionLimit config of
     RecursionLimitDefault -> defaultRecursionLimit
     RecursionLimitExplicit limit -> limit
+
+-- | The store of a run configuration, or 'Nothing' when the run has no store.
+--
+-- This is a pure projection over the @configStore@ field: the Python
+-- @get_store()@ ambient lookup becomes an explicit parameter.
+getStore :: RunConfig -> Maybe Store
+getStore config = configStore config
+
+-- | The stream writer of a run configuration, called with each streamed event.
+--
+-- This is a pure projection over the @configStreamWriter@ field: the Python
+-- @get_stream_writer()@ ambient lookup becomes an explicit parameter. When no
+-- stream is active, the writer is the no-op writer of the default
+-- configuration and ignores its argument, matching the Python
+-- @_no_op_stream_writer@.
+getStreamWriter :: RunConfig -> Value -> IO ()
+getStreamWriter config value = configStreamWriter config value
 
 -- | Merge two optional fields: the later value wins when it is set, and the
 -- earlier value is kept when the later one is absent.
