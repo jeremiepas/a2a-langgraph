@@ -6,7 +6,12 @@ import qualified Data.Aeson as Aeson
 import Data.IORef (newIORef, readIORef, modifyIORef)
 import Data.Maybe (isNothing)
 import qualified Data.Map as Map
-import LangGraph.Checkpoint.Base (MetadataValue (MetaMap, MetaText))
+import LangGraph.Checkpoint.Base
+  ( CheckpointConfig (configCheckpoint, configNamespace, configThreadId)
+  , CheckpointNamespace (..)
+  , MetadataValue (MetaMap, MetaText)
+  , ThreadId (..)
+  )
 import LangGraph.Store.Base
   ( IndexSpec (IndexDefault)
   , Item (itemValue)
@@ -25,6 +30,7 @@ import LangGraph.Types
   )
 import LangGraph.Types.Config
   ( ConfigPatch (..)
+  , configWithoutRuntime
   , defaultRecursionLimit
   , defaultRunConfig
   , ensureConfig
@@ -35,6 +41,7 @@ import LangGraph.Types.Config
   , patchConfigurable
   , recursionLimitValue
   , resolveDefaultRecursionLimit
+  , toCheckpointConfig
   )
 import Test.Hspec
   ( Spec
@@ -274,4 +281,25 @@ spec = describe "LangGraph.Types.Config" $ do
     let config = defaultRunConfig
     isNothing (getStore config) `shouldBe` True
     getStreamWriter config undefined `shouldReturn` ()
+  it "converts a configuration with a thread id and no checkpoint namespace to the empty namespace" $ do
+    let config = defaultRunConfig { configConfigurable = Map.singleton "thread_id" (ConfigText "T1") }
+    case toCheckpointConfig config of
+      Just checkpointConfig -> do
+        configThreadId checkpointConfig `shouldBe` ThreadId "T1"
+        configNamespace checkpointConfig `shouldBe` Just (CheckpointNamespace "")
+        configCheckpoint checkpointConfig `shouldBe` Nothing
+      Nothing -> expectationFailure "expected a checkpoint configuration, got nothing"
+  it "compares two configurations differing only in their store and writer as equal after configWithoutRuntime" $ do
+    memory <- newMemoryStore Nothing
+    let store = memoryStore memory
+    written <- newIORef ([] :: [Value])
+    let
+      writer :: Value -> IO ()
+      writer v = modifyIORef written ((:) v)
+      a = defaultRunConfig
+        { configStore = Just store
+        , configStreamWriter = writer
+        }
+      b = defaultRunConfig
+    configWithoutRuntime a `shouldBe` configWithoutRuntime b
 

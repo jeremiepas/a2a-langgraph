@@ -2,11 +2,14 @@
 -- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
 -- Licensed under the MIT License; see LICENSE.
 --
+{-# LANGUAGE DisambiguateRecordFields #-}
+
 -- | The run configuration of the graph: the default configuration and the
 -- operations on the run configuration.
 module LangGraph.Types.Config
   ( RunConfig (..)
   , ConfigPatch (..)
+  , ConfigWithoutRuntime (..)
   , defaultRunConfig
   , defaultRecursionLimit
   , mergeConfigs
@@ -17,6 +20,8 @@ module LangGraph.Types.Config
   , getStore
   , getStreamWriter
   , resolveDefaultRecursionLimit
+  , toCheckpointConfig
+  , configWithoutRuntime
   ) where
 
 import Data.Map (Map, empty)
@@ -24,15 +29,22 @@ import Data.Map qualified as Map
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as Text
-import LangGraph.Checkpoint.Base (MetadataValue (MetaMap))
+import LangGraph.Checkpoint.Base
+  ( CheckpointConfig (..)
+  , CheckpointId (..)
+  , CheckpointNamespace (..)
+  , MetadataValue (MetaMap, MetaText, MetaInt, MetaBool, MetaDouble)
+  , ThreadId (..)
+  )
 import LangGraph.Store.Base (Store)
 import LangGraph.Types
-  ( ConfigValue
+  ( ConfigValue (ConfigText, ConfigInt, ConfigBool, ConfigDouble, ConfigOpaque)
   , Durability (DurabilityAsync)
   , RecursionLimit (RecursionLimitDefault, RecursionLimitExplicit)
   , RunConfig (..)
   , Value
   )
+import qualified LangGraph.Types as Types
 import System.Environment (lookupEnv)
 import System.IO.Unsafe (unsafePerformIO)
 import Text.Read (readMaybe)
@@ -136,7 +148,7 @@ mergeConfig :: RunConfig -> RunConfig -> RunConfig
 mergeConfig left right =
   left
     { configTags = mergeTags (configTags left) (configTags right)
-    , configMetadata = mergeMetadata (configMetadata left) (configMetadata right)
+    , configMetadata = mergeMetadata (Types.configMetadata left) (Types.configMetadata right)
     , configRecursionLimit =
         mergeRecursionLimit (configRecursionLimit left) (configRecursionLimit right)
     , configConfigurable =
@@ -249,6 +261,74 @@ getStore config = configStore config
 getStreamWriter :: RunConfig -> Value -> IO ()
 getStreamWriter config value = configStreamWriter config value
 
+-- | The run configuration without its runtime fields.
+--
+-- The store and the stream writer are omitted, so the record can derive 'Eq'
+-- and 'Show' and two run configurations that differ only in their store and
+-- writer compare equal.
+data ConfigWithoutRuntime = ConfigWithoutRuntime
+  { -- | The tags of the run, in order.
+    tags :: [Text]
+  , -- | The metadata of the run, keyed by key name.
+    metadata :: Map Text MetadataValue
+  , -- | The recursion limit of the run.
+    recursionLimit :: RecursionLimit
+  , -- | The @configurable@ values of the run, keyed by key name.
+    configurable :: Map Text ConfigValue
+  , -- | The name of the run, or 'Nothing' when the run is unnamed.
+    runName :: Maybe Text
+  , -- | The identifier of the run, or 'Nothing' when the run has none.
+    runId :: Maybe Text
+  , -- | The maximum concurrency of the run, or 'Nothing' when it is not set.
+    maxConcurrency :: Maybe Int
+  , -- | The durability mode of the run, or 'Nothing' when it is not set.
+    durability :: Maybe Durability
+  }
+  deriving stock (Eq, Show)
+
+-- | The run configuration without its runtime fields.
+--
+-- The store and the stream writer are dropped, so two run configurations that
+-- differ only in those fields compare equal as 'ConfigWithoutRuntime' values.
+configWithoutRuntime :: RunConfig -> ConfigWithoutRuntime
+configWithoutRuntime config =
+  ConfigWithoutRuntime
+    { tags = configTags config
+    , metadata = Types.configMetadata config
+    , recursionLimit = configRecursionLimit config
+    , configurable = configConfigurable config
+    , runName = configRunName config
+    , runId = configRunId config
+    , maxConcurrency = configMaxConcurrency config
+    , durability = configDurability config
+    }
+
+-- | The part of a run configuration that addresses a checkpoint.
+--
+-- Returns 'Nothing' when the configuration has no @thread_id@, or its
+-- @thread_id@ is not a text value, because the thread is required to address
+-- a checkpoint. The @checkpoint_ns@ defaults to the empty namespace, the
+-- @checkpoint_id@ is 'Nothing' when it is absent or not a text value, the
+-- @metadata@ is copied verbatim, and the @configurable@ values that have a
+-- metadata counterpart become the extra metadata; opaque values are skipped.
+toCheckpointConfig :: RunConfig -> Maybe CheckpointConfig
+toCheckpointConfig config =
+  case configText config "thread_id" of
+    Just threadId ->
+      Just
+        CheckpointConfig
+          { configThreadId = ThreadId threadId
+          , configNamespace =
+              Just (CheckpointNamespace (fromMaybe "" (configText config "checkpoint_ns")))
+          , configCheckpoint =
+              case configText config "checkpoint_id" of
+                Just checkpointId -> Just (CheckpointId checkpointId)
+                Nothing -> Nothing
+          , configMetadata = Types.configMetadata config
+          , configExtra = configExtraMap (configConfigurable config)
+          }
+    Nothing -> Nothing
+
 -- | Merge two optional fields: the later value wins when it is set, and the
 -- earlier value is kept when the later one is absent.
 mergeOption :: Maybe a -> Maybe a -> Maybe a
@@ -293,3 +373,31 @@ inheritConfig :: RunConfig -> RunConfig -> RunConfig
 inheritConfig parent child
   | namesCoordinate child = mergeConfig (dropCoordinates parent) child
   | otherwise             = mergeConfig parent child
+
+-- | The text value of a configurable key, or 'Nothing' when the key is absent
+-- or its value is not a text.
+configText :: RunConfig -> Text -> Maybe Text
+configText config key =
+  case Map.lookup key (configConfigurable config) of
+    Just (ConfigText text) -> Just text
+    _ -> Nothing
+
+-- | The metadata value of a configurable value, or 'Nothing' when the value is
+-- opaque and has no metadata counterpart.
+configValueToMetadataValue :: ConfigValue -> Maybe MetadataValue
+configValueToMetadataValue value =
+  case value of
+    ConfigText text -> Just (MetaText text)
+    ConfigInt number -> Just (MetaInt number)
+    ConfigBool boolean -> Just (MetaBool boolean)
+    ConfigDouble number -> Just (MetaDouble number)
+    ConfigOpaque _ -> Nothing
+
+-- | The @configurable@ values that have a metadata counterpart, as a metadata
+-- map; opaque values are skipped.
+configExtraMap :: Map Text ConfigValue -> Map Text MetadataValue
+configExtraMap values =
+  Map.fromList
+    [ (key, mapped)
+    | (key, value) <- Map.toList values
+    , Just mapped <- [configValueToMetadataValue value] ]
