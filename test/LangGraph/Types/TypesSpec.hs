@@ -4,14 +4,19 @@ import Control.Exception (catch, throw)
 import Control.Monad (forM_)
 import Data.Aeson (decode, toJSON)
 import Data.List (isInfixOf, nub)
+import Data.Proxy (Proxy (..))
+import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
+import LangGraph.Checkpoint.Serde.Base (SerdeType (..), TypeTag (..), encodeField)
+import LangGraph.Checkpoint.Serde.Types ()
 import LangGraph.Types
   (ChannelUpdate (ChannelUpdateOverwrite, ChannelUpdateValue),
    Durability (DurabilityAsync, DurabilityExit, DurabilitySync),
    GraphError (GraphRecursionError, GraphInterrupt, InvalidUpdateError, NodeTimeoutError),
    Interrupt (..),
    Overwrite (..),
-   RefreshMode (RefreshAuto),
+   RefreshMode (RefreshAuto, RefreshHeartbeat),
+   Send (..),
    StateUpdate (..),
    StreamMode (StreamCheckpoints, StreamCustom, StreamDebug, StreamMessages, StreamTasks,
      StreamTools, StreamUpdates, StreamValues),
@@ -109,6 +114,44 @@ spec = describe "LangGraph.Types" $ do
         `shouldBe` Left (InvalidUpdateError "idle_timeout must be greater than 0")
       mkTimeoutPolicy (Just (-1.0 :: NominalDiffTime)) Nothing
         `shouldBe` Left (InvalidUpdateError "run_timeout must be greater than 0")
+
+  describe "Send" $ do
+    it "constructs a send and checks the optional timeout policy is Nothing when omitted" $ do
+      let send = Send
+            { sendNode = "agent"
+            , sendArg = (42 :: Int)
+            , sendTimeout = Nothing
+            }
+      sendNode send `shouldBe` "agent"
+      sendArg send `shouldBe` (42 :: Int)
+      sendTimeout send `shouldBe` Nothing
+    it "round-trips a send without a timeout through the serializer" $ do
+      serdeDecode (serdeEncode (Send "agent" (42 :: Int) Nothing))
+        `shouldBe` Right (Send "agent" (42 :: Int) Nothing)
+    it "round-trips a timeout policy and a send with one through the serializer" $ do
+      let policy =
+            TimeoutPolicy
+              { timeoutPolicyRunTimeout = Just (1.5 :: NominalDiffTime)
+              , timeoutPolicyIdleTimeout = Just (0.5 :: NominalDiffTime)
+              , timeoutPolicyRefreshMode = RefreshHeartbeat
+              }
+          send = Send "agent" (42 :: Int) (Just policy)
+      (serdeDecode (serdeEncode policy) :: Either Text TimeoutPolicy)
+        `shouldBe` Right policy
+      (serdeDecode (serdeEncode send) :: Either Text (Send Int))
+        `shouldBe` Right send
+    it "decodes a legacy two-field payload as a send without a timeout" $ do
+      let legacy =
+            encodeField (serdeEncode ("agent" :: Text))
+              <> encodeField (serdeEncode (42 :: Int))
+      serdeDecode legacy
+        `shouldBe` Right (Send "agent" (42 :: Int) Nothing)
+    it "rejects a payload with the wrong number of fields" $ do
+      (serdeDecode (encodeField (serdeEncode ("agent" :: Text))) :: Either Text (Send Int))
+        `shouldBe` Left "Send payload must contain two or three fields"
+    it "keeps the stable serializer tag of Send" $ do
+      serdeTag (Proxy @(Send Int))
+        `shouldBe` TypeTag "LangGraph.Checkpoint.Serde.Types.Send"
   describe "GraphError" $ do
     it "throws and catches each GraphError constructor" $ do
       let interrupt = Interrupt

@@ -567,7 +567,7 @@ spec = describe "LangGraph.Checkpoint.Memory" $ do
       checkpointSaver <- newSendTestCheckpointSaver
       let config = rootConfig (ThreadId "t1")
           identifier = CheckpointId "cp-send"
-          value = Send "agent" (42 :: Int)
+          value = Send "agent" (42 :: Int) Nothing
           checkpoint =
             Checkpoint
               { checkpointVersion = 1

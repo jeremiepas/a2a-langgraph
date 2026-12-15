@@ -12,6 +12,7 @@ module LangGraph.Types (
     Overwrite (..),
     StateUpdate (..),
     ChannelUpdate (..),
+    Send (..),
     TimeoutKind (..),
     RefreshMode (..),
     TimeoutPolicy (..),
@@ -144,7 +145,7 @@ data TimeoutPolicy = TimeoutPolicy
   , -- | Which signals refresh the idle timeout.
     timeoutPolicyRefreshMode :: RefreshMode
   }
-  deriving stock (Eq, Show)
+  deriving stock (Eq, Ord, Show)
 
 -- | Build a timeout policy from optional run and idle timeouts.
 --
@@ -170,6 +171,24 @@ mkTimeoutPolicy runTimeout idleTimeout =
       case timeout of
         Just t | t <= 0 -> Left (InvalidUpdateError message)
         _ -> Right timeout
+
+-- | A value sent to a node: the node name, the argument it receives and an
+-- optional timeout policy for the node attempt.
+--
+-- A @Send@ is stored in the @__pregel_tasks__@ channel so the runtime knows which nodes to call in
+-- the next superstep.
+data Send a
+  = -- | Send an argument to a node.
+    Send
+  { -- | The name of the node the value is sent to.
+    sendNode :: Text
+  , -- | The argument passed to the node.
+    sendArg :: a
+  , -- | The timeout policy of the node attempt, or 'Nothing' when the attempt
+    --   has none.
+    sendTimeout :: Maybe TimeoutPolicy
+  }
+  deriving stock (Eq, Ord, Show)
 
 -- | An error of the graph.
 --
