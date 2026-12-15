@@ -25,7 +25,10 @@ module LangGraph.Types (
     overwriteUpdate,
     RetryPolicy (..),
     CachePolicy (..),
-    CacheKey (..)
+    CacheKey (..),
+    RecursionLimit (..),
+    ConfigValue (..),
+    RunConfig (..)
   ) where
 
 import Control.Exception (Exception, SomeException)
@@ -34,6 +37,9 @@ import Data.ByteString (ByteString)
 import Data.Map (Map)
 import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
+import LangGraph.Checkpoint.Base (MetadataValue)
+import LangGraph.Checkpoint.Serde.Base (TypedValue)
+import LangGraph.Store.Base (Store)
 
 -- | A JSON value carried by the graph. An alias of Data.Aeson.Value.
 type Value = Aeson.Value
@@ -356,3 +362,61 @@ overwriteUpdate operator current updates = go current updates False
           case update of
             ChannelUpdateValue v -> go (operator value v) rest False
             ChannelUpdateOverwrite v -> go v rest True
+
+-- | The recursion limit of a run configuration.
+--
+-- 'RecursionLimitDefault' resolves to the library default, overridable by the
+-- @LANGGRAPH_DEFAULT_RECURSION_LIMIT@ environment variable; an explicit limit
+-- always wins, even when it equals the default.
+data RecursionLimit
+  = -- | Resolve to the default recursion limit.
+    RecursionLimitDefault
+  | -- | Use the given recursion limit.
+    RecursionLimitExplicit Int
+  deriving stock (Eq, Show)
+
+-- | A value of the @configurable@ map of a run configuration.
+--
+-- The four scalar kinds mirror the Python JSON scalars; 'ConfigOpaque'
+-- carries a serialized value for a type the graph does not decode here.
+data ConfigValue
+  = -- | A text value.
+    ConfigText Text
+  | -- | An integer value.
+    ConfigInt Int
+  | -- | A boolean value.
+    ConfigBool Bool
+  | -- | A floating-point value.
+    ConfigDouble Double
+  | -- | An opaque serialized value.
+    ConfigOpaque TypedValue
+  deriving stock (Eq, Show)
+
+-- | The configuration of a run: the tags, the metadata, the recursion limit,
+-- the @configurable@ values, the optional run name and run identifier, the
+-- maximum concurrency, the durability, the store and the stream writer.
+--
+-- The record is not 'Eq' or 'Show': the stream writer is a function and the
+-- store carries blocking operations.
+data RunConfig = RunConfig
+  { -- | The tags of the run, in order.
+    configTags :: [Text]
+  , -- | The metadata of the run, keyed by key name.
+    configMetadata :: Map Text MetadataValue
+  , -- | The recursion limit of the run.
+    configRecursionLimit :: RecursionLimit
+  , -- | The @configurable@ values of the run, keyed by key name.
+    configConfigurable :: Map Text ConfigValue
+  , -- | The name of the run, or 'Nothing' when the run is unnamed.
+    configRunName :: Maybe Text
+  , -- | The identifier of the run, or 'Nothing' when the run has none.
+    configRunId :: Maybe Text
+  , -- | The maximum concurrency of the run, or 'Nothing' when it is not set.
+    configMaxConcurrency :: Maybe Int
+  , -- | The durability mode of the run, or 'Nothing' when it is not set.
+    configDurability :: Maybe Durability
+  , -- | The store of the run, or 'Nothing' when the run has no store.
+    configStore :: Maybe Store
+  , -- | The writer of the streamed events of the run, called with each event.
+    configStreamWriter :: Value -> IO ()
+  }
