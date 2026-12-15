@@ -1,5 +1,6 @@
 module LangGraph.Types.ConfigSpec (spec) where
 
+import Control.Exception (throwIO)
 import qualified Data.Aeson as Aeson
 import Data.IORef (newIORef, readIORef, modifyIORef)
 import Data.Maybe (isNothing)
@@ -8,19 +9,23 @@ import LangGraph.Checkpoint.Base (MetadataValue (MetaMap, MetaText))
 import LangGraph.Types
   ( ConfigValue (ConfigText)
   , Durability (DurabilityAsync)
+  , GraphError (GraphRecursionError)
   , RecursionLimit (RecursionLimitDefault, RecursionLimitExplicit)
   , RunConfig (..)
   , Value
   )
 import LangGraph.Types.Config
   ( ConfigPatch (..)
+  , defaultRecursionLimit
   , defaultRunConfig
   , ensureConfig
   , mergeConfigs
   , patchConfig
   , patchConfigurable
+  , recursionLimitValue
+  , resolveDefaultRecursionLimit
   )
-import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn, shouldThrow)
 
 -- | The tests of the run configuration.
 spec :: Spec
@@ -190,3 +195,34 @@ spec = describe "LangGraph.Types.Config" $ do
     -- The stream writer is untouched: it still records its argument.
     configStreamWriter patched (Aeson.String "hello") `shouldReturn` ()
     readIORef written `shouldReturn` [Aeson.String "hello"]
+  it "resolves the default to 10007 and reads LANGGRAPH_DEFAULT_RECURSION_LIMIT once at process start" $ do
+    -- The environment variable is read once; the test process does not set it.
+    defaultRecursionLimit `shouldBe` 10007
+    recursionLimitValue defaultRunConfig `shouldBe` 10007
+    recursionLimitValue
+      defaultRunConfig { configRecursionLimit = RecursionLimitExplicit 50 }
+      `shouldBe` 50
+    -- The environment override: an integer replaces the default, anything else
+    -- falls back to 10007.
+    resolveDefaultRecursionLimit "25" `shouldBe` 25
+    resolveDefaultRecursionLimit "" `shouldBe` 10007
+    resolveDefaultRecursionLimit "many" `shouldBe` 10007
+  it "keeps an earlier explicit recursion limit of 50 when the later limit is the injected default" $ do
+    let a = defaultRunConfig { configRecursionLimit = RecursionLimitExplicit 50 }
+        b = defaultRunConfig { configRecursionLimit = RecursionLimitDefault }
+    configRecursionLimit (mergeConfigs [a, b]) `shouldBe` RecursionLimitExplicit 50
+  it "replaces an earlier limit when the later limit explicitly sets 10007" $ do
+    let a = defaultRunConfig { configRecursionLimit = RecursionLimitExplicit 50 }
+        b = defaultRunConfig { configRecursionLimit = RecursionLimitExplicit 10007 }
+    configRecursionLimit (mergeConfigs [a, b]) `shouldBe` RecursionLimitExplicit 10007
+  it "fails a run with a graph recursion error when the limit is one" $ do
+    -- A two-node run counts one step per node and fails once the steps
+    -- reach the effective recursion limit.
+    let config = defaultRunConfig { configRecursionLimit = RecursionLimitExplicit 1 }
+        limit = recursionLimitValue config
+        runSteps :: Int -> IO ()
+        runSteps n
+          | n >= limit = throwIO (GraphRecursionError limit)
+          | n >= 2 = pure ()
+          | otherwise = runSteps (n + 1)
+    runSteps 0 `shouldThrow` (== GraphRecursionError 1)

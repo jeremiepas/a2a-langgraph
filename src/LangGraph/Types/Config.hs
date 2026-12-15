@@ -8,23 +8,30 @@ module LangGraph.Types.Config
   ( RunConfig (..)
   , ConfigPatch (..)
   , defaultRunConfig
+  , defaultRecursionLimit
   , mergeConfigs
   , ensureConfig
   , patchConfig
   , patchConfigurable
+  , recursionLimitValue
+  , resolveDefaultRecursionLimit
   ) where
 
 import Data.Map (Map, empty)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
+import Data.Text qualified as Text
 import LangGraph.Checkpoint.Base (MetadataValue (MetaMap))
 import LangGraph.Types
   ( ConfigValue
   , Durability (DurabilityAsync)
-  , RecursionLimit (RecursionLimitDefault)
+  , RecursionLimit (RecursionLimitDefault, RecursionLimitExplicit)
   , RunConfig (..)
   )
+import System.Environment (lookupEnv)
+import System.IO.Unsafe (unsafePerformIO)
+import Text.Read (readMaybe)
 
 -- | A partial update of the scalar fields of a run configuration.
 --
@@ -177,6 +184,49 @@ mergeConfigurable left right = Map.union right left
 mergeRecursionLimit :: RecursionLimit -> RecursionLimit -> RecursionLimit
 mergeRecursionLimit left RecursionLimitDefault = left
 mergeRecursionLimit _ right = right
+
+-- | The environment variable that holds the default recursion limit.
+defaultRecursionLimitEnvVar :: String
+defaultRecursionLimitEnvVar = "LANGGRAPH_DEFAULT_RECURSION_LIMIT"
+
+-- | The recursion limit that the library resolves to when
+-- @LANGGRAPH_DEFAULT_RECURSION_LIMIT@ is missing, empty or not an integer.
+defaultRecursionLimitFallback :: Int
+defaultRecursionLimitFallback = 10007
+
+-- | The default recursion limit of the library.
+--
+-- It is read once from the @LANGGRAPH_DEFAULT_RECURSION_LIMIT@ environment
+-- variable at process start and cached for the rest of the process: a value
+-- read afterwards is not reflected, mirroring the Python library, which reads
+-- the variable when the configuration module is imported. A missing, empty or
+-- non-integer value resolves to @10007@.
+defaultRecursionLimit :: Int
+defaultRecursionLimit = unsafePerformIO readDefaultRecursionLimit
+  where
+    readDefaultRecursionLimit :: IO Int
+    readDefaultRecursionLimit = do
+      value <- lookupEnv defaultRecursionLimitEnvVar
+      pure $ case value of
+        Nothing -> defaultRecursionLimitFallback
+        Just text -> resolveDefaultRecursionLimit (Text.pack text)
+
+-- | Resolve the value of @LANGGRAPH_DEFAULT_RECURSION_LIMIT@: an empty value
+-- or a value that is not an integer falls back to the library default.
+resolveDefaultRecursionLimit :: Text -> Int
+resolveDefaultRecursionLimit text =
+  case readMaybe (Text.unpack text) of
+    Just limit -> limit
+    Nothing -> defaultRecursionLimitFallback
+
+-- | The effective recursion limit of a run configuration: the explicit limit
+-- when the configuration carries one, and the default resolved from the
+-- environment when it carries the default.
+recursionLimitValue :: RunConfig -> Int
+recursionLimitValue config =
+  case configRecursionLimit config of
+    RecursionLimitDefault -> defaultRecursionLimit
+    RecursionLimitExplicit limit -> limit
 
 -- | Merge two optional fields: the later value wins when it is set, and the
 -- earlier value is kept when the later one is absent.
