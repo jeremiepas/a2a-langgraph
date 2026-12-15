@@ -13,7 +13,7 @@ module LangGraph.Types.Config
 import Data.Map (Map, empty)
 import Data.Map qualified as Map
 import Data.Text (Text)
-import LangGraph.Checkpoint.Base (MetadataValue)
+import LangGraph.Checkpoint.Base (MetadataValue (MetaMap))
 import LangGraph.Types
   ( ConfigValue
   , Durability (DurabilityAsync)
@@ -42,13 +42,14 @@ defaultRunConfig = RunConfig
 --
 -- The first configuration is the base and each following one overrides it:
 -- the tags concatenate keeping their duplicates, the metadata and the
--- configurable values merge per key with the later value winning, a later
--- recursion limit replaces the earlier one unless it is the default, and a
--- later run name, run identifier, maximum concurrency, durability or store
--- replaces the earlier one when it is set. An absent value, an empty list or
--- an empty map is skipped, while an empty text counts as a value. The empty
--- list gives the default configuration, so the defaults are not injected into
--- a merge of configurations.
+-- configurable values merge per key with the later value winning, except the
+-- @lc_versions@ metadata key, which merges one level deeper, a later recursion
+-- limit replaces the earlier one unless it is the default, and a later run
+-- name, run identifier, maximum concurrency, durability or store replaces the
+-- earlier one when it is set. An absent value, an empty list or an empty map
+-- is skipped, while an empty text counts as a value. The empty list gives the
+-- default configuration, so the defaults are not injected into a merge of
+-- configurations.
 mergeConfigs :: [RunConfig] -> RunConfig
 mergeConfigs [] = defaultRunConfig
 mergeConfigs (first : rest) = foldl mergeConfig first rest
@@ -82,10 +83,23 @@ mergeTags left right = left <> right
 
 -- | Merge two metadata maps, with the later value winning per key.
 --
--- An empty map is skipped, so the values of the other map survive; an empty
--- text counts as a value.
+-- The @lc_versions@ key is the only metadata key that merges one level
+-- deeper: when both sides carry a mapping, the package entries accumulate and
+-- a package present in both maps keeps the later version. Every other
+-- mapping value is replaced. An empty map is skipped, so the values of the
+-- other map survive; an empty text counts as a value.
 mergeMetadata :: Map Text MetadataValue -> Map Text MetadataValue -> Map Text MetadataValue
-mergeMetadata left right = Map.union right left
+mergeMetadata left right =
+  case mergedLcVersions of
+    Just versions -> Map.insert "lc_versions" versions merged
+    Nothing -> merged
+  where
+    merged = Map.union right left
+    mergedLcVersions =
+      case (Map.lookup "lc_versions" left, Map.lookup "lc_versions" right) of
+        (Just (MetaMap leftVersions), Just (MetaMap rightVersions)) ->
+          Just (MetaMap (Map.union rightVersions leftVersions))
+        _ -> Map.lookup "lc_versions" merged
 
 -- | Merge two configurable maps, with the later value winning per key.
 --

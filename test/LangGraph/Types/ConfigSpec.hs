@@ -2,7 +2,7 @@ module LangGraph.Types.ConfigSpec (spec) where
 
 import Data.Maybe (isNothing)
 import qualified Data.Map as Map
-import LangGraph.Checkpoint.Base (MetadataValue (MetaText))
+import LangGraph.Checkpoint.Base (MetadataValue (MetaMap, MetaText))
 import LangGraph.Types
   ( ConfigValue (ConfigText)
   , Durability (DurabilityAsync)
@@ -53,6 +53,37 @@ spec = describe "LangGraph.Types.Config" $ do
         [ ("shared", ConfigText "from_b")
         , ("only_a", ConfigText "A")
         , ("only_b", ConfigText "B") ]
+  it "merges lc_versions one level deeper than other metadata maps" $ do
+    let a = defaultRunConfig
+            { configMetadata =
+                Map.fromList
+                  [ ("lc_versions",
+                      MetaMap
+                        (Map.fromList
+                           [ ("langgraph", MetaText "1.0")
+                           , ("langchain-core", MetaText "2.0") ]))
+                  , ("other", MetaMap (Map.fromList [ ("key", MetaText "a") ])) ]
+            }
+        b = defaultRunConfig
+            { configMetadata =
+                Map.fromList
+                  [ ("lc_versions",
+                      MetaMap
+                        (Map.fromList
+                           [ ("langgraph", MetaText "1.1")
+                           , ("langchain-community", MetaText "0.5") ]))
+                  , ("other", MetaMap (Map.fromList [ ("key", MetaText "b") ])) ]
+            }
+    let merged = mergeConfigs [a, b]
+    configMetadata merged `shouldBe`
+      Map.fromList
+        [ ("lc_versions",
+            MetaMap
+              (Map.fromList
+                 [ ("langgraph", MetaText "1.1")
+                 , ("langchain-core", MetaText "2.0")
+                 , ("langchain-community", MetaText "0.5") ]))
+        , ("other", MetaMap (Map.fromList [ ("key", MetaText "b") ])) ]
   it "skips absent values, empty lists and empty maps while keeping an empty text" $ do
     let a = defaultRunConfig
             { configTags = ["alpha"]
