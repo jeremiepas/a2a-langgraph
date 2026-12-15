@@ -142,6 +142,7 @@ library
                   , LangChain.Core.Utils.Uuid
                   , LangGraph
                   , LangGraph.Cache.Base
+                  , LangGraph.Cache.Key
                   , LangGraph.Cache.Memory
                   , LangGraph.Cache.Sqlite
                   , LangGraph.Checkpoint.Base
@@ -163,12 +164,16 @@ library
                   , LangGraph.Checkpoint.Sqlite
                   , LangGraph.Checkpoint.Sqlite.Delta
                   , LangGraph.Checkpoint.Sqlite.Utils
+                  , LangGraph.Interrupt
+                  , LangGraph.Retry
                   , LangGraph.Store.Base
                   , LangGraph.Store.Base.Embed
                   , LangGraph.Store.Filter
                   , LangGraph.Store.Memory
                   , LangGraph.Store.Sqlite
                   , LangGraph.Store.Sqlite.Schema
+                  , LangGraph.Types
+                  , LangGraph.Types.Config
                   , Network.A2A
                   , Network.A2A.Client
                   , Network.A2A.Internal.Json
