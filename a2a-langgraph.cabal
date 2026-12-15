@@ -359,6 +359,7 @@ test-suite spec
                   , LangGraph.Store.SqliteSchemaSpec
                   , LangGraph.Store.SqliteStoreSpec
                   , LangGraph.Store.StoreInterfaceSpec
+                   , LangGraph.Types.LicenseSpec
                   , Network.A2A.ClientSpec
                   , Network.A2A.IntegrationSpec
                   , Network.A2A.Internal.JsonSpec

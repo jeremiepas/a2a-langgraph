@@ -115,6 +115,7 @@ import LangGraph.Store.MemoryStoreSpec qualified as MemoryStoreSpec
 import LangGraph.Store.SqliteSchemaSpec qualified as SqliteSchemaSpec
 import LangGraph.Store.SqliteStoreSpec qualified as SqliteStoreSpec
 import LangGraph.Store.StoreInterfaceSpec qualified as StoreInterfaceSpec
+import LangGraph.Types.LicenseSpec qualified as TypesLicenseSpec
 import Network.A2A.ClientSpec qualified as ClientSpec
 import Network.A2A.IntegrationSpec qualified as IntegrationSpec
 import Network.A2A.Internal.JsonSpec qualified as JsonSpec
@@ -254,6 +255,7 @@ main = hspec $ do
   SqliteSchemaSpec.spec
   SqliteStoreSpec.spec
   StoreInterfaceSpec.spec
+  TypesLicenseSpec.spec
   ClientSpec.spec
   IntegrationSpec.spec
   JsonSpec.spec
