@@ -13,6 +13,9 @@ module LangGraph.Types (
     StateUpdate (..),
     ChannelUpdate (..),
     TimeoutKind (..),
+    RefreshMode (..),
+    TimeoutPolicy (..),
+    mkTimeoutPolicy,
     GraphError (..),
     overwriteUpdate
   ) where
@@ -119,6 +122,54 @@ data TimeoutKind
   | -- | The timeout expired while the node was idle.
     TimeoutIdle
   deriving stock (Eq, Ord, Show, Enum, Bounded)
+
+-- | Which signals refresh the idle timeout of a node attempt.
+data RefreshMode
+  = -- | Refresh on standard graph progress signals and explicit heartbeats.
+    RefreshAuto
+  | -- | Refresh only on explicit heartbeats.
+    RefreshHeartbeat
+  deriving stock (Eq, Ord, Show, Enum, Bounded)
+
+-- | A policy for the timeouts of a node attempt.
+--
+-- The run timeout is a hard wall-clock cap for a single node attempt, never
+-- refreshed by progress signals; the idle timeout expires when the attempt
+-- makes no observable progress. Both timeouts are optional.
+data TimeoutPolicy = TimeoutPolicy
+  { -- | The run timeout, or 'Nothing' when the attempt has no run timeout.
+    timeoutPolicyRunTimeout :: Maybe NominalDiffTime
+  , -- | The idle timeout, or 'Nothing' when the attempt has no idle timeout.
+    timeoutPolicyIdleTimeout :: Maybe NominalDiffTime
+  , -- | Which signals refresh the idle timeout.
+    timeoutPolicyRefreshMode :: RefreshMode
+  }
+  deriving stock (Eq, Show)
+
+-- | Build a timeout policy from optional run and idle timeouts.
+--
+-- A timeout must be greater than zero; a zero or negative run or idle
+-- timeout is rejected with an 'InvalidUpdateError' naming the offending
+-- field, matching the Python source. The refresh mode defaults to
+-- 'RefreshAuto'.
+mkTimeoutPolicy :: Maybe NominalDiffTime -> Maybe NominalDiffTime -> Either GraphError TimeoutPolicy
+mkTimeoutPolicy runTimeout idleTimeout =
+  case (coerce runTimeout ("run_timeout must be greater than 0" :: Text), coerce idleTimeout ("idle_timeout must be greater than 0" :: Text)) of
+    (Right run, Right idle) ->
+      Right
+        ( TimeoutPolicy
+            { timeoutPolicyRunTimeout = run
+            , timeoutPolicyIdleTimeout = idle
+            , timeoutPolicyRefreshMode = RefreshAuto
+            } )
+    (Left err, _) -> Left err
+    (_, Left err) -> Left err
+  where
+    coerce :: Maybe NominalDiffTime -> Text -> Either GraphError (Maybe NominalDiffTime)
+    coerce timeout message =
+      case timeout of
+        Just t | t <= 0 -> Left (InvalidUpdateError message)
+        _ -> Right timeout
 
 -- | An error of the graph.
 --

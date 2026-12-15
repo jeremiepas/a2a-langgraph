@@ -11,12 +11,15 @@ import LangGraph.Types
    GraphError (GraphRecursionError, GraphInterrupt, InvalidUpdateError, NodeTimeoutError),
    Interrupt (..),
    Overwrite (..),
+   RefreshMode (RefreshAuto),
    StateUpdate (..),
    StreamMode (StreamCheckpoints, StreamCustom, StreamDebug, StreamMessages, StreamTasks,
      StreamTools, StreamUpdates, StreamValues),
    TimeoutKind (TimeoutRun),
+   TimeoutPolicy (..),
    Value,
    defaultDurability,
+   mkTimeoutPolicy,
    overwriteUpdate)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -82,6 +85,30 @@ spec = describe "LangGraph.Types" $ do
     it "rejects two overwrites of the same channel in one superstep with an invalid-update error" $ do
       overwriteUpdate (+) (1 :: Int) [ChannelUpdateOverwrite 2, ChannelUpdateOverwrite 10]
         `shouldBe` Left (InvalidUpdateError "Can receive only one Overwrite value per super-step.")
+  describe "TimeoutPolicy" $ do
+    it "rejects a timeout policy with a zero run timeout with an invalid-value error" $ do
+      mkTimeoutPolicy (Just (0.0 :: NominalDiffTime)) Nothing
+        `shouldBe` Left (InvalidUpdateError "run_timeout must be greater than 0")
+    it "accepts Nothing timeouts, rejects 0 and a negative value and asserts RefreshAuto is the default" $ do
+      mkTimeoutPolicy Nothing Nothing `shouldBe`
+        Right
+          ( TimeoutPolicy
+              { timeoutPolicyRunTimeout = Nothing
+              , timeoutPolicyIdleTimeout = Nothing
+              , timeoutPolicyRefreshMode = RefreshAuto
+              } )
+      mkTimeoutPolicy (Just (1.0 :: NominalDiffTime)) (Just (0.5 :: NominalDiffTime))
+        `shouldBe`
+        Right
+          ( TimeoutPolicy
+              { timeoutPolicyRunTimeout = Just (1.0 :: NominalDiffTime)
+              , timeoutPolicyIdleTimeout = Just (0.5 :: NominalDiffTime)
+              , timeoutPolicyRefreshMode = RefreshAuto
+              } )
+      mkTimeoutPolicy Nothing (Just (0.0 :: NominalDiffTime))
+        `shouldBe` Left (InvalidUpdateError "idle_timeout must be greater than 0")
+      mkTimeoutPolicy (Just (-1.0 :: NominalDiffTime)) Nothing
+        `shouldBe` Left (InvalidUpdateError "run_timeout must be greater than 0")
   describe "GraphError" $ do
     it "throws and catches each GraphError constructor" $ do
       let interrupt = Interrupt
