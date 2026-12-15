@@ -8,10 +8,12 @@ module LangGraph.Types.Config
   ( RunConfig (..)
   , defaultRunConfig
   , mergeConfigs
+  , ensureConfig
   ) where
 
 import Data.Map (Map, empty)
 import Data.Map qualified as Map
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import LangGraph.Checkpoint.Base (MetadataValue (MetaMap))
 import LangGraph.Types
@@ -53,6 +55,21 @@ defaultRunConfig = RunConfig
 mergeConfigs :: [RunConfig] -> RunConfig
 mergeConfigs [] = defaultRunConfig
 mergeConfigs (first : rest) = foldl mergeConfig first rest
+
+-- | Ensure the run configuration: inherit the parent configuration when it is
+-- given, then apply the explicit configurations from left to right, filling
+-- the default tags, metadata, configurable, durability and recursion limit.
+--
+-- When an explicit configuration names any checkpoint coordinate
+-- (@thread_id@, @checkpoint_ns@, @checkpoint_id@ or @checkpoint_map@), the
+-- checkpoint coordinates of the inherited configuration are dropped before
+-- the merge, so a child addressing its own checkpoint lineage does not write
+-- under the parent's namespace. A child that names no checkpoint coordinate
+-- inherits the parent coordinates; the other configurable values merge per
+-- key, with the later value winning.
+ensureConfig :: Maybe RunConfig -> [RunConfig] -> RunConfig
+ensureConfig parent configs =
+  foldl inheritConfig (fromMaybe defaultRunConfig parent) configs
 
 -- | Merge two run configurations: the fields of the later configuration win
 -- over the fields of the earlier one, unless they are absent, an empty list,
@@ -119,3 +136,42 @@ mergeRecursionLimit _ right = right
 mergeOption :: Maybe a -> Maybe a -> Maybe a
 mergeOption _ (Just value) = Just value
 mergeOption left Nothing = left
+
+-- | The keys of the checkpoint coordinates of the @configurable@ map.
+checkpointCoordinateKeys :: [Text]
+checkpointCoordinateKeys =
+  [ "thread_id"
+  , "checkpoint_ns"
+  , "checkpoint_id"
+  , "checkpoint_map"
+  ]
+
+-- | Whether a configurable key is a checkpoint coordinate.
+isCoordinateKey :: Text -> Bool
+isCoordinateKey key = key `elem` checkpointCoordinateKeys
+
+-- | Whether the @configurable@ map of a configuration names any checkpoint
+-- coordinate; a present value counts, including an empty text.
+namesCoordinate :: RunConfig -> Bool
+namesCoordinate config =
+  any (\key -> isJust (Map.lookup key (configConfigurable config))) checkpointCoordinateKeys
+
+-- | Drop the checkpoint coordinates from the @configurable@ map of a
+-- configuration, keeping every other value.
+dropCoordinates :: RunConfig -> RunConfig
+dropCoordinates config =
+  config
+    { configConfigurable =
+        Map.fromList [ (key, value)
+                     | (key, value) <- Map.toList (configConfigurable config)
+                     , not (isCoordinateKey key) ]
+    }
+
+-- | Merge a child configuration into a parent configuration: when the child
+-- names a checkpoint coordinate, the checkpoint coordinates of the parent are
+-- dropped before the merge, so the child addresses its own checkpoint
+-- lineage; otherwise the parent is merged as is.
+inheritConfig :: RunConfig -> RunConfig -> RunConfig
+inheritConfig parent child
+  | namesCoordinate child = mergeConfig (dropCoordinates parent) child
+  | otherwise             = mergeConfig parent child

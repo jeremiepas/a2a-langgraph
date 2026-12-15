@@ -9,7 +9,7 @@ import LangGraph.Types
   , RecursionLimit (RecursionLimitDefault)
   , RunConfig (..)
   )
-import LangGraph.Types.Config (defaultRunConfig, mergeConfigs)
+import LangGraph.Types.Config (defaultRunConfig, ensureConfig, mergeConfigs)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn)
 
 -- | The tests of the run configuration.
@@ -100,3 +100,37 @@ spec = describe "LangGraph.Types.Config" $ do
     configMetadata merged `shouldBe` Map.singleton "user_id" (MetaText "")
     configRunName merged `shouldBe` Just "name"
     configRunId merged `shouldBe` Just "id"
+  it "sees the bound and invoke-time configurable values in a node" $ do
+    let parent = defaultRunConfig
+            { configConfigurable = Map.singleton "ls_agent_type" (ConfigText "root") }
+        child = defaultRunConfig
+            { configConfigurable = Map.singleton "thread_id" (ConfigText "T1") }
+    let merged = ensureConfig (Just parent) [child]
+    configConfigurable merged `shouldBe`
+      Map.fromList
+        [ ("ls_agent_type", ConfigText "root")
+        , ("thread_id", ConfigText "T1") ]
+  it "drops the inherited checkpoint namespace and id when the child names a thread id" $ do
+    let parent = defaultRunConfig
+            { configConfigurable =
+                Map.fromList
+                  [ ("checkpoint_ns", ConfigText "p:parent-task")
+                  , ("checkpoint_id", ConfigText "cid") ] }
+        child = defaultRunConfig
+            { configConfigurable = Map.singleton "thread_id" (ConfigText "child") }
+    let merged = ensureConfig (Just parent) [child]
+    configConfigurable merged `shouldBe` Map.singleton "thread_id" (ConfigText "child")
+  it "keeps the parent thread id and checkpoint namespace when the child names no coordinate" $ do
+    let parent = defaultRunConfig
+            { configConfigurable =
+                Map.fromList
+                  [ ("thread_id", ConfigText "parent")
+                  , ("checkpoint_ns", ConfigText "p:parent-task") ] }
+        child = defaultRunConfig
+            { configConfigurable = Map.singleton "ls_agent_type" (ConfigText "subagent") }
+    let merged = ensureConfig (Just parent) [child]
+    configConfigurable merged `shouldBe`
+      Map.fromList
+        [ ("thread_id", ConfigText "parent")
+        , ("checkpoint_ns", ConfigText "p:parent-task")
+        , ("ls_agent_type", ConfigText "subagent") ]
