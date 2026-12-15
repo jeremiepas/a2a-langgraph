@@ -22,11 +22,15 @@ module LangGraph.Types (
     CommandTarget (..),
     Command (..),
     GraphError (..),
-    overwriteUpdate
+    overwriteUpdate,
+    RetryPolicy (..),
+    CachePolicy (..),
+    CacheKey (..)
   ) where
 
-import Control.Exception (Exception)
+import Control.Exception (Exception, SomeException)
 import qualified Data.Aeson as Aeson
+import Data.ByteString (ByteString)
 import Data.Map (Map)
 import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
@@ -175,6 +179,53 @@ mkTimeoutPolicy runTimeout idleTimeout =
       case timeout of
         Just t | t <= 0 -> Left (InvalidUpdateError message)
         _ -> Right timeout
+
+-- | The configuration for retrying nodes.
+--
+-- After a failed attempt the engine waits for the initial interval, multiplies
+-- the interval by the back-off factor after each retry and caps the delay at
+-- the maximum interval; the predicate decides which failures are retried.
+data RetryPolicy = RetryPolicy
+  { -- | Amount of time that must elapse before the first retry occurs. In
+    --   seconds.
+    retryInitialInterval :: NominalDiffTime
+  , -- | Multiplier by which the interval increases after each retry.
+    retryBackoffFactor :: Double
+  , -- | Maximum amount of time that may elapse between retries. In seconds.
+    retryMaxInterval :: NominalDiffTime
+  , -- | Maximum number of attempts to make before giving up, including the
+    --   first.
+    retryMaxAttempts :: Int
+  , -- | Whether to add random jitter to the interval between retries.
+    retryJitter :: Bool
+  , -- | A predicate returning 'True' for the exceptions that should trigger a
+    --   retry. The class and class-list forms of the Python @retry_on@ are
+    --   converted to a predicate before they are stored.
+    retryOn :: SomeException -> Bool
+  }
+
+-- | The configuration for caching nodes.
+--
+-- The key function generates a cache key from the node's input; the optional
+-- time to live of an entry is in seconds and a 'Nothing' time to live means
+-- the entry never expires.
+data CachePolicy = CachePolicy
+  { -- | The function generating a cache key from the node's input.
+    cacheKeyFunc :: Value -> CacheKey
+  , -- | The time to live of a cache entry in seconds, or 'Nothing' when the
+    --   entry never expires.
+    cacheTtl :: Maybe Int
+  }
+
+-- | The bytes of a cache key produced by the key function of a 'CachePolicy'.
+--
+-- Two equal inputs give the same key bytes; the bytes become the text part of
+-- a cache entry's full key after a base64 encoding.
+newtype CacheKey = CacheKey
+  { -- | The bytes of a cache key produced by the key function of a 'CachePolicy'.
+    unCacheKey :: ByteString
+  }
+  deriving stock (Eq, Ord, Show)
 
 -- | A value sent to a node: the node name, the argument it receives and an
 -- optional timeout policy for the node attempt.

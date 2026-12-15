@@ -3,6 +3,7 @@ module LangGraph.Types.TypesSpec (spec) where
 import Control.Exception (catch, throw)
 import Control.Monad (forM_)
 import Data.Aeson (decode, toJSON)
+import Data.ByteString (empty)
 import Data.List (isInfixOf, nub)
 import Data.Map (singleton)
 import Data.Proxy (Proxy (..))
@@ -27,6 +28,9 @@ import LangGraph.Types
      StreamTools, StreamUpdates, StreamValues),
    TimeoutKind (TimeoutRun),
    TimeoutPolicy (..),
+   CacheKey (..),
+   CachePolicy (..),
+   RetryPolicy (..),
    Value,
    defaultDurability,
    mkTimeoutPolicy,
@@ -185,6 +189,34 @@ spec = describe "LangGraph.Types" $ do
     it "keeps the stable serializer tag of Send" $ do
       serdeTag (Proxy @(Send Int))
         `shouldBe` TypeTag "LangGraph.Checkpoint.Serde.Types.Send"
+  describe "RetryPolicy" $ do
+    it "constructs a retry policy and reads every field back" $ do
+      let policy = RetryPolicy
+            { retryInitialInterval = 0.5
+            , retryBackoffFactor = 2.0
+            , retryMaxInterval = 128.0
+            , retryMaxAttempts = 3
+            , retryJitter = True
+            , retryOn = const True
+            }
+      retryInitialInterval policy `shouldBe` 0.5
+      retryBackoffFactor policy `shouldBe` 2.0
+      retryMaxInterval policy `shouldBe` 128.0
+      retryMaxAttempts policy `shouldBe` 3
+      retryJitter policy `shouldBe` True
+      retryOn policy undefined `shouldBe` True
+    describe "CachePolicy" $ do
+      it "constructs a cache policy and reads every field back" $ do
+        let policy = CachePolicy
+              { cacheKeyFunc = const (CacheKey empty)
+              , cacheTtl = Nothing
+              }
+        cacheTtl policy `shouldBe` Nothing
+        cacheKeyFunc policy (toJSON (1 :: Int)) `shouldBe` CacheKey empty
+    describe "CacheKey" $ do
+      it "wraps the bytes of a cache key and reads them back" $ do
+        unCacheKey (CacheKey empty) `shouldBe` empty
+        CacheKey empty `shouldBe` CacheKey empty
   describe "GraphError" $ do
     it "throws and catches each GraphError constructor" $ do
       let interrupt = Interrupt
