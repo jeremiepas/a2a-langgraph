@@ -2,7 +2,8 @@ module LangGraph.Cache.CacheKeySpec (spec) where
 
 import Data.Aeson ((.=), object, toJSON)
 import qualified Data.Aeson as Aeson
-import LangGraph.Cache.Key (defaultCacheKey, freezeValue)
+import LangGraph.Cache.Base (Namespace (..))
+import LangGraph.Cache.Key (cacheFullKey, defaultCacheKey, freezeValue)
 import LangGraph.Types (Value)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -60,3 +61,16 @@ spec = describe "LangGraph.Cache.Key" $ do
       let first = object ["x" .= [1, 2 :: Int]]
           second = object ["x" .= [2, 1 :: Int]]
       (defaultCacheKey first == defaultCacheKey second) `shouldBe` False
+
+  describe "cacheFullKey" $ do
+    it "pairs the namespace with the cache key so different namespaces give different full keys" $ do
+      let key = defaultCacheKey (object ["a" .= (1 :: Int)])
+          first = cacheFullKey (Namespace ["a"]) key
+          second = cacheFullKey (Namespace ["b"]) key
+      (first == second) `shouldBe` False
+
+    it "gives equal full keys for equal namespaces and keys" $ do
+      let first = defaultCacheKey (object ["a" .= (1 :: Int), "b" .= (2 :: Int)])
+          second = defaultCacheKey (object ["b" .= (2 :: Int), "a" .= (1 :: Int)])
+          namespace = Namespace ["cache"]
+      cacheFullKey namespace first `shouldBe` cacheFullKey namespace second

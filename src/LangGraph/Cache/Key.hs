@@ -3,7 +3,7 @@
 -- Licensed under the MIT License; see LICENSE.
 --
 -- | The key of a cache entry.
-module LangGraph.Cache.Key (freezeValue, defaultCacheKey) where
+module LangGraph.Cache.Key (cacheFullKey, freezeValue, defaultCacheKey) where
 
 import Codec.CBOR.Encoding
   ( Encoding
@@ -19,8 +19,11 @@ import Codec.CBOR.Write (toStrictByteString)
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
+import Data.ByteString.Base64 qualified as Base64
 import Data.List (sortOn)
+import Data.Text.Encoding (decodeUtf8)
 import qualified Data.Vector as Vector
+import LangGraph.Cache.Base (FullKey, Namespace)
 import LangGraph.Types (CacheKey (CacheKey), Value)
 
 -- | The nesting depth after which 'freezeValue' stops walking a value.
@@ -60,6 +63,15 @@ freezeValue = go freezeDepth
 -- the encoding bytes of the frozen value.
 defaultCacheKey :: Value -> CacheKey
 defaultCacheKey = CacheKey . toStrictByteString . encodeFrozen . freezeValue
+
+-- | The full key of a cache entry: the namespace paired with the cache key, whose
+-- bytes are base64-encoded into the text part of the full key.
+--
+-- Two entries with the same namespace and the same key share a full key, and the
+-- same key under different namespaces addresses different entries.
+cacheFullKey :: Namespace -> CacheKey -> FullKey
+cacheFullKey namespace (CacheKey bytes) =
+  (namespace, decodeUtf8 (Base64.encode bytes))
 
 -- | The canonical CBOR encoding of a frozen value.
 encodeFrozen :: Value -> Encoding
