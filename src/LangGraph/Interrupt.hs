@@ -109,10 +109,8 @@ resolveAnswer slot answers byId namespace =
 --   before the answer slot order.
 resolvedPrefix :: Int -> [Value] -> Map Text Value -> Text -> [Value]
 resolvedPrefix slot answers byId namespace =
-  go slot
+  [resolve i | i <- [0 .. slot]]
   where
-    go i =
-      if i < 0 then [] else resolve i : go (i - 1)
     resolve i = fromMaybe (answers !! i) (Map.lookup (interruptId namespace i) byId)
 
 -- | The identifier of an interrupt.

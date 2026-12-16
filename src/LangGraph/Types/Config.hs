@@ -213,9 +213,9 @@ defaultRecursionLimitFallback = 10007
 -- | The default recursion limit of the library.
 --
 -- It is read once from the @LANGGRAPH_DEFAULT_RECURSION_LIMIT@ environment
--- variable at process start and cached for the rest of the process: a value
--- read afterwards is not reflected, mirroring the Python library, which reads
--- the variable when the configuration module is imported. A missing, empty or
+-- variable on first use and cached for the rest of the process: a value read
+-- afterwards is not reflected, mirroring the Python library, which reads the
+-- variable when the configuration module is imported. A missing, empty or
 -- non-integer value resolves to @10007@.
 defaultRecursionLimit :: Int
 defaultRecursionLimit = unsafePerformIO readDefaultRecursionLimit

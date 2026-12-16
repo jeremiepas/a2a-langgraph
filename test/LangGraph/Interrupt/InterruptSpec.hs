@@ -62,11 +62,14 @@ spec = describe "LangGraph.Interrupt" $ do
       expectInterrupt (node context2) secondPrompt (InterruptId.interruptId namespace 1)
       readIORef state `shouldReturn` []
       readIORef recorded2 `shouldReturn` [[string "step1"]]
-      -- The third run resumes both interrupts in call order and completes.
-      (context3, _) <- newContext namespace [string "step1", string "step2"] empty
+      -- The third run resumes both interrupts in call order and completes,
+      -- recording each answer in slot order: the first call records one
+      -- answer, the second call records both, never reversed.
+      (context3, recorded3) <- newContext namespace [string "step1", string "step2"] empty
       result <- node context3
       result `shouldBe` [string "step1", string "step2"]
       readIORef state `shouldReturn` [string "step1", string "step2"]
+      readIORef recorded3 `shouldReturn` [[string "step1"], [string "step1", string "step2"]]
 
     it "returns the resume value supplied through a command to the interrupted call" $ do
       let namespace = "namespace"
