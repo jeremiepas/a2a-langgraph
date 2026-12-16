@@ -338,6 +338,7 @@ test-suite spec
                     , LangGraph.Channels.LastValueSpec
                    , LangGraph.Channels.LicenseSpec
                    , LangGraph.Channels.MissingSerde
+                    , LangGraph.Channels.UntrackedValueSpec
                    , LangGraph.Checkpoint.BaseSpec
                   , LangGraph.Checkpoint.DeltaFixtures
                   , LangGraph.Checkpoint.DeltaHistorySpec
