@@ -20,6 +20,7 @@ import Control.Monad (foldM, when)
 import Data.Aeson (Value (..))
 import qualified Data.Aeson.KeyMap as KM
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, ord)
+import qualified Data.List as List
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Ratio (denominator)
@@ -188,7 +189,7 @@ drawMermaid opts nodes edges = do
 
     emptySubgraphs seen =
       snd $
-        foldl'
+        List.foldl'
           ( \(s, acc) (p, ns) ->
               if hasColon p || Set.member p s
                 then (s, acc)
@@ -320,7 +321,7 @@ wrapLabel n label
 
 -- | Group values by key, keeping the order of the first appearance of each key.
 groupOrdered :: Eq k => [(k, v)] -> [(k, [v])]
-groupOrdered = foldl' step []
+groupOrdered = List.foldl' step []
   where
     step acc (k, v)
       | any ((== k) . fst) acc = [if k' == k then (k', vs ++ [v]) else (k', vs) | (k', vs) <- acc]

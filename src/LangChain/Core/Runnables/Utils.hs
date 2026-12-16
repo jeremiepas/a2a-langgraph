@@ -27,6 +27,7 @@ module LangChain.Core.Runnables.Utils
 import Data.Aeson (Value (..))
 import Data.Aeson.Key (Key)
 import Data.Aeson.KeyMap (KeyMap)
+import qualified Data.List as List
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Maybe (fromMaybe)
@@ -76,7 +77,7 @@ instance AddChunks [a] where
 -- | Accumulate chunks from left to right with 'addChunks', keeping the later
 -- chunk when two chunks cannot be added. No chunk gives 'Nothing'.
 accumulateChunks :: AddChunks a => [a] -> Maybe a
-accumulateChunks = foldl' step Nothing
+accumulateChunks = List.foldl' step Nothing
   where
     step Nothing chunk = Just chunk
     step (Just acc) chunk = Just (fromMaybe chunk (addChunks acc chunk))
@@ -102,7 +103,7 @@ addValues left right =
 -- 'AddableDict.__add__': the keys of the left object are copied, then the keys
 -- of the right object are folded in, and a value that cannot be added fails.
 mergeObjects :: KeyMap Value -> KeyMap Value -> Either RunnablesError (KeyMap Value)
-mergeObjects l r = foldl' step (Right l) (KeyMap.toList r)
+mergeObjects l r = List.foldl' step (Right l) (KeyMap.toList r)
   where
     step :: Either RunnablesError (KeyMap Value) -> (Key, Value) -> Either RunnablesError (KeyMap Value)
     step acc (k, v) = case acc of
