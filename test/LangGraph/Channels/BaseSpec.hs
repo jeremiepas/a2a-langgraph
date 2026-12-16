@@ -2,6 +2,7 @@
 
 module LangGraph.Channels.BaseSpec (spec) where
 
+import Data.Text (Text)
 import LangGraph.Channels.Base
   ( Channel
   , ChannelValue
@@ -141,9 +142,11 @@ spec = describe "LangGraph.Channels.Base" $ do
       channelRead updated `shouldBe` Right 99
   describe "matchOverwrite" $ do
     it "matches an overwrite to its value" $ do
-      matchOverwrite (Types.ChannelUpdateOverwrite (42 :: Int)) `shouldBe` Just 42
+      matchOverwrite (Types.ChannelUpdateOverwrite (["b"] :: [Text]))
+        `shouldBe`
+          Just (["b"] :: [Text])
     it "matches a plain value to nothing" $ do
-      matchOverwrite (Types.ChannelUpdateValue (42 :: Int)) `shouldBe` Nothing
+      matchOverwrite (Types.ChannelUpdateValue (["b"] :: [Text])) `shouldBe` Nothing
   describe "the compile check" $ do
     it "rejects a kind whose stored form has no SerdeType instance" $ do
       accepted <- missingSerdeAccepted
