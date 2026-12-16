@@ -145,6 +145,18 @@ library
                   , LangGraph.Cache.Key
                   , LangGraph.Cache.Memory
                   , LangGraph.Cache.Sqlite
+                  , LangGraph.Channels
+                  , LangGraph.Channels.AnyValue
+                  , LangGraph.Channels.Base
+                  , LangGraph.Channels.BinaryOperatorAggregate
+                  , LangGraph.Channels.Checkpoint
+                  , LangGraph.Channels.Declare
+                  , LangGraph.Channels.Delta
+                  , LangGraph.Channels.EphemeralValue
+                  , LangGraph.Channels.LastValue
+                  , LangGraph.Channels.NamedBarrierValue
+                  , LangGraph.Channels.Topic
+                  , LangGraph.Channels.UntrackedValue
                   , LangGraph.Checkpoint.Base
                   , LangGraph.Checkpoint.Conformance
                   , LangGraph.Checkpoint.Conformance.Capabilities
@@ -164,6 +176,7 @@ library
                   , LangGraph.Checkpoint.Sqlite
                   , LangGraph.Checkpoint.Sqlite.Delta
                   , LangGraph.Checkpoint.Sqlite.Utils
+                  , LangGraph.Errors
                   , LangGraph.Interrupt
                   , LangGraph.Retry
                   , LangGraph.Store.Base
