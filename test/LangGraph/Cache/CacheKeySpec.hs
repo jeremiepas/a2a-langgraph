@@ -1,11 +1,18 @@
 module LangGraph.Cache.CacheKeySpec (spec) where
 
+import Control.Concurrent (threadDelay)
 import Data.Aeson ((.=), object, toJSON)
 import qualified Data.Aeson as Aeson
-import LangGraph.Cache.Base (Namespace (..))
-import LangGraph.Cache.Key (cacheFullKey, defaultCacheKey, freezeValue)
-import LangGraph.Types (Value)
-import Test.Hspec (Spec, describe, it, shouldBe)
+import LangGraph.Cache.Base
+  ( Cache (..)
+  , CacheError (..)
+  , Namespace (..)
+  )
+import LangGraph.Cache.Key (cacheFullKey, cacheLookup, cacheStore, defaultCacheKey, freezeValue)
+import LangGraph.Cache.Memory (newInMemoryCache)
+import LangGraph.Checkpoint.Serde.Base (defaultSerdeConfig)
+import LangGraph.Types (CachePolicy (..), Value)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn)
 
 -- | An object wrapped in n single-key objects, so the innermost object sits at
 -- nesting level n + 1.
@@ -17,6 +24,15 @@ wrapped n = object ["l" .= wrapped (n - 1)]
 frozenWrapped :: Int -> Value
 frozenWrapped 0 = toJSON [toJSON ["a", toJSON (1 :: Int)], toJSON ["b", toJSON (2 :: Int)]]
 frozenWrapped n = toJSON [toJSON ["l", frozenWrapped (n - 1)]]
+
+-- | A cache that always reports a backend error, so its operations fail.
+failingCache :: Cache Int
+failingCache =
+  Cache
+    { cacheGet = \_ -> pure (Left (CacheBackendError "boom"))
+    , cacheSet = \_ -> pure (Left (CacheBackendError "boom"))
+    , cacheClear = \_ -> pure (Left (CacheBackendError "boom"))
+    }
 
 spec :: Spec
 spec = describe "LangGraph.Cache.Key" $ do
@@ -74,3 +90,34 @@ spec = describe "LangGraph.Cache.Key" $ do
           second = defaultCacheKey (object ["b" .= (2 :: Int), "a" .= (1 :: Int)])
           namespace = Namespace ["cache"]
       cacheFullKey namespace first `shouldBe` cacheFullKey namespace second
+
+  describe "cacheLookup and cacheStore" $ do
+    let namespace = Namespace ["graph", "node"]
+        key = defaultCacheKey (object ["a" .= (1 :: Int)])
+        noTtlPolicy = CachePolicy defaultCacheKey Nothing
+        ttlPolicy = CachePolicy defaultCacheKey (Just 1)
+
+    it "reads back a stored value" $ do
+      cache <- newInMemoryCache defaultSerdeConfig :: IO (Cache Int)
+      cacheStore cache namespace noTtlPolicy key 7
+      cacheLookup cache namespace key `shouldReturn` Just 7
+
+    it "returns nothing for a missing entry" $ do
+      cache <- newInMemoryCache defaultSerdeConfig :: IO (Cache Int)
+      cacheLookup cache namespace key `shouldReturn` Nothing
+
+    it "reads back an entry without a time to live after a second has elapsed" $ do
+      cache <- newInMemoryCache defaultSerdeConfig :: IO (Cache Int)
+      cacheStore cache namespace noTtlPolicy key 7
+      threadDelay 1100000
+      cacheLookup cache namespace key `shouldReturn` Just 7
+
+    it "applies the time to live of the policy" $ do
+      cache <- newInMemoryCache defaultSerdeConfig :: IO (Cache Int)
+      cacheStore cache namespace ttlPolicy key 7
+      cacheLookup cache namespace key `shouldReturn` Just 7
+      threadDelay 1100000
+      cacheLookup cache namespace key `shouldReturn` Nothing
+
+    it "returns nothing when the cache fails" $ do
+      cacheLookup failingCache namespace key `shouldReturn` Nothing

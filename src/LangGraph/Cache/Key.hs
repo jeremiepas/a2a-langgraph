@@ -3,7 +3,7 @@
 -- Licensed under the MIT License; see LICENSE.
 --
 -- | The key of a cache entry.
-module LangGraph.Cache.Key (cacheFullKey, freezeValue, defaultCacheKey) where
+module LangGraph.Cache.Key (cacheFullKey, cacheLookup, cacheStore, freezeValue, defaultCacheKey) where
 
 import Codec.CBOR.Encoding
   ( Encoding
@@ -21,10 +21,11 @@ import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.ByteString.Base64 qualified as Base64
 import Data.List (sortOn)
+import qualified Data.Map as Map
 import Data.Text.Encoding (decodeUtf8)
 import qualified Data.Vector as Vector
-import LangGraph.Cache.Base (FullKey, Namespace)
-import LangGraph.Types (CacheKey (CacheKey), Value)
+import LangGraph.Cache.Base (Cache (..), FullKey, Namespace)
+import LangGraph.Types (CacheKey (CacheKey), CachePolicy (..), Value)
 
 -- | The nesting depth after which 'freezeValue' stops walking a value.
 freezeDepth :: Int
@@ -72,6 +73,31 @@ defaultCacheKey = CacheKey . toStrictByteString . encodeFrozen . freezeValue
 cacheFullKey :: Namespace -> CacheKey -> FullKey
 cacheFullKey namespace (CacheKey bytes) =
   (namespace, decodeUtf8 (Base64.encode bytes))
+
+-- | Look up a cache entry under its namespace and key.
+--
+-- The stored value is returned when the entry exists and has not expired;
+-- 'Nothing' is returned when the entry is absent, has expired or the cache
+-- fails, so a broken cache never fails a run.
+cacheLookup :: Cache v -> Namespace -> CacheKey -> IO (Maybe v)
+cacheLookup cache namespace key = do
+  result <- cacheGet cache [fullKey]
+  case result of
+    Left _ -> pure Nothing
+    Right entries -> pure (Map.lookup fullKey entries)
+  where
+    fullKey = cacheFullKey namespace key
+
+-- | Store a value in the cache under its namespace and key.
+--
+-- The time to live of the policy is applied to the entry; a policy without a
+-- time to live stores an entry that never expires. A cache failure is
+-- ignored, so a broken cache never fails a run.
+cacheStore :: Cache v -> Namespace -> CachePolicy -> CacheKey -> v -> IO ()
+cacheStore cache namespace policy key value =
+  cacheSet cache (Map.singleton fullKey (value, cacheTtl policy)) >> pure ()
+  where
+    fullKey = cacheFullKey namespace key
 
 -- | The canonical CBOR encoding of a frozen value.
 encodeFrozen :: Value -> Encoding
