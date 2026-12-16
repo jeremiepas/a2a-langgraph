@@ -14,6 +14,9 @@ import LangGraph.Retry
   , ProgrammingErrorKind (InvalidArgument, Type)
   , classifyFailure
   , defaultRetryOn
+  , defaultRetryPolicy
+  , retryOnForClass
+  , retryOnForClasses
   )
 import LangGraph.Types
   ( GraphError (NodeTimeoutError)
@@ -99,3 +102,41 @@ spec = describe "LangGraph.Retry" $ do
             }
       retryOn policy (toException (NodeConnectionError "connection refused")) `shouldBe` False
       retryOn policy (toException (NodeHttpError 503 "server error")) `shouldBe` False
+  describe "defaultRetryPolicy" $ do
+    it "reads each field of the default retry policy" $ do
+      retryInitialInterval defaultRetryPolicy `shouldBe` 0.5
+      retryBackoffFactor defaultRetryPolicy `shouldBe` 2.0
+      retryMaxInterval defaultRetryPolicy `shouldBe` 128.0
+      retryMaxAttempts defaultRetryPolicy `shouldBe` 3
+      retryJitter defaultRetryPolicy `shouldBe` True
+      retryOn defaultRetryPolicy (toException (NodeConnectionError "connection refused")) `shouldBe` True
+      retryOn defaultRetryPolicy (toException (NodeHttpError 503 "server error")) `shouldBe` True
+      retryOn defaultRetryPolicy (toException (NodeHttpError 404 "not found")) `shouldBe` False
+      retryOn defaultRetryPolicy (toException (NodeProgrammingError InvalidArgument "invalid argument")) `shouldBe` False
+      retryOn defaultRetryPolicy (toException (NodeProgrammingError Type "invalid type")) `shouldBe` False
+    it "checks the class list, the single-class and the predicate forms of the retry decision" $ do
+      let policy = RetryPolicy
+            { retryInitialInterval = 0.0
+            , retryBackoffFactor = 1.0
+            , retryMaxInterval = 1.0
+            , retryMaxAttempts = 3
+            , retryJitter = False
+            , retryOn = const False
+            }
+      let classListPolicy = policy { retryOn = retryOnForClasses [FailureTransient] }
+      retryOn classListPolicy (toException (NodeConnectionError "connection refused")) `shouldBe` True
+      retryOn classListPolicy (toException (NodeHttpError 503 "server error")) `shouldBe` True
+      retryOn classListPolicy (toException (NodeHttpError 404 "not found")) `shouldBe` False
+      retryOn classListPolicy (toException (NodeProgrammingError InvalidArgument "invalid argument")) `shouldBe` False
+      retryOn classListPolicy (toException (MyException "custom error")) `shouldBe` False
+      let singleClassPolicy = policy { retryOn = retryOnForClass FailureProgramming }
+      retryOn singleClassPolicy (toException (NodeProgrammingError InvalidArgument "invalid argument")) `shouldBe` True
+      retryOn singleClassPolicy (toException (NodeProgrammingError Type "invalid type")) `shouldBe` True
+      retryOn singleClassPolicy (toException (NodeConnectionError "connection refused")) `shouldBe` False
+      let predicatePolicy = policy { retryOn = defaultRetryOn }
+      retryOn predicatePolicy (toException (MyException "custom error")) `shouldBe` True
+      retryOn predicatePolicy (toException (NodeProgrammingError InvalidArgument "invalid argument")) `shouldBe` False
+      let emptyListPolicy = policy { retryOn = retryOnForClasses [] }
+      retryOn emptyListPolicy (toException (NodeConnectionError "connection refused")) `shouldBe` False
+      retryOn emptyListPolicy (toException (NodeHttpError 503 "server error")) `shouldBe` False
+      retryOn emptyListPolicy (toException (MyException "custom error")) `shouldBe` False

@@ -20,11 +20,16 @@ module LangGraph.Retry
   , -- * Classification
     classifyFailure
   , defaultRetryOn
+  , retryOnForClass
+  , retryOnForClasses
+  , -- * Policies
+    defaultRetryPolicy
   ) where
 
 import Control.Exception (Exception, SomeException, fromException)
 import qualified Data.Text as T
 import Data.Text (Text)
+import LangGraph.Types (RetryPolicy (..))
 
 -- | The class of a node failure.
 --
@@ -130,3 +135,36 @@ classifyFailure someException =
 defaultRetryOn :: SomeException -> Bool
 defaultRetryOn someException =
   nodeFailureClass (classifyFailure someException) /= FailureProgramming
+
+-- | The retry decision for a list of failure classes.
+--
+-- A failure is retried when its class, as given by 'classifyFailure', is in
+-- the list; an empty list retries nothing. This is the class-list form of the
+-- Python @retry_on@, converted to a predicate.
+retryOnForClasses :: [FailureClass] -> SomeException -> Bool
+retryOnForClasses classes someException =
+  nodeFailureClass (classifyFailure someException) `elem` classes
+
+-- | The retry decision for a single failure class.
+--
+-- A failure is retried when its class, as given by 'classifyFailure', is the
+-- class. This is the single-class form of the Python @retry_on@, converted to
+-- a predicate.
+retryOnForClass :: FailureClass -> SomeException -> Bool
+retryOnForClass failureClass = retryOnForClasses [failureClass]
+
+-- | The default retry policy.
+--
+-- The initial interval is 0.5 seconds, the back-off factor is 2.0, the
+-- maximum interval is 128 seconds, the maximum number of attempts is 3
+-- including the first, the jitter is enabled and the retry decision is
+-- 'defaultRetryOn', matching the Python source.
+defaultRetryPolicy :: RetryPolicy
+defaultRetryPolicy = RetryPolicy
+  { retryInitialInterval = 0.5
+  , retryBackoffFactor = 2.0
+  , retryMaxInterval = 128.0
+  , retryMaxAttempts = 3
+  , retryJitter = True
+  , retryOn = defaultRetryOn
+  }
