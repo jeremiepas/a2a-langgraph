@@ -315,6 +315,7 @@ test-suite spec
                   , LangChain.Core.Utils.FunctionCallingSpec
                   , LangChain.Core.Utils.JsonSchemaSpec
                   , LangChain.Core.Tracers.StreamSpec
+                  , LangGraph.Cache.CacheKeySpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
                   , LangGraph.Checkpoint.BaseSpec

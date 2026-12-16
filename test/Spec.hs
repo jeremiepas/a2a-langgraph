@@ -71,6 +71,7 @@ import LangChain.Core.Utils.FunctionCallingSpec qualified as FunctionCallingSpec
 import LangChain.Core.Utils.JsonSchemaSpec qualified as JsonSchemaSpec
 import LangChain.Core.Tracers.StreamSpec qualified as StreamSpec
 
+import LangGraph.Cache.CacheKeySpec qualified as CacheKeySpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
 import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
@@ -214,6 +215,7 @@ main = hspec $ do
   StreamModelSpec.spec
   StreamUmbrellaSpec.spec
   StreamSpec.spec
+  CacheKeySpec.spec
   MemoryCacheSpec.spec
   SqliteCacheSpec.spec
   BaseSpec.spec
