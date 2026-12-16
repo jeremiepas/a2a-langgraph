@@ -339,6 +339,7 @@ test-suite spec
                     , LangGraph.Channels.LastValueSpec
                    , LangGraph.Channels.LicenseSpec
                    , LangGraph.Channels.MissingSerde
+                    , LangGraph.Channels.NamedBarrierValueSpec
                     , LangGraph.Channels.TopicSpec
                     , LangGraph.Channels.UntrackedValueSpec
                    , LangGraph.Checkpoint.BaseSpec
