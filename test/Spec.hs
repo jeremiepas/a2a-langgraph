@@ -71,6 +71,7 @@ import LangChain.Core.Utils.FunctionCallingSpec qualified as FunctionCallingSpec
 import LangChain.Core.Utils.JsonSchemaSpec qualified as JsonSchemaSpec
 import LangChain.Core.Tracers.StreamSpec qualified as StreamSpec
 
+import LangGraph.Cache.CacheKeySpec qualified as CacheKeySpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
 import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
@@ -106,7 +107,9 @@ import LangGraph.Checkpoint.Serde.AllowlistSpec qualified as AllowlistSpec
 import LangGraph.Checkpoint.Serde.EncryptedSpec qualified as EncryptedSpec
 import LangGraph.Checkpoint.Serde.EventHooksSpec qualified as EventHooksSpec
 import LangGraph.Checkpoint.Serde.SerdeSpec qualified as SerdeSpec
+import LangGraph.Interrupt.InterruptSpec qualified as InterruptSpec
 import LangGraph.LicenseSpec qualified as LicenseSpec
+import LangGraph.Retry.RetrySpec qualified as RetrySpec
 import LangGraph.Store.BaseStoreSpec qualified as BaseStoreSpec
 import LangGraph.Store.EmbedSpec qualified as EmbedSpec
 import LangGraph.Store.FilterSpec qualified as FilterSpec
@@ -115,6 +118,9 @@ import LangGraph.Store.MemoryStoreSpec qualified as MemoryStoreSpec
 import LangGraph.Store.SqliteSchemaSpec qualified as SqliteSchemaSpec
 import LangGraph.Store.SqliteStoreSpec qualified as SqliteStoreSpec
 import LangGraph.Store.StoreInterfaceSpec qualified as StoreInterfaceSpec
+import LangGraph.Types.ConfigSpec qualified as ConfigSpec
+import LangGraph.Types.LicenseSpec qualified as TypesLicenseSpec
+import LangGraph.Types.TypesSpec qualified as LangGraphTypesSpec
 import Network.A2A.ClientSpec qualified as ClientSpec
 import Network.A2A.IntegrationSpec qualified as IntegrationSpec
 import Network.A2A.Internal.JsonSpec qualified as JsonSpec
@@ -210,6 +216,7 @@ main = hspec $ do
   StreamModelSpec.spec
   StreamUmbrellaSpec.spec
   StreamSpec.spec
+  CacheKeySpec.spec
   MemoryCacheSpec.spec
   SqliteCacheSpec.spec
   BaseSpec.spec
@@ -245,7 +252,9 @@ main = hspec $ do
   EncryptedSpec.spec
   EventHooksSpec.spec
   SerdeSpec.spec
+  InterruptSpec.spec
   LicenseSpec.spec
+  RetrySpec.spec
   BaseStoreSpec.spec
   EmbedSpec.spec
   FilterSpec.spec
@@ -254,6 +263,9 @@ main = hspec $ do
   SqliteSchemaSpec.spec
   SqliteStoreSpec.spec
   StoreInterfaceSpec.spec
+  ConfigSpec.spec
+  TypesLicenseSpec.spec
+  LangGraphTypesSpec.spec
   ClientSpec.spec
   IntegrationSpec.spec
   JsonSpec.spec

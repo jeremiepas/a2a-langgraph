@@ -431,7 +431,7 @@ spec = describe "LangGraph.Checkpoint.Base" $ do
       roundTripThroughSerde (DeltaSnapshot (3 :: Int))
 
     it "round-trips a send value at the same type" $
-      roundTripThroughSerde (Send "agent" (42 :: Int))
+      roundTripThroughSerde (Send "agent" (42 :: Int) Nothing)
 
   describe "Delta channel values" $ do
     it "round-trips DeltaSnapshot 3 through the serializer at the same type" $ do
@@ -442,11 +442,11 @@ spec = describe "LangGraph.Checkpoint.Base" $ do
         `shouldBe` Right (DeltaSnapshot (3 :: Int))
 
     it "round-trips Send \"agent\" 42 through the serializer" $ do
-      let typed = dumpsTyped (Send "agent" (42 :: Int))
+      let typed = dumpsTyped (Send "agent" (42 :: Int) Nothing)
       typedTag typed
         `shouldBe` TypeTag "LangGraph.Checkpoint.Serde.Types.Send"
       loadsTyped defaultSerdeConfig typed
-        `shouldBe` Right (Send "agent" (42 :: Int))
+        `shouldBe` Right (Send "agent" (42 :: Int) Nothing)
 
     it "exposes the five reserved channel names" $ do
       reservedChannels

@@ -142,6 +142,7 @@ library
                   , LangChain.Core.Utils.Uuid
                   , LangGraph
                   , LangGraph.Cache.Base
+                  , LangGraph.Cache.Key
                   , LangGraph.Cache.Memory
                   , LangGraph.Cache.Sqlite
                   , LangGraph.Checkpoint.Base
@@ -163,12 +164,16 @@ library
                   , LangGraph.Checkpoint.Sqlite
                   , LangGraph.Checkpoint.Sqlite.Delta
                   , LangGraph.Checkpoint.Sqlite.Utils
+                  , LangGraph.Interrupt
+                  , LangGraph.Retry
                   , LangGraph.Store.Base
                   , LangGraph.Store.Base.Embed
                   , LangGraph.Store.Filter
                   , LangGraph.Store.Memory
                   , LangGraph.Store.Sqlite
                   , LangGraph.Store.Sqlite.Schema
+                  , LangGraph.Types
+                  , LangGraph.Types.Config
                   , Network.A2A
                   , Network.A2A.Client
                   , Network.A2A.Internal.Json
@@ -310,6 +315,7 @@ test-suite spec
                   , LangChain.Core.Utils.FunctionCallingSpec
                   , LangChain.Core.Utils.JsonSchemaSpec
                   , LangChain.Core.Tracers.StreamSpec
+                  , LangGraph.Cache.CacheKeySpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
                   , LangGraph.Checkpoint.BaseSpec
@@ -345,7 +351,9 @@ test-suite spec
                   , LangGraph.Checkpoint.Conformance.TestUtilsSpec
                   , LangGraph.Checkpoint.Conformance.ValidateSpec
                   , LangGraph.Checkpoint.Conformance.ValueSpec
+                  , LangGraph.Interrupt.InterruptSpec
                   , LangGraph.LicenseSpec
+                   , LangGraph.Retry.RetrySpec
                   , LangGraph.Store.BaseStoreSpec
                   , LangGraph.Store.EmbedSpec
                   , LangGraph.Store.FilterSpec
@@ -354,6 +362,9 @@ test-suite spec
                   , LangGraph.Store.SqliteSchemaSpec
                   , LangGraph.Store.SqliteStoreSpec
                   , LangGraph.Store.StoreInterfaceSpec
+                   , LangGraph.Types.ConfigSpec
+                   , LangGraph.Types.LicenseSpec
+                   , LangGraph.Types.TypesSpec
                   , Network.A2A.ClientSpec
                   , Network.A2A.IntegrationSpec
                   , Network.A2A.Internal.JsonSpec
