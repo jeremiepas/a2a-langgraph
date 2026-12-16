@@ -1,0 +1,27 @@
+module LangGraph.Channels.CheckpointSpec (spec) where
+
+import qualified Data.Set as Set
+import LangGraph.Channels.Checkpoint (typedValueTag)
+import LangGraph.Checkpoint.Serde.Base
+  ( SerdeError (..)
+  , SerdeType (..)
+  , TypeTag (..)
+  , TypedValue (..)
+  , defaultSerdeConfig
+  , dumpsTyped
+  , loadsTyped
+  , withAllowedTags
+  )
+import Test.Hspec (Spec, describe, it, shouldBe)
+
+-- | The tests of the @TypedValue@ serializer declared by the checkpoint
+-- module.
+spec :: Spec
+spec = describe "LangGraph.Channels.Checkpoint" $ do
+  describe "a TypedValue" $ do
+    it "survives dumpsTyped then loadsTyped with the same tag and payload" $ do
+      let value = TypedValue (TypeTag "int") (serdeEncode (42 :: Int))
+          config = withAllowedTags (Set.singleton typedValueTag) defaultSerdeConfig
+          typed = dumpsTyped value
+      typedTag typed `shouldBe` typedValueTag
+      (loadsTyped config typed :: Either SerdeError TypedValue) `shouldBe` Right value
