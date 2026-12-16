@@ -229,31 +229,49 @@ data RetryHooks = RetryHooks
     retryClearWrites :: IO ()
   }
 
--- | Run a node with a retry policy, applying the hooks around each attempt.
+-- | Run a node with retry policies, applying the hooks around each attempt.
 --
 -- Before each attempt, the attempt number is recorded from one through
 -- 'retryBeforeAttempt' and the writes left by the previous failed attempt are
--- cleared through 'retryClearWrites'. On a failure that the policy accepts,
--- the delay computed by 'retryDelay' for the failed attempt is slept, then the
+-- cleared through 'retryClearWrites'. On a failure, the first policy in the
+-- list whose retry decision accepts it drives the retry: the delay computed by
+-- 'retryDelay' for the failed attempt under that policy is slept, then the
 -- task is marked as resuming and its interrupt counter is reset through
 -- 'retryBeforeRetry' before the next attempt. The last failure is rethrown
--- when the policy does not accept it or when the attempt count reaches the
--- policy's maximum, which includes the first attempt.
-runWithRetry :: RetryHooks -> RetryPolicy -> IO a -> IO a
-runWithRetry hooks policy attempt = go 1
+-- when no policy accepts it or when the attempt count reaches the accepting
+-- policy's maximum, which includes the first attempt; an empty list of
+-- policies never retries.
+runWithRetry :: RetryHooks -> [RetryPolicy] -> IO a -> IO a
+runWithRetry hooks policies attempt = go 1
   where
     go n = do
       retryBeforeAttempt hooks n
       retryClearWrites hooks
       catch attempt
         ( \exc ->
-          if not (retryOn policy exc) || n >= retryMaxAttempts policy
-            then throw exc
-            else do
-              delay <- retryDelay policy n
-              threadDelay (max 0 (round (delay * 1.0e6)))
-              retryBeforeRetry hooks
-              go (n + 1) )
+          case matchingPolicy policies exc of
+            Nothing -> throw exc
+            Just policy
+              | n >= retryMaxAttempts policy -> throw exc
+              | otherwise -> do
+                delay <- retryDelay policy n
+                threadDelay (max 0 (round (delay * 1.0e6)))
+                retryBeforeRetry hooks
+                go (n + 1) )
+
+-- | The first retry policy that accepts the failure, if any.
+--
+-- When several policies are supplied, the first policy whose 'retryOn'
+-- predicate returns 'True' for the failure is the one that drives the retry,
+-- with its maximum attempt count, initial interval, back-off factor, maximum
+-- interval and jitter. 'Nothing' when no policy accepts the failure.
+matchingPolicy :: [RetryPolicy] -> SomeException -> Maybe RetryPolicy
+matchingPolicy policies exc =
+  case policies of
+    [] -> Nothing
+    policy : rest
+      | retryOn policy exc -> Just policy
+      | otherwise          -> matchingPolicy rest exc
 
 -- | The timeout policy of a node attempt when a send carries one.
 --

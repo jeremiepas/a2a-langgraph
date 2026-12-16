@@ -213,7 +213,7 @@ spec = describe "LangGraph.Retry" $ do
             if c < 2
               then throw (toException (NodeConnectionError "connection refused"))
               else pure 42
-      result <- runWithRetry hooks policy node
+      result <- runWithRetry hooks [policy] node
       result `shouldBe` 42
       callsRef <- readIORef calls
       eventsRef <- readIORef events
@@ -239,7 +239,7 @@ spec = describe "LangGraph.Retry" $ do
           node = do
             modifyIORef' calls (+1)
             throw (toException (NodeProgrammingError InvalidArgument "invalid argument"))
-      failure <- try (runWithRetry hooks policy node) :: IO (Either SomeException Int)
+      failure <- try (runWithRetry hooks [policy] node) :: IO (Either SomeException Int)
       case failure of
         Left exc ->
           do
@@ -275,7 +275,7 @@ spec = describe "LangGraph.Retry" $ do
               else do
                 writeIORef writeBuffer (Map.singleton (T.pack "a") (Aeson.Number 2))
                 pure (Aeson.Number 2)
-      result <- runWithRetry hooks policy node
+      result <- runWithRetry hooks [policy] node
       result `shouldBe` Aeson.Number 2
       writeBufferRef <- readIORef writeBuffer
       writeBufferRef `shouldBe` Map.singleton (T.pack "a") (Aeson.Number 2)
@@ -304,10 +304,53 @@ spec = describe "LangGraph.Retry" $ do
                   (toException (NodeTimeoutError "slow" (0.3 :: NominalDiffTime) TimeoutIdle))
               else
                 pure (object ["x" .= Aeson.Number 1])
-      result <- runWithRetry hooks policy node
+      result <- runWithRetry hooks [policy] node
       result `shouldBe` object ["x" .= Aeson.Number 1]
       callsRef <- readIORef calls
       callsRef `shouldBe` 2
+    it "uses the first policy that accepts the failure and its maximum attempt count" $ do
+      events <- newIORef ([] :: [Text])
+      calls <- newIORef (0 :: Int)
+      let rejectingPolicy = RetryPolicy
+                { retryInitialInterval = 0.0
+                , retryBackoffFactor = 1.0
+                , retryMaxInterval = 1.0
+                , retryMaxAttempts = 1
+                , retryJitter = False
+                , retryOn = retryOnForClass FailureProgramming
+                }
+          acceptingPolicy = RetryPolicy
+                { retryInitialInterval = 0.0
+                , retryBackoffFactor = 1.0
+                , retryMaxInterval = 1.0
+                , retryMaxAttempts = 3
+                , retryJitter = False
+                , retryOn = retryOnForClass FailureTransient
+                }
+          hooks = RetryHooks
+                { retryBeforeAttempt = \n ->
+                    modifyIORef' events (\xs -> xs ++ [T.pack ("attempt " ++ show n)])
+                , retryBeforeRetry = modifyIORef' events (\xs -> xs ++ ["retry"])
+                , retryClearWrites = modifyIORef' events (\xs -> xs ++ ["clear"])
+                }
+          node :: IO Int
+          node = do
+            modifyIORef' calls (+1)
+            throw (toException (NodeConnectionError "connection refused"))
+      failure <- try (runWithRetry hooks [rejectingPolicy, acceptingPolicy] node)
+        :: IO (Either SomeException Int)
+      case failure of
+        Left exc ->
+          do
+            fromException exc `shouldBe` Just (NodeConnectionError "connection refused")
+        Right _ -> fail "the last failure must be rethrown"
+      callsRef <- readIORef calls
+      eventsRef <- readIORef events
+      -- The first policy rejects the connection failure, so the second policy's
+      -- maximum attempt count of 3 is the one applied.
+      callsRef `shouldBe` 3
+      eventsRef `shouldBe`
+        [ "attempt 1", "clear", "retry", "attempt 2", "clear", "retry", "attempt 3", "clear" ]
   describe "resolveTimeout" $ do
     it "fails the attempt with a node timeout whose idle timeout is the send's 0.05 seconds" $ do
       let nodeTimeout = TimeoutPolicy
