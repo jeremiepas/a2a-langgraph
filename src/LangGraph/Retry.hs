@@ -24,16 +24,22 @@ module LangGraph.Retry
   , retryOnForClasses
   , -- * Policies
     defaultRetryPolicy
+  , -- * Retries
+    RetryHooks (..)
+  , runWithRetry
+  , -- * Timeout
+    resolveTimeout
   , -- * Delay
     retryDelay
   , retryDelayWithDraw
   ) where
 
-import Control.Exception (Exception, SomeException, fromException)
+import Control.Concurrent (threadDelay)
+import Control.Exception (Exception, SomeException, catch, fromException, throw)
 import qualified Data.Text as T
 import Data.Text (Text)
 import Data.Time.Clock (nominalDiffTimeToSeconds)
-import LangGraph.Types (RetryPolicy (..))
+import LangGraph.Types (RetryPolicy (..), TimeoutPolicy (..))
 import System.Random (randomRIO)
 
 -- | The class of a node failure.
@@ -204,3 +210,57 @@ retryDelayWithDraw drawJitter policy attempt = do
       True -> drawJitter 1.0
       False -> pure 0.0
   pure (delay + jitter)
+
+-- | The hooks that 'runWithRetry' runs around each attempt of a node.
+--
+-- 'retryBeforeAttempt' records the attempt number, counted from one, before
+-- each attempt; 'retryClearWrites' clears the writes left by the previous
+-- failed attempt before each attempt; 'retryBeforeRetry' marks the task as
+-- resuming and resets the interrupt counter before each retry, so the node's
+-- interrupt calls count from the first again.
+data RetryHooks = RetryHooks
+  { -- | Record the attempt number, counted from one, before each attempt.
+    retryBeforeAttempt :: Int -> IO ()
+  , -- | Mark the task as resuming and reset the interrupt counter before each
+    --   retry.
+    retryBeforeRetry :: IO ()
+  , -- | Clear the writes left by the previous failed attempt before each
+    --   attempt.
+    retryClearWrites :: IO ()
+  }
+
+-- | Run a node with a retry policy, applying the hooks around each attempt.
+--
+-- Before each attempt, the attempt number is recorded from one through
+-- 'retryBeforeAttempt' and the writes left by the previous failed attempt are
+-- cleared through 'retryClearWrites'. On a failure that the policy accepts,
+-- the delay computed by 'retryDelay' for the failed attempt is slept, then the
+-- task is marked as resuming and its interrupt counter is reset through
+-- 'retryBeforeRetry' before the next attempt. The last failure is rethrown
+-- when the policy does not accept it or when the attempt count reaches the
+-- policy's maximum, which includes the first attempt.
+runWithRetry :: RetryHooks -> RetryPolicy -> IO a -> IO a
+runWithRetry hooks policy attempt = go 1
+  where
+    go n = do
+      retryBeforeAttempt hooks n
+      retryClearWrites hooks
+      catch attempt
+        ( \exc ->
+          if not (retryOn policy exc) || n >= retryMaxAttempts policy
+            then throw exc
+            else do
+              delay <- retryDelay policy n
+              threadDelay (max 0 (round (delay * 1.0e6)))
+              retryBeforeRetry hooks
+              go (n + 1) )
+
+-- | The timeout policy of a node attempt when a send carries one.
+--
+-- A send with a timeout policy overrides the node's timeout policy; a send
+-- without a timeout keeps the node's timeout policy, matching the Python
+-- source.
+resolveTimeout :: Maybe TimeoutPolicy -> Maybe TimeoutPolicy -> Maybe TimeoutPolicy
+resolveTimeout sendTimeout nodeTimeout = case sendTimeout of
+  Just policy -> Just policy
+  Nothing -> nodeTimeout

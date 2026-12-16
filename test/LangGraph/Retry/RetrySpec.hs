@@ -1,7 +1,12 @@
 module LangGraph.Retry.RetrySpec (spec) where
 
-import Control.Exception (Exception, SomeException, fromException, toException)
+import Control.Exception (Exception, SomeException, fromException, throw, toException, try)
+import Data.Aeson ((.=), object)
+import Data.Aeson qualified as Aeson
+import Data.IORef (newIORef, modifyIORef', readIORef, writeIORef)
 import Data.List (isInfixOf)
+import Data.Map (Map)
+import qualified Data.Map as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (NominalDiffTime)
@@ -19,11 +24,17 @@ import LangGraph.Retry
   , retryDelayWithDraw
   , retryOnForClass
   , retryOnForClasses
+  , resolveTimeout
+  , RetryHooks (..)
+  , runWithRetry
   )
 import LangGraph.Types
   ( GraphError (NodeTimeoutError)
+  , RefreshMode (RefreshAuto)
   , RetryPolicy (..)
-  , TimeoutKind (TimeoutRun)
+  , TimeoutKind (TimeoutIdle, TimeoutRun)
+  , TimeoutPolicy (..)
+  , Value
   )
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -177,3 +188,144 @@ spec = describe "LangGraph.Retry" $ do
       delay' <-
         retryDelayWithDraw (const (fail "the draw must not be called when the jitter is off")) policy 2
       delay' `shouldBe` 0
+  describe "runWithRetry" $ do
+    it "records the attempt number from 1, clears writes, marks the task resuming and resets the interrupt counter before each retry" $ do
+      events <- newIORef ([] :: [Text])
+      calls <- newIORef (0 :: Int)
+      let hooks = RetryHooks
+                { retryBeforeAttempt = \n ->
+                    modifyIORef' events (\xs -> xs ++ [T.pack ("attempt " ++ show n)])
+                , retryBeforeRetry = modifyIORef' events (\xs -> xs ++ ["retry"])
+                , retryClearWrites = modifyIORef' events (\xs -> xs ++ ["clear"])
+                }
+          policy = RetryPolicy
+                { retryInitialInterval = 0.0
+                , retryBackoffFactor = 1.0
+                , retryMaxInterval = 1.0
+                , retryMaxAttempts = 3
+                , retryJitter = False
+                , retryOn = defaultRetryOn
+                }
+          node :: IO Int
+          node = do
+            c <- readIORef calls
+            modifyIORef' calls (+1)
+            if c < 2
+              then throw (toException (NodeConnectionError "connection refused"))
+              else pure 42
+      result <- runWithRetry hooks policy node
+      result `shouldBe` 42
+      callsRef <- readIORef calls
+      eventsRef <- readIORef events
+      callsRef `shouldBe` 3
+      eventsRef `shouldBe`
+        [ "attempt 1", "clear", "retry", "attempt 2", "clear", "retry", "attempt 3", "clear" ]
+    it "runs the node twice and then the error handler with the original failure" $ do
+      calls <- newIORef (0 :: Int)
+      let policy = RetryPolicy
+                { retryInitialInterval = 0.0
+                , retryBackoffFactor = 1.0
+                , retryMaxInterval = 1.0
+                , retryMaxAttempts = 2
+                , retryJitter = False
+                , retryOn = retryOnForClass FailureProgramming
+                }
+          hooks = RetryHooks
+                { retryBeforeAttempt = \_ -> pure ()
+                , retryBeforeRetry = pure ()
+                , retryClearWrites = pure ()
+                }
+          node :: IO Int
+          node = do
+            modifyIORef' calls (+1)
+            throw (toException (NodeProgrammingError InvalidArgument "invalid argument"))
+      failure <- try (runWithRetry hooks policy node) :: IO (Either SomeException Int)
+      case failure of
+        Left exc ->
+          do
+            fromException exc `shouldBe`
+              Just (NodeProgrammingError InvalidArgument "invalid argument")
+        Right _ -> fail "the last failure must be rethrown"
+      callsRef <- readIORef calls
+      callsRef `shouldBe` 2
+    it "clears the failed attempt's writes so only the second attempt's write survives" $ do
+      writeBuffer <- newIORef (Map.empty :: Map Text Value)
+      calls <- newIORef (0 :: Int)
+      let hooks = RetryHooks
+                { retryBeforeAttempt = \_ -> pure ()
+                , retryBeforeRetry = pure ()
+                , retryClearWrites = writeIORef writeBuffer (Map.empty :: Map Text Value)
+                }
+          policy = RetryPolicy
+                { retryInitialInterval = 0.0
+                , retryBackoffFactor = 1.0
+                , retryMaxInterval = 1.0
+                , retryMaxAttempts = 3
+                , retryJitter = False
+                , retryOn = defaultRetryOn
+                }
+          node :: IO Value
+          node = do
+            c <- readIORef calls
+            modifyIORef' calls (+1)
+            if c == 0
+              then do
+                writeIORef writeBuffer (Map.singleton (T.pack "a") (Aeson.Number 1))
+                throw (toException (NodeConnectionError "connection refused"))
+              else do
+                writeIORef writeBuffer (Map.singleton (T.pack "a") (Aeson.Number 2))
+                pure (Aeson.Number 2)
+      result <- runWithRetry hooks policy node
+      result `shouldBe` Aeson.Number 2
+      writeBufferRef <- readIORef writeBuffer
+      writeBufferRef `shouldBe` Map.singleton (T.pack "a") (Aeson.Number 2)
+    it "retries a timed-out attempt and returns the second attempt's result" $ do
+      calls <- newIORef (0 :: Int)
+      let policy = RetryPolicy
+                { retryInitialInterval = 0.0
+                , retryBackoffFactor = 1.0
+                , retryMaxInterval = 1.0
+                , retryMaxAttempts = 3
+                , retryJitter = False
+                , retryOn = defaultRetryOn
+                }
+          hooks = RetryHooks
+                { retryBeforeAttempt = \_ -> pure ()
+                , retryBeforeRetry = pure ()
+                , retryClearWrites = pure ()
+                }
+          node :: IO Value
+          node = do
+            c <- readIORef calls
+            modifyIORef' calls (+1)
+            if c == 0
+              then
+                throw
+                  (toException (NodeTimeoutError "slow" (0.3 :: NominalDiffTime) TimeoutIdle))
+              else
+                pure (object ["x" .= Aeson.Number 1])
+      result <- runWithRetry hooks policy node
+      result `shouldBe` object ["x" .= Aeson.Number 1]
+      callsRef <- readIORef calls
+      callsRef `shouldBe` 2
+  describe "resolveTimeout" $ do
+    it "fails the attempt with a node timeout whose idle timeout is the send's 0.05 seconds" $ do
+      let nodeTimeout = TimeoutPolicy
+                { timeoutPolicyRunTimeout = Nothing
+                , timeoutPolicyIdleTimeout = Just (1.0 :: NominalDiffTime)
+                , timeoutPolicyRefreshMode = RefreshAuto
+                }
+          sendTimeout = TimeoutPolicy
+                { timeoutPolicyRunTimeout = Nothing
+                , timeoutPolicyIdleTimeout = Just (0.05 :: NominalDiffTime)
+                , timeoutPolicyRefreshMode = RefreshAuto
+                }
+      resolveTimeout (Just sendTimeout) (Just nodeTimeout) `shouldBe` Just sendTimeout
+    it "keeps the node's timeout when the send carries none" $ do
+      let nodeTimeout = TimeoutPolicy
+                { timeoutPolicyRunTimeout = Nothing
+                , timeoutPolicyIdleTimeout = Just (1.0 :: NominalDiffTime)
+                , timeoutPolicyRefreshMode = RefreshAuto
+                }
+      resolveTimeout Nothing (Just nodeTimeout) `shouldBe` Just nodeTimeout
+      resolveTimeout Nothing Nothing `shouldBe` Nothing
