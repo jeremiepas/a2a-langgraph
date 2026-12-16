@@ -155,6 +155,18 @@ spec = describe "LangGraph.Types" $ do
       sendNode send `shouldBe` "agent"
       sendArg send `shouldBe` (42 :: Int)
       sendTimeout send `shouldBe` Nothing
+    it "writes the timeout as an extra field only when present" $ do
+      let policy =
+            TimeoutPolicy
+              { timeoutPolicyRunTimeout = Just (1.5 :: NominalDiffTime)
+              , timeoutPolicyIdleTimeout = Just (0.5 :: NominalDiffTime)
+              , timeoutPolicyRefreshMode = RefreshHeartbeat
+              }
+          legacy =
+            encodeField (serdeEncode ("agent" :: Text))
+              <> encodeField (serdeEncode (42 :: Int))
+      serdeEncode (Send "agent" (42 :: Int) Nothing) `shouldBe` legacy
+      serdeEncode (Send "agent" (42 :: Int) (Just policy)) `shouldNotBe` legacy
     it "round-trips a send without a timeout through the serializer" $ do
       serdeDecode (serdeEncode (Send "agent" (42 :: Int) Nothing))
         `shouldBe` Right (Send "agent" (42 :: Int) Nothing)
@@ -170,7 +182,7 @@ spec = describe "LangGraph.Types" $ do
         `shouldBe` Right policy
       (serdeDecode (serdeEncode send) :: Either Text (Send Int))
         `shouldBe` Right send
-    it "decodes a legacy two-field payload as a send without a timeout" $ do
+    it "decodes a payload written without a timeout as sendTimeout Nothing" $ do
       let legacy =
             encodeField (serdeEncode ("agent" :: Text))
               <> encodeField (serdeEncode (42 :: Int))

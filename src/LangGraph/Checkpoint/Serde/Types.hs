@@ -26,7 +26,7 @@ module LangGraph.Checkpoint.Serde.Types
 import Codec.CBOR.Decoding (decodeInteger)
 import Codec.CBOR.Encoding (encodeInteger)
 import qualified Data.Aeson as Aeson
-import Data.ByteString (ByteString)
+import Data.ByteString (ByteString, empty)
 import qualified Data.ByteString.Lazy as ByteStringLazy
 import Data.Fixed (Fixed (MkFixed))
 import Data.Map (Map)
@@ -170,13 +170,13 @@ instance SerdeType TimeoutPolicy where
           <*> serdeDecode refreshBytes
       _ -> Left "TimeoutPolicy payload must contain exactly three fields"
 
--- | A @Send@ serializes as its node, argument and optional timeout policy
--- under the @Send@ tag.
+-- | A @Send@ serializes as its node, argument and, when present, its timeout
+-- policy under the @Send@ tag.
 --
--- A payload of exactly two fields is the legacy encoding without a timeout
--- policy, and decodes with 'Nothing' as the timeout policy. The timeout policy
--- field of a payload without a timeout is empty, matching the encoding of
--- 'Nothing'.
+-- The timeout policy is written as an extra field only when present, so a
+-- send without a timeout has the same two-field payload as the legacy
+-- encoding of @a2a-langgraph-checkpoint@, and a payload of exactly two fields
+-- decodes with 'Nothing' as the timeout policy.
 instance SerdeType a => SerdeType (Send a) where
   serdeTag _ = sendTag
   serdeTags _ =
@@ -189,7 +189,9 @@ instance SerdeType a => SerdeType (Send a) where
   serdeEncode (Send node argument timeout) =
     encodeField (serdeEncode node)
       <> encodeField (serdeEncode argument)
-      <> encodeField (serdeEncode timeout)
+      <> case timeout of
+        Just _ -> encodeField (serdeEncode timeout)
+        Nothing -> empty
   serdeDecode bytes = do
     fields <- decodeFields bytes
     case fields of

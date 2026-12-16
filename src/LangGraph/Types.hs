@@ -242,7 +242,8 @@ newtype CacheKey = CacheKey
 -- optional timeout policy for the node attempt.
 --
 -- A @Send@ is stored in the @__pregel_tasks__@ channel so the runtime knows which nodes to call in
--- the next superstep.
+-- the next superstep. The timeout policy is written as an extra field only when present, so a
+-- payload written without it decodes with 'Nothing' as the timeout policy.
 data Send a
   = -- | Send an argument to a node.
     Send
