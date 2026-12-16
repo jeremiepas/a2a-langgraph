@@ -335,6 +335,7 @@ test-suite spec
                    , LangGraph.Channels.BaseSpec
                     , LangGraph.Channels.BinaryOperatorAggregateSpec
                    , LangGraph.Channels.CheckpointSpec
+                    , LangGraph.Channels.DeclareSpec
                     , LangGraph.Channels.DeltaSpec
                     , LangGraph.Channels.EphemeralValueSpec
                     , LangGraph.Channels.LastValueSpec

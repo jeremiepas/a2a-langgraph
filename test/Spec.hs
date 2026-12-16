@@ -76,6 +76,7 @@ import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
 import LangGraph.Channels.BaseSpec qualified as ChannelsBaseSpec
 import LangGraph.Channels.BinaryOperatorAggregateSpec qualified as BinaryOperatorAggregateSpec
+import LangGraph.Channels.DeclareSpec qualified as DeclareSpec
 import LangGraph.Channels.DeltaSpec qualified as DeltaSpec
 import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
 import LangGraph.Checkpoint.Conformance.CapabilitiesSpec qualified as CapabilitiesSpec
@@ -258,6 +259,7 @@ main = hspec $ do
   SerdeSpec.spec
   ChannelsBaseSpec.spec
   BinaryOperatorAggregateSpec.spec
+  DeclareSpec.spec
   DeltaSpec.spec
   ErrorsSpec.spec
   InterruptSpec.spec
