@@ -1,3 +1,7 @@
+-- Copyright (c) 2024 LangChain, Inc.
+-- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
+-- Licensed under the MIT License; see LICENSE.
+--
 -- | The ephemeral value channel.
 --
 -- 'EphemeralValue' keeps the value of the step immediately preceding and

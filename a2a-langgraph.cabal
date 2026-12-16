@@ -331,7 +331,8 @@ test-suite spec
                   , LangGraph.Cache.CacheKeySpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
-                  , LangGraph.Checkpoint.BaseSpec
+                   , LangGraph.Channels.LicenseSpec
+                   , LangGraph.Checkpoint.BaseSpec
                   , LangGraph.Checkpoint.DeltaFixtures
                   , LangGraph.Checkpoint.DeltaHistorySpec
                   , LangGraph.Checkpoint.IdSpec
