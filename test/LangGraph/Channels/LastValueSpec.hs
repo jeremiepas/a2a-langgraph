@@ -13,7 +13,13 @@ import LangGraph.Channels.Base
   , channelStored
   , channelUpdate
   )
-import LangGraph.Channels.LastValue (LastValue (..), newLastValue)
+import LangGraph.Channels.LastValue
+  ( LastValue (..)
+  , LastValueAfterFinish (..)
+  , newLastValue
+  , newLastValueAfterFinish
+  )
+import LangGraph.Checkpoint.Serde.JsonPlus ()
 import LangGraph.Errors
   ( ErrorCode (InvalidConcurrentGraphUpdate)
   , GraphError (InvalidUpdateError)
@@ -32,6 +38,34 @@ applyUpdate :: LastValue Int -> [Types.ChannelUpdate Int] -> IO (LastValue Int, 
 applyUpdate channel updates = case channelUpdate channel updates of
   Right result -> return result
   Left failure -> fail $ "unexpected update error: " ++ show failure
+
+-- | A fresh, empty last value after finish channel named 'count'.
+freshAfterFinishChannel :: LastValueAfterFinish Int
+freshAfterFinishChannel = newLastValueAfterFinish "count"
+
+-- | Apply an update to a last value after finish channel, failing the test on
+-- an unexpected error.
+applyAfterFinishUpdate
+  :: LastValueAfterFinish Int -> [Types.ChannelUpdate Int] -> IO (LastValueAfterFinish Int, Bool)
+applyAfterFinishUpdate channel updates = case channelUpdate channel updates of
+  Right result -> return result
+  Left failure -> fail $ "unexpected update error: " ++ show failure
+
+-- | Finish a last value after finish channel, failing the test on an
+-- unexpected error.
+finishAfterFinishChannel
+  :: LastValueAfterFinish Int -> IO (LastValueAfterFinish Int, Bool)
+finishAfterFinishChannel channel = case channelFinish channel of
+  Right result -> return result
+  Left failure -> fail $ "unexpected finish error: " ++ show failure
+
+-- | Consume a last value after finish channel, failing the test on an
+-- unexpected error.
+consumeAfterFinishChannel
+  :: LastValueAfterFinish Int -> IO (LastValueAfterFinish Int, Bool)
+consumeAfterFinishChannel channel = case channelConsume channel of
+  Right result -> return result
+  Left failure -> fail $ "unexpected consume error: " ++ show failure
 
 -- | The tests of the last value channel.
 spec :: Spec
@@ -98,3 +132,32 @@ spec = describe "LangGraph.Channels.LastValue" $ do
       (updated, _) <- applyUpdate restored [Types.ChannelUpdateValue 99]
       channelRead channel `shouldBe` Right 42
       channelRead updated `shouldBe` Right 99
+  describe "LastValueAfterFinish" $ do
+    it "makes a value readable only after finish and clears it on consume" $ do
+      (channel, _) <- applyAfterFinishUpdate freshAfterFinishChannel [Types.ChannelUpdateValue 7]
+      channelRead channel `shouldBe` Left EmptyChannel
+      (finished, changed) <- finishAfterFinishChannel channel
+      changed `shouldBe` True
+      channelRead finished `shouldBe` Right 7
+      (consumed, consumedChanged) <- consumeAfterFinishChannel finished
+      consumedChanged `shouldBe` True
+      channelRead consumed `shouldBe` Left EmptyChannel
+    it "reports no change when finishing without a value or twice" $ do
+      channelFinish freshAfterFinishChannel `shouldBe` Right (freshAfterFinishChannel, False)
+      (channel, _) <- applyAfterFinishUpdate freshAfterFinishChannel [Types.ChannelUpdateValue 7]
+      (finished, firstChanged) <- finishAfterFinishChannel channel
+      firstChanged `shouldBe` True
+      (_, secondChanged) <- finishAfterFinishChannel finished
+      secondChanged `shouldBe` False
+    it "stores the pair of the value and the finished flag and is absent when empty" $ do
+      channelStored freshAfterFinishChannel `shouldBe` Nothing
+      (channel, _) <- applyAfterFinishUpdate freshAfterFinishChannel [Types.ChannelUpdateValue 7]
+      channelStored channel `shouldBe` Just (7, False)
+      (finished, _) <- finishAfterFinishChannel channel
+      channelStored finished `shouldBe` Just (7, True)
+    it "round-trips through the stored form" $ do
+      (channel, _) <- applyAfterFinishUpdate freshAfterFinishChannel [Types.ChannelUpdateValue 7]
+      (finished, _) <- finishAfterFinishChannel channel
+      let restored = channelRestore finished (channelStored finished)
+      channelRead restored `shouldBe` Right 7
+      channelAvailable restored `shouldBe` True
