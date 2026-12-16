@@ -3,14 +3,25 @@
 -- Licensed under the MIT License; see LICENSE.
 --
 -- | The key of a cache entry.
-module LangGraph.Cache.Key (freezeValue) where
+module LangGraph.Cache.Key (freezeValue, defaultCacheKey) where
 
+import Codec.CBOR.Encoding
+  ( Encoding
+  , encodeBool
+  , encodeDouble
+  , encodeInteger
+  , encodeListLen
+  , encodeMapLen
+  , encodeNull
+  , encodeString
+  )
+import Codec.CBOR.Write (toStrictByteString)
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.List (sortOn)
 import qualified Data.Vector as Vector
-import LangGraph.Types (Value)
+import LangGraph.Types (CacheKey (CacheKey), Value)
 
 -- | The nesting depth after which 'freezeValue' stops walking a value.
 freezeDepth :: Int
@@ -40,3 +51,39 @@ freezeValue = go freezeDepth
                 )
             Aeson.Array items -> Aeson.Array (Vector.map (go (depth - 1)) items)
             _ -> value
+
+-- | The default cache key of a value, as its canonical CBOR encoding.
+--
+-- The value is first frozen by 'freezeValue', so the encoding is independent
+-- of the insertion order of object keys; arrays keep their order. Integers
+-- are encoded as CBOR integers, the other numbers as CBOR doubles; the key is
+-- the encoding bytes of the frozen value.
+defaultCacheKey :: Value -> CacheKey
+defaultCacheKey = CacheKey . toStrictByteString . encodeFrozen . freezeValue
+
+-- | The canonical CBOR encoding of a frozen value.
+encodeFrozen :: Value -> Encoding
+encodeFrozen value =
+  case value of
+    Aeson.Array items ->
+      encodeListLen (fromIntegral (Vector.length items)) <> foldMap encodeFrozen items
+    Aeson.Object object ->
+      let pairs = sortOn fst (KeyMap.toList object)
+      in encodeMapLen (fromIntegral (length pairs))
+          <> foldMap (\(key, item) -> encodeString (Key.toText key) <> encodeFrozen item) pairs
+    Aeson.String text -> encodeString text
+    Aeson.Number _ -> numberToEncoding value
+    Aeson.Bool bool -> encodeBool bool
+    Aeson.Null -> encodeNull
+
+-- | The CBOR encoding of a number value: an integer literal as a CBOR
+-- integer, any other number as a CBOR double, so that @1@ and @1.0@ do not
+-- share a key.
+numberToEncoding :: Value -> Encoding
+numberToEncoding value =
+  case Aeson.fromJSON value :: Aeson.Result Integer of
+    Aeson.Success integer -> encodeInteger integer
+    Aeson.Error _ ->
+      case Aeson.fromJSON value :: Aeson.Result Double of
+        Aeson.Success double -> encodeDouble double
+        Aeson.Error _ -> encodeNull

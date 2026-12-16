@@ -2,7 +2,7 @@ module LangGraph.Cache.CacheKeySpec (spec) where
 
 import Data.Aeson ((.=), object, toJSON)
 import qualified Data.Aeson as Aeson
-import LangGraph.Cache.Key (freezeValue)
+import LangGraph.Cache.Key (defaultCacheKey, freezeValue)
 import LangGraph.Types (Value)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -44,3 +44,19 @@ spec = describe "LangGraph.Cache.Key" $ do
             Aeson.Array items | [Aeson.Array pair] <- foldr (:) [] items, [_, inner] <- foldr (:) [] pair -> unwrap (n - 1) inner
             _ -> v
       unwrap 10 frozen `shouldBe` innermost
+
+  describe "defaultCacheKey" $ do
+    it "gives the same key for two objects whose keys are inserted in a different order" $ do
+      let first = object ["a" .= (1 :: Int), "b" .= (2 :: Int)]
+          second = object ["b" .= (2 :: Int), "a" .= (1 :: Int)]
+      defaultCacheKey first `shouldBe` defaultCacheKey second
+
+    it "gives a different key for two objects with a different value" $ do
+      let first = object ["a" .= (1 :: Int), "b" .= (2 :: Int)]
+          second = object ["a" .= (1 :: Int), "b" .= (3 :: Int)]
+      (defaultCacheKey first == defaultCacheKey second) `shouldBe` False
+
+    it "keeps the order of arrays" $ do
+      let first = object ["x" .= [1, 2 :: Int]]
+          second = object ["x" .= [2, 1 :: Int]]
+      (defaultCacheKey first == defaultCacheKey second) `shouldBe` False
