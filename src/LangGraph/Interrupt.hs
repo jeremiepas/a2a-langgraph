@@ -21,6 +21,9 @@ import Control.Exception (throw)
 import Crypto.Hash.SHA256 (hash)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
+import Data.Map (Map)
+import qualified Data.Map as Map
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding (encodeUtf8)
@@ -33,14 +36,19 @@ import LangGraph.Types
 -- | The context in which a node handles its interrupts.
 --
 -- The context carries the namespace of the task in which the interrupts occur,
--- the answers recorded for the interrupts of the task in slot order, the slot
--- of the next interrupt to handle, and the action that records the answers of
--- the interrupts handled so far on the resume channel.
+-- the answers recorded for the interrupts of the task in slot order, the resume
+-- values supplied by identifier, the slot of the next interrupt to handle, and
+-- the action that records the answers of the interrupts handled so far on the
+-- resume channel.
 data InterruptContext = InterruptContext
   { -- | The namespace of the task in which the interrupts occur.
     interruptNamespace :: Text
   , -- | The answers recorded for the interrupts of the task, in slot order.
     interruptAnswers :: TVar [Value]
+  , -- | The resume values supplied by identifier, keyed by the identifier of
+    --   the interrupt (see 'interruptId'). An interrupt is resolved by its
+    --   identifier before falling back to the answer slot order.
+    interruptResumeById :: Map Text Value
   , -- | The slot of the next interrupt to handle.
     interruptAnswerSlot :: TVar Int
   , -- | Record the answers of the interrupts handled so far on the resume
@@ -52,9 +60,10 @@ data InterruptContext = InterruptContext
 --
 -- The slot of the interrupt is incremented on every call. When an answer is
 -- recorded for the slot, it is returned and the answers up to and including
--- the slot are recorded on the resume channel. Otherwise a 'GraphInterrupt'
--- carrying one interrupt is thrown, whose identifier is the identifier of the
--- namespace and the slot.
+-- the slot are recorded on the resume channel. The answer is resolved by the
+-- identifier of the interrupt before falling back to the answer slot order.
+-- Otherwise a 'GraphInterrupt' carrying one interrupt is thrown, whose
+-- identifier is the identifier of the namespace and the slot.
 interrupt :: InterruptContext -> Value -> IO Value
 interrupt context value = do
   (slot, answers) <- atomically $ do
@@ -63,11 +72,14 @@ interrupt context value = do
     let slot = nextSlot
     answers <- readTVar (interruptAnswers context)
     pure (slot, answers)
-  if slot < length answers
-    then do
-      interruptRecordAnswer context (take (slot + 1) answers)
-      pure (answers !! slot)
-    else
+  let namespace = interruptNamespace context
+      byId = interruptResumeById context
+      identifier = interruptId namespace slot
+  case resolveAnswer slot answers byId namespace of
+    Just resumeValue -> do
+      interruptRecordAnswer context (resolvedPrefix slot answers byId namespace)
+      pure resumeValue
+    Nothing ->
       throw
         (GraphInterrupt
           [ -- The interrupt carries the prompt value, the identifier of the
@@ -76,9 +88,32 @@ interrupt context value = do
             -- would collide with the 'interruptId' function of this module.
             Interrupt
               value
-              (Just (interruptId (interruptNamespace context) slot))
+              (Just identifier)
               Nothing
             ])
+
+-- | Resolve the answer of the interrupt at @slot@.
+--
+-- The answer is resolved by the identifier of the interrupt (see
+-- 'interruptId') before falling back to the answer recorded in slot order.
+-- 'Nothing' is returned when no answer is recorded for the interrupt.
+resolveAnswer :: Int -> [Value] -> Map Text Value -> Text -> Maybe Value
+resolveAnswer slot answers byId namespace =
+  case Map.lookup (interruptId namespace slot) byId of
+    Just v -> Just v
+    Nothing
+      | slot < length answers -> Just (answers !! slot)
+      | otherwise -> Nothing
+
+-- | The answers of the interrupts handled so far, each resolved by identifier
+--   before the answer slot order.
+resolvedPrefix :: Int -> [Value] -> Map Text Value -> Text -> [Value]
+resolvedPrefix slot answers byId namespace =
+  go slot
+  where
+    go i =
+      if i < 0 then [] else resolve i : go (i - 1)
+    resolve i = fromMaybe (answers !! i) (Map.lookup (interruptId namespace i) byId)
 
 -- | The identifier of an interrupt.
 --

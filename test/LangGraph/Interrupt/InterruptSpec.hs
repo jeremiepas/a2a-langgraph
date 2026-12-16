@@ -6,6 +6,7 @@ import Data.Aeson ((.=), object)
 import Data.Aeson qualified as Aeson
 import Data.Char (isHexDigit)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.Map (Map, empty, fromList)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import LangGraph.Interrupt (interrupt, InterruptContext (..))
@@ -51,18 +52,18 @@ spec = describe "LangGraph.Interrupt" $ do
             pure [first, second]
       -- The first run has no recorded answer, so the first interrupt is thrown
       -- and the state stays empty.
-      (context1, recorded1) <- newContext namespace []
+      (context1, recorded1) <- newContext namespace [] empty
       expectInterrupt (node context1) firstPrompt (InterruptId.interruptId namespace 0)
       readIORef state `shouldReturn` []
       readIORef recorded1 `shouldReturn` []
       -- The second run resumes the first interrupt and throws the second one,
       -- recording the first answer, and the state stays empty.
-      (context2, recorded2) <- newContext namespace [string "step1"]
+      (context2, recorded2) <- newContext namespace [string "step1"] empty
       expectInterrupt (node context2) secondPrompt (InterruptId.interruptId namespace 1)
       readIORef state `shouldReturn` []
       readIORef recorded2 `shouldReturn` [[string "step1"]]
       -- The third run resumes both interrupts in call order and completes.
-      (context3, _) <- newContext namespace [string "step1", string "step2"]
+      (context3, _) <- newContext namespace [string "step1", string "step2"] empty
       result <- node context3
       result `shouldBe` [string "step1", string "step2"]
       readIORef state `shouldReturn` [string "step1", string "step2"]
@@ -76,15 +77,36 @@ spec = describe "LangGraph.Interrupt" $ do
             answer <- interrupt ctx prompt
             writeIORef state [answer]
             pure [answer]
-      (context1, _) <- newContext namespace []
+      (context1, _) <- newContext namespace [] empty
       expectInterrupt (node context1) prompt (InterruptId.interruptId namespace 0)
       readIORef state `shouldReturn` []
       -- The resume value supplied through the command is returned to the
       -- interrupted call.
-      (context2, _) <- newContext namespace [string "some input from a human!!!"]
+      (context2, _) <- newContext namespace [string "some input from a human!!!"] empty
       result <- node context2
       result `shouldBe` [string "some input from a human!!!"]
       readIORef state `shouldReturn` [string "some input from a human!!!"]
+
+    it "resumes the second interrupt of a two-interrupt task first and gives each call its own value" $ do
+      let namespace = "namespace"
+          firstPrompt = string "First interrupt"
+          secondPrompt = string "Second interrupt"
+          id1 = InterruptId.interruptId namespace 1
+      state <- newIORef ([] :: [Value])
+      let node :: InterruptContext -> IO [Value]
+          node ctx = do
+            first <- interrupt ctx firstPrompt
+            second <- interrupt ctx secondPrompt
+            writeIORef state [first, second]
+            pure [first, second]
+      -- The second interrupt is answered by its identifier, which is matched
+      -- before the answer slot order (where its slot holds a different value),
+      -- so each call receives its own value.
+      (context, _) <- newContext namespace [string "step1", string "slot2"]
+        (fromList [(id1, string "step2")])
+      result <- node context
+      result `shouldBe` [string "step1", string "step2"]
+      readIORef state `shouldReturn` [string "step1", string "step2"]
 
 -- | Run an action and check that it throws a 'GraphInterrupt' carrying exactly
 -- one interrupt with the given value and identifier.
@@ -104,12 +126,13 @@ expectInterrupt action prompt identifier = do
             ])
     Right _ -> fail "an interrupt must be thrown"
 
--- | Build an interrupt context with the given recorded answers.
+-- | Build an interrupt context with the given recorded answers and resume-by-
+--   identifier answers.
 --
 -- The second component is a reference that logs each prefix written to the
 -- resume channel by the context, in the order in which it is written.
-newContext :: Text -> [Value] -> IO (InterruptContext, IORef [[Value]])
-newContext namespace answers = do
+newContext :: Text -> [Value] -> Map Text Value -> IO (InterruptContext, IORef [[Value]])
+newContext namespace answers resumeById = do
   tAnswers <- newTVarIO answers
   tSlot <- newTVarIO 0
   recorded <- newIORef ([] :: [[Value]])
@@ -117,6 +140,7 @@ newContext namespace answers = do
     ( InterruptContext
         { interruptNamespace = namespace
         , interruptAnswers = tAnswers
+        , interruptResumeById = resumeById
         , interruptAnswerSlot = tSlot
         , interruptRecordAnswer = \prefix -> modifyIORef' recorded (\xs -> xs ++ [prefix])
         }
