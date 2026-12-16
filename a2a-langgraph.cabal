@@ -331,6 +331,7 @@ test-suite spec
                   , LangGraph.Cache.CacheKeySpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
+                   , LangGraph.Channels.AnyValueSpec
                    , LangGraph.Channels.BaseSpec
                    , LangGraph.Channels.CheckpointSpec
                     , LangGraph.Channels.EphemeralValueSpec
