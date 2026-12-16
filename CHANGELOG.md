@@ -7,6 +7,7 @@ breaks, `C` when something is added and `D` for a fix.
 ## Unreleased
 
 - Add the shared engine types, the run configuration, the retry policy and the cache key.
+- Add channels, the channel declaration, checkpoint building and channel errors.
 
 ## 0.1.0.0
 
