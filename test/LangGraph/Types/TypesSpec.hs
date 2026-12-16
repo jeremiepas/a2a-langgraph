@@ -7,9 +7,23 @@ import Data.ByteString (empty)
 import Data.List (isInfixOf, nub)
 import Data.Map (Map, fromList, singleton)
 import Data.Proxy (Proxy (..))
+import Data.Maybe (isNothing)
 import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
-import LangGraph.Checkpoint.Serde.Base (SerdeType (..), TypeTag (..), encodeField)
+import LangGraph.Checkpoint.Base
+  ( CheckpointMetadata (..)
+  , CheckpointSource (SourceLoop)
+  )
+import LangGraph.Checkpoint.Serde.Base
+  ( SerdeType (..)
+  , TypeTag (..)
+  , TypedValue (..)
+  , defaultSerdeConfig
+  , dumpsTyped
+  , encodeField
+  , loadsTyped
+  , withAllowedTags
+  )
 import LangGraph.Checkpoint.Serde.Types ()
 import LangGraph.Types
   (ChannelUpdate (ChannelUpdateOverwrite, ChannelUpdateValue),
@@ -42,7 +56,7 @@ import LangGraph.Types
    mkTimeoutPolicy,
    overwriteUpdate)
 import LangGraph.Types.Config (defaultRunConfig)
-import Test.Hspec (Spec, describe, it, shouldBe, shouldNotBe)
+import Test.Hspec (Expectation, Spec, describe, it, shouldBe, shouldNotBe, shouldReturn, shouldSatisfy)
 
 -- | The tests of the shared types of the LangGraph graph.
 spec :: Spec
@@ -374,3 +388,103 @@ spec = describe "LangGraph.Types" $ do
               , pregelTaskResult = Nothing
               }
       eqTask statefulConfig statelessTask3 `shouldBe` False
+  describe "serializer tags" $ do
+    it "writes and reads a send at the same type under the stable tag" $ do
+      roundTrip "LangGraph.Checkpoint.Serde.Types.Send"
+        (Send "agent" (toJSON (42 :: Int)) Nothing)
+    it "writes and reads an interrupt at the same type under the stable tag" $ do
+      roundTrip "LangGraph.Types.Interrupt"
+        Interrupt
+          { interruptValue = toJSON ("question" :: Text)
+          , interruptId = Just "abc"
+          , interruptResponseSchema = Just (singleton "type" (toJSON ("string" :: Text)))
+          }
+      roundTrip "LangGraph.Types.Interrupt"
+        (Interrupt (toJSON (1 :: Int)) Nothing Nothing)
+    it "writes and reads a command at the same type under the stable tag" $ do
+      roundTrip "LangGraph.Types.Command"
+        ( Command
+            (Just ParentGraph)
+            (Just (toJSON (1 :: Int)))
+            (Just (ResumeById (singleton "x" (toJSON ("v" :: Text)))))
+            (GotoSends [Send "b" (toJSON ("a" :: Text)) Nothing])
+        )
+      roundTrip "LangGraph.Types.Command"
+        (Command Nothing Nothing Nothing (GotoNodes ["a", "b"]))
+    it "writes and reads a state update at the same type under the stable tag" $ do
+      roundTrip "LangGraph.Types.StateUpdate"
+        ( StateUpdate
+            (Just (singleton "k" (toJSON (1 :: Int))))
+            (Just "node")
+            (Just "task")
+        )
+    it "writes and reads an overwrite at the same type under the stable tag" $ do
+      roundTrip "LangGraph.Types.Overwrite" (Overwrite (toJSON ["b" :: Text]))
+    it "writes and reads a timeout policy at the same type under the stable tag" $ do
+      roundTrip "LangGraph.Types.TimeoutPolicy"
+        (TimeoutPolicy (Just 1.5) (Just 0.5) RefreshHeartbeat)
+    it "writes and reads a pregel task under the stable tag, dropping its error" $ do
+      let task =
+            PregelTask
+              { pregelTaskId = "t"
+              , pregelTaskName = "n"
+              , pregelTaskPath = [PathText "n", PathInt 0, PathTuple [PathText "c"]]
+              , pregelTaskError = Just (toException (GraphRecursionError 1))
+              , pregelTaskInterrupts = [Interrupt (toJSON (1 :: Int)) Nothing Nothing]
+              , pregelTaskState = Nothing
+              , pregelTaskResult = Just (toJSON (2 :: Int))
+              }
+      serdeTag (Proxy @PregelTask) `shouldBe` TypeTag "LangGraph.Types.PregelTask"
+      decoded <- readBack task
+      pregelTaskId decoded `shouldBe` "t"
+      pregelTaskName decoded `shouldBe` "n"
+      pregelTaskPath decoded `shouldBe` pregelTaskPath task
+      pregelTaskInterrupts decoded `shouldBe` pregelTaskInterrupts task
+      pregelTaskResult decoded `shouldBe` pregelTaskResult task
+      pregelTaskError decoded `shouldSatisfy` isNothing
+    it "writes and reads a state snapshot under the stable tag" $ do
+      let metadata =
+            CheckpointMetadata
+              { metadataSource = Just SourceLoop
+              , metadataStep = Just 0
+              , metadataParents = mempty
+              , metadataRunId = Nothing
+              , metadataCountersSinceDeltaSnapshot = mempty
+              , metadataExtra = mempty
+              }
+          task =
+            PregelTask "t" "one" [PathText "one"] Nothing [] Nothing (Just (toJSON (2 :: Int)))
+          snapshot =
+            StateSnapshot
+              { stateSnapshotValues = toJSON (singleton ("value" :: Text) (3 :: Int))
+              , stateSnapshotNext = ["two"]
+              , stateSnapshotConfig = defaultRunConfig
+              , stateSnapshotMetadata = Just metadata
+              , stateSnapshotCreatedAt = Just "2024-01-01T00:00:00Z"
+              , stateSnapshotParentConfig = Nothing
+              , stateSnapshotTasks = [task]
+              , stateSnapshotInterrupts = []
+              }
+      serdeTag (Proxy @StateSnapshot) `shouldBe` TypeTag "LangGraph.Types.StateSnapshot"
+      decoded <- readBack snapshot
+      stateSnapshotValues decoded `shouldBe` stateSnapshotValues snapshot
+      stateSnapshotNext decoded `shouldBe` ["two"]
+      stateSnapshotMetadata decoded `shouldBe` Just metadata
+      stateSnapshotCreatedAt decoded `shouldBe` stateSnapshotCreatedAt snapshot
+      map pregelTaskId (stateSnapshotTasks decoded) `shouldBe` ["t"]
+      configTags (stateSnapshotConfig decoded) `shouldBe` configTags defaultRunConfig
+
+-- | Write a value, check its tag string, and read it back at the same type.
+roundTrip :: forall a. (SerdeType a, Eq a, Show a) => Text -> a -> Expectation
+roundTrip tag value = do
+  typedTag (dumpsTyped value) `shouldBe` TypeTag tag
+  readBack value `shouldReturn` value
+
+-- | Write a value and read it back at the same type with its own tags allowed.
+readBack :: forall a. SerdeType a => a -> IO a
+readBack value =
+  case loadsTyped config (dumpsTyped value) of
+    Left failure -> fail (show failure)
+    Right decoded -> pure decoded
+  where
+    config = withAllowedTags (serdeTags (Proxy @a)) defaultSerdeConfig
