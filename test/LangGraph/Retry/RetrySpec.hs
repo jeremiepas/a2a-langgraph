@@ -15,6 +15,8 @@ import LangGraph.Retry
   , classifyFailure
   , defaultRetryOn
   , defaultRetryPolicy
+  , retryDelay
+  , retryDelayWithDraw
   , retryOnForClass
   , retryOnForClasses
   )
@@ -140,3 +142,38 @@ spec = describe "LangGraph.Retry" $ do
       retryOn emptyListPolicy (toException (NodeConnectionError "connection refused")) `shouldBe` False
       retryOn emptyListPolicy (toException (NodeHttpError 503 "server error")) `shouldBe` False
       retryOn emptyListPolicy (toException (MyException "custom error")) `shouldBe` False
+  describe "retryDelay" $ do
+    it "returns the first two delays of the default policy" $ do
+      let draw = const (pure 0.25 :: IO Double)
+      delay1 <- retryDelayWithDraw draw defaultRetryPolicy 1
+      delay1 `shouldBe` 0.75
+      delay2 <- retryDelayWithDraw draw defaultRetryPolicy 2
+      delay2 `shouldBe` 1.25
+    it "keeps the first two delays of the default policy in their jittered range" $ do
+      delay1 <- retryDelay defaultRetryPolicy 1
+      delay2 <- retryDelay defaultRetryPolicy 2
+      delay1 >= 0.5 && delay1 < 1.5 `shouldBe` True
+      delay2 >= 1.0 && delay2 < 2.0 `shouldBe` True
+    it "caps the delay at the maximum interval" $ do
+      let policy =
+            defaultRetryPolicy
+              { retryMaxInterval = 1.0
+              , retryJitter = False
+              }
+      delay1 <- retryDelay policy 1
+      delay2 <- retryDelay policy 2
+      delay3 <- retryDelay policy 3
+      delay1 `shouldBe` 0.5
+      delay2 `shouldBe` 1.0
+      delay3 `shouldBe` 1.0
+    it "returns zero for a jitter-free policy with a zero initial interval" $ do
+      let policy =
+            defaultRetryPolicy
+              { retryInitialInterval = 0.0
+              , retryJitter = False
+              }
+      delay <- retryDelay policy 1
+      delay `shouldBe` 0
+      delay' <-
+        retryDelayWithDraw (const (fail "the draw must not be called when the jitter is off")) policy 2
+      delay' `shouldBe` 0

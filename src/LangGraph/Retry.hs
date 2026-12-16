@@ -24,12 +24,17 @@ module LangGraph.Retry
   , retryOnForClasses
   , -- * Policies
     defaultRetryPolicy
+  , -- * Delay
+    retryDelay
+  , retryDelayWithDraw
   ) where
 
 import Control.Exception (Exception, SomeException, fromException)
 import qualified Data.Text as T
 import Data.Text (Text)
+import Data.Time.Clock (nominalDiffTimeToSeconds)
 import LangGraph.Types (RetryPolicy (..))
+import System.Random (randomRIO)
 
 -- | The class of a node failure.
 --
@@ -168,3 +173,34 @@ defaultRetryPolicy = RetryPolicy
   , retryJitter = True
   , retryOn = defaultRetryOn
   }
+
+-- | The delay in seconds before the next attempt of a retry.
+--
+-- The attempt is counted from one: after a failed attempt number @n@, the
+-- delay before the next attempt is the smaller of the maximum interval and
+-- the initial interval times the back-off factor raised to the power of
+-- @n - 1@, plus a random value in @[0, 1)@ seconds when the policy enables
+-- the jitter, matching the Python source.
+retryDelay :: RetryPolicy -> Int -> IO Double
+retryDelay = retryDelayWithDraw (\width -> randomRIO (0, width))
+
+-- | The delay in seconds before the next attempt of a retry with a supplied
+-- random draw.
+--
+-- This is the test hook of 'retryDelay': the draw receives the width of the
+-- jitter and returns the jitter to add. 'retryDelay' draws a uniform random
+-- value in @[0, width)@ seconds. The attempt is counted from one, and the
+-- draw is called only when the policy enables the jitter.
+retryDelayWithDraw
+  :: (Double -> IO Double) -> RetryPolicy -> Int -> IO Double
+retryDelayWithDraw drawJitter policy attempt = do
+  let initial = realToFrac (nominalDiffTimeToSeconds (retryInitialInterval policy))
+      delay =
+        min
+          (realToFrac (nominalDiffTimeToSeconds (retryMaxInterval policy)))
+          (initial * retryBackoffFactor policy ** fromIntegral (max 0 (attempt - 1)))
+  jitter <-
+    case retryJitter policy of
+      True -> drawJitter 1.0
+      False -> pure 0.0
+  pure (delay + jitter)
