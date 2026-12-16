@@ -333,6 +333,7 @@ test-suite spec
                   , LangGraph.Cache.SqliteCacheSpec
                    , LangGraph.Channels.BaseSpec
                    , LangGraph.Channels.CheckpointSpec
+                    , LangGraph.Channels.EphemeralValueSpec
                     , LangGraph.Channels.LastValueSpec
                    , LangGraph.Channels.LicenseSpec
                    , LangGraph.Channels.MissingSerde
