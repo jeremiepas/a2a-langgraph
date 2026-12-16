@@ -318,7 +318,9 @@ data Command = Command
 -- | An error of the graph.
 --
 -- The errors are thrown by the graph; they can be caught with 'catch' from the
--- 'Exceptions' module.
+-- 'Exceptions' module. The channel layer and the loop also raise errors built
+-- on this type; @LangGraph.Errors@ re-exports this type and provides the
+-- channel and loop error values.
 data GraphError
   = -- | The graph exceeded its recursion limit.
     GraphRecursionError !Int
