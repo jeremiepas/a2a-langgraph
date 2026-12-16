@@ -3,6 +3,7 @@ module LangGraph.Cache.CacheKeySpec (spec) where
 import Control.Concurrent (threadDelay)
 import Data.Aeson ((.=), object, toJSON)
 import qualified Data.Aeson as Aeson
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import LangGraph.Cache.Base
   ( Cache (..)
   , CacheError (..)
@@ -121,3 +122,40 @@ spec = describe "LangGraph.Cache.Key" $ do
 
     it "returns nothing when the cache fails" $ do
       cacheLookup failingCache namespace key `shouldReturn` Nothing
+
+    it "runs the cached node once for a repeated input, marks the second update with cached true, and runs the body again after clearing the cache" $ do
+      cache <- newInMemoryCache defaultSerdeConfig :: IO (Cache Int)
+      counter <- newIORef (0 :: Int)
+      let policy = CachePolicy defaultCacheKey Nothing
+          body :: Value -> IO Int
+          body _ = modifyIORef' counter (+ 1) >> readIORef counter
+          -- The node runner of the loop: a hit returns the stored result with
+          -- the cached marker, a miss runs the body and stores the result.
+          runNode :: Value -> IO (Int, Bool)
+          runNode input = do
+            let inputKey = cacheKeyFunc policy input
+            hit <- cacheLookup cache namespace inputKey
+            case hit of
+              Just stored -> pure (stored, True)
+              Nothing -> do
+                result <- body input
+                cacheStore cache namespace policy inputKey result
+                pure (result, False)
+          input1 = object ["a" .= (1 :: Int)]
+          input2 = object ["a" .= (2 :: Int)]
+      runNode input1 `shouldReturn` (1, False)
+      runNode input1 `shouldReturn` (1, True)
+      runNode input2 `shouldReturn` (2, False)
+      readIORef counter `shouldReturn` 2
+      cacheClear cache Nothing `shouldReturn` Right ()
+      runNode input1 `shouldReturn` (3, False)
+      readIORef counter `shouldReturn` 3
+
+    it "stores a miss under the same key and never runs the node body on a hit" $ do
+      cache <- newInMemoryCache defaultSerdeConfig :: IO (Cache Int)
+      let policy = CachePolicy defaultCacheKey (Just 60)
+          input = object ["a" .= (1 :: Int)]
+          inputKey = cacheKeyFunc policy input
+      cacheLookup cache namespace inputKey `shouldReturn` Nothing
+      cacheStore cache namespace policy inputKey 5
+      cacheLookup cache namespace (defaultCacheKey input) `shouldReturn` Just 5

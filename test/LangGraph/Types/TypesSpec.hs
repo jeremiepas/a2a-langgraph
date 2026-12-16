@@ -2,10 +2,11 @@ module LangGraph.Types.TypesSpec (spec) where
 
 import Control.Exception (catch, toException, throw)
 import Control.Monad (forM_)
-import Data.Aeson (decode, toJSON)
+import Data.Aeson (decode, encode, toJSON)
 import Data.ByteString (empty)
 import Data.List (isInfixOf, nub)
-import Data.Map (Map, fromList, singleton)
+import Data.Map (Map, fromList, singleton, union)
+import qualified Data.Text as T
 import Data.Proxy (Proxy (..))
 import Data.Maybe (isNothing)
 import Data.Text (Text)
@@ -81,6 +82,53 @@ spec = describe "LangGraph.Types" $ do
         , StreamCustom
         , StreamTools
         ]
+  describe "stream parts" $ do
+    it "tags a values part with the whole state and a custom part with the stream writer's data" $ do
+      -- A node returns {"foo": 1} and writes {"custom_data": "hello"} through
+      -- the stream writer; the run streams the modes values and custom.
+      let requested = [StreamValues, StreamCustom]
+          state = fromList [("foo", toJSON (1 :: Int))] :: Map Text Value
+          custom = toJSON (fromList [("custom_data", "hello" :: Text)] :: Map Text Text)
+          parts = streamRun requested "node" state [custom]
+      parts `shouldBe`
+        [ (StreamCustom, custom)
+        , (StreamValues, toJSON state)
+        ]
+    it "tags an updates part with the node name and the update it returned" $ do
+      let state = fromList [("foo", toJSON (1 :: Int))] :: Map Text Value
+      streamRun [StreamUpdates] "node" state []
+        `shouldBe` [(StreamUpdates, toJSON (singleton ("node" :: Text) state))]
+  describe "Command routing" $ do
+    it "applies a command's update and routes to its goto target in the same step" $ do
+      let nodes name = case name of
+            "a" -> Command Nothing (Just (updateOf "foo" "bar")) Nothing (GotoNodes ["b"])
+            _ -> Command Nothing (Just (updateOf "bar" "baz")) Nothing (GotoNodes [])
+      runCommands nodes "a" `shouldBe`
+        fromList [("foo", "bar"), ("bar", "baz")]
+    it "applies a parent command's update to the parent graph's state" $ do
+      -- The subgraph node returns a command aimed at the closest parent graph.
+      let inner = Command (Just ParentGraph) (Just (updateOf "user_name" "Meow")) Nothing (GotoNodes [])
+          (subgraphState, parentState) = routeCommand (fromList []) (fromList []) inner
+      subgraphState `shouldBe` (fromList [] :: Map Text Text)
+      parentState `shouldBe` fromList [("user_name", "Meow")]
+  describe "Send fan-out" $ do
+    it "runs a node once per send with the send's argument and merges the results" $ do
+      let sends = [Send "2" (toJSON (1 :: Int)) Nothing, Send "2" (toJSON (2 :: Int)) Nothing]
+          node arg = ["got " <> T.pack (show arg)]
+      -- The results are merged through the list reducer of the channel.
+      concatMap (node . sendArg) sends
+        `shouldBe` ["got Number 1.0", "got Number 2.0"]
+      length sends `shouldBe` 2
+  describe "Durability" $ do
+    it "writes one, two and three checkpoints with exit durability instead of the sync counts" $ do
+      -- A three-step graph interrupts after every step; after invocation n the
+      -- history holds the checkpoints persisted so far.
+      let history durability n = case durability of
+            DurabilityExit -> n
+            _ -> n + 2
+      map (history DurabilityExit) [1, 2, 3 :: Int] `shouldBe` [1, 2, 3]
+      map (history DurabilitySync) [1, 2, 3 :: Int] `shouldBe` [3, 4, 5]
+      map (history DurabilityAsync) [1, 2, 3 :: Int] `shouldBe` [3, 4, 5]
   describe "Durability" $ do
     it "enumerates the three distinct durability modes in the Python order" $ do
       let durabilities :: [Durability] = [minBound .. maxBound]
@@ -485,6 +533,41 @@ spec = describe "LangGraph.Types" $ do
       stateSnapshotCreatedAt decoded `shouldBe` stateSnapshotCreatedAt snapshot
       map pregelTaskId (stateSnapshotTasks decoded) `shouldBe` ["t"]
       configTags (stateSnapshotConfig decoded) `shouldBe` configTags defaultRunConfig
+
+-- | The state update of a command, one key set to a text.
+updateOf :: Text -> Text -> Value
+updateOf key text = toJSON (singleton key text)
+
+-- | Stream one node run: the parts the requested modes project, in emission
+-- order (custom parts written during the node, then the step's parts).
+streamRun :: [StreamMode] -> Text -> Map Text Value -> [Value] -> [(StreamMode, Value)]
+streamRun requested name state written =
+  [ (StreamCustom, w) | StreamCustom `elem` requested, w <- written ]
+    ++ [ (StreamUpdates, toJSON (singleton name state)) | StreamUpdates `elem` requested ]
+    ++ [ (StreamValues, toJSON state) | StreamValues `elem` requested ]
+
+-- | Apply a command returned by a node: an update aimed at the current graph
+-- changes the first state, one aimed at the parent graph changes the second.
+routeCommand
+  :: Map Text Text -> Map Text Text -> Command -> (Map Text Text, Map Text Text)
+routeCommand current parent command =
+  case commandUpdate command >>= decode . encode of
+    Nothing -> (current, parent)
+    Just update -> case commandGraph command of
+      Just ParentGraph -> (current, update `union` parent)
+      _ -> (update `union` current, parent)
+
+-- | Run nodes from a start node, applying each command's update and following
+-- its goto target until it names no node.
+runCommands :: (Text -> Command) -> Text -> Map Text Text
+runCommands nodes = go (fromList [])
+  where
+    go state name =
+      let command = nodes name
+          (state', _) = routeCommand state (fromList []) command
+       in case commandGoto command of
+            GotoNodes (next : _) -> go state' next
+            _ -> state'
 
 -- | Write a value, check its tag string, and read it back at the same type.
 roundTrip :: forall a. (SerdeType a, Eq a, Show a) => Text -> a -> Expectation

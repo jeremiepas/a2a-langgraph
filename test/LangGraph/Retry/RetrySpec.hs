@@ -9,7 +9,7 @@ import Data.Map (Map)
 import qualified Data.Map as Map
 import Data.Text (Text)
 import qualified Data.Text as T
-import Data.Time.Clock (NominalDiffTime)
+import Data.Time.Clock (NominalDiffTime, diffUTCTime, getCurrentTime)
 import LangGraph.Retry
   ( FailureClass (..)
   , NodeFailure (..)
@@ -189,6 +189,46 @@ spec = describe "LangGraph.Retry" $ do
         retryDelayWithDraw (const (fail "the draw must not be called when the jitter is off")) policy 2
       delay' `shouldBe` 0
   describe "runWithRetry" $ do
+    it "runs three attempts with delays of about 0.5 seconds and 1.0 second and propagates the third failure" $ do
+      calls <- newIORef (0 :: Int)
+      let hooks = RetryHooks
+                { retryBeforeAttempt = \_ -> pure ()
+                , retryBeforeRetry = pure ()
+                , retryClearWrites = pure ()
+                }
+          -- The default policy, with the jitter off so the delays are exact.
+          policy = defaultRetryPolicy { retryJitter = False }
+          node :: IO Int
+          node = do
+            modifyIORef' calls (+ 1)
+            c <- readIORef calls
+            throw (NodeConnectionError (T.pack ("failure " ++ show c)))
+      start <- getCurrentTime
+      outcome <- try (runWithRetry hooks [policy] node)
+      end <- getCurrentTime
+      outcome `shouldBe` Left (NodeConnectionError "failure 3")
+      readIORef calls >>= (`shouldBe` 3)
+      -- 0.5 seconds before the second attempt and 1.0 second before the third.
+      let elapsed = diffUTCTime end start
+      (elapsed >= 1.5 && elapsed < 2.5) `shouldBe` True
+    it "starts consecutive attempts without a random delay when jitter is off and the initial interval is zero" $ do
+      calls <- newIORef (0 :: Int)
+      let hooks = RetryHooks
+                { retryBeforeAttempt = \_ -> pure ()
+                , retryBeforeRetry = pure ()
+                , retryClearWrites = pure ()
+                }
+          policy = defaultRetryPolicy { retryInitialInterval = 0.0, retryJitter = False }
+          node :: IO Int
+          node = modifyIORef' calls (+ 1) >> throw (NodeConnectionError "down")
+      start <- getCurrentTime
+      outcome <- try (runWithRetry hooks [policy] node)
+      end <- getCurrentTime
+      outcome `shouldBe` Left (NodeConnectionError "down")
+      readIORef calls >>= (`shouldBe` 3)
+      (diffUTCTime end start < 0.2) `shouldBe` True
+      retryDelayWithDraw (const (fail "no draw without jitter")) policy 1
+        >>= (`shouldBe` 0)
     it "records the attempt number from 1, clears writes, marks the task resuming and resets the interrupt counter before each retry" $ do
       events <- newIORef ([] :: [Text])
       calls <- newIORef (0 :: Int)
