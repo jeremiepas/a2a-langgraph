@@ -74,6 +74,7 @@ import LangChain.Core.Tracers.StreamSpec qualified as StreamSpec
 import LangGraph.Cache.CacheKeySpec qualified as CacheKeySpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
+import LangGraph.Channels.BaseSpec qualified as ChannelsBaseSpec
 import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
 import LangGraph.Checkpoint.Conformance.CapabilitiesSpec qualified as CapabilitiesSpec
 import LangGraph.Checkpoint.Conformance.InitializerSpec qualified as InitializerSpec
@@ -253,6 +254,7 @@ main = hspec $ do
   EncryptedSpec.spec
   EventHooksSpec.spec
   SerdeSpec.spec
+  ChannelsBaseSpec.spec
   ErrorsSpec.spec
   InterruptSpec.spec
   LicenseSpec.spec
