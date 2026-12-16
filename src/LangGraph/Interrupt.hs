@@ -23,7 +23,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Map (Map)
 import qualified Data.Map as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding (encodeUtf8)
@@ -109,9 +109,7 @@ resolveAnswer slot answers byId namespace =
 --   before the answer slot order.
 resolvedPrefix :: Int -> [Value] -> Map Text Value -> Text -> [Value]
 resolvedPrefix slot answers byId namespace =
-  [resolve i | i <- [0 .. slot]]
-  where
-    resolve i = fromMaybe (answers !! i) (Map.lookup (interruptId namespace i) byId)
+  mapMaybe (\i -> resolveAnswer i answers byId namespace) [0 .. slot]
 
 -- | The identifier of an interrupt.
 --

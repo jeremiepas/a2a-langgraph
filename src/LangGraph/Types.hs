@@ -241,7 +241,7 @@ newtype CacheKey = CacheKey
 -- | A value sent to a node: the node name, the argument it receives and an
 -- optional timeout policy for the node attempt.
 --
--- A @Send@ is stored in the @__pregel_tasks__@ channel so the runtime knows which nodes to call in
+-- A @Send@ is stored in the @__pregel_tasks@ channel so the runtime knows which nodes to call in
 -- the next superstep. The timeout policy is written as an extra field only when present, so a
 -- payload written without it decodes with 'Nothing' as the timeout policy.
 data Send a
