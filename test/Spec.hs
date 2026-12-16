@@ -107,6 +107,7 @@ import LangGraph.Checkpoint.Serde.EncryptedSpec qualified as EncryptedSpec
 import LangGraph.Checkpoint.Serde.EventHooksSpec qualified as EventHooksSpec
 import LangGraph.Checkpoint.Serde.SerdeSpec qualified as SerdeSpec
 import LangGraph.LicenseSpec qualified as LicenseSpec
+import LangGraph.Retry.RetrySpec qualified as RetrySpec
 import LangGraph.Store.BaseStoreSpec qualified as BaseStoreSpec
 import LangGraph.Store.EmbedSpec qualified as EmbedSpec
 import LangGraph.Store.FilterSpec qualified as FilterSpec
@@ -249,6 +250,7 @@ main = hspec $ do
   EventHooksSpec.spec
   SerdeSpec.spec
   LicenseSpec.spec
+  RetrySpec.spec
   BaseStoreSpec.spec
   EmbedSpec.spec
   FilterSpec.spec

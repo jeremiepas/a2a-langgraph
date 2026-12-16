@@ -3,4 +3,130 @@
 -- Licensed under the MIT License; see LICENSE.
 --
 -- | The retry policy of the graph and its defaults.
-module LangGraph.Retry () where
+--
+-- The module classifies the failures of a node and provides the default
+-- predicate that decides which failures are retried, mirroring the Python
+-- @default_retry_on@.
+module LangGraph.Retry
+  ( -- * Failure classes
+    FailureClass (..)
+  , -- * Failures
+    NodeFailure (..)
+  , -- * Exception types
+    NodeConnectionError (..)
+  , NodeHttpError (..)
+  , NodeProgrammingError (..)
+  , ProgrammingErrorKind (..)
+  , -- * Classification
+    classifyFailure
+  , defaultRetryOn
+  ) where
+
+import Control.Exception (Exception, SomeException, fromException)
+import qualified Data.Text as T
+import Data.Text (Text)
+
+-- | The class of a node failure.
+--
+-- A failure is either transient, likely to succeed on retry, a programming
+-- error, not likely to succeed on retry, or of an unknown class, retried by the
+-- default retry policy.
+data FailureClass
+  = -- | A transient failure: a connection error or an HTTP 5xx response,
+    --   likely to succeed on retry.
+    FailureTransient
+  | -- | A programming failure: an HTTP non-5xx response or a programming
+    --   error, not likely to succeed on retry.
+    FailureProgramming
+  | -- | A failure of an unknown class, retried by the default retry policy.
+    FailureUnknown
+  deriving stock (Eq, Ord, Show)
+
+-- | The failure of a node: its class and the message of the failure.
+data NodeFailure = NodeFailure
+  { -- | The class of the failure.
+    nodeFailureClass :: FailureClass
+  , -- | The message of the failure.
+    nodeFailureMessage :: Text
+  }
+  deriving stock (Eq, Show)
+
+-- | The kind of a programming failure.
+--
+-- The kinds mirror the programming exceptions of the Python source, in which
+-- @StopIteration@ and @StopAsyncIteration@ are merged into 'Iteration'.
+data ProgrammingErrorKind
+  = -- | An invalid argument was passed (Python 'ValueError').
+    InvalidArgument
+  | -- | An object of the wrong type was used (Python 'TypeError').
+    Type
+  | -- | An arithmetic operation failed (Python 'ArithmeticError').
+    Arithmetic
+  | -- | An import failed (Python 'ImportError').
+    Import
+  | -- | A lookup failed, e.g. a key or an index was missing (Python 'LookupError').
+    Lookup
+  | -- | A name was not defined (Python 'NameError').
+    Name
+  | -- | The source had a syntax error (Python 'SyntaxError').
+    Syntax
+  | -- | A general runtime error (Python 'RuntimeError').
+    Runtime
+  | -- | A reference was invalid, e.g. a weak reference (Python 'ReferenceError').
+    Reference
+  | -- | An iteration was exhausted (Python 'StopIteration' and
+    --   'StopAsyncIteration').
+    Iteration
+  | -- | An operating system error (Python 'OSError').
+    OperatingSystem
+  deriving stock (Eq, Ord, Show, Enum, Bounded)
+
+-- | A connection error raised by a node.
+data NodeConnectionError = NodeConnectionError !Text
+  deriving stock (Eq, Show)
+
+-- | A node failed to connect, with a message.
+instance Exception NodeConnectionError
+
+-- | An HTTP error raised by a node, with the status code and a message.
+data NodeHttpError = NodeHttpError !Int !Text
+  deriving stock (Eq, Show)
+
+-- | A node failed with an HTTP response, with the status code and a message.
+instance Exception NodeHttpError
+
+-- | A programming error raised by a node, with the kind of error and a message.
+data NodeProgrammingError = NodeProgrammingError !ProgrammingErrorKind !Text
+  deriving stock (Eq, Show)
+
+-- | A node failed with a programming error, with the kind of error and a message.
+instance Exception NodeProgrammingError
+
+-- | Classify the failure of a node into one of the 'FailureClass'es.
+--
+-- A connection error is 'FailureTransient'; an HTTP error is 'FailureTransient'
+-- when its status code is 5xx and 'FailureProgramming' otherwise; a programming
+-- error is 'FailureProgramming'; any other failure is 'FailureUnknown'. The
+-- message of the failure is always the 'show' of the exception.
+classifyFailure :: SomeException -> NodeFailure
+classifyFailure someException =
+  let message = T.pack (show someException)
+  in case fromException someException :: Maybe NodeConnectionError of
+    Just _ -> NodeFailure FailureTransient message
+    Nothing ->
+      case fromException someException :: Maybe NodeHttpError of
+        Just (NodeHttpError status _)
+          | 500 <= status && status < 600 -> NodeFailure FailureTransient message
+          | otherwise                     -> NodeFailure FailureProgramming message
+        Nothing ->
+          case fromException someException :: Maybe NodeProgrammingError of
+            Just _ -> NodeFailure FailureProgramming message
+            Nothing -> NodeFailure FailureUnknown message
+
+-- | Whether the default retry policy retries the failure.
+--
+-- The default policy retries every failure except the programming failures,
+-- matching the Python source.
+defaultRetryOn :: SomeException -> Bool
+defaultRetryOn someException =
+  nodeFailureClass (classifyFailure someException) /= FailureProgramming
