@@ -3,6 +3,7 @@
 module LangGraph.Channels.DeltaSpec (spec) where
 
 import Data.Text (Text)
+import qualified Data.Text as T
 import LangGraph.Channels.Base
   ( channelAvailable
   , channelCopy
@@ -197,6 +198,37 @@ spec = describe "LangGraph.Channels.Delta" $ do
               []
               defaultDeltaFrequency
               (Just ["new", "b"]))
+    it "replays the writes oldest first through the reducer from the seed" $ do
+      let seeded = channelRestore freshTextChannel (Just (Left ["seed"]))
+      fmap channelRead
+        ( channelReplay seeded
+            [ Types.ChannelUpdateValue ["a"]
+            , Types.ChannelUpdateValue ["b"]
+            ]
+        )
+        `shouldBe` Right (Right ["seed", "a", "b"])
+    it "the last overwrite of a replay is the new base" $ do
+      let restored = channelRestore freshTextChannel Nothing
+      fmap channelRead
+        ( channelReplay restored
+            [ Types.ChannelUpdateValue ["a"]
+            , Types.ChannelUpdateOverwrite ["x"]
+            , Types.ChannelUpdateValue ["y"]
+            ]
+        )
+        `shouldBe` Right (Right ["x", "y"])
+    it "batches two writes in one reducer call" $ do
+      let batching = newDeltaChannel
+            (\acc batch -> acc ++ [T.intercalate "+" (concat batch)])
+            []
+          seeded = channelRestore batching (Just (Left ["seed"]))
+      fmap channelRead
+        ( channelReplay seeded
+            [ Types.ChannelUpdateValue ["a"]
+            , Types.ChannelUpdateValue ["b"]
+            ]
+        )
+        `shouldBe` Right (Right ["seed", "a+b"])
     it "replays multiple overwrites without error" $ do
       channelReplay freshTextChannel
         [ Types.ChannelUpdateOverwrite ["b"]
