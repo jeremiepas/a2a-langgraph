@@ -23,6 +23,7 @@ import LangGraph.Channels.Base
   , ChannelUpdate
   , ChannelValue
   , channelRead
+  , channelReplay
   , channelRestore
   , channelStored
   , channelUpdate
@@ -76,6 +77,13 @@ instance SerdeType a => Channel (Topic a) where
   channelRead (Topic _ values) = case values of
     [] -> Left EmptyChannel
     v  -> Right v
+  channelReplay = \ (Topic accumulate values) updates ->
+    if null updates
+      then Right (Topic accumulate values)
+      else
+        let flat = concat updates
+            combined = if accumulate then values ++ flat else flat
+        in Right (Topic accumulate combined)
 
   channelStored (Topic _ values) = case values of
     [] -> Nothing

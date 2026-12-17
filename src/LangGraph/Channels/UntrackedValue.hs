@@ -91,7 +91,7 @@ instance SerdeType a => Channel (UntrackedValue a) where
               ( GraphError
                   (InvalidUpdateError
                     ("At key '" <> key
-                      <> ": UntrackedValue(guard=True) can receive only one value per step. Use guard=False if you want to store any one of multiple values."))
+                      <> "': UntrackedValue(guard=True) can receive only one value per step. Use guard=False if you want to store any one of multiple values."))
                 )
           else Right
                 ((UntrackedValue key (Just (updateValue (last updates))) guard), True)

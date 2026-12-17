@@ -74,10 +74,16 @@ import LangChain.Core.Tracers.StreamSpec qualified as StreamSpec
 import LangGraph.Cache.CacheKeySpec qualified as CacheKeySpec
 import LangGraph.Cache.MemoryCacheSpec qualified as MemoryCacheSpec
 import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
+import LangGraph.Channels.AnyValueSpec qualified as AnyValueSpec
 import LangGraph.Channels.BaseSpec qualified as ChannelsBaseSpec
 import LangGraph.Channels.BinaryOperatorAggregateSpec qualified as BinaryOperatorAggregateSpec
 import LangGraph.Channels.DeclareSpec qualified as DeclareSpec
 import LangGraph.Channels.DeltaSpec qualified as DeltaSpec
+import LangGraph.Channels.EphemeralValueSpec qualified as EphemeralValueSpec
+import LangGraph.Channels.LastValueSpec qualified as LastValueSpec
+import LangGraph.Channels.NamedBarrierValueSpec qualified as NamedBarrierValueSpec
+import LangGraph.Channels.TopicSpec qualified as TopicSpec
+import LangGraph.Channels.UntrackedValueSpec qualified as UntrackedValueSpec
 import LangGraph.Checkpoint.BaseSpec qualified as BaseSpec
 import LangGraph.Checkpoint.Conformance.CapabilitiesSpec qualified as CapabilitiesSpec
 import LangGraph.Checkpoint.Conformance.InitializerSpec qualified as InitializerSpec
@@ -257,10 +263,16 @@ main = hspec $ do
   EncryptedSpec.spec
   EventHooksSpec.spec
   SerdeSpec.spec
+  AnyValueSpec.spec
   ChannelsBaseSpec.spec
   BinaryOperatorAggregateSpec.spec
   DeclareSpec.spec
   DeltaSpec.spec
+  EphemeralValueSpec.spec
+  LastValueSpec.spec
+  NamedBarrierValueSpec.spec
+  TopicSpec.spec
+  UntrackedValueSpec.spec
   ErrorsSpec.spec
   InterruptSpec.spec
   LicenseSpec.spec

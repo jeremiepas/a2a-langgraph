@@ -93,7 +93,7 @@ instance SerdeType a => Channel (EphemeralValue a) where
               ( GraphError
                   (InvalidUpdateError
                     ("At key '" <> key
-                      <> ": EphemeralValue(guard=True) can receive only one value per step. Use guard=False if you want to store any one of multiple values."))
+                      <> "': EphemeralValue(guard=True) can receive only one value per step. Use guard=False if you want to store any one of multiple values."))
                 )
           else Right
                 ((EphemeralValue key (Just (updateValue (last updates))) guard), True)

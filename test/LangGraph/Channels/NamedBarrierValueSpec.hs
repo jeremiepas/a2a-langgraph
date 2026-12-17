@@ -174,9 +174,10 @@ spec = describe "LangGraph.Channels.NamedBarrierValue" $ do
       (channel, _) <- applyAfterFinishUpdate freshAfterFinishChannel [Types.ChannelUpdateValue "a"]
       (_, firstChanged) <- consumeAfterFinishChannel channel
       firstChanged `shouldBe` False
-      (finished, _) <- finishAfterFinishChannel channel
+      (finished, finishedChanged) <- finishAfterFinishChannel channel
+      finishedChanged `shouldBe` False
       (afterConsumed, changed) <- consumeAfterFinishChannel finished
-      changed `shouldBe` True
+      changed `shouldBe` False
       channelRead afterConsumed `shouldBe` Left EmptyChannel
     it "stores the pair of the seen names and the finished flag and is absent when empty" $ do
       channelStored freshAfterFinishChannel `shouldBe` Nothing

@@ -97,7 +97,7 @@ unknownValueError key value names =
   InvalidUpdateError
     (withTroubleshooting InvalidConcurrentGraphUpdate
       ("At key '" <> key
-        <> ": The channel received an unknown value: " <> pack (show value)
+        <> "': The channel received an unknown value: " <> pack (show value)
         <> ". Only the following values are expected: " <> pack (show names)))
 
 -- | The 'Channel' instance of 'NamedBarrierValue'.
