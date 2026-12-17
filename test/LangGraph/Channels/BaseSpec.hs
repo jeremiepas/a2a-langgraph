@@ -2,7 +2,9 @@
 
 module LangGraph.Channels.BaseSpec (spec) where
 
+import qualified Data.Set as Set
 import Data.Text (Text)
+import qualified LangGraph.Channels as Channels
 import LangGraph.Channels.Base
   ( Channel
   , ChannelValue
@@ -158,3 +160,38 @@ spec = describe "LangGraph.Channels.Base" $ do
       case loadsTyped defaultSerdeConfig (dumpsTyped stored) of
         Right restored -> (restored :: Maybe Int) `shouldBe` Just 42
         Left failure -> fail $ "unexpected serializer error: " ++ show failure
+  describe "the umbrella module" $ do
+    it "re-exports the base class and the ten channel kinds" $ do
+      -- The ten channel kinds are exported by the umbrella: the qualified
+      -- type annotations are the compile-time check.
+      let lastValue :: Channels.LastValue Int = Channels.newLastValue "count"
+          lastValueAfterFinish :: Channels.LastValueAfterFinish Int =
+            Channels.newLastValueAfterFinish "count"
+          topic :: Channels.Topic Int = Channels.newTopic
+          binaryOperatorAggregate :: Channels.BinaryOperatorAggregate Int =
+            Channels.newBinaryOperatorAggregate (+) Nothing
+          ephemeralValue :: Channels.EphemeralValue Int =
+            Channels.newEphemeralValue "count"
+          anyValue :: Channels.AnyValue Int = Channels.newAnyValue "count"
+          untrackedValue :: Channels.UntrackedValue Int =
+            Channels.newUntrackedValue "count"
+          namedBarrierValue :: Channels.NamedBarrierValue Text =
+            Channels.newNamedBarrierValue "join" (Set.singleton "a")
+          namedBarrierValueAfterFinish :: Channels.NamedBarrierValueAfterFinish Text =
+            Channels.newNamedBarrierValueAfterFinish "join" (Set.singleton "a")
+          deltaChannel :: Channels.DeltaChannel [Int] =
+            Channels.newDeltaChannel (\acc batch -> acc ++ concat batch) []
+      -- The base class is exported: every kind is an instance of it, and the
+      -- availability operation is read through the umbrella.
+      let isAvailable :: Channels.Channel c => c -> Bool
+          isAvailable = Channels.channelAvailable
+      isAvailable lastValue `shouldBe` False
+      isAvailable lastValueAfterFinish `shouldBe` False
+      isAvailable topic `shouldBe` False
+      isAvailable binaryOperatorAggregate `shouldBe` False
+      isAvailable ephemeralValue `shouldBe` False
+      isAvailable anyValue `shouldBe` False
+      isAvailable untrackedValue `shouldBe` False
+      isAvailable namedBarrierValue `shouldBe` False
+      isAvailable namedBarrierValueAfterFinish `shouldBe` False
+      isAvailable deltaChannel `shouldBe` False
