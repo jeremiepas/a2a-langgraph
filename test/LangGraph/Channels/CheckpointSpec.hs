@@ -5,6 +5,9 @@ import Data.Text (Text)
 import Data.Aeson (toJSON)
 import Data.UUID (fromString)
 import Data.Maybe (isJust)
+import Data.Either (isLeft)
+import Data.IORef (modifyIORef', newIORef, readIORef)
+import LangGraph.Channels.BinaryOperatorAggregate (newBinaryOperatorAggregate)
 import qualified Data.Map as Map
 import qualified Data.Set as Set
 import qualified Data.Text as Text
@@ -33,6 +36,8 @@ import LangGraph.Channels.Checkpoint
   , deltaChannelsWithPendingWrites
   , deltaChannelsOverwritten
   , createCheckpointPlanForUpdateStateApi
+  , fetchDeltaHistories
+  , replayFromHistory
   )
 import LangGraph.Channels.Delta (newDeltaChannel, deltaFrequency)
 import LangGraph.Channels.LastValue (newLastValue)
@@ -45,6 +50,7 @@ import LangGraph.Checkpoint.Base
   , CheckpointSaver (..)
   , CheckpointTuple (..)
   , ChannelVersion (..)
+  , DeltaChannelHistory (..)
   , PendingWrite (..)
   , SaverError (..)
   , ThreadId (..)
@@ -74,6 +80,12 @@ import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldSatis
 -- | The reducer that appends the writes of a step to the current value.
 appendReducer :: [Text] -> [[Text]] -> [Text]
 appendReducer acc batch = acc ++ concat batch
+
+-- | Decode a replayed write of text: a leading @!@ marks an overwrite.
+decodeWrite :: Monad m => Text -> m (Types.ChannelUpdate [Text])
+decodeWrite write = pure $ case Text.stripPrefix "!" write of
+  Just rest -> Types.ChannelUpdateOverwrite [rest]
+  Nothing -> Types.ChannelUpdateValue [write]
 
 -- | The stored form of a channel, already encoded, or absent.
 storedOf :: Channel c => c -> Maybe TypedValue
@@ -340,6 +352,88 @@ spec = describe "LangGraph.Channels.Checkpoint" $ do
       metadataCountersSinceDeltaSnapshot metadata `shouldBe` Map.singleton "other" (1, 2)
       metadataSource metadata `shouldBe` Just SourceUpdate
       metadataStep metadata `shouldBe` Just 1
+  describe "replaying a delta history" $ do
+    it "replays a delta channel from the seed and writes with one saver call" $ do
+      memory <- newMemorySaver checkpointSerdeConfig
+      calls <- newIORef (0 :: Int)
+      let history =
+            DeltaChannelHistory
+              { deltaHistoryWrites =
+                  [ PendingWrite "t0" "items" "a"
+                  , PendingWrite "t1" "items" "b"
+                  ]
+              , deltaHistorySeed = Just "seed"
+              }
+          base :: CheckpointSaver Text
+          base = memoryCheckpointSaver memory
+          saver =
+            base
+              { saverDeltaHistory = \_ names -> do
+                  modifyIORef' calls (+ 1)
+                  pure (Right (Map.fromList [(n, history) | n <- names]))
+              }
+      fetched <- fetchDeltaHistories saver (rootConfig (ThreadId "t1")) ["items"]
+      count <- readIORef calls
+      count `shouldBe` 1
+      case fetched of
+        Left failure -> expectationFailure (show failure)
+        Right histories ->
+          case Map.lookup "items" histories of
+            Nothing -> expectationFailure "no history for items"
+            Just found ->
+              case replayFromHistory
+                     (\seed -> Right (Left [seed]))
+                     (\write -> Right (Types.ChannelUpdateValue [write]))
+                     (newDeltaChannel appendReducer [])
+                     found of
+                Left failure -> expectationFailure (show failure)
+                Right restored ->
+                  channelRead restored `shouldBe` Right ["seed", "a", "b"]
+    it "makes no saver call when no channel needs a history" $ do
+      calls <- newIORef (0 :: Int)
+      memory <- newMemorySaver checkpointSerdeConfig
+      let base :: CheckpointSaver Text
+          base = memoryCheckpointSaver memory
+          saver =
+            base
+              { saverDeltaHistory = \_ _ -> do
+                  modifyIORef' calls (+ 1)
+                  pure (Right Map.empty)
+              }
+      _ <- fetchDeltaHistories saver (rootConfig (ThreadId "t1")) []
+      readIORef calls >>= (`shouldBe` 0)
+    it "replays an aggregate one write at a time" $ do
+      let aggregate = newBinaryOperatorAggregate (++) (Just ([] :: [Text]))
+          history =
+            DeltaChannelHistory
+              { deltaHistoryWrites =
+                  [PendingWrite "t0" "log" "!b", PendingWrite "t1" "log" "c"]
+              , deltaHistorySeed = Nothing
+              }
+          batched =
+            channelUpdate
+              aggregate
+              [Types.ChannelUpdateOverwrite ["b"], Types.ChannelUpdateValue ["c"]]
+      fmap (channelRead . fst) batched `shouldBe` Right (Right ["b"])
+      case replayFromHistory (Right . pure) decodeWrite aggregate history of
+        Left failure -> expectationFailure (show failure)
+        Right restored -> channelRead restored `shouldBe` Right ["b", "c"]
+    it "replays two overwrites that a batched update rejects" $ do
+      let aggregate = newBinaryOperatorAggregate (++) (Just ([] :: [Text]))
+          history =
+            DeltaChannelHistory
+              { deltaHistoryWrites =
+                  [PendingWrite "t" "log" "!a", PendingWrite "t" "log" "!b"]
+              , deltaHistorySeed = Nothing
+              }
+      channelUpdate
+        aggregate
+        [Types.ChannelUpdateOverwrite ["a"], Types.ChannelUpdateOverwrite ["b"]]
+        `shouldSatisfy` isLeft
+      case replayFromHistory (Right . pure) decodeWrite aggregate history of
+        Left failure -> expectationFailure (show failure)
+        Right restored -> channelRead restored `shouldBe` Right ["b"]
+
   describe "checkpoint superseded" $ do
     it "the thread's latest identifier differs from the addressed one" $ do
       memory <- newMemorySaver checkpointSerdeConfig

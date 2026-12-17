@@ -31,8 +31,18 @@ module LangGraph.Channels.Checkpoint
   , snapshotBumps
   , markBumpsSeen
   , versionsSeenWithoutBumps
+  , fetchDeltaHistories
+  , replayFromHistory
   ) where
 
+import LangGraph.Channels.Base
+  ( Channel
+  , ChannelStored
+  , ChannelUpdate
+  , channelReplay
+  , channelRestore
+  )
+import LangGraph.Errors (LangGraphError)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Map as Map
@@ -49,7 +59,9 @@ import LangGraph.Checkpoint.Base
   , CheckpointTuple (..)
   , ChannelVersion
   , ChannelVersions
+  , DeltaChannelHistory (..)
   , PendingWrite (..)
+  , SaverError
   , checkpointNamespace
   )
 import LangGraph.Checkpoint.Id (newCheckpointId)
@@ -580,6 +592,41 @@ versionsSeenWithoutBumps checkpoint =
                 Just _ -> acc
                 Nothing -> Map.insert c v acc
           | otherwise = acc
+
+-- | Fetch the delta histories of every channel that needs one, in one call to
+-- the saver.
+--
+-- No call is made when no channel needs a history. It mirrors the single
+-- @get_delta_channel_history@ call of Python's @channels_from_checkpoint@.
+fetchDeltaHistories
+  :: CheckpointSaver v
+  -> CheckpointConfig
+  -> [Text]
+  -> IO (Either SaverError (Map.Map Text (DeltaChannelHistory v)))
+fetchDeltaHistories _ _ [] = pure (Right Map.empty)
+fetchDeltaHistories saver config names = saverDeltaHistory saver config names
+
+-- | Rebuild a channel from its delta history.
+--
+-- The channel is restored from the nearest seed, absent when the walk found
+-- none, and the writes are replayed oldest first with 'channelReplay'. A delta
+-- channel therefore takes the last overwrite as its new base, and a binary
+-- operator aggregate applies the writes one at a time, so a second overwrite in
+-- the history is not rejected as it would be in one batched update. It mirrors
+-- Python's @_replay@.
+replayFromHistory
+  :: Channel c
+  => (v -> Either LangGraphError (ChannelStored c))
+  -- ^ Decode the seed into the stored form of the channel.
+  -> (v -> Either LangGraphError (ChannelUpdate c))
+  -- ^ Decode a write into an update of the channel.
+  -> c
+  -> DeltaChannelHistory v
+  -> Either LangGraphError c
+replayFromHistory decodeSeed decodeWrite channel history = do
+  seed <- traverse decodeSeed (deltaHistorySeed history)
+  writes <- traverse (decodeWrite . pendingValue) (deltaHistoryWrites history)
+  channelReplay (channelRestore channel seed) writes
 
 -- | A @TypedValue@ serializes as its inner tag and its payload under the
 -- @TypedValue@ tag.
