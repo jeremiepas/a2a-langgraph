@@ -490,7 +490,9 @@ createCheckpointPlanForUpdateStateApi
         `Set.union`
         forkChannels
     resetCounters = Map.fromList [(name, (0, 0)) | name <- Set.toList snapshotted]
-    nonZero = Map.filter (\v -> v /= (0, 0)) (Map.union newCounters resetCounters)
+    -- The reset wins over the new counters: every channel that snapshots starts
+    -- again at (0, 0), and the (0, 0) counters are dropped from the metadata.
+    nonZero = Map.filter (\v -> v /= (0, 0)) (Map.union resetCounters newCounters)
 
 -- | The reserved versions-seen key under which the version a node really read
 -- is kept when a snapshot bump records the new version of a channel.

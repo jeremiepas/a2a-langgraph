@@ -77,10 +77,12 @@ import LangGraph.Cache.SqliteCacheSpec qualified as SqliteCacheSpec
 import LangGraph.Channels.AnyValueSpec qualified as AnyValueSpec
 import LangGraph.Channels.BaseSpec qualified as ChannelsBaseSpec
 import LangGraph.Channels.BinaryOperatorAggregateSpec qualified as BinaryOperatorAggregateSpec
+import LangGraph.Channels.CheckpointSpec qualified as CheckpointSpec
 import LangGraph.Channels.DeclareSpec qualified as DeclareSpec
 import LangGraph.Channels.DeltaSpec qualified as DeltaSpec
 import LangGraph.Channels.EphemeralValueSpec qualified as EphemeralValueSpec
 import LangGraph.Channels.LastValueSpec qualified as LastValueSpec
+import LangGraph.Channels.LicenseSpec qualified as ChannelsLicenseSpec
 import LangGraph.Channels.NamedBarrierValueSpec qualified as NamedBarrierValueSpec
 import LangGraph.Channels.TopicSpec qualified as TopicSpec
 import LangGraph.Channels.UntrackedValueSpec qualified as UntrackedValueSpec
@@ -266,10 +268,12 @@ main = hspec $ do
   AnyValueSpec.spec
   ChannelsBaseSpec.spec
   BinaryOperatorAggregateSpec.spec
+  CheckpointSpec.spec
   DeclareSpec.spec
   DeltaSpec.spec
   EphemeralValueSpec.spec
   LastValueSpec.spec
+  ChannelsLicenseSpec.spec
   NamedBarrierValueSpec.spec
   TopicSpec.spec
   UntrackedValueSpec.spec
