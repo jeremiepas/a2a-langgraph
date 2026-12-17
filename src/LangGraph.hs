@@ -13,6 +13,27 @@
 -- * @LangGraph.Checkpoint.Serde.Types@ holds delta snapshot values, @Send@ and the reserved
 --   channel names.
 --
+-- The channel layer lives under @LangGraph.Channels@:
+--
+-- * @LangGraph.Channels.Base@ holds the @Channel@ class, its three associated types and its
+--   operations, and the default availability, copy, consume and finish.
+-- * @LangGraph.Channels@ re-exports the base class and the ten channel kinds.
+-- * @LangGraph.Channels.LastValue@ is the last-value channel and its after-finish variant.
+-- * @LangGraph.Channels.Topic@ is the topic channel that collects the values of a step.
+-- * @LangGraph.Channels.BinaryOperatorAggregate@ is the binary-operator aggregate channel.
+-- * @LangGraph.Channels.EphemeralValue@ is the ephemeral-value channel.
+-- * @LangGraph.Channels.AnyValue@ is the any-value channel.
+-- * @LangGraph.Channels.UntrackedValue@ is the untracked-value channel.
+-- * @LangGraph.Channels.NamedBarrierValue@ is the named-barrier value channel and its
+--   after-finish variant.
+-- * @LangGraph.Channels.Delta@ is the delta channel, its replay and its snapshot cadence.
+-- * @LangGraph.Channels.Declare@ declares the channels of a typed state.
+-- * @LangGraph.Channels.Checkpoint@ builds a checkpoint from channels and restores channels from
+--   a checkpoint.
+--
+-- The channel errors, and the loop errors a channel or the loop raises, are in
+-- @LangGraph.Errors@, which re-exports the shared @GraphError@ of @LangGraph.Types@.
+--
 -- The long-term store lives under @LangGraph.Store@:
 --
 -- * @LangGraph.Store.Base@ holds the store interface, its items, operations and namespace rules.

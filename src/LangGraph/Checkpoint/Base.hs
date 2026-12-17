@@ -98,7 +98,9 @@ type ChannelVersions = Map Text ChannelVersion
 -- channel values and versions, the versions each node has seen and the
 -- channels updated by this checkpoint.
 data Checkpoint v = Checkpoint
-  { -- | The checkpoint format version; this record uses version @1@.
+  { -- | The checkpoint format version; this record uses version @1@, while the
+    -- channel layer builds its checkpoints with format version @4@ (see
+    -- @LangGraph.Channels.Checkpoint@).
     checkpointVersion :: Int
   , -- | The identifier of this checkpoint.
     checkpointId :: CheckpointId
