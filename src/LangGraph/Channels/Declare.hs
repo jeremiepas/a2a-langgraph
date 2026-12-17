@@ -56,9 +56,7 @@ import LangGraph.Channels.Base
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeError
   , TypedValue
-  , defaultSerdeConfig
   , dumpsTyped
-  , loadsTyped
   )
 import LangGraph.Checkpoint.Serde.JsonPlus ()
 import LangGraph.Errors (LangGraphError (ChannelRestoreFailed))
@@ -123,11 +121,13 @@ mkStateSpec :: s -> [SomeField s u] -> StateSpec s u
 mkStateSpec = StateSpec
 
 -- | Build a field of a declared state from a name, a channel, the setter of
---   the state field, its initial value and the extraction of the field's
---   updates from the update record.
+--   the state field, its initial value, the extraction of the field's updates
+--   from the update record, and the decoder of the field's stored form.
 --
 -- This is the only place the concrete channel type and its instances are
--- needed.
+-- needed. The decoder reads the stored form of the channel from a checkpoint
+-- map entry; for a delta channel it tries a delta snapshot blob first and the
+-- stored form second.
 mkField
   :: forall c s u
    . Channel c
@@ -136,8 +136,9 @@ mkField
   -> (s -> ChannelValue c -> s)
   -> ChannelValue c
   -> (u -> Maybe [ChannelUpdate c])
+  -> (TypedValue -> Either SerdeError (ChannelStored c))
   -> SomeField s u
-mkField name channel set initial updates =
+mkField name channel set initial updates decode =
   SomeField
     Field
       { fieldName = name
@@ -158,7 +159,7 @@ mkField name channel set initial updates =
   where
     restoreStored :: c -> TypedValue -> Either LangGraphError c
     restoreStored ch value =
-      case loadsTyped defaultSerdeConfig value :: Either SerdeError (ChannelStored c) of
+      case decode value of
         Left serdeError -> Left (ChannelRestoreFailed name serdeError)
         Right stored -> Right (channelRestore ch (Just stored))
 

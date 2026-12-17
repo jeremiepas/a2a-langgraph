@@ -17,6 +17,7 @@ import LangGraph.Channels.Declare
   , mkField
   , mkStateSpec
   )
+import LangGraph.Channels.Delta (DeltaChannel, newDeltaChannel)
 import LangGraph.Channels.LastValue
   ( LastValue
   , newLastValue
@@ -24,8 +25,16 @@ import LangGraph.Channels.LastValue
   , newLastValueAfterFinish
   )
 import LangGraph.Channels.Topic (Topic, newTopic)
-import LangGraph.Checkpoint.Serde.Base (TypedValue, dumpsTyped)
+import LangGraph.Checkpoint.Serde.Base
+  ( SerdeError
+  , TypedValue
+  , defaultSerdeConfig
+  , dumpsTyped
+  , loadsTyped
+  )
 import LangGraph.Checkpoint.Serde.JsonPlus ()
+import LangGraph.Checkpoint.Serde.Types (DeltaSnapshot (..))
+import LangGraph.Errors (LangGraphError (ChannelRestoreFailed))
 import qualified LangGraph.Types as Types
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -53,10 +62,12 @@ stateSpec = mkStateSpec (State [] 0)
       (\state value -> state { stateMessages = value })
       []
       (\update -> updateMessages update)
+      (loadsTyped defaultSerdeConfig)
   , mkField "step" (newLastValue "step" :: LastValue Int)
       (\state value -> state { stateStep = value })
       0
       (\update -> updateStep update)
+      (loadsTyped defaultSerdeConfig)
   ]
 
 -- | The state of the run holding the value made available only after finish.
@@ -79,6 +90,43 @@ afterFinishSpec = mkStateSpec (FinishState 0)
       (\state value -> state { finishStateValue = value })
       0
       (\update -> finishUpdateValue update)
+      (loadsTyped defaultSerdeConfig)
+  ]
+
+-- | The state of the run holding the value of the delta channel.
+data DeltaState = DeltaState
+  { deltaStateItems :: [Text]
+  }
+  deriving (Eq, Show)
+
+-- | The updates of one step: the writes to the delta channel.
+data DeltaUpdate = DeltaUpdate
+  { deltaUpdateItems :: Maybe [Types.ChannelUpdate [Text]]
+  }
+  deriving (Eq, Show)
+
+-- | The reducer that appends the writes of a step to the current value.
+appendReducer :: [Text] -> [[Text]] -> [Text]
+appendReducer acc batch = acc ++ concat batch
+
+-- | The decoder of the stored form of a delta channel: a delta snapshot blob
+--   first, then the stored form with its kind field.
+deltaStoredDecoder ::
+  TypedValue -> Either SerdeError (Either [Text] (DeltaSnapshot [Text]))
+deltaStoredDecoder value =
+  case loadsTyped defaultSerdeConfig value :: Either SerdeError (DeltaSnapshot [Text]) of
+    Right snapshot -> Right (Right snapshot)
+    Left _ -> loadsTyped defaultSerdeConfig value
+
+-- | The declaration of the channels of the delta state: a delta channel of
+--   '[Text]' values.
+deltaSpec :: StateSpec DeltaState DeltaUpdate
+deltaSpec = mkStateSpec (DeltaState [])
+  [ mkField "items" (newDeltaChannel appendReducer [] :: DeltaChannel [Text])
+      (\state value -> state { deltaStateItems = value })
+      []
+      (\update -> deltaUpdateItems update)
+      deltaStoredDecoder
   ]
 
 -- | Apply the updates of one step to the channels of a spec, failing the test
@@ -100,6 +148,16 @@ finishStepSpec declared updates = case stepChannels declared updates of
 --   an unexpected error.
 restoreSpec :: StateSpec State Update -> Map.Map Text TypedValue -> IO (StateSpec State Update)
 restoreSpec declared stored = case restoreChans declared stored of
+  Right result -> return result
+  Left failure -> fail $ "unexpected restore error: " ++ show failure
+
+-- | Restore the channels of the delta spec from a checkpoint map, failing the
+--   test on an unexpected error.
+restoreDeltaSpec
+  :: StateSpec DeltaState DeltaUpdate
+     -> Map.Map Text TypedValue
+     -> IO (StateSpec DeltaState DeltaUpdate)
+restoreDeltaSpec declared stored = case restoreChans declared stored of
   Right result -> return result
   Left failure -> fail $ "unexpected restore error: " ++ show failure
 
@@ -173,3 +231,35 @@ spec = describe "LangGraph.Channels.Declare" $ do
       restored <- restoreSpec updated (checkpointMap updated)
       assembleState restored `shouldBe` State ["hi"] 1
       availableNames restored `shouldBe` ["messages", "step"]
+    it "fails with ChannelRestoreFailed naming the channel on a wrong-tag blob" $ do
+      (updated, _) <- stepSpec
+        stateSpec
+        (Update (Just [["hi"]]) (Just [Types.ChannelUpdateValue 1]))
+      let stored =
+            Map.fromList
+              [ ("messages", dumpsTyped (["hi"] :: [Text]))
+              , ("step", dumpsTyped ("wrong" :: Text))
+              ]
+      case restoreChans updated stored of
+        Left (ChannelRestoreFailed name _) -> name `shouldBe` "step"
+        _ -> fail "expected a ChannelRestoreFailed error"
+  describe "the delta channel of a declaration" $ do
+    it "keeps the delta channel out of the checkpoint map" $ do
+      checkpointMap deltaSpec `shouldBe` Map.empty
+    it "restores a delta channel from a snapshot blob" $ do
+      restored <- restoreDeltaSpec
+        deltaSpec
+        (Map.fromList [ ("items", dumpsTyped (DeltaSnapshot (["a", "b"] :: [Text]))) ])
+      assembleState restored `shouldBe` DeltaState ["a", "b"]
+      availableNames restored `shouldBe` ["items"]
+    it "restores a delta channel from an older stored form" $ do
+      let storedForm :: Either [Text] (DeltaSnapshot [Text]) = Left ["a"]
+      restored <- restoreDeltaSpec
+        deltaSpec
+        (Map.fromList [ ("items", dumpsTyped storedForm) ])
+      assembleState restored `shouldBe` DeltaState ["a"]
+      availableNames restored `shouldBe` ["items"]
+    it "fails with ChannelRestoreFailed naming the channel on a wrong-tag blob" $ do
+      case restoreChans deltaSpec (Map.fromList [ ("items", dumpsTyped ("wrong" :: Text)) ]) of
+        Left (ChannelRestoreFailed name _) -> name `shouldBe` "items"
+        _ -> fail "expected a ChannelRestoreFailed error"
