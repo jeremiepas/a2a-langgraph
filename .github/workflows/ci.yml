@@ -1,4 +1,11 @@
 # Actions are pinned to full commit SHAs and the token is read-only.
+#
+# Runner: the repository variable ARC_RUNNER selects a self-hosted runner by
+# label (e.g. `a2a-langgraph` for a host runner, `arc-a2a-langgraph` for the
+# homelab ARC scale set). Unset, jobs run on GitHub-hosted ubuntu-latest, as
+# before. Rollback without a commit: gh variable delete ARC_RUNNER.
+# A self-hosted runner must provide Nix (flakes enabled); the install-nix step
+# only runs on the GitHub-hosted fallback, where Nix is absent.
 name: CI
 
 on:
@@ -17,11 +24,12 @@ jobs:
   # The reference build: the pinned compiler of devenv.nix, the same commands as on a laptop.
   verify:
     name: verify (devenv)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.ARC_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - if: ${{ !vars.ARC_RUNNER }}
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
       - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
         with:
@@ -29,6 +37,8 @@ jobs:
 
       - name: Install devenv (nixpkgs revision of devenv.lock)
         run: |
+          # A self-hosted runner may already provide devenv: keep it.
+          if command -v devenv >/dev/null 2>&1; then devenv version; exit 0; fi
           rev=$(jq -r '.nodes.nixpkgs.locked.rev' devenv.lock)
           nix profile add "github:NixOS/nixpkgs/${rev}#devenv" \
             || nix profile add "github:cachix/devenv-nixpkgs/${rev}#devenv"
@@ -55,7 +65,7 @@ jobs:
   # The other compilers of `tested-with`. GHC 9.10 is the one of the devenv job.
   compat:
     name: GHC ${{ matrix.ghc }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.ARC_RUNNER || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
