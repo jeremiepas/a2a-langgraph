@@ -15,6 +15,7 @@ import LangGraph.Channels.Base
   ( Channel
   , channelAvailable
   , channelRead
+  , channelRestore
   , channelStored
   , channelUpdate
   )
@@ -88,7 +89,7 @@ import LangGraph.Checkpoint.Serde.Base
   )
 import LangGraph.Checkpoint.Serde.JsonPlus ()
 import LangGraph.Checkpoint.Serde.Types (DeltaSnapshot (..))
-import LangGraph.Errors (LangGraphError (DeltaHistoryMissing))
+import LangGraph.Errors (LangGraphError (ChannelRestoreFailed, DeltaHistoryMissing))
 import qualified LangGraph.Types as Types
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy)
 
@@ -501,6 +502,50 @@ spec = describe "LangGraph.Channels.Checkpoint" $ do
         Right restored -> channelRead restored `shouldBe` Right ["b"]
 
   describe "restoring channels from a checkpoint" $ do
+    it "restores present values directly and absent channels from the empty form" $ do
+      checkpoint <- emptyCheckpoint :: IO (Checkpoint TypedValue)
+      let checkpoint' =
+            checkpoint
+              { checkpointValues = Map.singleton "count" (dumpsTyped (5 :: Int))
+              , checkpointChannelVersions = Map.singleton "count" (VersionInt 1)
+              }
+          countSpec = ChannelRestoreSpec
+            { restoreName = "count"
+            , restoreChannel = newLastValue "count" :: LastValue Int
+            , restoreNeedsHistory = False
+            , restoreDecodeStored = \value -> case loadsTyped defaultSerdeConfig value of
+                Right stored -> Right stored
+                Left failure -> Left (ChannelRestoreFailed "count" failure)
+            , restoreDecodeWrite =
+                \_ -> Left (ChannelRestoreFailed "count" (SerdeConfigError "no history to replay"))
+            }
+          itemsSpec = ChannelRestoreSpec
+            { restoreName = "items"
+            , restoreChannel = newDeltaChannel appendReducer []
+            , restoreNeedsHistory = True
+            , restoreDecodeStored =
+                \_ -> Left (ChannelRestoreFailed "items" (SerdeConfigError "no stored value to decode"))
+            , restoreDecodeWrite =
+                \_ -> Left (ChannelRestoreFailed "items" (SerdeConfigError "no history to replay"))
+            }
+          channels = [SomeChannel countSpec, SomeChannel itemsSpec]
+      restored <- channelsFromCheckpoint channels checkpoint' Nothing Nothing
+      case restored of
+        Left failure -> expectationFailure (show failure)
+        Right restoredChannels -> do
+          -- items has no version, so it is not selected for a history and the
+          -- restore succeeds without a saver
+          length restoredChannels `shouldBe` 2
+          -- the checkpoint holds the stored value of count and nothing for items
+          Map.lookup "count" (checkpointValues checkpoint')
+            `shouldBe` Just (dumpsTyped (5 :: Int))
+          Map.lookup "items" (checkpointValues checkpoint') `shouldBe` Nothing
+          -- count is restored directly from its stored value, so it reads 5
+          channelRead (channelRestore (newLastValue "count" :: LastValue Int) (Just (5 :: Int)))
+            `shouldBe` Right (5 :: Int)
+          -- items has no stored value, so it is restored from the absent form
+          channelRead (channelRestore (newDeltaChannel appendReducer []) Nothing)
+            `shouldBe` Right ([] :: [Text])
     it "fails to restore a delta channel history without a saver or config" $ do
       memory <- newMemorySaver checkpointSerdeConfig
       checkpoint <- emptyCheckpoint :: IO (Checkpoint Text)
