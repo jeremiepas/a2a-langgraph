@@ -22,6 +22,7 @@ import LangGraph.Channels.Checkpoint
   , typedValueTag
   , emptyCheckpoint
   , copyCheckpoint
+  , checkpointSuperseded
   , exitDeltaTaskId
   , exitDeltaLateTaskId
   , ChannelEntry (..)
@@ -41,8 +42,19 @@ import LangGraph.Checkpoint.Base
   , CheckpointNamespace (..)
   , CheckpointSource (..)
   , CheckpointMetadata (..)
+  , CheckpointSaver (..)
+  , CheckpointTuple (..)
   , ChannelVersion (..)
   , PendingWrite (..)
+  , SaverError (..)
+  , ThreadId (..)
+  , checkpointSerdeConfig
+  , rootConfig
+  , withCheckpointId
+  )
+import LangGraph.Checkpoint.Memory
+  ( memoryCheckpointSaver
+  , newMemorySaver
   )
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeError (..)
@@ -57,7 +69,7 @@ import LangGraph.Checkpoint.Serde.Base
 import LangGraph.Checkpoint.Serde.JsonPlus ()
 import LangGraph.Checkpoint.Serde.Types (DeltaSnapshot (..))
 import qualified LangGraph.Types as Types
-import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy)
 
 -- | The reducer that appends the writes of a step to the current value.
 appendReducer :: [Text] -> [[Text]] -> [Text]
@@ -328,3 +340,117 @@ spec = describe "LangGraph.Channels.Checkpoint" $ do
       metadataCountersSinceDeltaSnapshot metadata `shouldBe` Map.singleton "other" (1, 2)
       metadataSource metadata `shouldBe` Just SourceUpdate
       metadataStep metadata `shouldBe` Just 1
+  describe "checkpoint superseded" $ do
+    it "the thread's latest identifier differs from the addressed one" $ do
+      memory <- newMemorySaver checkpointSerdeConfig
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = memoryCheckpointSaver memory
+          config = rootConfig (ThreadId "t1")
+          first = CheckpointId "cp1"
+          second = CheckpointId "cp2"
+      base <- emptyCheckpoint :: IO (Checkpoint Text)
+      let checkpointFirst =
+            base
+              { checkpointId = first
+              , checkpointValues = Map.singleton "msg" "value-1"
+              , checkpointChannelVersions = Map.singleton "msg" (VersionInt 1)
+              }
+          checkpointSecond =
+            base
+              { checkpointId = second
+              , checkpointValues = Map.singleton "msg" "value-2"
+              , checkpointChannelVersions = Map.singleton "msg" (VersionInt 2)
+              }
+      _ <-
+        expectRight
+          =<< saverPut
+            checkpointSaver
+            config
+            checkpointFirst
+            (testMetadata 0)
+            (Map.singleton "msg" (VersionInt 1))
+      _ <-
+        expectRight
+          =<< saverPut
+            checkpointSaver
+            (withCheckpointId first config)
+            checkpointSecond
+            (testMetadata 1)
+            (Map.singleton "msg" (VersionInt 2))
+      supersededFirst <- checkpointSuperseded checkpointSaver (withCheckpointId first config)
+      supersededFirst `shouldBe` True
+      supersededSecond <- checkpointSuperseded checkpointSaver (withCheckpointId second config)
+      supersededSecond `shouldBe` False
+    it "the configuration addresses no identifier" $ do
+      memory <- newMemorySaver checkpointSerdeConfig
+      let checkpointSaver :: CheckpointSaver Text
+          checkpointSaver = memoryCheckpointSaver memory
+          config = rootConfig (ThreadId "t1")
+          first = CheckpointId "cp1"
+          second = CheckpointId "cp2"
+      base <- emptyCheckpoint :: IO (Checkpoint Text)
+      let checkpointFirst =
+            base
+              { checkpointId = first
+              , checkpointValues = Map.singleton "msg" "value-1"
+              , checkpointChannelVersions = Map.singleton "msg" (VersionInt 1)
+              }
+          checkpointSecond =
+            base
+              { checkpointId = second
+              , checkpointValues = Map.singleton "msg" "value-2"
+              , checkpointChannelVersions = Map.singleton "msg" (VersionInt 2)
+              }
+      _ <-
+        expectRight
+          =<< saverPut
+            checkpointSaver
+            config
+            checkpointFirst
+            (testMetadata 0)
+            (Map.singleton "msg" (VersionInt 1))
+      _ <-
+        expectRight
+          =<< saverPut
+            checkpointSaver
+            (withCheckpointId first config)
+            checkpointSecond
+            (testMetadata 1)
+            (Map.singleton "msg" (VersionInt 2))
+      superseded <- checkpointSuperseded checkpointSaver config
+      superseded `shouldBe` False
+      tuple <- expectTuple =<< saverGetTuple checkpointSaver config
+      checkpointId (tupleCheckpoint tuple) `shouldBe` second
+
+-- | Unwrap a successful result or fail the test.
+expectRight :: Show e => Either e a -> IO a
+expectRight result =
+  case result of
+    Right value -> pure value
+    Left failure ->
+      expectationFailure ("expected a successful result, got " <> show failure)
+        >> fail "unreachable after expectationFailure"
+
+-- | Unwrap a successful checkpoint tuple or fail the test.
+expectTuple ::
+  Either SaverError (Maybe (CheckpointTuple v)) ->
+  IO (CheckpointTuple v)
+expectTuple result = do
+  maybeTuple <- expectRight result
+  case maybeTuple of
+    Just tuple -> pure tuple
+    Nothing ->
+      expectationFailure "expected a checkpoint tuple, got no tuple"
+        >> fail "unreachable after expectationFailure"
+
+-- | Loop metadata with the given step and no extra keys.
+testMetadata :: Int -> CheckpointMetadata
+testMetadata step =
+  CheckpointMetadata
+    { metadataSource = Just SourceLoop
+    , metadataStep = Just step
+    , metadataParents = Map.empty
+    , metadataRunId = Nothing
+    , metadataCountersSinceDeltaSnapshot = Map.empty
+    , metadataExtra = Map.empty
+    }

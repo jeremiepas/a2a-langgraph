@@ -17,6 +17,7 @@ module LangGraph.Channels.Checkpoint
   ( typedValueTag
   , emptyCheckpoint
   , copyCheckpoint
+  , checkpointSuperseded
   , exitDeltaTaskId
   , exitDeltaLateTaskId
   , ChannelEntry (..)
@@ -39,13 +40,17 @@ import qualified Data.Set as Set
 import Data.Time.Clock (getCurrentTime)
 import LangGraph.Checkpoint.Base
   ( Checkpoint (..)
+  , CheckpointConfig (..)
   , CheckpointId (..)
   , CheckpointNamespace
   , CheckpointSource
   , CheckpointMetadata (..)
+  , CheckpointSaver (..)
+  , CheckpointTuple (..)
   , ChannelVersion
   , ChannelVersions
   , PendingWrite (..)
+  , checkpointNamespace
   )
 import LangGraph.Checkpoint.Id (newCheckpointId)
 import LangGraph.Checkpoint.Serde.Base
@@ -86,6 +91,39 @@ emptyCheckpoint = do
 -- A checkpoint is an immutable value, so the copy is as safe as the original.
 copyCheckpoint :: Checkpoint v -> Checkpoint v
 copyCheckpoint = id
+
+-- | Whether the checkpoint addressed by a configuration has been superseded by
+-- a newer one in the same thread and namespace.
+--
+-- The configuration's checkpoint is read first; when it addresses no
+-- identifier, or the checkpoint is missing, the configuration is not
+-- superseded. Otherwise the thread's latest checkpoint is listed and the two
+-- identifiers compared: they differ when a newer checkpoint exists. It mirrors
+-- Python's @checkpoint_superseded@.
+checkpointSuperseded
+  :: CheckpointSaver v
+  -> CheckpointConfig
+  -> IO Bool
+checkpointSuperseded saver config = do
+  addressed <- saverGetTuple saver config
+  case addressed of
+    Left _ -> pure False
+    Right Nothing -> pure False
+    Right (Just tuple) -> do
+      let latestConfig =
+            config
+              { configNamespace = Just (checkpointNamespace config)
+              , configCheckpoint = Nothing
+              }
+      listed <- saverList saver (Just latestConfig) Map.empty Nothing (Just 1)
+      case listed of
+        Left _ -> pure False
+        Right [] -> pure False
+        Right (latest : _) ->
+          pure
+            ( checkpointId (tupleCheckpoint tuple)
+              /= checkpointId (tupleCheckpoint latest)
+            )
 
 -- | Build the exit-mode task identifier of a step.
 --
