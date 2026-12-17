@@ -183,12 +183,12 @@ spec = describe "LangGraph.Channels.Declare" $ do
         stateSpec
         (Update (Just [["hi"]]) (Just [Types.ChannelUpdateValue 1]))
       availableNames updated `shouldBe` ["messages", "step"]
-    it "applies the updates of a step and assembles the state" $ do
+    it "applies a step update to one channel and assembles the state" $ do
       (updated, changed) <- stepSpec stateSpec (Update (Just [["hi"]]) Nothing)
       changed `shouldBe` True
       assembleState updated `shouldBe` State ["hi"] 0
       availableNames updated `shouldBe` ["messages"]
-    it "keeps the earlier channel available across steps" $ do
+    it "leaves a channel alone when its update is absent" $ do
       (updated, _) <- stepSpec stateSpec (Update (Just [["hi"]]) Nothing)
       (second, _) <- stepSpec updated (Update Nothing (Just [Types.ChannelUpdateValue 1]))
       assembleState second `shouldBe` State ["hi"] 1
