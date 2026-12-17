@@ -3,6 +3,8 @@ module LangGraph.Channels.CheckpointSpec (spec) where
 
 import Data.Text (Text)
 import Data.Aeson (toJSON)
+import Data.UUID (fromString)
+import Data.Maybe (isJust)
 import qualified Data.Map as Map
 import qualified Data.Set as Set
 import qualified Data.Text as Text
@@ -20,6 +22,8 @@ import LangGraph.Channels.Checkpoint
   , typedValueTag
   , emptyCheckpoint
   , copyCheckpoint
+  , exitDeltaTaskId
+  , exitDeltaLateTaskId
   , ChannelEntry (..)
   , CreateCheckpointOptions (..)
   , createCheckpoint
@@ -53,7 +57,7 @@ import LangGraph.Checkpoint.Serde.Base
 import LangGraph.Checkpoint.Serde.JsonPlus ()
 import LangGraph.Checkpoint.Serde.Types (DeltaSnapshot (..))
 import qualified LangGraph.Types as Types
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 
 -- | The reducer that appends the writes of a step to the current value.
 appendReducer :: [Text] -> [[Text]] -> [Text]
@@ -182,6 +186,19 @@ spec = describe "LangGraph.Channels.Checkpoint" $ do
         `shouldBe` Map.singleton "node" (Map.singleton "count" (VersionInt 1))
       checkpointUpdatedChannels built `shouldBe` Just ["count", "items"]
       Text.splitOn "-" (unCheckpointId (checkpointId built)) !! 3 `shouldBe` "8002"
+  describe "the exit-mode task identifiers" $ do
+    it "the exit task identifier embeds the step in the first group and the late one starts with ffffffff" $ do
+      let exit = exitDeltaTaskId 1
+          late = exitDeltaLateTaskId 1
+          reference = CheckpointId "0f0e0d0c-0b0a-0908-0706-050403020100"
+      Text.splitOn "-" (unCheckpointId exit) !! 0 `shouldBe` "00000001"
+      Text.splitOn "-" (unCheckpointId late) !! 0 `shouldBe` "ffffffff"
+      fromString (Text.unpack (unCheckpointId exit)) `shouldSatisfy` isJust
+      fromString (Text.unpack (unCheckpointId late)) `shouldSatisfy` isJust
+      exitDeltaTaskId 1 `shouldSatisfy` (< exitDeltaTaskId 2)
+      exitDeltaLateTaskId 1 `shouldSatisfy` (< exitDeltaLateTaskId 2)
+      exit `shouldSatisfy` (< reference)
+      late `shouldSatisfy` (> reference)
   describe "delta snapshot cadence" $ do
     it "snapshots when the update counter reaches the frequency" $ do
       let

@@ -17,6 +17,8 @@ module LangGraph.Channels.Checkpoint
   ( typedValueTag
   , emptyCheckpoint
   , copyCheckpoint
+  , exitDeltaTaskId
+  , exitDeltaLateTaskId
   , ChannelEntry (..)
   , CreateCheckpointOptions (..)
   , createCheckpoint
@@ -31,12 +33,13 @@ module LangGraph.Channels.Checkpoint
   ) where
 
 import Data.Text (Text)
+import qualified Data.Text as Text
 import qualified Data.Map as Map
 import qualified Data.Set as Set
 import Data.Time.Clock (getCurrentTime)
 import LangGraph.Checkpoint.Base
   ( Checkpoint (..)
-  , CheckpointId
+  , CheckpointId (..)
   , CheckpointNamespace
   , CheckpointSource
   , CheckpointMetadata (..)
@@ -52,6 +55,7 @@ import LangGraph.Checkpoint.Serde.Base
   , decodeFields
   , encodeField
   )
+import Numeric (showHex)
 
 -- | The stable serializer tag of @TypedValue@.
 --
@@ -82,6 +86,45 @@ emptyCheckpoint = do
 -- A checkpoint is an immutable value, so the copy is as safe as the original.
 copyCheckpoint :: Checkpoint v -> Checkpoint v
 copyCheckpoint = id
+
+-- | Build the exit-mode task identifier of a step.
+--
+-- The identifier embeds the zero-padded step in the first group of a valid
+-- identifier, so it is unique per step and orders by step. It mirrors Python's
+-- @exit_delta_task_id@.
+exitDeltaTaskId :: Int -> CheckpointId
+exitDeltaTaskId step =
+  CheckpointId
+    (Text.intercalate
+       "-"
+       [ hex 8 (fromIntegral step)
+       , "0000"
+       , "0000"
+       , "0000"
+       , "000000000000"
+       ])
+
+-- | Build the late exit-mode task identifier of a step.
+--
+-- The identifier starts with @ffffffff@ and embeds the zero-padded step in its
+-- second and third groups, so it sorts after every other identifier of the
+-- thread. It mirrors Python's @exit_delta_late_task_id@.
+exitDeltaLateTaskId :: Int -> CheckpointId
+exitDeltaLateTaskId step =
+  CheckpointId
+    (Text.intercalate
+       "-"
+       [ "ffffffff"
+       , hex 4 (fromIntegral step)
+       , hex 4 (fromIntegral step)
+       , "0000"
+       , "000000000000"
+       ])
+
+-- | Render an integer as a fixed-width, zero-padded lowercase hexadecimal text.
+hex :: Int -> Integer -> Text
+hex width value =
+  Text.justifyRight width '0' (Text.pack (showHex value ""))
 
 -- | One live channel of a step, as seen by the checkpoint builder.
 --
