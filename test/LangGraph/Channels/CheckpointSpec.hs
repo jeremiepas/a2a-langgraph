@@ -38,6 +38,9 @@ import LangGraph.Channels.Checkpoint
   , createCheckpointPlanForUpdateStateApi
   , fetchDeltaHistories
   , replayFromHistory
+  , ChannelRestoreSpec (..)
+  , SomeChannel (..)
+  , channelsFromCheckpoint
   )
 import LangGraph.Channels.Delta (newDeltaChannel, deltaFrequency)
 import LangGraph.Channels.LastValue (newLastValue)
@@ -74,6 +77,7 @@ import LangGraph.Checkpoint.Serde.Base
   )
 import LangGraph.Checkpoint.Serde.JsonPlus ()
 import LangGraph.Checkpoint.Serde.Types (DeltaSnapshot (..))
+import LangGraph.Errors (LangGraphError (DeltaHistoryMissing))
 import qualified LangGraph.Types as Types
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy)
 
@@ -433,6 +437,36 @@ spec = describe "LangGraph.Channels.Checkpoint" $ do
       case replayFromHistory (Right . pure) decodeWrite aggregate history of
         Left failure -> expectationFailure (show failure)
         Right restored -> channelRead restored `shouldBe` Right ["b"]
+
+  describe "restoring channels from a checkpoint" $ do
+    it "fails to restore a delta channel history without a saver or config" $ do
+      memory <- newMemorySaver checkpointSerdeConfig
+      checkpoint <- emptyCheckpoint :: IO (Checkpoint Text)
+      let checkpoint' =
+            checkpoint
+              { checkpointChannelVersions = Map.singleton "items" (VersionInt 1)
+              }
+          channelSpec = ChannelRestoreSpec
+            { restoreName = "items"
+            , restoreChannel = newDeltaChannel appendReducer []
+            , restoreNeedsHistory = True
+            , restoreDecodeStored = \seed -> Right (Left [seed])
+            , restoreDecodeWrite = \write -> Right (Types.ChannelUpdateValue [write])
+            }
+          channels = [SomeChannel channelSpec]
+          saver :: CheckpointSaver Text
+          saver = memoryCheckpointSaver memory
+          config = rootConfig (ThreadId "t1")
+      withoutSaver <- channelsFromCheckpoint channels checkpoint' Nothing (Just config)
+      case withoutSaver of
+        Left (DeltaHistoryMissing names) -> names `shouldBe` ["items"]
+        Left failure -> expectationFailure (show failure)
+        Right _ -> expectationFailure "expected a restore failure"
+      withoutConfig <- channelsFromCheckpoint channels checkpoint' (Just saver) Nothing
+      case withoutConfig of
+        Left (DeltaHistoryMissing names) -> names `shouldBe` ["items"]
+        Left failure -> expectationFailure (show failure)
+        Right _ -> expectationFailure "expected a restore failure"
 
   describe "checkpoint superseded" $ do
     it "the thread's latest identifier differs from the addressed one" $ do

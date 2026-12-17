@@ -2,6 +2,7 @@
 -- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
 -- Licensed under the MIT License; see LICENSE.
 --
+{-# LANGUAGE GADTs #-}
 {-# OPTIONS_GHC -Wno-orphans #-}
 --
 -- | Building a checkpoint from channels and restoring channels from a
@@ -33,6 +34,9 @@ module LangGraph.Channels.Checkpoint
   , versionsSeenWithoutBumps
   , fetchDeltaHistories
   , replayFromHistory
+  , ChannelRestoreSpec (..)
+  , SomeChannel (..)
+  , channelsFromCheckpoint
   ) where
 
 import LangGraph.Channels.Base
@@ -42,7 +46,7 @@ import LangGraph.Channels.Base
   , channelReplay
   , channelRestore
   )
-import LangGraph.Errors (LangGraphError)
+import LangGraph.Errors (LangGraphError (DeltaHistoryMissing))
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Map as Map
@@ -627,6 +631,94 @@ replayFromHistory decodeSeed decodeWrite channel history = do
   seed <- traverse decodeSeed (deltaHistorySeed history)
   writes <- traverse (decodeWrite . pendingValue) (deltaHistoryWrites history)
   channelReplay (channelRestore channel seed) writes
+
+-- | The restore spec of one channel: the channel, the name it is restored
+-- from the checkpoint under, whether it needs a delta history when it has no
+-- stored form, and the decoders of the stored form and of the writes of a
+-- history.
+--
+-- The decoders are plain functions, so the operations of this module apply
+-- them without a 'Channel' or 'SerdeType' instance in scope.
+data ChannelRestoreSpec c v = ChannelRestoreSpec
+  { -- | The name of the channel, used in the checkpoint map and in the
+    --   restore error.
+    restoreName :: Text
+  , -- | The channel to restore.
+    restoreChannel :: c
+  , -- | Whether the channel needs a delta history when it has no stored
+    --   form: a delta channel or a binary operator aggregate.
+    restoreNeedsHistory :: Bool
+  , -- | Decode the stored form of the channel.
+    restoreDecodeStored :: v -> Either LangGraphError (ChannelStored c)
+  , -- | Decode a write into an update of the channel.
+    restoreDecodeWrite :: v -> Either LangGraphError (ChannelUpdate c)
+  }
+
+-- | A channel of any type, for restoring a heterogeneous set of channels.
+--
+-- It hides the channel type so that channels of different channel types can be
+-- held in one list.
+data SomeChannel v where
+  SomeChannel :: Channel c => ChannelRestoreSpec c v -> SomeChannel v
+
+-- | Restore the channels of a checkpoint.
+--
+-- A channel whose name has a version in the checkpoint but no stored value
+-- needs the delta history of its ancestors: every such channel is fetched in
+-- one call to the saver and rebuilt from the seed and the writes with
+-- 'replayFromHistory'. Every other channel is restored directly from its
+-- stored form, or from the absent form when it has none. When a channel needs
+-- a history and no saver or no configuration was given, the restore fails
+-- before any channel is built, with 'DeltaHistoryMissing' naming the
+-- channels; a saver that cannot fetch the histories is reported the same
+-- way, because the history is then effectively missing. It mirrors Python's
+-- @channels_from_checkpoint@.
+channelsFromCheckpoint
+  :: [SomeChannel v]
+  -> Checkpoint v
+  -> Maybe (CheckpointSaver v)
+  -> Maybe CheckpointConfig
+  -> IO (Either LangGraphError [SomeChannel v])
+channelsFromCheckpoint specs checkpoint saver config = do
+  let deltaChannels =
+        [ restoreName spec
+        | SomeChannel spec <- specs
+        , restoreNeedsHistory spec
+        , restoreName spec `Map.member` checkpointChannelVersions checkpoint
+        , not (restoreName spec `Map.member` checkpointValues checkpoint)
+        ]
+  case (saver, config) of
+    (Just s, Just c) -> do
+      histories <- fetchDeltaHistories s c deltaChannels
+      case histories of
+        Left _ -> pure (Left (DeltaHistoryMissing deltaChannels))
+        Right maps -> pure (restoreChannels specs maps)
+    _ ->
+      if null deltaChannels
+        then pure (restoreChannels specs Map.empty)
+        else pure (Left (DeltaHistoryMissing deltaChannels))
+  where
+    restoreChannels channelSpecs histories = traverse (restoreOne histories) channelSpecs
+    restoreOne histories (SomeChannel spec) =
+      case Map.lookup (restoreName spec) histories of
+        Just history -> do
+          channel <- replayFromHistory
+            (restoreDecodeStored spec)
+            (restoreDecodeWrite spec)
+            (restoreChannel spec)
+            history
+          pure (SomeChannel spec { restoreChannel = channel })
+        Nothing ->
+          case Map.lookup (restoreName spec) (checkpointValues checkpoint) of
+            Nothing ->
+              pure
+                (SomeChannel spec
+                   { restoreChannel = channelRestore (restoreChannel spec) Nothing })
+            Just value -> do
+              stored <- restoreDecodeStored spec value
+              pure
+                (SomeChannel spec
+                   { restoreChannel = channelRestore (restoreChannel spec) (Just stored) })
 
 -- | A @TypedValue@ serializes as its inner tag and its payload under the
 -- @TypedValue@ tag.
