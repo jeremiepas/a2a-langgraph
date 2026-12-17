@@ -2,6 +2,7 @@
 module LangGraph.Channels.CheckpointSpec (spec) where
 
 import Data.Text (Text)
+import Data.Aeson (toJSON)
 import qualified Data.Map as Map
 import qualified Data.Set as Set
 import qualified Data.Text as Text
@@ -22,13 +23,22 @@ import LangGraph.Channels.Checkpoint
   , ChannelEntry (..)
   , CreateCheckpointOptions (..)
   , createCheckpoint
+  , deltaMaxSuperstepsSinceSnapshot
+  , deltaChannelsToSnapshot
+  , deltaChannelsWithPendingWrites
+  , deltaChannelsOverwritten
+  , createCheckpointPlanForUpdateStateApi
   )
 import LangGraph.Channels.Delta (newDeltaChannel, deltaFrequency)
 import LangGraph.Channels.LastValue (newLastValue)
 import LangGraph.Checkpoint.Base
   ( Checkpoint (..)
   , CheckpointId (..)
+  , CheckpointNamespace (..)
+  , CheckpointSource (..)
+  , CheckpointMetadata (..)
   , ChannelVersion (..)
+  , PendingWrite (..)
   )
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeError (..)
@@ -172,3 +182,132 @@ spec = describe "LangGraph.Channels.Checkpoint" $ do
         `shouldBe` Map.singleton "node" (Map.singleton "count" (VersionInt 1))
       checkpointUpdatedChannels built `shouldBe` Just ["count", "items"]
       Text.splitOn "-" (unCheckpointId (checkpointId built)) !! 3 `shouldBe` "8002"
+  describe "delta snapshot cadence" $ do
+    it "snapshots when the update counter reaches the frequency" $ do
+      let
+        itemsEntry = ChannelEntry
+          { entryName = "items"
+          , entryAvailable = True
+          , entrySnapshotFreq = Just 1000
+          , entryStored = Nothing
+          , entrySnapshot = Nothing
+          , entryIsOverwrite = \_ -> False
+          }
+        channels = Map.singleton "items" itemsEntry
+        versions = Map.singleton "items" (VersionInt 1)
+      deltaChannelsToSnapshot channels (Map.singleton "items" (999, 3)) versions
+        `shouldBe` Set.empty
+      deltaChannelsToSnapshot channels (Map.singleton "items" (1000, 3)) versions
+        `shouldBe` Set.singleton "items"
+    it "snapshots when the superstep counter reaches the 5000 bound" $ do
+      let
+        itemsEntry = ChannelEntry
+          { entryName = "items"
+          , entryAvailable = True
+          , entrySnapshotFreq = Just 10000
+          , entryStored = Nothing
+          , entrySnapshot = Nothing
+          , entryIsOverwrite = \_ -> False
+          }
+        channels = Map.singleton "items" itemsEntry
+        versions = Map.singleton "items" (VersionInt 1)
+      deltaMaxSuperstepsSinceSnapshot `shouldBe` 5000
+      deltaChannelsToSnapshot channels (Map.singleton "items" (0, 4999)) versions
+        `shouldBe` Set.empty
+      deltaChannelsToSnapshot channels (Map.singleton "items" (0, 5000)) versions
+        `shouldBe` Set.singleton "items"
+    it "a never-written channel never snapshots" $ do
+      let
+        itemsEntry = ChannelEntry
+          { entryName = "items"
+          , entryAvailable = True
+          , entrySnapshotFreq = Just 1000
+          , entryStored = Nothing
+          , entrySnapshot = Nothing
+          , entryIsOverwrite = \_ -> False
+          }
+        channels = Map.singleton "items" itemsEntry
+        versions = Map.empty
+      deltaChannelsToSnapshot channels (Map.singleton "items" (0, 5000)) versions
+        `shouldBe` Set.empty
+    it "a pending write forces a snapshot of its delta channel" $ do
+      let
+        itemsEntry = ChannelEntry
+          { entryName = "items"
+          , entryAvailable = True
+          , entrySnapshotFreq = Just 100
+          , entryStored = Nothing
+          , entrySnapshot = Nothing
+          , entryIsOverwrite = \_ -> False
+          }
+        countEntry = ChannelEntry
+          { entryName = "count"
+          , entryAvailable = True
+          , entrySnapshotFreq = Nothing
+          , entryStored = Nothing
+          , entrySnapshot = Nothing
+          , entryIsOverwrite = \_ -> False
+          }
+        channels = Map.fromList [("items", itemsEntry), ("count", countEntry)]
+        pending =
+          [ PendingWrite
+              { pendingTaskId = "task1"
+              , pendingChannel = "items"
+              , pendingValue = (["a"] :: [Text])
+              }
+          , PendingWrite
+              { pendingTaskId = "task2"
+              , pendingChannel = "count"
+              , pendingValue = (["c"] :: [Text])
+              }
+          ]
+      deltaChannelsWithPendingWrites channels pending `shouldBe` Set.singleton "items"
+    it "an overwrite snapshot resets the channel counters to (0, 0)" $ do
+      let
+        overwriteValue = Types.Overwrite { Types.overwriteValue = toJSON (["b"] :: [Text]) }
+        overwriteTyped = dumpsTyped overwriteValue
+        overwriteTag = typedTag overwriteTyped
+        itemsEntry = ChannelEntry
+          { entryName = "items"
+          , entryAvailable = True
+          , entrySnapshotFreq = Just 1000
+          , entryStored = Nothing
+          , entrySnapshot = Just (dumpsTyped (DeltaSnapshot (["b"] :: [Text])))
+          , entryIsOverwrite = \v -> typedTag v == overwriteTag
+          }
+        otherEntry = ChannelEntry
+          { entryName = "other"
+          , entryAvailable = True
+          , entrySnapshotFreq = Just 1000
+          , entryStored = Nothing
+          , entrySnapshot = Nothing
+          , entryIsOverwrite = \_ -> False
+          }
+        channels = Map.fromList [("items", itemsEntry), ("other", otherEntry)]
+        versions = Map.fromList [("items", VersionInt 1), ("other", VersionInt 1)]
+        parents = Map.empty :: Map.Map CheckpointNamespace CheckpointId
+        overwritten = deltaChannelsOverwritten channels [("items", overwriteTyped)]
+        savedMetadata = CheckpointMetadata
+          { metadataSource = Just SourceUpdate
+          , metadataStep = Just 0
+          , metadataParents = parents
+          , metadataRunId = Nothing
+          , metadataCountersSinceDeltaSnapshot =
+              Map.fromList [("items", (3, 2)), ("other", (1, 1))]
+          , metadataExtra = Map.empty
+          }
+        (toSnapshot, metadata) = createCheckpointPlanForUpdateStateApi
+          channels
+          (Set.singleton "items")
+          SourceUpdate
+          1
+          parents
+          savedMetadata
+          False
+          overwritten
+          versions
+      overwritten `shouldBe` Set.singleton "items"
+      toSnapshot `shouldBe` Set.singleton "items"
+      metadataCountersSinceDeltaSnapshot metadata `shouldBe` Map.singleton "other" (1, 2)
+      metadataSource metadata `shouldBe` Just SourceUpdate
+      metadataStep metadata `shouldBe` Just 1

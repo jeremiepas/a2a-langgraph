@@ -20,6 +20,11 @@ module LangGraph.Channels.Checkpoint
   , ChannelEntry (..)
   , CreateCheckpointOptions (..)
   , createCheckpoint
+  , deltaMaxSuperstepsSinceSnapshot
+  , deltaChannelsToSnapshot
+  , deltaChannelsWithPendingWrites
+  , deltaChannelsOverwritten
+  , createCheckpointPlanForUpdateStateApi
   , snapshotBumps
   , markBumpsSeen
   , versionsSeenWithoutBumps
@@ -32,8 +37,12 @@ import Data.Time.Clock (getCurrentTime)
 import LangGraph.Checkpoint.Base
   ( Checkpoint (..)
   , CheckpointId
+  , CheckpointNamespace
+  , CheckpointSource
+  , CheckpointMetadata (..)
   , ChannelVersion
   , ChannelVersions
+  , PendingWrite (..)
   )
 import LangGraph.Checkpoint.Id (newCheckpointId)
 import LangGraph.Checkpoint.Serde.Base
@@ -225,6 +234,166 @@ createCheckpoint checkpoint channels step options = do
               case entryStored entry of
                 Just stored -> (Map.insert name stored values, versions, bumps)
                 Nothing -> (values, versions, bumps)
+
+-- | The maximum number of supersteps since the last delta snapshot before a
+--   delta channel must snapshot regardless of its update count.
+--
+-- A delta channel snapshots when either its accumulated update count reaches
+-- its snapshot frequency or this many supersteps have passed since its last
+-- snapshot, whichever comes first. It mirrors Python's
+-- @DELTA_MAX_SUPERSTEPS_SINCE_SNAPSHOT@.
+deltaMaxSuperstepsSinceSnapshot :: Int
+deltaMaxSuperstepsSinceSnapshot = 5000
+
+-- | Whether a channel entry, if present, is a delta channel.
+--
+-- A delta channel is identified by its snapshot frequency; a channel without
+-- one is not a delta channel.
+isDeltaChannel :: Maybe ChannelEntry -> Bool
+isDeltaChannel (Just entry) = entrySnapshotFreq entry /= Nothing
+isDeltaChannel Nothing = False
+
+-- | The set of delta channel names that should snapshot now.
+--
+-- A delta channel snapshots when either its accumulated update count reaches
+-- its snapshot frequency or the total supersteps since its last snapshot
+-- reaches 'deltaMaxSuperstepsSinceSnapshot'. A channel that is not a delta
+-- channel, is unavailable, or has no channel version was never written on this
+-- branch, so it has nothing to snapshot. This is a pure predicate — no
+-- mutation.
+deltaChannelsToSnapshot
+  :: Map.Map Text ChannelEntry
+  -> Map.Map Text (Int, Int)
+  -> ChannelVersions
+  -> Set.Set Text
+deltaChannelsToSnapshot channels counters channelVersions =
+  Set.fromList
+    [ name
+    | (name, entry) <- Map.toList channels
+    , Just frequency <- [entrySnapshotFreq entry]
+    , entryAvailable entry
+    , Map.member name channelVersions
+    , let (updates, supersteps) = Map.findWithDefault (0, 0) name counters
+    , updates >= frequency || supersteps >= deltaMaxSuperstepsSinceSnapshot
+    ]
+
+-- | The set of delta channels touched by the pending writes of a checkpoint.
+--
+-- A checkpoint's pending writes belong to the child that consumed them, and
+-- nothing records which child that was. A new branch snapshots every delta
+-- channel they touch, so its ancestor walk never replays them.
+deltaChannelsWithPendingWrites
+  :: Map.Map Text ChannelEntry
+  -> [PendingWrite v]
+  -> Set.Set Text
+deltaChannelsWithPendingWrites specs pendingWrites =
+  Set.fromList
+    [ pendingChannel write
+    | write <- pendingWrites
+    , isDeltaChannel (Map.lookup (pendingChannel write) specs)
+    ]
+
+-- | The set of delta channels that a set of writes set with an overwrite.
+--
+-- 'update_state' saves a full snapshot of these channels in the checkpoint it
+-- creates, like the loop does when a node returns an overwrite. Otherwise,
+-- reading the channel later starts from an older snapshot and replays the
+-- writes the overwrite threw away.
+deltaChannelsOverwritten
+  :: Map.Map Text ChannelEntry
+  -> [(Text, TypedValue)]
+  -> Set.Set Text
+deltaChannelsOverwritten specs writes =
+  Set.fromList
+    [ channel
+    | (channel, value) <- writes
+    , Just entry <- [Map.lookup channel specs]
+    , isDeltaChannel (Just entry)
+    , entryIsOverwrite entry value
+    ]
+
+-- | Advance the @counters_since_delta_snapshot@ counters for one superstep of
+--   a non-fresh thread, mirroring the per-superstep counter bump in the loop.
+--
+-- Every delta channel's superstep counter advances by one, and its update
+-- counter advances by one only for the channels the step wrote. The previous
+-- counters are read from the saved metadata.
+createMetadataForUpdateStateApi
+  :: Map.Map Text ChannelEntry
+  -> Set.Set Text
+  -> CheckpointMetadata
+  -> Map.Map Text (Int, Int)
+createMetadataForUpdateStateApi channels updatedChannels prevMetadata =
+  Map.foldlWithKey' stepCounter Map.empty channels
+  where
+    stepCounter counters name entry
+      | isDeltaChannel (Just entry) =
+          let (updates, supersteps) =
+                Map.findWithDefault
+                  (0, 0)
+                  name
+                  (metadataCountersSinceDeltaSnapshot prevMetadata)
+              updates' = updates + if name `Set.member` updatedChannels then 1 else 0
+          in Map.insert name (updates', supersteps + 1) counters
+      | otherwise = counters
+
+-- | The channels to snapshot and the metadata for an update_state head.
+--
+-- A fresh thread snapshots every delta channel it wrote, as the rest have no
+-- version and nothing to store. A non-fresh thread advances the counters and
+-- snapshots the delta channels that reached their cadence together with the
+-- fork channels, then resets the counters of every channel that snapshots. The
+-- metadata carries the source, step and parents, and the counters only for the
+-- channels whose counters are non-zero.
+createCheckpointPlanForUpdateStateApi
+  :: Map.Map Text ChannelEntry
+  -> Set.Set Text
+  -> CheckpointSource
+  -> Int
+  -> Map.Map CheckpointNamespace CheckpointId
+  -> CheckpointMetadata
+  -> Bool
+  -> Set.Set Text
+  -> ChannelVersions
+  -> (Set.Set Text, CheckpointMetadata)
+createCheckpointPlanForUpdateStateApi
+  channels
+  updatedChannels
+  source
+  step
+  parents
+  savedMetadata
+  isFreshThread
+  forkChannels
+  channelVersions =
+  if isFreshThread
+    then (freshSnapshotSet, baseMetadata)
+    else (snapshotted, baseMetadata { metadataCountersSinceDeltaSnapshot = nonZero })
+  where
+    baseMetadata =
+      CheckpointMetadata
+        { metadataSource = Just source
+        , metadataStep = Just step
+        , metadataParents = parents
+        , metadataRunId = Nothing
+        , metadataCountersSinceDeltaSnapshot = Map.empty
+        , metadataExtra = Map.empty
+        }
+    freshSnapshotSet =
+      Set.fromList
+        [ name
+        | (name, entry) <- Map.toList channels
+        , isDeltaChannel (Just entry)
+        , entryAvailable entry
+        , Map.member name channelVersions
+        ]
+    newCounters = createMetadataForUpdateStateApi channels updatedChannels savedMetadata
+    snapshotted =
+      deltaChannelsToSnapshot channels newCounters channelVersions
+        `Set.union`
+        forkChannels
+    resetCounters = Map.fromList [(name, (0, 0)) | name <- Set.toList snapshotted]
+    nonZero = Map.filter (\v -> v /= (0, 0)) (Map.union newCounters resetCounters)
 
 -- | The reserved versions-seen key under which the version a node really read
 -- is kept when a snapshot bump records the new version of a channel.
