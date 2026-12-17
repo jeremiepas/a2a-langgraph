@@ -92,7 +92,8 @@ instance SerdeType a => Channel (LastValue a) where
 --
 -- The channel stores the last value received, but a read fails until the
 -- channel is finished and fails again once the value has been consumed. An
--- update stores the value and clears the finished flag. 'finish' sets the
+-- update stores the last value received and clears the finished flag; an
+-- empty update changes nothing. 'finish' sets the
 -- finished flag and reports a change only when a value is present and the
 -- channel is not already finished. 'consume' reports a change and clears both
 -- the value and the flag only when the channel is finished. The stored form is
@@ -118,23 +119,24 @@ data LastValueAfterFinish a
 newLastValueAfterFinish :: Text -> LastValueAfterFinish a
 newLastValueAfterFinish key = LastValueAfterFinish key Nothing False
 
+-- | The value carried by an update, whether a plain value or an overwrite.
+lastUpdateValue :: Types.ChannelUpdate a -> a
+lastUpdateValue update = case update of
+  Types.ChannelUpdateValue value -> value
+  Types.ChannelUpdateOverwrite value -> value
+
 -- | The 'Channel' instance of 'LastValueAfterFinish'.
 instance SerdeType (a, Bool) => Channel (LastValueAfterFinish a) where
   type ChannelValue (LastValueAfterFinish a) = a
   type ChannelUpdate (LastValueAfterFinish a) = Types.ChannelUpdate a
   type ChannelStored (LastValueAfterFinish a) = (a, Bool)
 
-  channelUpdate (LastValueAfterFinish key value _) updates = case updates of
-    [] -> Right ((LastValueAfterFinish key value False), False)
-    [Types.ChannelUpdateValue v] -> Right ((LastValueAfterFinish key (Just v) False), True)
-    [Types.ChannelUpdateOverwrite v] -> Right ((LastValueAfterFinish key (Just v) False), True)
-    _ -> Left
-      ( GraphError
-          (InvalidUpdateError
-            (withTroubleshooting InvalidConcurrentGraphUpdate
-              ("At key '" <> key
-                <> "': Can receive only one value per step. Use an Annotated key to handle multiple values."))
-          )
+  channelUpdate channel@(LastValueAfterFinish key _ _) updates = case updates of
+    [] -> Right (channel, False)
+    _ ->
+      Right
+        ( (LastValueAfterFinish key (Just (lastUpdateValue (last updates))) False)
+        , True
         )
 
   channelRead (LastValueAfterFinish _ value finished) = case (value, finished) of

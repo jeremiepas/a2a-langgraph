@@ -21,6 +21,12 @@ import LangGraph.Channels.Delta
   , newDeltaChannelWithFrequency
   , defaultDeltaFrequency
   )
+import LangGraph.Checkpoint.Serde.Base
+  ( SerdeError
+  , defaultSerdeConfig
+  , dumpsTyped
+  , loadsTyped
+  )
 import LangGraph.Checkpoint.Serde.JsonPlus ()
 import LangGraph.Checkpoint.Serde.Types (DeltaSnapshot (..))
 import LangGraph.Errors
@@ -138,6 +144,11 @@ spec = describe "LangGraph.Channels.Delta" $ do
       channelStored freshChannel `shouldBe` Nothing
       (channel, _) <- applyTextUpdate freshTextChannel [Types.ChannelUpdateValue ["a"]]
       channelStored channel `shouldBe` Nothing
+    it "decodes the snapshot blob written by the checkpoint builder" $ do
+      let blob = dumpsTyped (DeltaSnapshot (["a", "b"] :: [Text]))
+      (loadsTyped defaultSerdeConfig blob ::
+        Either SerdeError (Either [Text] (DeltaSnapshot [Text])))
+        `shouldBe` Right (Right (DeltaSnapshot ["a", "b"]))
   describe "the restore" $ do
     it "restores the empty value from an absent stored form" $ do
       let restored = channelRestore freshChannel Nothing

@@ -127,8 +127,8 @@ mkStateSpec = StateSpec
 --
 -- This is the only place the concrete channel type and its instances are
 -- needed. The decoder reads the stored form of the channel from a checkpoint
--- map entry; for a delta channel it tries a delta snapshot blob first and the
--- stored form second.
+-- map entry; a delta channel's decoder accepts both a plain value and a
+-- snapshot blob.
 mkField
   :: forall c s u
    . Channel c

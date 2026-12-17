@@ -49,6 +49,7 @@ import LangGraph.Channels.Base
   , channelRestore
   )
 import LangGraph.Errors (LangGraphError (DeltaHistoryMissing))
+import Data.Bits ((.&.), shiftR)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Map as Map
@@ -116,8 +117,9 @@ copyCheckpoint = id
 -- The configuration's checkpoint is read first; when it addresses no
 -- identifier, or the checkpoint is missing, the configuration is not
 -- superseded. Otherwise the thread's latest checkpoint is listed and the two
--- identifiers compared: they differ when a newer checkpoint exists. It mirrors
--- Python's @checkpoint_superseded@.
+-- identifiers compared: they differ when a newer checkpoint exists. A saver
+-- error also reads as not superseded: a failed read or listing is not evidence
+-- of a newer checkpoint. It mirrors Python's @checkpoint_superseded@.
 checkpointSuperseded
   :: CheckpointSaver v
   -> CheckpointConfig
@@ -143,39 +145,48 @@ checkpointSuperseded saver config = do
               /= checkpointId (tupleCheckpoint latest)
             )
 
+-- | The null task identifier, which a synthetic exit identifier must never
+--   equal: readers apply writes under it as the anchor checkpoint's own pending
+--   writes.
+nullTaskId :: CheckpointId
+nullTaskId = CheckpointId "00000000-0000-0000-0000-000000000000"
+
 -- | Build the exit-mode task identifier of a step.
 --
--- The identifier embeds the zero-padded step in the first group of a valid
--- identifier, so it is unique per step and orders by step. It mirrors Python's
+-- The zero-padded step replaces the first group and groups 2 to 5 of the task
+-- identifier are kept, so two tasks of one step stay distinct and the
+-- identifier orders by step. A synthetic identifier that would equal the null
+-- task identifier gets a trailing @1@ instead. It mirrors Python's
 -- @exit_delta_task_id@.
-exitDeltaTaskId :: Int -> CheckpointId
-exitDeltaTaskId step =
-  CheckpointId
-    (Text.intercalate
-       "-"
-       [ hex 8 (fromIntegral step)
-       , "0000"
-       , "0000"
-       , "0000"
-       , "000000000000"
-       ])
+exitDeltaTaskId :: Int -> CheckpointId -> CheckpointId
+exitDeltaTaskId step taskId =
+  let stepText = hex 8 (fromIntegral step)
+      groups = drop 1 (Text.splitOn "-" (unCheckpointId taskId))
+      synthetic = CheckpointId (Text.intercalate "-" (stepText : groups))
+  in if synthetic == nullTaskId
+       then
+         CheckpointId
+           (Text.intercalate
+              "-"
+              [stepText, "0000", "0000", "0000", "000000000001"])
+       else synthetic
 
 -- | Build the late exit-mode task identifier of a step.
 --
--- The identifier starts with @ffffffff@ and embeds the zero-padded step in its
--- second and third groups, so it sorts after every other identifier of the
--- thread. It mirrors Python's @exit_delta_late_task_id@.
-exitDeltaLateTaskId :: Int -> CheckpointId
-exitDeltaLateTaskId step =
-  CheckpointId
-    (Text.intercalate
-       "-"
-       [ "ffffffff"
-       , hex 4 (fromIntegral step)
-       , hex 4 (fromIntegral step)
-       , "0000"
-       , "000000000000"
-       ])
+-- The identifier starts with @ffffffff@, splits the step into its high and low
+-- 16 bits, and keeps groups 4 and 5 of the task identifier, so it sorts after
+-- every other identifier of the thread and stays a valid identifier for a step
+-- of any size. It mirrors Python's @exit_delta_late_task_id@.
+exitDeltaLateTaskId :: Int -> CheckpointId -> CheckpointId
+exitDeltaLateTaskId step taskId =
+  let groups = Text.splitOn "-" (unCheckpointId taskId)
+      suffix = case groups of
+        (_ : _ : _ : fourth : fifth : _) -> [fourth, fifth]
+        _ -> drop 3 groups
+      high = hex 4 (fromIntegral ((step `shiftR` 16) .&. 0xFFFF))
+      low = hex 4 (fromIntegral (step .&. 0xFFFF))
+  in CheckpointId
+       (Text.intercalate "-" ("ffffffff" : high : low : suffix))
 
 -- | Render an integer as a fixed-width, zero-padded lowercase hexadecimal text.
 hex :: Int -> Integer -> Text

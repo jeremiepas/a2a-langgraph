@@ -87,7 +87,9 @@ spec = describe "LangGraph.Channels.Topic" $ do
       (channel, _) <- applyUpdate freshChannel [["e"]]
       channelFinish channel `shouldBe` Right (channel, False)
     it "replays the writes one step at a time" $ do
-      channelReplay freshChannel [["a"], ["b"]] `shouldBe` Right (Topic False ["a", "b"])
+      channelReplay freshChannel [["a"], ["b"]] `shouldBe` Right (Topic False ["b"])
+      channelReplay freshAccumulateChannel [["a"], ["b"]]
+        `shouldBe` Right (Topic True ["a", "b"])
   describe "restore" $ do
     it "restores the same value and the accumulate flag" $ do
       (channel, _) <- applyUpdate freshChannel [["a"]]

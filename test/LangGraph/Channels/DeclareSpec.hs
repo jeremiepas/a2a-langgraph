@@ -109,14 +109,12 @@ data DeltaUpdate = DeltaUpdate
 appendReducer :: [Text] -> [[Text]] -> [Text]
 appendReducer acc batch = acc ++ concat batch
 
--- | The decoder of the stored form of a delta channel: a delta snapshot blob
---   first, then the stored form with its kind field.
+-- | The decoder of the stored form of a delta channel: the stored-form
+--   instance accepts both a plain value and a snapshot blob, so one decode
+--   covers both shapes.
 deltaStoredDecoder ::
   TypedValue -> Either SerdeError (Either [Text] (DeltaSnapshot [Text]))
-deltaStoredDecoder value =
-  case loadsTyped defaultSerdeConfig value :: Either SerdeError (DeltaSnapshot [Text]) of
-    Right snapshot -> Right (Right snapshot)
-    Left _ -> loadsTyped defaultSerdeConfig value
+deltaStoredDecoder = loadsTyped defaultSerdeConfig
 
 -- | The declaration of the channels of the delta state: a delta channel of
 --   '[Text]' values.

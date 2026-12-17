@@ -142,6 +142,30 @@ spec = describe "LangGraph.Channels.LastValue" $ do
       (consumed, consumedChanged) <- consumeAfterFinishChannel finished
       consumedChanged `shouldBe` True
       channelRead consumed `shouldBe` Left EmptyChannel
+    it "stores the last of several writes without an invalid-update error" $ do
+      (channel, changed) <- applyAfterFinishUpdate freshAfterFinishChannel
+        [ Types.ChannelUpdateValue 1
+        , Types.ChannelUpdateOverwrite 2
+        , Types.ChannelUpdateValue 3
+        ]
+      changed `shouldBe` True
+      (finished, _) <- finishAfterFinishChannel channel
+      channelRead finished `shouldBe` Right 3
+    it "clears the finished flag when written again" $ do
+      (channel, _) <- applyAfterFinishUpdate freshAfterFinishChannel [Types.ChannelUpdateValue 7]
+      (finished, _) <- finishAfterFinishChannel channel
+      (rewritten, changed) <- applyAfterFinishUpdate finished [Types.ChannelUpdateValue 8]
+      changed `shouldBe` True
+      channelRead rewritten `shouldBe` Left EmptyChannel
+      (refinished, _) <- finishAfterFinishChannel rewritten
+      channelRead refinished `shouldBe` Right 8
+    it "leaves a finished channel unchanged on an empty update" $ do
+      (channel, _) <- applyAfterFinishUpdate freshAfterFinishChannel [Types.ChannelUpdateValue 7]
+      (finished, _) <- finishAfterFinishChannel channel
+      (unchanged, changed) <- applyAfterFinishUpdate finished []
+      changed `shouldBe` False
+      unchanged `shouldBe` finished
+      channelRead unchanged `shouldBe` Right 7
     it "reports no change when finishing without a value or twice" $ do
       channelFinish freshAfterFinishChannel `shouldBe` Right (freshAfterFinishChannel, False)
       (channel, _) <- applyAfterFinishUpdate freshAfterFinishChannel [Types.ChannelUpdateValue 7]

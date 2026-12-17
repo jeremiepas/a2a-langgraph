@@ -18,7 +18,6 @@ module LangGraph.Channels.Delta (
   ) where
 
 import Data.Proxy (Proxy (..))
-import Data.Text (Text)
 import qualified Data.Set as Set
 import LangGraph.Channels.Base
   ( Channel
@@ -35,8 +34,6 @@ import LangGraph.Channels.Base
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeType (..)
   , TypeTag (..)
-  , decodeFields
-  , encodeField
   )
 import LangGraph.Checkpoint.Serde.JsonPlus ()
 import LangGraph.Checkpoint.Serde.Types (DeltaSnapshot (..))
@@ -129,29 +126,20 @@ newDeltaChannelWithFrequency reducer empty frequency =
 --   version of the channel, or a snapshot blob.
 --
 -- The stored form is not written by the channel; the checkpoint builder writes
--- the snapshot blobs. The plain value and the snapshot blob are written with a
--- kind discriminator under the delta snapshot tag, so the stored form reads
--- back as the same kind it was written as.
+-- the snapshot blobs. Both shapes encode as the bare value under the delta
+-- snapshot tag, the wire format of @DeltaSnapshot@, so the snapshot blob the
+-- checkpoint builder writes decodes through this instance. A decoded blob is
+-- read as a snapshot; a plain value and a snapshot restore to the same channel
+-- value.
 instance SerdeType v => SerdeType (Either v (DeltaSnapshot v)) where
   serdeTag _ = TypeTag "LangGraph.Checkpoint.Serde.Types.DeltaSnapshot"
   serdeTags _ =
     Set.insert
       (TypeTag "LangGraph.Checkpoint.Serde.Types.DeltaSnapshot")
-      (Set.union (serdeTags (Proxy @v)) (serdeTags (Proxy @(DeltaSnapshot v))))
-  serdeEncode (Left value) =
-    encodeField (serdeEncode ("value" :: Text)) <> encodeField (serdeEncode value)
-  serdeEncode (Right (DeltaSnapshot value)) =
-    encodeField (serdeEncode ("snapshot" :: Text)) <> encodeField (serdeEncode value)
-  serdeDecode bytes = do
-    fields <- decodeFields bytes
-    case fields of
-      [kindBytes, payloadBytes] -> do
-        kind <- serdeDecode kindBytes :: Either Text Text
-        case kind of
-          "value" -> Left <$> (serdeDecode payloadBytes :: Either Text v)
-          "snapshot" -> Right <$> (serdeDecode payloadBytes :: Either Text (DeltaSnapshot v))
-          _ -> Left "delta channel stored form must be a value or a snapshot"
-      _ -> Left "delta channel stored form must contain exactly two fields"
+      (serdeTags (Proxy @v))
+  serdeEncode (Left value) = serdeEncode value
+  serdeEncode (Right (DeltaSnapshot value)) = serdeEncode value
+  serdeDecode bytes = Right . DeltaSnapshot <$> serdeDecode bytes
 
 -- | The 'Channel' instance of 'DeltaChannel'.
 instance SerdeType v => Channel (DeltaChannel v) where
