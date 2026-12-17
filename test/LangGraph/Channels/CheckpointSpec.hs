@@ -42,8 +42,18 @@ import LangGraph.Channels.Checkpoint
   , SomeChannel (..)
   , channelsFromCheckpoint
   )
+import LangGraph.Channels.Declare
+  ( StateSpec
+  , assembleState
+  , availableNames
+  , checkpointMap
+  , mkField
+  , mkStateSpec
+  , restoreChans
+  )
 import LangGraph.Channels.Delta (newDeltaChannel, deltaFrequency)
-import LangGraph.Channels.LastValue (newLastValue)
+import LangGraph.Channels.LastValue (LastValue, newLastValue)
+import LangGraph.Channels.Topic (Topic, newTopic)
 import LangGraph.Checkpoint.Base
   ( Checkpoint (..)
   , CheckpointId (..)
@@ -467,6 +477,68 @@ spec = describe "LangGraph.Channels.Checkpoint" $ do
         Left (DeltaHistoryMissing names) -> names `shouldBe` ["items"]
         Left failure -> expectationFailure (show failure)
         Right _ -> expectationFailure "expected a restore failure"
+    it "restoring the channels of a built checkpoint is the inverse of the build" $ do
+      let
+        messagesChannel =
+          case channelUpdate (newTopic :: Topic Text) [["hi"]] of
+            Right (channel, _) -> channel
+            Left failure -> error ("unexpected update error: " ++ show failure)
+        stepChannel =
+          case channelUpdate (newLastValue "step") [Types.ChannelUpdateValue (1 :: Int)] of
+            Right (channel, _) -> channel
+            Left failure -> error ("unexpected update error: " ++ show failure)
+        messagesEntry = ChannelEntry
+          { entryName = "messages"
+          , entryAvailable = channelAvailable messagesChannel
+          , entrySnapshotFreq = Nothing
+          , entryStored = storedOf messagesChannel
+          , entrySnapshot = Nothing
+          , entryIsOverwrite = \_ -> False
+          }
+        stepEntry = ChannelEntry
+          { entryName = "step"
+          , entryAvailable = channelAvailable stepChannel
+          , entrySnapshotFreq = Nothing
+          , entryStored = storedOf stepChannel
+          , entrySnapshot = Nothing
+          , entryIsOverwrite = \_ -> False
+          }
+      checkpoint <- emptyCheckpoint :: IO (Checkpoint TypedValue)
+      let checkpoint' =
+            checkpoint
+              { checkpointChannelVersions =
+                  Map.fromList
+                    [ ("messages", VersionInt 1)
+                    , ("step", VersionInt 1)
+                    ]
+            }
+          options = CreateCheckpointOptions
+            { createId = Nothing
+            , createUpdatedChannels = Just (Set.fromList ["messages", "step"])
+            , createNextVersion = \case
+                Just (VersionInt number) -> VersionInt (number + 1)
+                _ -> VersionInt 1
+            , createSnapshotSet = Set.empty
+            , createStoredVersions = Nothing
+            , createTriggers = Map.empty
+            }
+      built <- createCheckpoint
+        checkpoint'
+        (Map.fromList [("messages", messagesEntry), ("step", stepEntry)])
+        1
+        options
+      Map.lookup "messages" (checkpointValues built)
+        `shouldBe` Just (dumpsTyped (["hi"] :: [Text]))
+      Map.lookup "step" (checkpointValues built)
+        `shouldBe` Just (dumpsTyped (1 :: Int))
+      checkpointChannelVersions built
+        `shouldBe` Map.fromList [("messages", VersionInt 1), ("step", VersionInt 1)]
+      case restoreChans (roundTripSpec newTopic (newLastValue "step")) (checkpointValues built) of
+        Left failure -> expectationFailure (show failure)
+        Right restored -> do
+          availableNames restored `shouldBe` ["messages", "step"]
+          checkpointMap restored `shouldBe` checkpointValues built
+          assembleState restored `shouldBe` RoundTripState ["hi"] 1
 
   describe "checkpoint superseded" $ do
     it "the thread's latest identifier differs from the addressed one" $ do
@@ -582,3 +654,27 @@ testMetadata step =
     , metadataCountersSinceDeltaSnapshot = Map.empty
     , metadataExtra = Map.empty
     }
+
+-- | The two-channel state of the round-trip test: a topic of 'Text' messages
+--   and a last value of an 'Int' step counter.
+data RoundTripState = RoundTripState
+  { roundTripStateMessages :: [Text]
+  , roundTripStateStep :: Int
+  }
+  deriving (Eq, Show)
+
+-- | The declaration of the round-trip state channels, built from the given
+--   channels.
+roundTripSpec :: Topic Text -> LastValue Int -> StateSpec RoundTripState ()
+roundTripSpec messages step = mkStateSpec (RoundTripState [] 0)
+  [ mkField "messages" messages
+      (\state value -> state { roundTripStateMessages = value })
+      []
+      (\_ -> Nothing)
+      (loadsTyped defaultSerdeConfig)
+  , mkField "step" step
+      (\state value -> state { roundTripStateStep = value })
+      0
+      (\_ -> Nothing)
+      (loadsTyped defaultSerdeConfig)
+  ]
