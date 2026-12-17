@@ -18,9 +18,7 @@
 -- * @LangGraph.Channels.Base@ holds the @Channel@ class, its three associated types and its
 --   operations, and the default availability, copy, consume and finish.
 -- * @LangGraph.Channels@ re-exports the base class and the ten channel kinds.
--- * @LangGraph.Channels.LastValue@ is the last-value channel.
--- * @LangGraph.Channels.LastValueAfterFinish@ is the last-value channel that is available only
---   after finish.
+-- * @LangGraph.Channels.LastValue@ is the last-value channel and its after-finish variant.
 -- * @LangGraph.Channels.Topic@ is the topic channel that collects the values of a step.
 -- * @LangGraph.Channels.BinaryOperatorAggregate@ is the binary-operator aggregate channel.
 -- * @LangGraph.Channels.EphemeralValue@ is the ephemeral-value channel.

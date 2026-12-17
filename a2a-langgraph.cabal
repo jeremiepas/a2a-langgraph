@@ -37,17 +37,17 @@ library
   import:           shared
   hs-source-dirs:   src
   exposed-modules:  LangChain.Core.Agents
-                   , LangChain.Core.Tracers
-                   , LangChain.Core.Tracers.Base
-                   , LangChain.Core.Tracers.Core
-                   , LangChain.Core.Tracers.Context
-                   , LangChain.Core.Tracers.Exporter
-                   , LangChain.Core.Tracers.Evaluation
-                   , LangChain.Core.Tracers.OpenTelemetry
-                   , LangChain.Core.Tracers.RunCollector
-                   , LangChain.Core.Tracers.Schemas
-                   , LangChain.Core.Tracers.StdOut
-                   , LangChain.Core.Tracers.Usage
+                  , LangChain.Core.Tracers
+                  , LangChain.Core.Tracers.Base
+                  , LangChain.Core.Tracers.Core
+                  , LangChain.Core.Tracers.Context
+                  , LangChain.Core.Tracers.Exporter
+                  , LangChain.Core.Tracers.Evaluation
+                  , LangChain.Core.Tracers.OpenTelemetry
+                  , LangChain.Core.Tracers.RunCollector
+                  , LangChain.Core.Tracers.Schemas
+                  , LangChain.Core.Tracers.StdOut
+                  , LangChain.Core.Tracers.Usage
                   , LangChain.Core.Caches
                   , LangChain.Core.Callbacks
                   , LangChain.Core.Callbacks.Agents
@@ -294,10 +294,10 @@ test-suite spec
                   , LangChain.Core.Messages.BaseSpec
                   , LangChain.Core.Messages.ChatSpec
                   , LangChain.Core.Messages.ContentSpec
-                   , LangChain.Core.Messages.Content.AbsenceSpec
-                   , LangChain.Core.Messages.Content.AnthropicSpec
+                  , LangChain.Core.Messages.Content.AbsenceSpec
+                  , LangChain.Core.Messages.Content.AnthropicSpec
                   , LangChain.Core.Messages.Content.BedrockConverseSpec
-                   , LangChain.Core.Messages.Content.BedrockSpec
+                  , LangChain.Core.Messages.Content.BedrockSpec
                   , LangChain.Core.Messages.Content.GoogleGenAISpec
                   , LangChain.Core.Messages.Content.GroqSpec
                   , LangChain.Core.Messages.Content.LangChainV0Spec
@@ -324,27 +324,27 @@ test-suite spec
                   , LangChain.Core.Tools.SimpleSpec
                   , LangChain.Core.Tools.StructuredSpec
                   , LangChain.Core.TracersSpec
-                    , LangChain.Core.ToolsSpec
+                  , LangChain.Core.ToolsSpec
                   , LangChain.Core.Utils.FunctionCallingSpec
                   , LangChain.Core.Utils.JsonSchemaSpec
                   , LangChain.Core.Tracers.StreamSpec
                   , LangGraph.Cache.CacheKeySpec
                   , LangGraph.Cache.MemoryCacheSpec
                   , LangGraph.Cache.SqliteCacheSpec
-                   , LangGraph.Channels.AnyValueSpec
-                   , LangGraph.Channels.BaseSpec
-                    , LangGraph.Channels.BinaryOperatorAggregateSpec
-                   , LangGraph.Channels.CheckpointSpec
-                    , LangGraph.Channels.DeclareSpec
-                    , LangGraph.Channels.DeltaSpec
-                    , LangGraph.Channels.EphemeralValueSpec
-                    , LangGraph.Channels.LastValueSpec
-                   , LangGraph.Channels.LicenseSpec
-                   , LangGraph.Channels.MissingSerde
-                    , LangGraph.Channels.NamedBarrierValueSpec
-                    , LangGraph.Channels.TopicSpec
-                    , LangGraph.Channels.UntrackedValueSpec
-                   , LangGraph.Checkpoint.BaseSpec
+                  , LangGraph.Channels.AnyValueSpec
+                  , LangGraph.Channels.BaseSpec
+                  , LangGraph.Channels.BinaryOperatorAggregateSpec
+                  , LangGraph.Channels.CheckpointSpec
+                  , LangGraph.Channels.DeclareSpec
+                  , LangGraph.Channels.DeltaSpec
+                  , LangGraph.Channels.EphemeralValueSpec
+                  , LangGraph.Channels.LastValueSpec
+                  , LangGraph.Channels.LicenseSpec
+                  , LangGraph.Channels.MissingSerde
+                  , LangGraph.Channels.NamedBarrierValueSpec
+                  , LangGraph.Channels.TopicSpec
+                  , LangGraph.Channels.UntrackedValueSpec
+                  , LangGraph.Checkpoint.BaseSpec
                   , LangGraph.Checkpoint.DeltaFixtures
                   , LangGraph.Checkpoint.DeltaHistorySpec
                   , LangGraph.Checkpoint.IdSpec
@@ -380,7 +380,7 @@ test-suite spec
                   , LangGraph.ErrorsSpec
                   , LangGraph.Interrupt.InterruptSpec
                   , LangGraph.LicenseSpec
-                   , LangGraph.Retry.RetrySpec
+                  , LangGraph.Retry.RetrySpec
                   , LangGraph.Store.BaseStoreSpec
                   , LangGraph.Store.EmbedSpec
                   , LangGraph.Store.FilterSpec
@@ -389,9 +389,9 @@ test-suite spec
                   , LangGraph.Store.SqliteSchemaSpec
                   , LangGraph.Store.SqliteStoreSpec
                   , LangGraph.Store.StoreInterfaceSpec
-                   , LangGraph.Types.ConfigSpec
-                   , LangGraph.Types.LicenseSpec
-                   , LangGraph.Types.TypesSpec
+                  , LangGraph.Types.ConfigSpec
+                  , LangGraph.Types.LicenseSpec
+                  , LangGraph.Types.TypesSpec
                   , Network.A2A.ClientSpec
                   , Network.A2A.IntegrationSpec
                   , Network.A2A.Internal.JsonSpec

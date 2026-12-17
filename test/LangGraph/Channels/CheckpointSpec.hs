@@ -19,7 +19,8 @@ import LangGraph.Channels.Base
   , channelUpdate
   )
 import LangGraph.Channels.Checkpoint
-  ( snapshotBumps
+  ( bumpAdvancedKey
+  , bumpReadKey
   , markBumpsSeen
   , versionsSeenWithoutBumps
   , typedValueTag
@@ -140,7 +141,11 @@ spec = describe "LangGraph.Channels.Checkpoint" $ do
       checkpointVersionsSeen bumped
         `shouldBe`
           Map.singleton "writer"
-            (Map.fromList [("items", VersionInt 4), (snapshotBumps, VersionInt 3)])
+            (Map.fromList
+               [ ("items", VersionInt 4)
+               , (bumpReadKey "items", VersionInt 3)
+               , (bumpAdvancedKey "items", VersionInt 4)
+               ])
       versionsSeenWithoutBumps bumped
         `shouldBe` Map.singleton "writer" (Map.singleton "items" (VersionInt 3))
     it "a bump from no version reaches the subscribers that never ran" $ do
@@ -153,8 +158,55 @@ spec = describe "LangGraph.Channels.Checkpoint" $ do
       checkpointVersionsSeen bumped
         `shouldBe`
           Map.singleton "reader"
-            (Map.fromList [("items", VersionInt 1), (snapshotBumps, VersionInt 1)])
+            (Map.fromList [("items", VersionInt 1), (bumpAdvancedKey "items", VersionInt 1)])
       versionsSeenWithoutBumps bumped `shouldBe` Map.empty
+    it "a node that read two bumped channels gets each version it really read" $ do
+      checkpoint <- emptyCheckpoint :: IO (Checkpoint TypedValue)
+      let checkpoint' = checkpoint
+            { checkpointChannelVersions = Map.fromList [("a", VersionInt 3), ("b", VersionInt 5)]
+            , checkpointVersionsSeen = Map.singleton "writer" (Map.fromList [("a", VersionInt 3), ("b", VersionInt 5)])
+            }
+          bumped =
+            markBumpsSeen
+              checkpoint'
+              (Map.fromList [("a", VersionInt 4), ("b", VersionInt 6)])
+              (Map.fromList [("a", Set.singleton "writer"), ("b", Set.singleton "writer")])
+      checkpointVersionsSeen bumped
+        `shouldBe`
+          Map.singleton "writer"
+            (Map.fromList
+               [ ("a", VersionInt 4)
+               , ("b", VersionInt 6)
+               , (bumpReadKey "a", VersionInt 3)
+               , (bumpReadKey "b", VersionInt 5)
+               , (bumpAdvancedKey "a", VersionInt 4)
+               , (bumpAdvancedKey "b", VersionInt 6)
+               ])
+      versionsSeenWithoutBumps bumped
+        `shouldBe` Map.singleton "writer" (Map.fromList [("a", VersionInt 3), ("b", VersionInt 5)])
+    it "a node that read one bumped channel and never ran the other drops the latter" $ do
+      checkpoint <- emptyCheckpoint :: IO (Checkpoint TypedValue)
+      let checkpoint' = checkpoint
+            { checkpointChannelVersions = Map.fromList [("a", VersionInt 3), ("b", VersionInt 5)]
+            , checkpointVersionsSeen = Map.singleton "writer" (Map.singleton "a" (VersionInt 3))
+            }
+          bumped =
+            markBumpsSeen
+              checkpoint'
+              (Map.fromList [("a", VersionInt 4), ("b", VersionInt 6)])
+              (Map.fromList [("a", Set.singleton "writer"), ("b", Set.singleton "writer")])
+      checkpointVersionsSeen bumped
+        `shouldBe`
+          Map.singleton "writer"
+            (Map.fromList
+               [ ("a", VersionInt 4)
+               , ("b", VersionInt 6)
+               , (bumpReadKey "a", VersionInt 3)
+               , (bumpAdvancedKey "a", VersionInt 4)
+               , (bumpAdvancedKey "b", VersionInt 6)
+               ])
+      versionsSeenWithoutBumps bumped
+        `shouldBe` Map.singleton "writer" (Map.singleton "a" (VersionInt 3))
   describe "a checkpoint built from channels" $ do
     it "channels become checkpoint values and a delta snapshot" $ do
       checkpoint <- emptyCheckpoint :: IO (Checkpoint TypedValue)

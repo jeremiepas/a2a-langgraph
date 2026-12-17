@@ -3,7 +3,6 @@
 -- Licensed under the MIT License; see LICENSE.
 --
 {-# LANGUAGE TypeFamilies #-}
-{-# LANGUAGE UndecidableInstances #-}
 
 -- | The ephemeral value channel.
 --

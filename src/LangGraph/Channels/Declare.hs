@@ -36,6 +36,7 @@ module LangGraph.Channels.Declare (
     restoreChans
   ) where
 
+import qualified Data.List as List
 import Data.Map (Map)
 import qualified Data.Map as Map
 import Data.Text (Text)
@@ -197,7 +198,7 @@ stepChannels spec updates =
 -- Each channel's value is placed in the state record; an empty channel places
 -- the declared initial value.
 assembleState :: StateSpec s u -> s
-assembleState spec = foldl' place (specInitial spec) (specFields spec)
+assembleState spec = List.foldl' place (specInitial spec) (specFields spec)
   where
     place state (SomeField f) =
       fieldSet f state (either (const (fieldInitial f)) id (fieldRead f (fieldChannel f)))

@@ -285,14 +285,12 @@ The channel layer holds the state of a graph run: one channel per field of the s
 the values a step writes to its field and applying them to the channel's current value. A channel
 reports whether it changed, its current value, and the stored form that the checkpoint layer persists,
 so a run can be resumed, replayed or forked. The channel layer is a port of the channels of `langgraph`,
-following `langgraph/channels` and `langgraph/pregel`. It lives in thirteen modules:
+following `langgraph/channels` and `langgraph/pregel`. It lives in twelve modules:
 
 - `LangGraph.Channels.Base`: the `Channel` class, its three associated types and its operations, and
   the default availability, copy, consume and finish.
 - `LangGraph.Channels`: the umbrella that re-exports the base class and the ten channel kinds.
-- `LangGraph.Channels.LastValue`: the last-value channel.
-- `LangGraph.Channels.LastValueAfterFinish`: the last-value channel that is available only after
-  finish.
+- `LangGraph.Channels.LastValue`: the last-value channel and its after-finish variant.
 - `LangGraph.Channels.Topic`: the topic channel that collects the values of a step.
 - `LangGraph.Channels.BinaryOperatorAggregate`: the binary-operator aggregate channel.
 - `LangGraph.Channels.EphemeralValue`: the ephemeral-value channel.

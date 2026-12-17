@@ -30,6 +30,8 @@ module LangGraph.Channels.Checkpoint
   , deltaChannelsOverwritten
   , createCheckpointPlanForUpdateStateApi
   , snapshotBumps
+  , bumpAdvancedKey
+  , bumpReadKey
   , markBumpsSeen
   , versionsSeenWithoutBumps
   , fetchDeltaHistories
@@ -500,19 +502,50 @@ createCheckpointPlanForUpdateStateApi
 -- A snapshot bump moves a channel's version forward so that the channel is
 -- re-serialized; the nodes that read the old version are then marked as having
 -- seen the new version, and the version they really read is kept under this
--- reserved key so that 'versionsSeenWithoutBumps' can restore it.
+-- reserved key so that 'versionsSeenWithoutBumps' can restore it. A node can
+-- be involved with several bumped channels, so each channel carries its own
+-- mark under this reserved prefix.
 snapshotBumps :: Text
 snapshotBumps = "__snapshot_bumps__"
+
+-- | The separator that joins the reserved key to a channel name in a bump
+-- mark key. Channel names carry neither separator, so the keys can't collide.
+bumpKeySep :: Text
+bumpKeySep = "|"
+
+-- | The terminator that joins the reserved key to a channel name in a bump
+-- read key.
+bumpKeyEnd :: Text
+bumpKeyEnd = ":"
+
+-- | The reserved key under which the new version of a bumped channel is kept,
+-- so that 'versionsSeenWithoutBumps' can tell a bumped channel apart from one
+-- the node read without a bump.
+bumpAdvancedKey :: Text -> Text
+bumpAdvancedKey channel = snapshotBumps <> bumpKeySep <> channel
+
+-- | The reserved key under which the version a node really read of a bumped
+-- channel is kept, so that 'versionsSeenWithoutBumps' can restore it.
+bumpReadKey :: Text -> Text
+bumpReadKey channel = snapshotBumps <> bumpKeyEnd <> channel
+
+-- | Whether a versions-seen key is a reserved bump mark key rather than a
+-- channel name.
+isBumpMarkKey :: Text -> Bool
+isBumpMarkKey key = Text.isPrefixOf snapshotBumps key
 
 -- | Mark the versions seen when a snapshot bumps a channel.
 --
 -- A snapshot bump moves the version of the given channels forward (the new
 -- versions are @channels@). For every node that read the old version of a
 -- bumped channel, the node is marked as having seen the new version and the
--- version it really read is kept under the reserved 'snapshotBumps' key. For
--- every node that triggers on a bumped channel but never ran, an entry is
+-- version it really read is kept under the reserved read key of the channel.
+-- For every node that triggers on a bumped channel but never ran, an entry is
 -- added so that the bump reaches the subscribers that never ran; such an entry
--- is flagged as never read, so that 'versionsSeenWithoutBumps' drops it.
+-- carries no read key, so that 'versionsSeenWithoutBumps' drops it. Every
+-- bumped channel a node is involved with carries the reserved advanced key,
+-- so that 'versionsSeenWithoutBumps' can tell a bumped channel apart from one
+-- the node read without a bump.
 --
 -- @triggers@ carries, keyed by channel name, the nodes that trigger on the
 -- channel; it is needed because the nodes that never ran have no entry in the
@@ -535,25 +568,20 @@ markBumpsSeen checkpoint channels triggers =
         (Set.fromList (Map.keys channels))
     -- The new versions seen of a node that ran: the bumped channels it read
     -- are marked as seen at the new version, and the version the node really
-    -- read is kept under the reserved 'snapshotBumps' key.
+    -- read is kept under the reserved read key of the channel.
     markSeen versions =
-      let bumped = [ (c, v) | (c, v) <- Map.toList versions, c `Set.member` bumpSet ]
-          realVersion = case [v | (_, v) <- bumped] of
-            [] -> Nothing
-            (v:_) -> Just v
-          marked =
-            foldr
-              (\(c, v) acc ->
-                Map.insert c (if c `Set.member` bumpSet then channels Map.! c else v) acc)
-              Map.empty
-              (Map.toList versions)
-      in case realVersion of
-        Just v -> Map.insert snapshotBumps v marked
-        Nothing -> marked
+      foldr
+        (\(c, v) acc ->
+          if c `Set.member` bumpSet
+            then Map.insert c (channels Map.! c) (Map.insert (bumpReadKey c) v acc)
+            else Map.insert c v acc)
+        Map.empty
+        (Map.toList versions)
     -- The new versions seen of a node: the versions it ran with, plus the
-    -- bumped channels it triggers on but never read. A node that never read
-    -- any bumped channel is flagged as never read (the reserved key holds the
-    -- new version), so that 'versionsSeenWithoutBumps' drops the entry.
+    -- bumped channels it triggers on but never read. A node that never read a
+    -- bumped channel gets the channel at the new version but no read key, so
+    -- that 'versionsSeenWithoutBumps' drops the entry; every bumped channel
+    -- the node is involved with gets the advanced key.
     versionsSeenOf node =
       let base = case Map.lookup node oldVersions of
                    Just v -> markSeen v
@@ -567,10 +595,14 @@ markBumpsSeen checkpoint channels triggers =
             ]
           withChannels =
             foldr (\c acc -> Map.insert c (channels Map.! c) acc) base neverRead
-      in case (Map.lookup snapshotBumps withChannels, neverRead) of
-        (Just _, _) -> withChannels
-        (Nothing, []) -> withChannels
-        (Nothing, c:_) -> Map.insert snapshotBumps (channels Map.! c) withChannels
+          involved =
+            (Map.keysSet base `Set.intersection` bumpSet) `Set.union` (Set.fromList neverRead)
+          marked =
+            foldr
+              (\c acc -> Map.insert (bumpAdvancedKey c) (channels Map.! c) acc)
+              withChannels
+              (Set.toList involved)
+      in marked
     -- The nodes to consider: the ones that ran and the ones that trigger on a
     -- channel.
     allNodes =
@@ -581,23 +613,24 @@ markBumpsSeen checkpoint channels triggers =
 -- | The versions seen, without the snapshot bumps.
 --
 -- The bumped channels are returned as the version the node really read (the
--- version kept under the reserved 'snapshotBumps' key), and the entries of a
--- node that never read a bumped channel disappear. The nodes whose versions
+-- version kept under the reserved read key of the channel), and the entries of
+-- a node that never read a bumped channel disappear. The nodes whose versions
 -- seen become empty are dropped.
 versionsSeenWithoutBumps :: Checkpoint v -> Map.Map Text ChannelVersions
 versionsSeenWithoutBumps checkpoint =
   Map.fromList [(n, m) | (n, v) <- Map.toList (checkpointVersionsSeen checkpoint), m <- [withoutBumps v], not (Map.null m)]
   where
     withoutBumps versions =
-      foldr (step (Map.lookup snapshotBumps versions)) Map.empty (Map.toList versions)
+      foldr step Map.empty (Map.toList versions)
       where
-        step reserved (c, v) acc
-          | c /= snapshotBumps =
-              case reserved of
-                Just r | r /= v -> Map.insert c r acc
-                Just _ -> acc
+        step (c, v) acc
+          | isBumpMarkKey c = acc
+          | otherwise =
+              case Map.lookup (bumpAdvancedKey c) versions of
+                Just _ -> case Map.lookup (bumpReadKey c) versions of
+                  Just r -> Map.insert c r acc
+                  Nothing -> acc
                 Nothing -> Map.insert c v acc
-          | otherwise = acc
 
 -- | Fetch the delta histories of every channel that needs one, in one call to
 -- the saver.

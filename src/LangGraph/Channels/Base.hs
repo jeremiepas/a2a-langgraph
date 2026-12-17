@@ -28,6 +28,7 @@ module LangGraph.Channels.Base (
     matchOverwrite
   ) where
 
+import qualified Data.List as List
 import LangGraph.Checkpoint.Serde.Base (SerdeType)
 import LangGraph.Errors (LangGraphError)
 import qualified LangGraph.Types as Types
@@ -118,7 +119,7 @@ class SerdeType (ChannelStored c) => Channel c where
   --
   -- The default applies each write as the step of its own, in order.
   channelReplay :: c -> [ChannelUpdate c] -> Either LangGraphError c
-  channelReplay channel updates = foldl' step (Right channel) updates
+  channelReplay channel updates = List.foldl' step (Right channel) updates
     where
       step current update = case current of
         Right ch -> case channelUpdate ch [update] of
