@@ -1,7 +1,9 @@
 module LangGraph.Channels.CheckpointSpec (spec) where
 
+import qualified Data.Map as Map
 import qualified Data.Set as Set
-import LangGraph.Channels.Checkpoint (typedValueTag)
+import LangGraph.Channels.Checkpoint (typedValueTag, emptyCheckpoint, copyCheckpoint)
+import LangGraph.Checkpoint.Base (Checkpoint (..))
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeError (..)
   , SerdeType (..)
@@ -25,3 +27,12 @@ spec = describe "LangGraph.Channels.Checkpoint" $ do
           typed = dumpsTyped value
       typedTag typed `shouldBe` typedValueTag
       (loadsTyped config typed :: Either SerdeError TypedValue) `shouldBe` Right value
+  describe "an empty checkpoint" $ do
+    it "has format version 4, empty maps and a copy that equals the original" $ do
+      checkpoint <- emptyCheckpoint :: IO (Checkpoint TypedValue)
+      let copy = copyCheckpoint checkpoint
+      checkpointVersion checkpoint `shouldBe` 4
+      checkpointValues checkpoint `shouldBe` Map.empty
+      checkpointChannelVersions checkpoint `shouldBe` Map.empty
+      checkpointVersionsSeen checkpoint `shouldBe` Map.empty
+      copy `shouldBe` checkpoint
