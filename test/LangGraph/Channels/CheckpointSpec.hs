@@ -1,7 +1,17 @@
+{-# LANGUAGE LambdaCase #-}
 module LangGraph.Channels.CheckpointSpec (spec) where
 
+import Data.Text (Text)
 import qualified Data.Map as Map
 import qualified Data.Set as Set
+import qualified Data.Text as Text
+import LangGraph.Channels.Base
+  ( Channel
+  , channelAvailable
+  , channelRead
+  , channelStored
+  , channelUpdate
+  )
 import LangGraph.Channels.Checkpoint
   ( snapshotBumps
   , markBumpsSeen
@@ -9,8 +19,17 @@ import LangGraph.Channels.Checkpoint
   , typedValueTag
   , emptyCheckpoint
   , copyCheckpoint
+  , ChannelEntry (..)
+  , CreateCheckpointOptions (..)
+  , createCheckpoint
   )
-import LangGraph.Checkpoint.Base (Checkpoint (..), ChannelVersion (..))
+import LangGraph.Channels.Delta (newDeltaChannel, deltaFrequency)
+import LangGraph.Channels.LastValue (newLastValue)
+import LangGraph.Checkpoint.Base
+  ( Checkpoint (..)
+  , CheckpointId (..)
+  , ChannelVersion (..)
+  )
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeError (..)
   , SerdeType (..)
@@ -21,7 +40,18 @@ import LangGraph.Checkpoint.Serde.Base
   , loadsTyped
   , withAllowedTags
   )
+import LangGraph.Checkpoint.Serde.JsonPlus ()
+import LangGraph.Checkpoint.Serde.Types (DeltaSnapshot (..))
+import qualified LangGraph.Types as Types
 import Test.Hspec (Spec, describe, it, shouldBe)
+
+-- | The reducer that appends the writes of a step to the current value.
+appendReducer :: [Text] -> [[Text]] -> [Text]
+appendReducer acc batch = acc ++ concat batch
+
+-- | The stored form of a channel, already encoded, or absent.
+storedOf :: Channel c => c -> Maybe TypedValue
+storedOf channel = fmap dumpsTyped (channelStored channel)
 
 -- | The tests of the @TypedValue@ serializer declared by the checkpoint
 -- module.
@@ -73,3 +103,72 @@ spec = describe "LangGraph.Channels.Checkpoint" $ do
           Map.singleton "reader"
             (Map.fromList [("items", VersionInt 1), (snapshotBumps, VersionInt 1)])
       versionsSeenWithoutBumps bumped `shouldBe` Map.empty
+  describe "a checkpoint built from channels" $ do
+    it "channels become checkpoint values and a delta snapshot" $ do
+      checkpoint <- emptyCheckpoint :: IO (Checkpoint TypedValue)
+      let
+        checkpoint' = checkpoint
+            { checkpointChannelVersions =
+                Map.fromList
+                  [ ("count", VersionInt 1)
+                  , ("items", VersionInt 3)
+                  ]
+            , checkpointVersionsSeen =
+                Map.singleton "node" (Map.singleton "count" (VersionInt 1))
+            }
+        countChannel =
+          case channelUpdate (newLastValue "count") [Types.ChannelUpdateValue (5 :: Int)] of
+            Right (channel, _) -> channel
+            Left failure -> error ("unexpected update error: " ++ show failure)
+        itemsChannel =
+          case channelUpdate (newDeltaChannel appendReducer [])
+               [ Types.ChannelUpdateValue ["a"]
+               , Types.ChannelUpdateValue ["b"]
+               ] of
+            Right (channel, _) -> channel
+            Left failure -> error ("unexpected update error: " ++ show failure)
+        countEntry = ChannelEntry
+          { entryName = "count"
+          , entryAvailable = channelAvailable countChannel
+          , entrySnapshotFreq = Nothing
+          , entryStored = storedOf countChannel
+          , entrySnapshot = Nothing
+          , entryIsOverwrite = \_ -> False
+          }
+        itemsEntry = ChannelEntry
+          { entryName = "items"
+          , entryAvailable = channelAvailable itemsChannel
+          , entrySnapshotFreq = Just (deltaFrequency itemsChannel)
+          , entryStored = storedOf itemsChannel
+          , entrySnapshot =
+              case channelRead itemsChannel of
+                Right value -> Just (dumpsTyped (DeltaSnapshot value))
+                Left failure -> error ("unexpected read error: " ++ show failure)
+          , entryIsOverwrite = \_ -> False
+          }
+        options = CreateCheckpointOptions
+          { createId = Nothing
+          , createUpdatedChannels = Just (Set.fromList ["items", "count"])
+          , createNextVersion = \case
+              Just (VersionInt number) -> VersionInt (number + 1)
+              _ -> VersionInt 1
+          , createSnapshotSet = Set.singleton "items"
+          , createStoredVersions = Just (Map.singleton "items" (VersionInt 3))
+          , createTriggers = Map.empty
+          }
+      built <- createCheckpoint
+        checkpoint'
+        (Map.fromList [("count", countEntry), ("items", itemsEntry)])
+        2
+        options
+      checkpointVersion built `shouldBe` 4
+      Map.lookup "count" (checkpointValues built)
+        `shouldBe` Just (dumpsTyped (5 :: Int))
+      Map.lookup "items" (checkpointValues built)
+        `shouldBe` Just (dumpsTyped (DeltaSnapshot (["a", "b"] :: [Text])))
+      checkpointChannelVersions built
+        `shouldBe` Map.fromList [("count", VersionInt 1), ("items", VersionInt 4)]
+      checkpointVersionsSeen built
+        `shouldBe` Map.singleton "node" (Map.singleton "count" (VersionInt 1))
+      checkpointUpdatedChannels built `shouldBe` Just ["count", "items"]
+      Text.splitOn "-" (unCheckpointId (checkpointId built)) !! 3 `shouldBe` "8002"

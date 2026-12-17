@@ -17,6 +17,9 @@ module LangGraph.Channels.Checkpoint
   ( typedValueTag
   , emptyCheckpoint
   , copyCheckpoint
+  , ChannelEntry (..)
+  , CreateCheckpointOptions (..)
+  , createCheckpoint
   , snapshotBumps
   , markBumpsSeen
   , versionsSeenWithoutBumps
@@ -26,7 +29,12 @@ import Data.Text (Text)
 import qualified Data.Map as Map
 import qualified Data.Set as Set
 import Data.Time.Clock (getCurrentTime)
-import LangGraph.Checkpoint.Base (Checkpoint (..), ChannelVersions)
+import LangGraph.Checkpoint.Base
+  ( Checkpoint (..)
+  , CheckpointId
+  , ChannelVersion
+  , ChannelVersions
+  )
 import LangGraph.Checkpoint.Id (newCheckpointId)
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeType (..)
@@ -65,6 +73,158 @@ emptyCheckpoint = do
 -- A checkpoint is an immutable value, so the copy is as safe as the original.
 copyCheckpoint :: Checkpoint v -> Checkpoint v
 copyCheckpoint = id
+
+-- | One live channel of a step, as seen by the checkpoint builder.
+--
+-- The stored form and the snapshot are already encoded as 'TypedValue': the
+-- stored form is the channel's checkpoint, absent when the channel is empty or
+-- is a delta channel, and the snapshot is a delta snapshot blob, present only
+-- for the delta channels in the snapshot set. 'entryIsOverwrite' decodes a
+-- stored write and reports whether it matches an overwrite.
+data ChannelEntry = ChannelEntry
+  { -- | The name of the channel.
+    entryName :: Text
+  , -- | Whether the channel is available, i.e. has a value.
+    entryAvailable :: Bool
+  , -- | The snapshot frequency of a delta channel, 'Nothing' otherwise.
+    entrySnapshotFreq :: Maybe Int
+  , -- | The stored form of the channel, already encoded, or absent.
+    entryStored :: Maybe TypedValue
+  , -- | The snapshot blob of a delta channel in the snapshot set, or absent.
+    entrySnapshot :: Maybe TypedValue
+  , -- | Whether a stored write is an overwrite: decode the write and match the
+    --   overwrite.
+    entryIsOverwrite :: TypedValue -> Bool
+  }
+
+-- | A channel entry is shown by its fields, except the overwrite matcher, which
+-- is a function.
+instance Show ChannelEntry where
+  show entry =
+    "ChannelEntry {entryName = "
+      <> show (entryName entry)
+      <> ", entryAvailable = "
+      <> show (entryAvailable entry)
+      <> ", entrySnapshotFreq = "
+      <> show (entrySnapshotFreq entry)
+      <> ", entryStored = "
+      <> show (entryStored entry)
+      <> ", entrySnapshot = "
+      <> show (entrySnapshot entry)
+      <> "}"
+
+-- | The options of 'createCheckpoint'.
+data CreateCheckpointOptions = CreateCheckpointOptions
+  { -- | The identifier of the new checkpoint, or a fresh one.
+    createId :: Maybe CheckpointId
+  , -- | The channels updated by this checkpoint, or none.
+    createUpdatedChannels :: Maybe (Set.Set Text)
+  , -- | The next version of a channel from its current version, 'Nothing' when
+    --   the channel had no version yet.
+    createNextVersion :: Maybe ChannelVersion -> ChannelVersion
+  , -- | The channels to snapshot in this checkpoint.
+    createSnapshotSet :: Set.Set Text
+  , -- | The channel versions of the last checkpoint the saver stored.
+    createStoredVersions :: Maybe ChannelVersions
+  , -- | The nodes that trigger on each channel.
+    createTriggers :: Map.Map Text [Text]
+  }
+
+-- | The options are shown by their fields, except the next version, which is a
+-- function.
+instance Show CreateCheckpointOptions where
+  show options =
+    "CreateCheckpointOptions {createId = "
+      <> show (createId options)
+      <> ", createUpdatedChannels = "
+      <> show (createUpdatedChannels options)
+      <> ", createSnapshotSet = "
+      <> show (createSnapshotSet options)
+      <> ", createStoredVersions = "
+      <> show (createStoredVersions options)
+      <> ", createTriggers = "
+      <> show (createTriggers options)
+      <> "}"
+
+-- | Build a new checkpoint from the previous checkpoint and the live channels.
+--
+-- The previous channel versions are kept and each channel contributes its
+-- stored form to the checkpoint values, absent ones omitted. Every channel in
+-- the snapshot set is written with its snapshot blob; a snapshotted channel
+-- whose version has not moved since the last stored checkpoint is bumped so
+-- that a snapshot without a write still stores a blob, and a never-written
+-- channel in the snapshot set gets a first version and its snapshot, because
+-- a forced snapshot must still stop the ancestor walk. Each bump is marked as
+-- seen for the nodes that read the old version through 'markBumpsSeen'. The
+-- updated channel names are carried sorted, and the identifier is the given
+-- one or a time-sorting one built with the step as clock sequence.
+createCheckpoint
+  :: Checkpoint TypedValue
+  -> Map.Map Text ChannelEntry
+  -> Int
+  -> CreateCheckpointOptions
+  -> IO (Checkpoint TypedValue)
+createCheckpoint checkpoint channels step options = do
+  newId <-
+    case createId options of
+      Just given -> pure given
+      Nothing -> newCheckpointId (Just step)
+  timestamp <- getCurrentTime
+  pure
+    Checkpoint
+      { checkpointVersion = 4
+      , checkpointId = newId
+      , checkpointTimestamp = timestamp
+      , checkpointValues = newValues
+      , checkpointChannelVersions = newVersions
+      , checkpointVersionsSeen =
+          checkpointVersionsSeen
+            (markBumpsSeen
+              checkpoint
+              bumpVersions
+              (Map.map Set.fromList (createTriggers options)))
+      , checkpointUpdatedChannels =
+          case createUpdatedChannels options of
+            Nothing -> Nothing
+            Just set -> Just (Set.toList set)
+      }
+  where
+    oldVersions = checkpointChannelVersions checkpoint
+    (newValues, newVersions, bumpVersions) =
+      Map.foldlWithKey' stepChannel (Map.empty, oldVersions, Map.empty) channels
+    stepChannel (values, versions, bumps) name entry
+      | not (name `Map.member` oldVersions) =
+          -- A forced snapshot of a never-written channel still has to land to
+          -- stop the ancestor walk, and `put` only stores blobs for versioned
+          -- channels.
+          case (name `Set.member` createSnapshotSet options, entrySnapshot entry) of
+            (True, Just snapshot) ->
+              let newVersion = createNextVersion options Nothing
+               in (Map.insert name snapshot values,
+                   Map.insert name newVersion versions,
+                   Map.insert name newVersion bumps)
+            _ -> (values, versions, bumps)
+      | otherwise =
+          if name `Set.member` createSnapshotSet options
+            then
+              -- `put` only stores a blob for a channel whose version moved, so
+              -- snapshotting a channel this step did not write needs a bump:
+              -- exit mode reaching the cadence on a superstep that skipped the
+              -- channel, and a fork's first checkpoint.
+              let old = Map.lookup name oldVersions
+              in case (entrySnapshot entry, createStoredVersions options, old) of
+                (Just snapshot, Just stored, Just oldVersion)
+                  | Map.lookup name stored == Just oldVersion ->
+                      let newVersion = createNextVersion options (Just oldVersion)
+                       in (Map.insert name snapshot values,
+                           Map.insert name newVersion versions,
+                           Map.insert name newVersion bumps)
+                (Just snapshot, _, _) -> (Map.insert name snapshot values, versions, bumps)
+                (Nothing, _, _) -> (values, versions, bumps)
+            else
+              case entryStored entry of
+                Just stored -> (Map.insert name stored values, versions, bumps)
+                Nothing -> (values, versions, bumps)
 
 -- | The reserved versions-seen key under which the version a node really read
 -- is kept when a snapshot bump records the new version of a channel.
