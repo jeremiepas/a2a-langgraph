@@ -13,11 +13,20 @@
 -- snapshot bumps a channel, and 'channelsFromCheckpoint' restores channels
 -- from a checkpoint, replaying the delta history of the channels that need
 -- it. It mirrors @langgraph/pregel/_checkpoint.py@.
-module LangGraph.Channels.Checkpoint (typedValueTag, emptyCheckpoint, copyCheckpoint) where
+module LangGraph.Channels.Checkpoint
+  ( typedValueTag
+  , emptyCheckpoint
+  , copyCheckpoint
+  , snapshotBumps
+  , markBumpsSeen
+  , versionsSeenWithoutBumps
+  ) where
 
+import Data.Text (Text)
 import qualified Data.Map as Map
+import qualified Data.Set as Set
 import Data.Time.Clock (getCurrentTime)
-import LangGraph.Checkpoint.Base (Checkpoint (..))
+import LangGraph.Checkpoint.Base (Checkpoint (..), ChannelVersions)
 import LangGraph.Checkpoint.Id (newCheckpointId)
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeType (..)
@@ -56,6 +65,111 @@ emptyCheckpoint = do
 -- A checkpoint is an immutable value, so the copy is as safe as the original.
 copyCheckpoint :: Checkpoint v -> Checkpoint v
 copyCheckpoint = id
+
+-- | The reserved versions-seen key under which the version a node really read
+-- is kept when a snapshot bump records the new version of a channel.
+--
+-- A snapshot bump moves a channel's version forward so that the channel is
+-- re-serialized; the nodes that read the old version are then marked as having
+-- seen the new version, and the version they really read is kept under this
+-- reserved key so that 'versionsSeenWithoutBumps' can restore it.
+snapshotBumps :: Text
+snapshotBumps = "__snapshot_bumps__"
+
+-- | Mark the versions seen when a snapshot bumps a channel.
+--
+-- A snapshot bump moves the version of the given channels forward (the new
+-- versions are @channels@). For every node that read the old version of a
+-- bumped channel, the node is marked as having seen the new version and the
+-- version it really read is kept under the reserved 'snapshotBumps' key. For
+-- every node that triggers on a bumped channel but never ran, an entry is
+-- added so that the bump reaches the subscribers that never ran; such an entry
+-- is flagged as never read, so that 'versionsSeenWithoutBumps' drops it.
+--
+-- @triggers@ carries, keyed by channel name, the nodes that trigger on the
+-- channel; it is needed because the nodes that never ran have no entry in the
+-- versions seen and can only be found this way.
+markBumpsSeen
+  :: Checkpoint v
+  -> ChannelVersions
+  -> Map.Map Text (Set.Set Text)
+  -> Checkpoint v
+markBumpsSeen checkpoint channels triggers =
+  checkpoint { checkpointVersionsSeen = newVersionsSeen }
+  where
+    oldVersions = checkpointVersionsSeen checkpoint
+    oldChannelVersions = checkpointChannelVersions checkpoint
+    -- The channels whose version moved forward by the bump, or that were not
+    -- present before.
+    bumpSet =
+      Set.filter
+        (\c -> Map.lookup c oldChannelVersions /= Just (channels Map.! c))
+        (Set.fromList (Map.keys channels))
+    -- The new versions seen of a node that ran: the bumped channels it read
+    -- are marked as seen at the new version, and the version the node really
+    -- read is kept under the reserved 'snapshotBumps' key.
+    markSeen versions =
+      let bumped = [ (c, v) | (c, v) <- Map.toList versions, c `Set.member` bumpSet ]
+          realVersion = case [v | (_, v) <- bumped] of
+            [] -> Nothing
+            (v:_) -> Just v
+          marked =
+            foldr
+              (\(c, v) acc ->
+                Map.insert c (if c `Set.member` bumpSet then channels Map.! c else v) acc)
+              Map.empty
+              (Map.toList versions)
+      in case realVersion of
+        Just v -> Map.insert snapshotBumps v marked
+        Nothing -> marked
+    -- The new versions seen of a node: the versions it ran with, plus the
+    -- bumped channels it triggers on but never read. A node that never read
+    -- any bumped channel is flagged as never read (the reserved key holds the
+    -- new version), so that 'versionsSeenWithoutBumps' drops the entry.
+    versionsSeenOf node =
+      let base = case Map.lookup node oldVersions of
+                   Just v -> markSeen v
+                   Nothing -> Map.empty
+          neverRead =
+            [ c
+              | (c, nodes) <- Map.toList triggers
+              , c `Set.member` bumpSet
+              , node `Set.member` nodes
+              , not (Map.member c base)
+            ]
+          withChannels =
+            foldr (\c acc -> Map.insert c (channels Map.! c) acc) base neverRead
+      in case (Map.lookup snapshotBumps withChannels, neverRead) of
+        (Just _, _) -> withChannels
+        (Nothing, []) -> withChannels
+        (Nothing, c:_) -> Map.insert snapshotBumps (channels Map.! c) withChannels
+    -- The nodes to consider: the ones that ran and the ones that trigger on a
+    -- channel.
+    allNodes =
+      Set.union (Map.keysSet oldVersions) (foldr Set.union Set.empty (Map.elems triggers))
+    newVersionsSeen =
+      Map.fromList [(n, m) | n <- Set.toList allNodes, m <- [versionsSeenOf n], not (Map.null m)]
+
+-- | The versions seen, without the snapshot bumps.
+--
+-- The bumped channels are returned as the version the node really read (the
+-- version kept under the reserved 'snapshotBumps' key), and the entries of a
+-- node that never read a bumped channel disappear. The nodes whose versions
+-- seen become empty are dropped.
+versionsSeenWithoutBumps :: Checkpoint v -> Map.Map Text ChannelVersions
+versionsSeenWithoutBumps checkpoint =
+  Map.fromList [(n, m) | (n, v) <- Map.toList (checkpointVersionsSeen checkpoint), m <- [withoutBumps v], not (Map.null m)]
+  where
+    withoutBumps versions =
+      foldr (step (Map.lookup snapshotBumps versions)) Map.empty (Map.toList versions)
+      where
+        step reserved (c, v) acc
+          | c /= snapshotBumps =
+              case reserved of
+                Just r | r /= v -> Map.insert c r acc
+                Just _ -> acc
+                Nothing -> Map.insert c v acc
+          | otherwise = acc
 
 -- | A @TypedValue@ serializes as its inner tag and its payload under the
 -- @TypedValue@ tag.
