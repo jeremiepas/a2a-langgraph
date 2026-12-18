@@ -389,6 +389,7 @@ test-suite spec
                   , LangGraph.Interrupt.InterruptSpec
                   , LangGraph.LicenseSpec
                   , LangGraph.Pregel.LicenseSpec
+                  , LangGraph.Pregel.NodeSpec
                   , LangGraph.Retry.RetrySpec
                   , LangGraph.Store.BaseStoreSpec
                   , LangGraph.Store.EmbedSpec
