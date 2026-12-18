@@ -122,6 +122,7 @@ import LangGraph.Checkpoint.Serde.SerdeSpec qualified as SerdeSpec
 import LangGraph.ErrorsSpec qualified as ErrorsSpec
 import LangGraph.Interrupt.InterruptSpec qualified as InterruptSpec
 import LangGraph.LicenseSpec qualified as LicenseSpec
+import LangGraph.Pregel.CallSpec qualified as PregelCallSpec
 import LangGraph.Retry.RetrySpec qualified as RetrySpec
 import LangGraph.Store.BaseStoreSpec qualified as BaseStoreSpec
 import LangGraph.Store.EmbedSpec qualified as EmbedSpec
@@ -280,6 +281,7 @@ main = hspec $ do
   ErrorsSpec.spec
   InterruptSpec.spec
   LicenseSpec.spec
+  PregelCallSpec.spec
   RetrySpec.spec
   BaseStoreSpec.spec
   EmbedSpec.spec

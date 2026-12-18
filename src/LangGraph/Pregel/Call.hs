@@ -10,4 +10,110 @@
 -- without warranty of any kind.
 --
 -- | The calls of functional-API tasks and the reuse of their saved results.
-module LangGraph.Pregel.Call () where
+module LangGraph.Pregel.Call
+  ( TaskOptions (..)
+  , Task (..)
+  , Future
+  , Call (..)
+  , CallFn
+  , CallOutsideGraph (..)
+  , taskOptions
+  , mkTask
+  , taskIdentifier
+  , newFuture
+  , awaitFuture
+  , call
+  ) where
+
+import Control.Concurrent (forkIO)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
+import Control.Exception (Exception (displayException), SomeException, throwIO, try)
+import Data.Text (Text)
+import LangGraph.Types (CachePolicy, RetryPolicy, TimeoutPolicy, Value)
+
+-- | The options of a task: an optional explicit name, the retry policies, the
+-- cache policy and the timeout policy.
+data TaskOptions = TaskOptions
+  { -- | The name reported in the stream; when absent the task label is used.
+    taskName :: Maybe Text
+  , -- | The retry policies of the task, tried in order.
+    taskRetryPolicies :: [RetryPolicy]
+  , -- | The cache policy of the task, if any.
+    taskCachePolicy :: Maybe CachePolicy
+  , -- | The timeout policy applied to each attempt of the task, if any.
+    taskTimeout :: Maybe TimeoutPolicy
+  }
+
+-- | A task: a function from its input to an @IO@ result, the label the caller
+-- supplies in place of the Python function name, and its options.
+data Task = Task
+  { -- | The label of the task, used when the options carry no explicit name.
+    taskLabel :: Text
+  , -- | The body of the task.
+    taskBody :: Value -> IO Value
+  , -- | The options of the task.
+    taskOpts :: TaskOptions
+  }
+
+-- | A pending task result: awaiting it gives the result of the task body.
+newtype Future = Future (IO Value)
+
+-- | A call of a task on an input: what the loop receives from 'call'.
+data Call = Call
+  { -- | The task called.
+    callTask :: Task
+  , -- | The input the task is called with.
+    callInput :: Value
+  }
+
+-- | The call function the loop configures: it schedules a call and returns
+-- its future immediately.
+type CallFn = Call -> IO Future
+
+-- | The error raised by 'call' outside an entrypoint or a graph, where the
+-- task would otherwise run unrecorded.
+data CallOutsideGraph = CallOutsideGraph
+  deriving stock (Eq, Show)
+
+-- | The message follows the Python @RuntimeError@ of @call@.
+instance Exception CallOutsideGraph where
+  displayException CallOutsideGraph =
+    "Cannot call a task outside an entrypoint or a graph: no call function is configured"
+
+-- | Task options with no name, retry policy, cache policy or timeout.
+taskOptions :: TaskOptions
+taskOptions =
+  TaskOptions
+    { taskName = Nothing
+    , taskRetryPolicies = []
+    , taskCachePolicy = Nothing
+    , taskTimeout = Nothing
+    }
+
+-- | A task with the given label and body and the default options.
+mkTask :: Text -> (Value -> IO Value) -> Task
+mkTask label body = Task {taskLabel = label, taskBody = body, taskOpts = taskOptions}
+
+-- | The identifier of a task: the explicit name when one is given, otherwise
+-- the label the caller supplied. It is the name reported in the stream.
+taskIdentifier :: Task -> Text
+taskIdentifier task = maybe (taskLabel task) id (taskName (taskOpts task))
+
+-- | Run an action in a separate thread and return its future at once. An
+-- exception of the action is raised again by 'awaitFuture'.
+newFuture :: IO Value -> IO Future
+newFuture action = do
+  slot <- newEmptyMVar
+  _ <- forkIO (try action >>= putMVar slot)
+  pure (Future (readMVar slot >>= either (throwIO :: SomeException -> IO Value) pure))
+
+-- | Wait for a future and return the result of its task.
+awaitFuture :: Future -> IO Value
+awaitFuture (Future wait) = wait
+
+-- | Call a task through the call function and return its future immediately.
+-- Without a call function it throws 'CallOutsideGraph' rather than run the
+-- body unrecorded.
+call :: Maybe CallFn -> Task -> Value -> IO Future
+call Nothing _ _ = throwIO CallOutsideGraph
+call (Just callFn) task input = callFn Call {callTask = task, callInput = input}
