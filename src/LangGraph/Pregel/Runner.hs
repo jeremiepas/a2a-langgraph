@@ -16,17 +16,26 @@ module LangGraph.Pregel.Runner
   ( PregelExecutableTask (..)
   , TickOptions (..)
   , PregelRunner (..)
+  , FailedTask (..)
+  , TaskGroup (..)
+  , newTaskGroup
+  , groupShouldStop
+  , awaitNextTask
+  , awaitTaskGroup
   ) where
 
+import Control.Exception (SomeException, fromException)
 import Data.IORef (IORef)
 import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
-import LangGraph.Concurrency (AsyncHandle)
+import LangGraph.Concurrency (AsyncHandle (..),WaitOutcome (..), waitAny)
+import LangGraph.Errors (LangGraphError (..))
 import LangGraph.Pregel.Call (Call)
 import LangGraph.Pregel.Executor (SubmitFlags)
 import LangGraph.Pregel.Node (NodeBody, NodeWriter)
 import LangGraph.Types
   ( CacheKey
+  , GraphError (..)
   , PathSegment
   , RetryPolicy
   , RunConfig
@@ -92,3 +101,77 @@ data PregelRunner = PregelRunner
   , -- | Called with the name of a node when one of its tasks has finished.
     runnerNodeFinished :: Maybe (Text -> IO ())
   }
+
+-- | A task of the group that failed: its identifier, the failure and whether a
+-- node error handler has taken the failure over.
+data FailedTask = FailedTask
+  { -- | The identifier of the task.
+    failedTaskId :: Text
+  , -- | The failure the task raised.
+    failedError :: SomeException
+  , -- | Whether a node error handler has taken the failure over.
+    failedHandled :: Bool
+  }
+  deriving (Show)
+
+-- | The tasks of one step, in three sets, replacing the Python @FuturesDict@: the
+-- tasks still running, the tasks that finished without failing (a cancelled task
+-- is one of them) and the tasks that failed.
+data TaskGroup = TaskGroup
+  { -- | The tasks still running, with their handles.
+    groupPending :: [(Text, AsyncHandle ())]
+  , -- | The identifiers of the tasks that finished without failing.
+    groupDone :: [Text]
+  , -- | The tasks that failed, in the order the failures were seen.
+    groupFailed :: [FailedTask]
+  }
+
+-- | A group whose tasks are all pending.
+newTaskGroup :: [(Text, AsyncHandle ())] -> TaskGroup
+newTaskGroup pending = TaskGroup {groupPending = pending, groupDone = [], groupFailed = []}
+
+-- | Whether the runner must stop waiting for the other tasks: a task failed with
+-- an error that is neither an interrupt or another bubble-up signal nor taken
+-- over by a node error handler. It follows @_should_stop_others@.
+groupShouldStop :: TaskGroup -> Bool
+groupShouldStop group = any stops (groupFailed group)
+  where
+    stops f = not (failedHandled f) && not (isBubbleUp (failedError f))
+
+-- | Whether an exception is an interrupt or another bubble-up signal.
+isBubbleUp :: SomeException -> Bool
+isBubbleUp e =
+  maybe False isInterrupt (fromException e) || maybe False isParentCommand (fromException e)
+  where
+    isInterrupt (GraphInterrupt _) = True
+    isInterrupt _ = False
+    isParentCommand (ParentCommand _) = True
+    isParentCommand _ = False
+
+-- | Wait until one pending task finishes and move it to the done or the failed
+-- set; the function tells whether a failure has been handled. A group with no
+-- pending task is returned unchanged.
+awaitNextTask :: (Text -> SomeException -> Bool) -> TaskGroup -> IO TaskGroup
+awaitNextTask _ group@TaskGroup {groupPending = []} = pure group
+awaitNextTask handled group = do
+  (finished, outcome) <- waitAny (map snd (groupPending group))
+  let isFinished = (== handleAsync finished) . handleAsync . snd
+      (ours, rest) = span' isFinished (groupPending group)
+      ident = maybe "" fst (safeHead ours)
+      group' = group {groupPending = rest}
+  pure $ case outcome of
+    Failed err ->
+      group' {groupFailed = groupFailed group' ++ [FailedTask ident err (handled ident err)]}
+    _ -> group' {groupDone = groupDone group' ++ [ident]}
+  where
+    span' p xs = (filter p xs, filter (not . p) xs)
+    safeHead (x : _) = Just x
+    safeHead [] = Nothing
+
+-- | Wait for the tasks of the group until none is pending or 'groupShouldStop'
+-- holds. A failure that stops the others gives control back at once, with the
+-- other tasks still pending; a handled failure and an interrupt do not.
+awaitTaskGroup :: (Text -> SomeException -> Bool) -> TaskGroup -> IO TaskGroup
+awaitTaskGroup handled group
+  | null (groupPending group) || groupShouldStop group = pure group
+  | otherwise = awaitNextTask handled group >>= awaitTaskGroup handled

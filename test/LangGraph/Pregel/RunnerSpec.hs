@@ -2,6 +2,9 @@
 
 module LangGraph.Pregel.RunnerSpec (spec) where
 
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.MVar (newEmptyMVar, takeMVar)
+import Control.Exception (throwIO, toException)
 import Data.Aeson qualified as Aeson
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Maybe (isJust, isNothing)
@@ -9,9 +12,18 @@ import Data.Text (Text)
 import LangGraph.Concurrency (waitAsync)
 import LangGraph.Pregel.Executor (SubmitFlags (..), withBackgroundExecutor)
 import LangGraph.Pregel.Node (NodeResult (..))
-import LangGraph.Pregel.Runner (PregelExecutableTask (..), PregelRunner (..), TickOptions (..))
+import LangGraph.Pregel.Runner
+  ( FailedTask (..)
+  , PregelExecutableTask (..)
+  , PregelRunner (..)
+  , TaskGroup (..)
+  , TickOptions (..)
+  , awaitTaskGroup
+  , groupShouldStop
+  , newTaskGroup
+  )
 import LangGraph.Retry (defaultRetryPolicy)
-import LangGraph.Types (CacheKey (..), PathSegment (..), RetryPolicy (..), configTags)
+import LangGraph.Types (CacheKey (..), GraphError (..), PathSegment (..), RetryPolicy (..), configTags)
 import LangGraph.Types.Config (defaultRunConfig)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn)
 
@@ -99,3 +111,39 @@ spec = describe "LangGraph.Pregel.Runner" $ do
         `shouldReturn` 7
       readIORef written `shouldReturn` [("id", [("c", Aeson.Null)])]
       readIORef finished `shouldReturn` ["node"]
+  describe "TaskGroup" $ do
+    let fail1 = FailedTask "t" (toException (userError "bad")) False
+        interrupt1 = FailedTask "t" (toException (GraphInterrupt [])) False
+        handled1 = FailedTask "t" (toException (userError "bad")) True
+        withFailed fs = (newTaskGroup []) {groupFailed = fs}
+    it "does not stop without a failure" $
+      groupShouldStop (withFailed []) `shouldBe` False
+    it "stops on one failure" $
+      groupShouldStop (withFailed [fail1]) `shouldBe` True
+    it "does not stop on an interrupt" $
+      groupShouldStop (withFailed [interrupt1]) `shouldBe` False
+    it "stops on an interrupt plus a failure" $
+      groupShouldStop (withFailed [interrupt1, fail1]) `shouldBe` True
+    it "does not stop on a handled failure" $
+      groupShouldStop (withFailed [handled1]) `shouldBe` False
+    it "a failed task wakes the waiter before the others finish" $ do
+      gate <- newEmptyMVar
+      withBackgroundExecutor
+        ( \submit -> do
+            bad <- submit (SubmitFlags False False) (throwIO (userError "bad") :: IO ())
+            slow <- submit (SubmitFlags True False) (takeMVar gate)
+            group <- awaitTaskGroup (\_ _ -> False) (newTaskGroup [("bad", bad), ("slow", slow)])
+            map failedTaskId (groupFailed group) `shouldBe` ["bad"]
+            map fst (groupPending group) `shouldBe` ["slow"]
+            groupDone group `shouldBe` []
+        )
+    it "a handled failure waits for all tasks" $
+      withBackgroundExecutor
+        ( \submit -> do
+            bad <- submit (SubmitFlags False False) (throwIO (userError "bad") :: IO ())
+            slow <- submit (SubmitFlags False False) (threadDelay 100000)
+            group <- awaitTaskGroup (\_ _ -> True) (newTaskGroup [("bad", bad), ("slow", slow)])
+            map failedTaskId (groupFailed group) `shouldBe` ["bad"]
+            map fst (groupPending group) `shouldBe` []
+            groupDone group `shouldBe` ["slow"]
+        )
