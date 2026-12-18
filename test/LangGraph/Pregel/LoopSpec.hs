@@ -1,7 +1,21 @@
 module LangGraph.Pregel.LoopSpec (spec) where
 
+import Data.Aeson qualified as Aeson
+import Data.Aeson.Types qualified as Aeson
 import Data.Map qualified as Map
-import LangGraph.Channels.Checkpoint (emptyCheckpoint)
+import Data.Maybe (fromMaybe)
+import Data.Proxy (Proxy (..))
+import Data.Text (Text)
+import LangGraph.Channels.BinaryOperatorAggregate (BinaryOperatorAggregate, newBinaryOperatorAggregate)
+import LangGraph.Channels.Base (channelStored)
+import LangGraph.Channels.LastValue (LastValue, newLastValue)
+import LangGraph.Channels.Checkpoint (ChannelRestoreSpec (..), SomeChannel (..), emptyCheckpoint)
+import LangGraph.Checkpoint.Serde.Base (defaultSerdeConfig, dumpsTyped, loadsTyped, serdeTags)
+import LangGraph.Errors (LangGraphError (EmptyChannel))
+import LangGraph.Pregel.Algo (PregelTaskWrites (..), WritesSource (..), pullPath)
+import LangGraph.Pregel.Graph (RunStart (..))
+import LangGraph.Pregel.IO (ChannelSelector (..))
+import LangGraph.Types (ChannelUpdate (..), Command (..), Goto (..))
 import LangGraph.Checkpoint.Base
   ( Checkpoint (..)
   , CheckpointConfig (..)
@@ -12,17 +26,18 @@ import LangGraph.Checkpoint.Base
   , ThreadId (..)
   , checkpointSerdeConfig
   , rootConfig
+  , withAllowlist
   )
 import LangGraph.Checkpoint.Memory (memoryCheckpointSaver, newMemorySaver)
 import LangGraph.Checkpoint.Serde.JsonPlus ()
 import LangGraph.Checkpoint.Serde.Types ()
 import LangGraph.Pregel.Loop
 import LangGraph.Types (Value)
-import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldReturn)
 
 -- | The tests of the checkpoint-driven loop.
 spec :: Spec
-spec = describe "LangGraph.Pregel.Loop" $
+spec = describe "LangGraph.Pregel.Loop" $ do
   describe "withLoop" $ do
     it "starts from an empty checkpoint when the thread has none" $ do
       saver <- newSaver
@@ -49,9 +64,89 @@ spec = describe "LangGraph.Pregel.Loop" $
         loopStep loop >>= (`shouldBe` 1)
         meta <- loopMetadata loop
         metadataStep meta `shouldBe` Just 0
+  describe "the resume decision" $ do
+    it "resumes on a present checkpoint with an absent input, a Command or a repeated run identifier" $ do
+      isResuming True NoInput Nothing Nothing `shouldBe` True
+      isResuming True (InputCommand (Command Nothing Nothing Nothing (GotoNodes []))) Nothing Nothing `shouldBe` True
+      isResuming True (InputValue (Aeson.Number 1)) (Just "r") (Just "r") `shouldBe` True
+      isResuming True (InputValue (Aeson.Number 1)) (Just "r") (Just "s") `shouldBe` False
+      isResuming True (InputValue (Aeson.Number 1)) Nothing Nothing `shouldBe` False
+      isResuming False NoInput Nothing Nothing `shouldBe` False
+    it "a resume marks every channel version as seen by __interrupt__" $ do
+      saver <- newSaver
+      _ <- invoke saver "r" 2
+      withLoop (LoopOptions saver (rootConfig (ThreadId "r"))) $ \loop -> do
+        start <- loopFirst loop (firstOptions NoInput)
+        start `shouldBe` StartResume
+        checkpoint <- loopCheckpoint loop
+        Map.lookup "__interrupt__" (checkpointVersionsSeen checkpoint)
+          `shouldBe` Just (checkpointChannelVersions checkpoint)
+    it "a second invocation on the same thread continues the state" $ do
+      saver <- newSaver
+      first <- invoke saver "1" 2
+      second <- invoke saver "1" 3
+      other <- invoke saver "2" 5
+      (first, second, other) `shouldBe` (2, 5, 5)
+      totalOf saver "1" `shouldReturn` Just (Aeson.Number 7)
+      totalOf saver "2" `shouldReturn` Just (Aeson.Number 5)
   where
+    decodeInt :: Value -> Either LangGraphError Int
+    decodeInt v = case Aeson.fromJSON v of
+      Aeson.Success n -> Right n
+      Aeson.Error _ -> Left EmptyChannel
+    channelSpecs :: [SomeChannel Value]
+    channelSpecs =
+      [ SomeChannel
+          ChannelRestoreSpec
+            { restoreName = "input"
+            , restoreChannel = newLastValue "input" :: LastValue Int
+            , restoreNeedsHistory = False
+            , restoreDecodeStored = decodeInt
+            , restoreDecodeWrite = fmap ChannelUpdateValue . decodeInt
+            }
+      , SomeChannel
+          ChannelRestoreSpec
+            { restoreName = "total"
+            , restoreChannel = newBinaryOperatorAggregate (+) Nothing :: BinaryOperatorAggregate Int
+            , restoreNeedsHistory = False
+            , restoreDecodeStored = decodeInt
+            , restoreDecodeWrite = fmap ChannelUpdateValue . decodeInt
+            }
+      ]
+    encodeInt :: SomeChannel Value -> Maybe Value
+    encodeInt (SomeChannel sp) = do
+      stored <- channelStored (restoreChannel sp)
+      n <- either (const Nothing) Just (loadsTyped defaultSerdeConfig (dumpsTyped stored))
+      Just (Aeson.toJSON (n :: Int))
+    firstOptions input =
+      FirstOptions
+        { firstInput = input
+        , firstRunId = Nothing
+        , firstSpecs = channelSpecs
+        , firstInputChannels = SelectOne "input"
+        , firstTriggerToNodes = Map.fromList [("input", ["node"])]
+        , firstEncode = encodeInt
+        }
+    -- one run of the additive graph: the node writes the total plus the input to the additive
+    -- total channel and returns it, so the channel holds the running sum of the writes
+    invoke :: CheckpointSaver Value -> Text -> Int -> IO Int
+    invoke saver thread n =
+      withLoop (LoopOptions saver (rootConfig (ThreadId thread))) $ \loop -> do
+        _ <- loopFirst loop (firstOptions (InputValue (Aeson.toJSON n)))
+        chans <- loopChannels loop
+        let readInt name = Map.lookup name chans >>= encodeInt >>= Aeson.parseMaybe Aeson.parseJSON
+        input <- maybe (expectationFailure "no input" >> pure 0) pure (readInt "input")
+        let written = fromMaybe 0 (readInt "total") + (input :: Int)
+        loopApply loop [WritesSource (PregelTaskWrites (pullPath "node") "node" [("total", Aeson.toJSON written)] ["input"])]
+        loopSaveCheckpoint loop SourceLoop
+        pure written
+    totalOf saver thread =
+      withLoop (LoopOptions saver (rootConfig (ThreadId thread))) $ \loop ->
+        Map.lookup "total" . checkpointValues <$> loopCheckpoint loop
     newSaver :: IO (CheckpointSaver Value)
-    newSaver = memoryCheckpointSaver <$> newMemorySaver checkpointSerdeConfig
+    newSaver =
+      withAllowlist (serdeTags (Proxy :: Proxy Value)) . memoryCheckpointSaver
+        <$> newMemorySaver checkpointSerdeConfig
     store saver step = do
       checkpoint <- emptyCheckpoint
       let metadata =

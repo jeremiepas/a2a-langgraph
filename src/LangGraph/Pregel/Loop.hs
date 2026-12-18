@@ -25,25 +25,55 @@ module LangGraph.Pregel.Loop
   , loopCheckpointConfig
   , loopMetadata
   , loopPendingWrites
+  , loopChannels
+  , LoopInput (..)
+  , FirstOptions (..)
+  , isResuming
+  , loopFirst
+  , loopApply
+  , loopSaveCheckpoint
   ) where
 
 import Control.Exception (Exception, throwIO)
-import Data.IORef (IORef, newIORef, readIORef)
+import Control.Monad (unless)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe)
-import LangGraph.Channels.Checkpoint (emptyCheckpoint)
+import Data.Set qualified as Set
+import Data.Text (Text)
+import Data.Time (getCurrentTime)
+import LangGraph.Channels.Checkpoint
+  ( ChannelRestoreSpec (..)
+  , SomeChannel (..)
+  , channelsFromCheckpoint
+  , emptyCheckpoint
+  )
 import LangGraph.Checkpoint.Base
-  ( Checkpoint
+  ( Checkpoint (..)
   , CheckpointConfig (..)
   , CheckpointMetadata (..)
   , CheckpointNamespace (..)
   , CheckpointSaver (..)
+  , CheckpointSource (..)
   , CheckpointTuple (..)
+  , ChannelVersion
   , PendingWrite
   , SaverError
   )
-import LangGraph.Pregel.Algo (PlannedTask)
-import LangGraph.Types (Value)
+import LangGraph.Checkpoint.Id (newCheckpointId)
+import LangGraph.Errors (LangGraphError)
+import LangGraph.Pregel.Algo
+  ( ApplyResult (..)
+  , PlannedTask
+  , PregelTaskWrites (..)
+  , WritesSource (..)
+  , applyWrites
+  )
+import LangGraph.Pregel.Constants (inputChannel, interruptChannel)
+import LangGraph.Pregel.Graph (RunStart, selectRunStart)
+import LangGraph.Pregel.IO (ChannelSelector, MappedInput (..), mapInput)
+import LangGraph.Types (Command, Value)
 
 -- | Where the loop stands, following the @status@ of @PregelLoop@ in @_loop.py@.
 data LoopStatus
@@ -70,15 +100,26 @@ data LoopOptions = LoopOptions
     loopConfig :: CheckpointConfig
   }
 
--- | A failure of the saver while the loop starts.
-newtype LoopError = LoopSaverFailed SaverError
+-- | A failure of the loop: a saver failure, or a channel or input mapping failure.
+data LoopError
+  = -- | The saver failed.
+    LoopSaverFailed SaverError
+  | -- | The channels could not be restored, the input could not be mapped, or the writes could not be applied.
+    LoopFailed LangGraphError
   deriving stock (Show)
 
 instance Exception LoopError
 
 -- | The state of one run, as the Python @PregelLoop@ holds it.
 data PregelLoop = PregelLoop
-  { plStatus :: IORef LoopStatus
+  { plSaver :: CheckpointSaver Value
+  , plAddressed :: Bool
+  , plChannels :: IORef (Map Text (SomeChannel Value))
+  , plEncode :: IORef (SomeChannel Value -> Maybe Value)
+  , plTriggers :: IORef (Map Text [Text])
+  , plRunId :: IORef (Maybe Text)
+  , plBaseVersions :: IORef (Map Text ChannelVersion)
+  , plStatus :: IORef LoopStatus
   , plStep :: IORef Int
   , plTasks :: IORef [PlannedTask]
   , plOutput :: IORef (Maybe Value)
@@ -106,8 +147,13 @@ withLoop options action = do
   let step = fromMaybe (-2) (metadataStep metadata) + 1
       ns = fromMaybe (CheckpointNamespace "") (configNamespace (loopConfig options))
   loop <-
-    PregelLoop
-      <$> newIORef StatusInput
+    PregelLoop (loopSaver options) (configCheckpoint (loopConfig options) /= Nothing)
+      <$> newIORef Map.empty
+      <*> newIORef (const Nothing)
+      <*> newIORef Map.empty
+      <*> newIORef (metadataRunId metadata)
+      <*> newIORef (checkpointChannelVersions checkpoint)
+      <*> newIORef StatusInput
       <*> newIORef step
       <*> newIORef []
       <*> newIORef Nothing
@@ -165,3 +211,149 @@ loopMetadata = readIORef . plMetadata
 -- | The pending writes stored with the checkpoint the loop holds.
 loopPendingWrites :: PregelLoop -> IO [PendingWrite Value]
 loopPendingWrites = readIORef . plPending
+
+-- | The channels of the loop, restored by 'loopFirst' and advanced by 'loopApply'.
+loopChannels :: PregelLoop -> IO (Map Text (SomeChannel Value))
+loopChannels = readIORef . plChannels
+
+-- | The input of a run.
+data LoopInput
+  = -- | The run has no input: it resumes the thread.
+    NoInput
+  | -- | A value mapped to the input channels.
+    InputValue Value
+  | -- | A @Command@: it always resumes the thread.
+    InputCommand Command
+
+-- | What 'loopFirst' needs to start a run.
+data FirstOptions = FirstOptions
+  { -- | The input of the run.
+    firstInput :: LoopInput
+  , -- | The run identifier, compared with the one of the stored checkpoint.
+    firstRunId :: Maybe Text
+  , -- | The channels of the graph, to be restored from the checkpoint.
+    firstSpecs :: [SomeChannel Value]
+  , -- | The input channels of the graph.
+    firstInputChannels :: ChannelSelector
+  , -- | The channel-to-nodes trigger map.
+    firstTriggerToNodes :: Map Text [Text]
+  , -- | The stored form of a channel, as the value the checkpoint holds; 'Nothing' for an empty channel.
+    firstEncode :: SomeChannel Value -> Maybe Value
+  }
+
+-- | Whether a run resumes, following @_first@: a checkpoint exists and the input is absent, is a
+-- @Command@, or the run identifier repeats the one of the stored checkpoint.
+isResuming
+  :: Bool
+  -- ^ Whether a checkpoint exists.
+  -> LoopInput
+  -> Maybe Text
+  -- ^ The run identifier of the run.
+  -> Maybe Text
+  -- ^ The run identifier stored in the checkpoint metadata.
+  -> Bool
+isResuming hasCheckpoint input runId stored =
+  hasCheckpoint && case input of
+    NoInput -> True
+    InputCommand _ -> True
+    InputValue _ -> runId /= Nothing && runId == stored
+
+-- | Start the run on the loaded checkpoint, following @_first@. The channels are restored from the
+-- checkpoint. A resume marks every current channel version as seen by @__interrupt__@. Otherwise the
+-- input is mapped to writes, applied as the @__input__@ task, and saved as an input checkpoint. The
+-- result is the start the run took; replaying an addressed checkpoint is not handled here.
+loopFirst :: PregelLoop -> FirstOptions -> IO RunStart
+loopFirst loop options = do
+  checkpoint <- readIORef (plCheckpoint loop)
+  config <- readIORef (plConfig loop)
+  metadata <- readIORef (plMetadata loop)
+  restored <- channelsFromCheckpoint (firstSpecs options) checkpoint (Just (plSaver loop)) (Just config)
+  chans <- either (throwIO . LoopFailed) pure restored
+  writeIORef (plChannels loop) (Map.fromList [(nameOf c, c) | c <- chans])
+  writeIORef (plEncode loop) (firstEncode options)
+  writeIORef (plTriggers loop) (firstTriggerToNodes options)
+  writeIORef (plRunId loop) (firstRunId options)
+  let hasCheckpoint = not (Map.null (checkpointChannelVersions checkpoint))
+      resuming = isResuming hasCheckpoint (firstInput options) (firstRunId options) (metadataRunId metadata)
+  if resuming
+    then
+      writeIORef
+        (plCheckpoint loop)
+        checkpoint
+          { checkpointVersionsSeen =
+              Map.insert interruptChannel (checkpointChannelVersions checkpoint) (checkpointVersionsSeen checkpoint)
+          }
+    else case firstInput options of
+      InputValue value -> do
+        mapped <- either (throwIO . LoopFailed) pure (mapInput (firstInputChannels options) value)
+        unless (null (mappedWrites mapped)) $ do
+          loopApply loop [WritesSource (PregelTaskWrites [] inputChannel (mappedWrites mapped) [])]
+          loopSaveCheckpoint loop SourceInput
+      _ -> pure ()
+  writeIORef (plStatus loop) StatusPending
+  pure (selectRunStart hasCheckpoint (plAddressed loop) resuming)
+  where
+    nameOf (SomeChannel spec) = restoreName spec
+
+-- | Apply the writes of tasks to the channels of the loop in one transition, with 'applyWrites'.
+-- The checkpoint the loop holds takes the new versions, the versions seen and the updated channels;
+-- nothing is saved until 'loopSaveCheckpoint'.
+loopApply :: PregelLoop -> [WritesSource] -> IO ()
+loopApply loop tasks = do
+  checkpoint <- readIORef (plCheckpoint loop)
+  channels <- readIORef (plChannels loop)
+  triggers <- readIORef (plTriggers loop)
+  let versions = checkpointChannelVersions checkpoint
+  next <-
+    saverNextVersion (plSaver loop) (if Map.null versions then Nothing else Just (maximum (Map.elems versions)))
+      >>= either (throwIO . LoopSaverFailed) pure
+  result <-
+    either (throwIO . LoopFailed) pure $
+      applyWrites (const next) channels versions (checkpointVersionsSeen checkpoint) triggers tasks
+  writeIORef (plChannels loop) (applyChannels result)
+  writeIORef
+    (plCheckpoint loop)
+    checkpoint
+      { checkpointChannelVersions = applyVersions result
+      , checkpointVersionsSeen = applyVersionsSeen result
+      , checkpointUpdatedChannels = Just (Set.toAscList (applyUpdated result))
+      }
+
+-- | Save the checkpoint the loop holds as a new checkpoint of the given source, then advance the
+-- step, clear the pending writes and move the loop to the saved checkpoint. The channel values are
+-- the stored forms given by 'firstEncode'.
+loopSaveCheckpoint :: PregelLoop -> CheckpointSource -> IO ()
+loopSaveCheckpoint loop source = do
+  checkpoint <- readIORef (plCheckpoint loop)
+  channels <- readIORef (plChannels loop)
+  encode <- readIORef (plEncode loop)
+  step <- readIORef (plStep loop)
+  parent <- readIORef (plConfig loop)
+  base <- readIORef (plBaseVersions loop)
+  runId <- readIORef (plRunId loop)
+  newId <- newCheckpointId (Just step)
+  now <- getCurrentTime
+  let saved =
+        checkpoint
+          { checkpointId = newId
+          , checkpointTimestamp = now
+          , checkpointValues = Map.mapMaybe encode channels
+          }
+      versions = checkpointChannelVersions saved
+      fresh = Map.filterWithKey (\k v -> Map.lookup k base /= Just v) versions
+      metadata =
+        CheckpointMetadata
+          { metadataSource = Just source
+          , metadataStep = Just step
+          , metadataParents = Map.empty
+          , metadataRunId = runId
+          , metadataCountersSinceDeltaSnapshot = Map.empty
+          , metadataExtra = Map.empty
+          }
+  config <- saverPut (plSaver loop) parent saved metadata fresh >>= either (throwIO . LoopSaverFailed) pure
+  writeIORef (plCheckpoint loop) saved
+  writeIORef (plConfig loop) config
+  writeIORef (plMetadata loop) metadata
+  writeIORef (plPending loop) []
+  writeIORef (plBaseVersions loop) versions
+  writeIORef (plStep loop) (step + 1)
