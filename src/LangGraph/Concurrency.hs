@@ -9,16 +9,21 @@
 -- or substantial portions of the software. The software is provided "as is",
 -- without warranty of any kind.
 --
+{-# LANGUAGE ScopedTypeVariables #-}
+
 -- | Structured concurrency helpers and the chaining of action handles.
 module LangGraph.Concurrency
   ( AsyncHandle (..)
   , submitAsync
   , waitAsync
   , chainAsync
+  , WaitOutcome (..)
+  , waitOutcome
+  , waitAny
   ) where
 
-import Control.Concurrent.Async (Async, async, asyncWithUnmask, cancel, wait)
-import Control.Exception (onException)
+import Control.Concurrent.Async (Async, AsyncCancelled, async, asyncWithUnmask, cancel, wait, waitAnyCatch, waitCatch)
+import Control.Exception (SomeException, fromException, onException)
 
 -- | A handle on a running action; it can be waited on. It wraps an 'Async', so
 -- no second future type is exposed.
@@ -31,6 +36,35 @@ submitAsync action = AsyncHandle <$> async action
 -- | Wait for the action of a handle; return its result or re-throw its failure.
 waitAsync :: AsyncHandle a -> IO a
 waitAsync (AsyncHandle a) = wait a
+
+-- | How a waited action ended; cancellation is its own case, not a failure.
+data WaitOutcome a
+  = -- | The action returned this result.
+    Completed a
+  | -- | The action was cancelled.
+    Cancelled
+  | -- | The action raised this exception, which is not a cancellation.
+    Failed SomeException
+  deriving (Show)
+
+classify :: Either SomeException a -> WaitOutcome a
+classify (Right a) = Completed a
+classify (Left e) = case fromException e of
+  Just (_ :: AsyncCancelled) -> Cancelled
+  Nothing -> Failed e
+
+-- | Wait for the action of a handle and report how it ended, without throwing:
+-- a result, a cancellation, or a failure.
+waitOutcome :: AsyncHandle a -> IO (WaitOutcome a)
+waitOutcome (AsyncHandle a) = classify <$> waitCatch a
+
+-- | Wait until any of the handles has finished and return that handle with how
+-- it ended; cancellation is reported as 'Cancelled', not as a failure. The list
+-- must not be empty.
+waitAny :: [AsyncHandle a] -> IO (AsyncHandle a, WaitOutcome a)
+waitAny handles = do
+  (finished, result) <- waitAnyCatch (map handleAsync handles)
+  pure (AsyncHandle finished, classify result)
 
 -- | Chain a source handle to a new destination handle. The destination receives
 -- the source's result or re-throws the source's failure; cancelling the
