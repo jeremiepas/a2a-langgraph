@@ -390,6 +390,7 @@ test-suite spec
                   , LangGraph.LicenseSpec
                   , LangGraph.Pregel.LicenseSpec
                   , LangGraph.Pregel.NodeSpec
+                  , LangGraph.Pregel.ReadSpec
                   , LangGraph.Retry.RetrySpec
                   , LangGraph.Store.BaseStoreSpec
                   , LangGraph.Store.EmbedSpec
