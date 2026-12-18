@@ -4,7 +4,15 @@ import Data.Aeson qualified as Aeson
 import Data.Map qualified as Map
 import Data.Text (Text)
 import LangGraph.Errors (LangGraphError (EmptyChannel, GraphError, ParentCommand))
-import LangGraph.Pregel.Constants (nullTaskId, resumeChannel, tasksChannel)
+import LangGraph.Pregel.Constants
+  ( errorChannel
+  , interruptChannel
+  , noWritesChannel
+  , nullTaskId
+  , resumeChannel
+  , returnChannel
+  , tasksChannel
+  )
 import LangGraph.Pregel.IO
 import LangGraph.Types
   ( Command (..)
@@ -53,6 +61,51 @@ spec = describe "LangGraph.Pregel.IO" $ do
       mapInput (SelectMany ["a", "b"]) two
         `shouldBe` Left
           (GraphError (InvalidUpdateError "Expected a map input for several input channels"))
+
+  describe "mapOutputValues" $ do
+    it "a values chunk appears only when a selected channel changed" $ do
+      let one = Aeson.toJSON (1 :: Int)
+      mapOutputValues reader (SelectOne "a") (Just [("a", one)])
+        `shouldBe` Right (Just (SingleValue (Just one)))
+      mapOutputValues reader (SelectOne "a") (Just [("z", one)]) `shouldBe` Right Nothing
+      mapOutputValues reader (SelectMany ["a"]) Nothing
+        `shouldBe` Right (Just (ManyValues (Map.fromList [("a", one)])))
+
+  describe "mapOutputUpdates" $ do
+    let n = Aeson.toJSON . (id :: Int -> Int)
+        task name ws = OutputTask name False False ws
+        obj = Aeson.object
+
+    it "one updates chunk per finished node" $
+      mapOutputUpdates
+        (SelectMany ["inbox", "output"])
+        [task "one" [("inbox", n 3)], task "two" [("output", n 4)]]
+        `shouldBe` [obj ["one" Aeson..= obj ["inbox" Aeson..= (3 :: Int)]], obj ["two" Aeson..= obj ["output" Aeson..= (4 :: Int)]]]
+
+    it "prefers the return write" $
+      mapOutputUpdates (SelectOne "a") [task "t" [("a", n 1), (returnChannel, n 9)]]
+        `shouldBe` [obj ["t" Aeson..= (9 :: Int)]]
+
+    it "reports a control-only task as null" $
+      mapOutputUpdates (SelectOne "a") [task "t" [(noWritesChannel, Aeson.Null)]]
+        `shouldBe` [obj ["t" Aeson..= Aeson.Null]]
+
+    it "reports a repeated channel as a list" $
+      mapOutputUpdates (SelectMany ["a"]) [task "t" [("a", n 1), ("a", n 2)]]
+        `shouldBe` [obj ["t" Aeson..= [obj ["a" Aeson..= (1 :: Int)], obj ["a" Aeson..= (2 :: Int)]]]]
+
+    it "leaves out hidden, error-first and interrupt-first tasks" $
+      mapOutputUpdates
+        (SelectOne "a")
+        [ OutputTask "h" True False [("a", n 1)]
+        , task "e" [(errorChannel, Aeson.String "x"), ("a", n 1)]
+        , task "i" [(interruptChannel, Aeson.Null)]
+        ]
+        `shouldBe` []
+
+    it "adds the cached metadata for a cached result" $
+      mapOutputUpdates (SelectOne "a") [OutputTask "t" False True [("a", n 1)]]
+        `shouldBe` [obj ["t" Aeson..= (1 :: Int), "__metadata__" Aeson..= obj ["cached" Aeson..= True]]]
 
   describe "mapCommand" $ do
     let cmd = Command Nothing Nothing Nothing (GotoNodes [])

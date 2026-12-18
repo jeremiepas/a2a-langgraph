@@ -21,6 +21,9 @@ module LangGraph.Pregel.IO
   , mapCommand
   , MappedInput (..)
   , mapInput
+  , OutputTask (..)
+  , mapOutputValues
+  , mapOutputUpdates
   ) where
 
 import Data.Aeson qualified as Aeson
@@ -32,8 +35,11 @@ import Data.Map qualified as Map
 import Data.Text (Text)
 import LangGraph.Errors (LangGraphError (EmptyChannel, GraphError, ParentCommand))
 import LangGraph.Pregel.Constants
-  ( nullTaskId
+  ( errorChannel
+  , interruptChannel
+  , nullTaskId
   , resumeChannel
+  , returnChannel
   , rootChannel
   , startChannel
   , tasksChannel
@@ -159,6 +165,83 @@ mapInput (SelectMany channels) (Aeson.Object o) =
     pairs = [(Key.toText k, v) | (k, v) <- KeyMap.toList o]
 mapInput (SelectMany _) _ =
   Left (GraphError (InvalidUpdateError "Expected a map input for several input channels"))
+
+-- | A task of a step as seen by the output mapping.
+data OutputTask = OutputTask
+  { -- | The name of the task's node.
+    outputTaskName :: Text
+  , -- | Whether the task carries the hidden tag.
+    outputTaskHidden :: Bool
+  , -- | Whether the result of the task came from the cache.
+    outputTaskCached :: Bool
+  , -- | The writes of the task, in order.
+    outputTaskWrites :: [(Text, Value)]
+  }
+  deriving stock (Eq, Show)
+
+-- | The channels an output selector names.
+selectorNames :: ChannelSelector -> [Text]
+selectorNames (SelectOne n) = [n]
+selectorNames (SelectMany ns) = ns
+
+-- | Produce the @values@ chunk of a step, following @map_output_values@. The
+-- chunk is the read of the output channels, and is produced only when a
+-- selected channel changed: @pending@ lists the writes of the step, and
+-- 'Nothing' means every channel counts as changed (the input step).
+mapOutputValues
+  :: (Text -> Either LangGraphError Value)
+  -> ChannelSelector
+  -> Maybe [(Text, Value)]
+  -> Either LangGraphError (Maybe ChannelValues)
+mapOutputValues reader selector pending
+  | changed = Just <$> readChannels reader selector True
+  | otherwise = Right Nothing
+  where
+    names = selectorNames selector
+    changed = maybe True (any ((`elem` names) . fst)) pending
+
+-- | Produce the @updates@ chunks of a step, following @map_output_updates@:
+-- one chunk per node name, in order of first appearance. A task with a
+-- @return@ write is reported with that value; otherwise with its writes to the
+-- output channels, @null@ when it has none (a control-only task), and a list of
+-- @{"channel": value}@ entries when an output channel is written twice. A
+-- hidden task, a task without writes and a task whose first write is an error
+-- or an interrupt are left out. A cached task adds
+-- @{"__metadata__": {"cached": true}}@ to its chunk.
+mapOutputUpdates :: ChannelSelector -> [OutputTask] -> [Value]
+mapOutputUpdates selector tasks = map chunk grouped
+  where
+    names = selectorNames selector
+    kept =
+      [ t
+      | t <- tasks
+      , not (outputTaskHidden t)
+      , (first, _) : _ <- [outputTaskWrites t]
+      , first `notElem` [errorChannel, interruptChannel]
+      ]
+    order = foldl (\acc n -> if n `elem` acc then acc else acc ++ [n]) [] (map outputTaskName kept)
+    grouped = [(n, [t | t <- kept, outputTaskName t == n]) | n <- order]
+    chunk (n, ts) =
+      Aeson.object $
+        (Key.fromText n Aeson..= taskValue ts)
+          : [ "__metadata__" Aeson..= Aeson.object ["cached" Aeson..= True]
+            | any outputTaskCached ts
+            ]
+    taskValue [t] = valueOf (outputTaskWrites t)
+    taskValue ts = Aeson.toJSON (map (valueOf . outputTaskWrites) ts)
+    valueOf ws = case lookup returnChannel ws of
+      Just v -> v
+      Nothing -> case [(c, v) | (c, v) <- ws, c `elem` names] of
+        [] -> Aeson.Null
+        sel -> shape sel
+    shape sel = case selector of
+      SelectOne _ -> case sel of
+        [(_, v)] -> v
+        _ -> Aeson.toJSON (map snd sel)
+      SelectMany _
+        | repeated sel -> Aeson.toJSON [Aeson.object [Key.fromText c Aeson..= v] | (c, v) <- sel]
+        | otherwise -> Aeson.object [Key.fromText c Aeson..= v | (c, v) <- sel]
+    repeated sel = let cs = map fst sel in length cs /= length (foldr (\c a -> if c `elem` a then a else c : a) [] cs)
 
 -- | Read one channel through a reader that gives the channel's value or a
 -- failure. An empty channel gives 'Nothing'; any other failure is returned.
