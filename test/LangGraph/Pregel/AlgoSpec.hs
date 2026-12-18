@@ -1,6 +1,9 @@
+{-# LANGUAGE TypeFamilies #-}
+
 module LangGraph.Pregel.AlgoSpec (spec) where
 
 import Control.Exception (SomeException, throwIO, try)
+import LangGraph.Channels.Base qualified as B
 import Data.Aeson qualified as Aeson
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Map qualified as Map
@@ -30,6 +33,33 @@ import LangGraph.Retry
   )
 import LangGraph.Types (CacheKey (..), CachePolicy (..), ChannelUpdate (..), PathSegment (..), RetryPolicy (..), Send (..))
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldNotBe, shouldNotSatisfy, shouldReturn, shouldSatisfy)
+
+-- | A test channel that records every batch of updates it receives, in order.
+-- It reports a change on a non-empty batch when @recChanges@ is set, and it is
+-- available when @recAvail@ is set.
+data Recorder = Recorder
+  { recLog :: [[Int]]
+  , recChanges :: Bool
+  , recAvail :: Bool
+  }
+
+instance B.Channel Recorder where
+  type ChannelValue Recorder = Int
+  type ChannelUpdate Recorder = Int
+  type ChannelStored Recorder = [[Int]]
+  channelUpdate r ups =
+    Right (r {recLog = recLog r ++ [ups]}, recChanges r && not (null ups))
+  channelRead r = if recAvail r then Right (length (recLog r)) else Left EmptyChannel
+  channelStored r = Just (recLog r)
+  channelRestore r _ = r
+
+-- | The batches a 'Recorder' channel received, read back through the stored form.
+recorded :: ApplyResult -> Text -> Maybe [[Int]]
+recorded res name = case Map.lookup name (applyChannels res) of
+  Just (SomeChannel sp) -> do
+    stored <- channelStored (restoreChannel sp)
+    either (const Nothing) Just (loadsTyped defaultSerdeConfig (dumpsTyped stored))
+  Nothing -> Nothing
 
 -- | The identifier of the pull task of @name@ at @step@.
 pullId :: Int -> Text -> Text
@@ -315,6 +345,69 @@ spec = describe "LangGraph.Pregel.Algo" $ do
         Right res -> do
           readValue res `shouldBe` Just (Aeson.Number 1)
           length (applyWarnings res) `shouldBe` 1
+
+    describe "edge cases with a recording channel" $ do
+      let decodeInt v = case Aeson.fromJSON v of
+            Aeson.Success n -> Right (n :: Int)
+            Aeson.Error _ -> Left EmptyChannel
+          recSome name chan =
+            SomeChannel
+              ChannelRestoreSpec
+                { restoreName = name
+                , restoreChannel = chan
+                , restoreNeedsHistory = False
+                , restoreDecodeStored = const (Left EmptyChannel)
+                , restoreDecodeWrite = decodeInt
+                }
+          nextV = increment . Just . maybe (VersionInt 0) id
+          run chan writes =
+            applyWrites
+              nextV
+              (Map.fromList [("rec", recSome "rec" chan)])
+              (Map.fromList [("rec", VersionInt 1)])
+              Map.empty
+              Map.empty
+              [WritesSource (PregelTaskWrites (pullPath "a") "a" writes [])]
+          writeRec n = ("rec", Aeson.Number n)
+
+      it "a write to a reserved name or the task channel never reaches the channel" $
+        case run (Recorder [] True False) [("__return__", Aeson.Number 1), ("__pregel_tasks", Aeson.Number 2)] of
+          Left e -> expectationFailure (show e)
+          Right res -> do
+            recorded res "rec" `shouldBe` Just []
+            Map.lookup "rec" (applyVersions res) `shouldBe` Just (VersionInt 1)
+
+      it "an unknown channel is ignored with a warning" $
+        case run (Recorder [] True False) [("ghost", Aeson.Number 1)] of
+          Left e -> expectationFailure (show e)
+          Right res -> do
+            recorded res "rec" `shouldBe` Just []
+            length (applyWarnings res) `shouldBe` 1
+            Map.keys (applyVersions res) `shouldBe` ["rec"]
+
+      it "all writes of a step reach the channel in one update" $
+        case run (Recorder [] True True) [writeRec 2, writeRec 3] of
+          Left e -> expectationFailure (show e)
+          Right res -> recorded res "rec" `shouldBe` Just [[2, 3]]
+
+      it "an update that changes the channel advances its version" $
+        case run (Recorder [] True True) [writeRec 2] of
+          Left e -> expectationFailure (show e)
+          Right res -> do
+            Map.lookup "rec" (applyVersions res) `shouldBe` Just (VersionInt 2)
+            Set.member "rec" (applyUpdated res) `shouldBe` True
+
+      it "an update that leaves the channel unchanged keeps its version" $
+        case run (Recorder [] False True) [writeRec 2] of
+          Left e -> expectationFailure (show e)
+          Right res -> Map.lookup "rec" (applyVersions res) `shouldBe` Just (VersionInt 1)
+
+      it "a channel that stays unavailable is not counted as updated" $
+        case run (Recorder [] True False) [writeRec 2] of
+          Left e -> expectationFailure (show e)
+          Right res -> do
+            recorded res "rec" `shouldBe` Just [[2]]
+            Set.member "rec" (applyUpdated res) `shouldBe` False
 
   describe "WritesOwner" $
     it "a source reads through the class" $ do
