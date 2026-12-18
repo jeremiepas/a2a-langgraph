@@ -244,7 +244,8 @@ data RetryHooks = RetryHooks
 --
 -- The task runner calls this function once per task, with the task's own
 -- policies and with hooks that clear the task's writes, mark it as resuming and
--- reset its interrupt counter, so a retry of one task never affects the other
+-- reset its interrupt counters (the scratchpad's and the answer slot of the
+-- task's interrupt context), so a retry of one task never affects the other
 -- tasks of the same step and only the writes of the successful attempt are
 -- committed.
 runWithRetry :: RetryHooks -> [RetryPolicy] -> IO a -> IO a
