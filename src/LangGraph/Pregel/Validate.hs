@@ -14,6 +14,7 @@ module LangGraph.Pregel.Validate
   ( ValidationError (..)
   , validationMessage
   , InputChannels (..)
+  , InterruptNodes (..)
   , NodeDeclaration (..)
   , GraphDeclaration (..)
   , emptyGraphDeclaration
@@ -53,6 +54,8 @@ data ValidationError
   | -- | An output or stream channel does not exist: the channel and the
     -- sorted known channels.
     UnknownOutputChannel Text Text
+  | -- | An @interrupt_before@ or @interrupt_after@ name is not a node.
+    UnknownInterruptNode Text
   deriving stock (Eq, Show)
 
 instance Exception ValidationError where
@@ -77,6 +80,16 @@ validationMessage (NoInputChannelSubscribed chans) =
   "None of the input channels " <> pyList chans <> " are subscribed to by any node"
 validationMessage (UnknownOutputChannel chan known) =
   "Output channel '" <> chan <> "' not in known channels: '" <> known <> "'"
+validationMessage (UnknownInterruptNode name) = "Node " <> name <> " not in nodes"
+
+-- | The nodes to interrupt before or after: every node (the wildcard @*@) or
+-- a list of named nodes.
+data InterruptNodes
+  = -- | The wildcard @*@: every node.
+    AllNodes
+  | -- | The named nodes, each of which must be a node of the graph.
+    SomeNodes [Text]
+  deriving stock (Eq, Show)
 
 -- | The input channels of a graph: a single channel or a list of channels.
 data InputChannels
@@ -113,13 +126,18 @@ data GraphDeclaration = GraphDeclaration
   -- ^ The output channels.
   , declaredStream :: [Text]
   -- ^ The stream channels.
+  , declaredInterruptBefore :: InterruptNodes
+  -- ^ The nodes to interrupt before.
+  , declaredInterruptAfter :: InterruptNodes
+  -- ^ The nodes to interrupt after.
   }
   deriving stock (Eq, Show)
 
 -- | A declaration with no channel, no managed value, no node, no input, no
--- output and no stream channel.
+-- output, no stream channel and no interrupt node.
 emptyGraphDeclaration :: GraphDeclaration
-emptyGraphDeclaration = GraphDeclaration [] [] [] [] Nothing [] []
+emptyGraphDeclaration =
+  GraphDeclaration [] [] [] [] Nothing [] [] (SomeNodes []) (SomeNodes [])
 
 -- | The names no channel, managed value or node may carry.
 reservedNames :: [Text]
@@ -160,6 +178,18 @@ validateGraph decl =
           mapM_ (validateNode decl) (declaredNodeChannels decl)
           validateInput decl
           validateOutputs decl
+          validateInterrupts decl
+
+-- The wildcard is accepted; a named node must be a node of the graph, the
+-- nodes to interrupt after being checked first as in Python.
+validateInterrupts :: GraphDeclaration -> Either ValidationError ()
+validateInterrupts decl =
+  case concatMap unknown [declaredInterruptAfter decl, declaredInterruptBefore decl] of
+    name : _ -> Left (UnknownInterruptNode name)
+    [] -> Right ()
+  where
+    unknown AllNodes = []
+    unknown (SomeNodes names) = filter (`notElem` declaredNodes decl) names
 
 validateInput :: GraphDeclaration -> Either ValidationError ()
 validateInput decl = case declaredInput decl of

@@ -108,6 +108,18 @@ spec = describe "LangGraph.Pregel.Validate" $ do
       `shouldBe` "Output channel 'gone' not in known channels: '['input']'"
     validateGraph base {declaredOutput = ["output"], declaredStream = ["input"]} `shouldBe` Right ()
 
+  it "refuses an unknown interrupt node and accepts `*`" $ do
+    let two = base {declaredNodes = ["a", "b"]}
+    validateGraph two {declaredInterruptAfter = SomeNodes ["missing"]}
+      `shouldBe` Left (UnknownInterruptNode "missing")
+    validateGraph two {declaredInterruptBefore = SomeNodes ["a", "missing"]}
+      `shouldBe` Left (UnknownInterruptNode "missing")
+    validationMessage (UnknownInterruptNode "missing") `shouldBe` "Node missing not in nodes"
+    validateGraph two {declaredInterruptAfter = AllNodes, declaredInterruptBefore = AllNodes}
+      `shouldBe` Right ()
+    validateGraph two {declaredInterruptAfter = SomeNodes ["a"], declaredInterruptBefore = SomeNodes ["b"]}
+      `shouldBe` Right ()
+
   it "truncates the known channels to 100 characters" $ do
     let names = [Text.pack ("channel_" ++ show n) | n <- [10 .. 40 :: Int]]
         decl =
