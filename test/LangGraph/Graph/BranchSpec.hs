@@ -1,11 +1,12 @@
 module LangGraph.Graph.BranchSpec (spec) where
 
+import Control.Exception (displayException)
 import Data.Aeson qualified as Aeson
 import Data.Map qualified as Map
 import Data.Text qualified as Text
 import LangGraph.Graph.Branch
-import LangGraph.Types (Send (..))
-import Test.Hspec (Spec, describe, it, shouldBe)
+import LangGraph.Types (GraphError (InvalidUpdateError), Send (..))
+import Test.Hspec (Spec, describe, it, shouldBe, shouldContain, shouldThrow)
 
 -- | A routing function that always returns the given key.
 returning :: RouteKey -> Aeson.Value -> IO [BranchDestination]
@@ -37,3 +38,25 @@ spec = describe "LangGraph.Graph.Branch" $ do
         route _ = pure [DestinationSend packet, DestinationKey "analyzer"]
     routed <- runBranch (branchSpec route Nothing) Aeson.Null
     routed `shouldBe` [RoutedSend packet, RoutedNode "analyzer"]
+
+  it "an unknown path-map key is an error" $ do
+    let paths = PathMapNames (Map.fromList [("go-left", "left")])
+        branch = branchSpec (returning "go-right") (Just paths)
+    runBranch branch Aeson.Null `shouldThrow` (== BranchUnknownKey "go-right")
+    displayException (BranchUnknownKey "go-right") `shouldContain` "go-right"
+    resolveDestinations (branchPathMap branch) [DestinationKey "go-right"]
+      `shouldBe` Left (Right (BranchUnknownKey "go-right"))
+
+  it "a branch that returns nothing is an error" $ do
+    let none _ = pure [DestinationNone]
+    runBranch (branchSpec none Nothing) Aeson.Null `shouldThrow` (== BranchInvalidDestination)
+    runBranch (branchSpec (returning startNode) Nothing) Aeson.Null
+      `shouldThrow` (== BranchInvalidDestination)
+    displayException BranchInvalidDestination
+      `shouldBe` "Branch did not return a valid destination"
+
+  it "a send to END is refused" $ do
+    let packet = Send {sendNode = endNode, sendArg = Aeson.object [], sendTimeout = Nothing}
+        route _ = pure [DestinationSend packet]
+        refusal = InvalidUpdateError "Cannot send a packet to the END node"
+    runBranch (branchSpec route Nothing) Aeson.Null `shouldThrow` (== refusal)
