@@ -8,10 +8,14 @@ import Control.Exception (IOException, onException, throwIO, toException, try)
 import Data.List (isInfixOf)
 import Data.Aeson qualified as Aeson
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
-import Data.Maybe (isJust, isNothing)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (isNothing)
+import Control.Concurrent.STM (newTVarIO)
+import System.Timeout (timeout)
+import LangGraph.Interrupt (InterruptContext (..), interrupt)
 import Data.Text (Text)
 import Data.Time.Clock (diffUTCTime, getCurrentTime)
-import LangGraph.Concurrency (WaitOutcome (..), waitAsync)
+import LangGraph.Concurrency (WaitOutcome (..), submitAsync, waitAsync)
 import LangGraph.Pregel.Executor (SubmitFlags (..), withBackgroundExecutor)
 import LangGraph.Pregel.Node (NodeResult (..))
 import LangGraph.Pregel.Runner
@@ -22,18 +26,20 @@ import LangGraph.Pregel.Runner
   , TickOptions (..)
   , awaitTaskGroup
   , commit
+  , errorSourceNodeChannel
   , groupShouldStop
+  , newPregelRunner
   , newTaskGroup
   , noWritesChannel
   , tick
   )
 import LangGraph.Retry (NodeConnectionError (..), defaultRetryPolicy)
 import LangGraph.Scratchpad (PregelScratchpad (..), newScratchpad, nextInterrupt)
-import LangGraph.Types (CacheKey (..), GraphError (..), Interrupt (..), PathSegment (..), RetryPolicy (..), configTags)
+import LangGraph.Types (CacheKey (..), GraphError (..), Interrupt (..), PathSegment (..), RetryPolicy (..), Value, configTags)
 import LangGraph.Types.Config (defaultRunConfig)
 import GHC.IO.Exception (IOErrorType (TimeExpired))
 import System.IO.Error (ioeGetErrorType)
-import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldReturn, shouldSatisfy)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldMatchList, shouldReturn, shouldSatisfy)
 
 -- | A task with the given identifier and path, every other field set to a
 -- distinct value.
@@ -94,15 +100,10 @@ spec = describe "LangGraph.Pregel.Runner" $ do
               { tickTimeout = Just 1.5
               , tickRetryPolicies = [defaultRetryPolicy]
               , tickReraise = True
-              , tickGetWaiter = Just (pure ())
-              , tickScheduleTask = Nothing
-              , tickIsHandled = \_ _ -> False
               }
       tickTimeout opts `shouldBe` Just 1.5
       length (tickRetryPolicies opts) `shouldBe` 1
       tickReraise opts `shouldBe` True
-      isJust (tickGetWaiter opts) `shouldBe` True
-      isNothing (tickScheduleTask opts) `shouldBe` True
   describe "PregelRunner" $ do
     it "reads every field back" $ do
       written <- newIORef []
@@ -114,6 +115,8 @@ spec = describe "LangGraph.Pregel.Runner" $ do
                     { runnerSubmit = submit
                     , runnerPutWrites = \ident ws -> modifyIORef' written ((ident, ws) :)
                     , runnerNodeFinished = Just (\n -> modifyIORef' finished (n :))
+                    , runnerNodeErrorHandlers = Map.fromList [("node", "handler")]
+                    , runnerScheduleErrorHandler = Just (\t _ -> pure (Just t))
                     }
             runnerPutWrites runner "id" [("c", Aeson.Null)]
             mapM_ ($ "node") (runnerNodeFinished runner)
@@ -160,34 +163,54 @@ spec = describe "LangGraph.Pregel.Runner" $ do
             groupDone group `shouldBe` ["slow"]
         )
   describe "commit" $ do
-    let run outcome writes = do
+    let runWith configure outcome writes = do
           task <- mkTask "tid" []
           writeIORef (execTaskWrites task) writes
           put <- newIORef []
           finished <- newIORef []
           withBackgroundExecutor $ \submit ->
             commit
-              (PregelRunner submit (\i ws -> modifyIORef' put ((i, ws) :)) (Just (\n -> modifyIORef' finished (n :))))
+              ( configure
+                  (newPregelRunner submit (\i ws -> modifyIORef' put ((i, ws) :)))
+                    { runnerNodeFinished = Just (\n -> modifyIORef' finished (n :))
+                    }
+              )
               task
               outcome
           (,) <$> readIORef put <*> readIORef finished
+        run = runWith id
+        two = Aeson.toJSON (2 :: Int)
     it "hands the writes of a successful task to the write function" $ do
-      (put, finished) <- run (Completed ()) [("value", Aeson.toJSON (2 :: Int))]
-      put `shouldBe` [("tid", [("value", Aeson.toJSON (2 :: Int))])]
+      (put, finished) <- run (Completed ()) [("value", two)]
+      put `shouldBe` [("tid", [("value", two)])]
       finished `shouldBe` ["node"]
-    it "gives a cancelled task an error write" $ do
-      (put, _) <- run Cancelled [("value", Aeson.toJSON (2 :: Int))]
-      map (map fst . snd) put `shouldBe` [["__error__"]]
+    it "does not report a hidden task as finished" $ do
+      task <- mkTask "tid" []
+      finished <- newIORef []
+      withBackgroundExecutor $ \submit ->
+        commit
+          (newPregelRunner submit (\_ _ -> pure ())) {runnerNodeFinished = Just (\n -> modifyIORef' finished (n :))}
+          task {execTaskConfig = defaultRunConfig {configTags = ["langsmith:hidden"]}}
+          (Completed ())
+      readIORef finished `shouldReturn` []
+    it "gives a cancelled task an error write after the writes it has" $ do
+      (put, _) <- run Cancelled [("value", two)]
+      map (map fst . snd) put `shouldBe` [["value", "__error__"]]
     it "gives a task with only control writes a no-writes marker" $ do
       (put, _) <- run (Completed ()) [("__resume__", Aeson.Null)]
       map (map fst . snd) put `shouldBe` [["__resume__", noWritesChannel]]
     it "gives a task with no writes a no-writes marker" $ do
       (put, _) <- run (Completed ()) []
       put `shouldBe` [("tid", [(noWritesChannel, Aeson.Null)])]
-    it "gives a failed task an error write" $ do
-      (put, finished) <- run (Failed (toException (userError "bad"))) []
-      map (map fst . snd) put `shouldBe` [["__error__"]]
+    it "gives a failed task an error write after the writes it has" $ do
+      (put, finished) <- run (Failed (toException (userError "bad"))) [("value", two)]
+      map (map fst . snd) put `shouldBe` [["value", "__error__"]]
       finished `shouldBe` []
+    it "names the source node of a failure routed to a node error handler" $ do
+      let routed r = r {runnerNodeErrorHandlers = Map.fromList [("node", "handler")]}
+      (put, _) <- runWith routed (Failed (toException (userError "bad"))) []
+      map (map fst . snd) put `shouldBe` [["__error__", errorSourceNodeChannel]]
+      map (lookup errorSourceNodeChannel . snd) put `shouldBe` [Just (Aeson.String "node")]
     it "records an interrupt with the resume writes and no error" $ do
       let ex = toException (GraphInterrupt [Interrupt (Aeson.toJSON ("a" :: Text)) Nothing Nothing])
       (put, _) <- run (Failed ex) [("__resume__", Aeson.Null), ("value", Aeson.Null)]
@@ -207,8 +230,8 @@ spec = describe "LangGraph.Pregel.Runner" $ do
               }
           failing = bad {execTaskProc = \_ _ -> throwIO (userError "I am bad"), execTaskRetryPolicies = []}
       result <- try $ withBackgroundExecutor $ \submit -> do
-        let runner = PregelRunner submit (\_ _ -> pure ()) Nothing
-            opts = TickOptions Nothing [] True Nothing Nothing (\_ _ -> False)
+        let runner = newPregelRunner submit (\_ _ -> pure ())
+            opts = TickOptions Nothing [] True
         tick runner opts [sleeping, failing] (pure ())
       case result of
         Left e -> show (e :: IOException) `shouldSatisfy` isInfixOf "I am bad"
@@ -234,8 +257,8 @@ spec = describe "LangGraph.Pregel.Runner" $ do
               , execTaskRetryPolicies = []
               }
       result <- try $ withBackgroundExecutor $ \submit -> do
-        let runner = PregelRunner submit (\i ws -> modifyIORef' put ((i, ws) :)) Nothing
-            opts = TickOptions Nothing [] True Nothing Nothing (\_ _ -> False)
+        let runner = newPregelRunner submit (\i ws -> modifyIORef' put ((i, ws) :))
+            opts = TickOptions Nothing [] True
         tick runner opts [oneTask, twoTask] (pure ())
       case result of
         Left (NodeConnectionError m) -> m `shouldBe` "I'm not good"
@@ -244,42 +267,114 @@ spec = describe "LangGraph.Pregel.Runner" $ do
       committed `shouldSatisfy` (("one", [("value", Aeson.toJSON (2 :: Int))]) `elem`)
       map (map fst . snd) (filter ((== "two") . fst) committed) `shouldBe` [["__error__"]]
     it "collects two interrupts and resumes them one by one" $ do
+      -- A small loop over the runner: the tasks not finished yet are run again
+      -- with the answers the caller has given so far, and call 'interrupt';
+      -- the cleanup node is planned only once both tasks have finished.
       put <- newIORef []
-      finishedNodes <- newIORef (0 :: Int)
-      let interrupting name micros val = do
+      finished <- newIORef ([] :: [Text])
+      answers <- newIORef (Map.empty :: Map.Map Text Value)
+      cleanupSaw <- newIORef Nothing
+      started <- newIORef (0 :: Int)
+      let asking name micros val = do
             t <- mkTask name []
+            given <- readIORef answers
+            slot <- newTVarIO 0
+            recorded <- newTVarIO (maybe [] pure (Map.lookup name given))
+            let ctx =
+                  InterruptContext
+                    { interruptNamespace = name
+                    , interruptAnswers = recorded
+                    , interruptResumeById = Map.empty
+                    , interruptAnswerSlot = slot
+                    , interruptRecordAnswer = \vs -> modifyIORef' (execTaskWrites t) (("__resume__", Aeson.toJSON vs) :)
+                    }
             pure
               t
                 { execTaskProc = \_ _ -> do
+                    modifyIORef' started (+ 1)
                     threadDelay micros
-                    modifyIORef' finishedNodes (+ 1)
-                    throwIO (GraphInterrupt [Interrupt (Aeson.toJSON (val :: Text)) (Just name) Nothing])
+                    _ <- interrupt ctx (Aeson.toJSON (val :: Text))
+                    pure (NodeUpdate Aeson.Null)
+                , execTaskRetryPolicies = []
                 }
           step tasks =
             try $ withBackgroundExecutor $ \submit -> do
-              let runner = PregelRunner submit (\i ws -> modifyIORef' put ((i, map fst ws) :)) Nothing
-                  opts = TickOptions Nothing [] True Nothing Nothing (\_ _ -> False)
-              tick runner opts tasks (pure ())
+              let record i ws = do
+                    modifyIORef' put ((i, ws) :)
+                    if "__interrupt__" `elem` map fst ws then pure () else modifyIORef' finished (i :)
+                  runner = newPregelRunner submit record
+              tick runner (TickOptions Nothing [] True) tasks (pure ())
           values e = [interruptValue i | GraphInterrupt is <- [e], i <- is]
-      a <- interrupting "ta" 10000 "a"
-      b <- interrupting "tb" 100000 "b"
-      -- The first run: both tasks interrupt, the slow one is not cancelled.
-      r1 <- step [a, b]
-      case r1 of
-        Left e -> values e `shouldBe` [Aeson.toJSON ("a" :: Text), Aeson.toJSON ("b" :: Text)]
-        Right _ -> expectationFailure "expected a combined interrupt"
-      readIORef finishedNodes `shouldReturn` 2
-      readIORef put `shouldReturn` [("tb", ["__interrupt__"]), ("ta", ["__interrupt__"])]
-      -- Resumed one after the other: each answers and the step completes.
-      let answering name = do
-            t <- mkTask name []
-            pure t {execTaskProc = \_ _ -> pure (NodeUpdate Aeson.Null)}
-      ra <- answering "ta"
-      r2 <- step [ra]
-      either (\e -> expectationFailure (show (e :: GraphError))) (const (pure ())) r2
-      rb <- answering "tb"
-      r3 <- step [rb]
-      either (\e -> expectationFailure (show (e :: GraphError))) (const (pure ())) r3
+          answerOf ident = do
+            committed <- readIORef put
+            pure [v | (i, ws) <- committed, i == ident, ("__resume__", v) <- ws]
+          answer name v = modifyIORef' answers (Map.insert name (Aeson.String v))
+          pending = do
+            done <- readIORef finished
+            pure [n | n <- ["ta", "tb"], n `notElem` done]
+          cleanup = do
+            ta <- answerOf "ta"
+            tb <- answerOf "tb"
+            writeIORef cleanupSaw (Just (ta, tb))
+          runStep = do
+            names <- pending
+            tasks <- mapM (\n -> asking n (if n == "ta" then 10000 else 100000) n) names
+            r <- step tasks
+            case r of
+              Left e -> pure (Just (values e))
+              Right _ -> do
+                remaining' <- pending
+                if null remaining' then cleanup else pure ()
+                pure Nothing
+      -- The first step pauses with both interrupts; the slower task is not
+      -- cancelled by the first interrupt.
+      runStep `shouldReturn` Just [Aeson.String "ta", Aeson.String "tb"]
+      readIORef started `shouldReturn` 2
+      committed1 <- readIORef put
+      map fst committed1 `shouldMatchList` ["ta", "tb"]
+      map (map fst . snd) committed1 `shouldBe` [["__interrupt__"], ["__interrupt__"]]
+      -- The first answer: "ta" completes with its resume write, "tb" pauses
+      -- again, and the cleanup node does not run.
+      answer "ta" "Resume #1"
+      writeIORef put []
+      runStep `shouldReturn` Just [Aeson.String "tb"]
+      answerOf "ta" `shouldReturn` [Aeson.toJSON [Aeson.String "Resume #1"]]
+      readIORef cleanupSaw `shouldReturn` Nothing
+      -- The second answer: "tb" completes and only then does the cleanup node
+      -- run, seeing both answers.
+      answer "tb" "Resume #2"
+      runStep `shouldReturn` Nothing
+      readIORef cleanupSaw
+        `shouldReturn` Just ([Aeson.toJSON [Aeson.String "Resume #1"]], [Aeson.toJSON [Aeson.String "Resume #2"]])
+    it "persists an interrupt with the resume writes of its task" $ do
+      put <- newIORef []
+      t <- mkTask "ask" []
+      slot <- newTVarIO 0
+      recorded <- newTVarIO [Aeson.String "first answer"]
+      let ctx =
+            InterruptContext
+              { interruptNamespace = "ask"
+              , interruptAnswers = recorded
+              , interruptResumeById = Map.empty
+              , interruptAnswerSlot = slot
+              , interruptRecordAnswer = \vs -> modifyIORef' (execTaskWrites t) (("__resume__", Aeson.toJSON vs) :)
+              }
+          asking =
+            t
+              { execTaskProc = \_ _ -> do
+                  _ <- interrupt ctx (Aeson.String "first")
+                  _ <- interrupt ctx (Aeson.String "second")
+                  pure (NodeUpdate Aeson.Null)
+              , execTaskRetryPolicies = []
+              }
+      r <- try $ withBackgroundExecutor $ \submit ->
+        tick (newPregelRunner submit (\i ws -> modifyIORef' put ((i, ws) :))) (TickOptions Nothing [] True) [asking] (pure ())
+      case r of
+        Left e -> [interruptValue i | GraphInterrupt is <- [e], i <- is] `shouldBe` [Aeson.String "second"]
+        Right _ -> expectationFailure "expected an interrupt"
+      committed <- readIORef put
+      map (map fst . snd) committed `shouldBe` [["__interrupt__", "__resume__"]]
+      [v | (_, ws) <- committed, ("__resume__", v) <- ws] `shouldBe` [Aeson.toJSON [Aeson.String "first answer"]]
     it "retries one task twice while its sibling runs once" $ do
       oneCalls <- newIORef (0 :: Int)
       twoCalls <- newIORef (0 :: Int)
@@ -304,8 +399,8 @@ spec = describe "LangGraph.Pregel.Runner" $ do
               , execTaskScratchpad = Just pad
               }
       result <- try $ withBackgroundExecutor $ \submit -> do
-        let runner = PregelRunner submit (\i ws -> modifyIORef' put ((i, map fst ws) :)) Nothing
-            opts = TickOptions Nothing [] True Nothing Nothing (\_ _ -> False)
+        let runner = newPregelRunner submit (\i ws -> modifyIORef' put ((i, map fst ws) :))
+            opts = TickOptions Nothing [] True
         tick runner opts [oneTask, twoTask] (pure ())
       case result of
         Left (NodeConnectionError m) -> m `shouldBe` "I'm not good"
@@ -333,8 +428,8 @@ spec = describe "LangGraph.Pregel.Runner" $ do
       short <- sleeper "short" 600000
       start <- getCurrentTime
       result <- try $ withBackgroundExecutor $ \submit -> do
-        let runner = PregelRunner submit (\i ws -> modifyIORef' put ((i, map fst ws) :)) Nothing
-            opts = TickOptions (Just 1) [] True Nothing Nothing (\_ _ -> False)
+        let runner = newPregelRunner submit (\i ws -> modifyIORef' put ((i, map fst ws) :))
+            opts = TickOptions (Just 1) [] True
         tick runner opts [long, short] (pure ())
       end <- getCurrentTime
       case result of
@@ -342,10 +437,14 @@ spec = describe "LangGraph.Pregel.Runner" $ do
           ioeGetErrorType e `shouldBe` TimeExpired
           show e `shouldSatisfy` isInfixOf "Timed out"
         Right _ -> expectationFailure "expected a timeout failure"
-      (realToFrac (diffUTCTime end start) :: Double) `shouldSatisfy` (< 1.4)
+      -- The long task is cut off: the step ends before its 1.5 seconds.
+      (realToFrac (diffUTCTime end start) :: Double) `shouldSatisfy` (< 1.5)
       readIORef cancelled `shouldReturn` True
-      -- The task that finished before the deadline keeps its writes.
-      map fst <$> readIORef put `shouldReturn` ["short"]
+      -- The task that finished before the deadline keeps its writes, and the
+      -- cancelled one is recorded with an error write.
+      committed <- readIORef put
+      lookup "short" committed `shouldBe` Just [noWritesChannel]
+      lookup "long" committed `shouldBe` Just ["__error__"]
     it "runs two sleeping tasks of one step in under 3 seconds" $ do
       writes <- newIORef []
       finishedOrder <- newIORef []
@@ -364,8 +463,8 @@ spec = describe "LangGraph.Pregel.Runner" $ do
       fast <- sleeper "fast" 1000000
       start <- getCurrentTime
       group <- withBackgroundExecutor $ \submit -> do
-        let runner = PregelRunner submit (\_ _ -> pure ()) Nothing
-            opts = TickOptions Nothing [] True Nothing Nothing (\_ _ -> False)
+        let runner = newPregelRunner submit (\_ _ -> pure ())
+            opts = TickOptions Nothing [] True
         tick runner opts [slow, fast] (modifyIORef' yields (+ 1))
       end <- getCurrentTime
       (realToFrac (diffUTCTime end start) :: Double) `shouldSatisfy` (< 3)
@@ -373,25 +472,103 @@ spec = describe "LangGraph.Pregel.Runner" $ do
       readIORef finishedOrder `shouldReturn` ["slow", "fast"]
       groupDone group `shouldBe` ["fast", "slow"]
       length <$> readIORef writes `shouldReturn` 2
-    it "lets a handled failing task and a pending task both finish without raising" $ do
+    it "runs the error handler in the same step and lets a pending task finish without raising" $ do
       completed <- newIORef False
+      handlerRan <- newIORef Nothing
       put <- newIORef []
       pendingTask <- mkTask "pending" []
       failing <- mkTask "handled" []
+      handlerTask <- mkTask "handler-task" []
       let slow =
             pendingTask
               { execTaskProc = \_ _ -> do
-                  threadDelay 200000
+                  threadDelay 300000
                   writeIORef completed True
                   pure (NodeUpdate Aeson.Null)
               }
-          bad = failing {execTaskProc = \_ _ -> throwIO (userError "handled"), execTaskRetryPolicies = []}
+          bad =
+            failing
+              { execTaskName = "flaky"
+              , execTaskProc = \_ _ -> throwIO (userError "handled")
+              , execTaskRetryPolicies = []
+              }
+          handler err =
+            handlerTask
+              { execTaskName = "recover"
+              , execTaskProc = \_ _ -> do
+                  -- The sibling is still running: the handler runs in this tick.
+                  pendingDone <- readIORef completed
+                  writeIORef handlerRan (Just (pendingDone, show err))
+                  pure (NodeUpdate Aeson.Null)
+              }
       group <- withBackgroundExecutor $ \submit -> do
-        let runner = PregelRunner submit (\i ws -> modifyIORef' put ((i, map fst ws) :)) Nothing
-            opts = TickOptions Nothing [] True Nothing Nothing (\ident _ -> ident == "handled")
-        tick runner opts [slow, bad] (pure ())
+        let runner =
+              (newPregelRunner submit (\i ws -> modifyIORef' put ((i, map fst ws) :)))
+                { runnerNodeErrorHandlers = Map.fromList [("flaky", "recover")]
+                , runnerScheduleErrorHandler = Just (\_ err -> pure (Just (handler err)))
+                }
+        tick runner (TickOptions Nothing [] True) [slow, bad] (pure ())
       readIORef completed `shouldReturn` True
-      groupDone group `shouldBe` ["pending"]
+      readIORef handlerRan >>= (`shouldSatisfy` maybe False (\(pendingDone, msg) -> not pendingDone && "handled" `isInfixOf` msg))
+      groupDone group `shouldMatchList` ["pending", "handler-task"]
       map failedHandled (groupFailed group) `shouldBe` [True]
-      readIORef put >>= (`shouldSatisfy` (("handled", ["__error__"]) `elem`))
-      readIORef put >>= (`shouldSatisfy` (("pending", [noWritesChannel]) `elem`))
+      committed <- readIORef put
+      lookup "handled" committed `shouldBe` Just ["__error__", errorSourceNodeChannel]
+      lookup "handler-task" committed `shouldBe` Just [noWritesChannel]
+      lookup "pending" committed `shouldBe` Just [noWritesChannel]
+    it "raises the failure of the error handler itself" $ do
+      failing <- mkTask "handled" []
+      handlerTask <- mkTask "handler-task" []
+      let bad = failing {execTaskName = "flaky", execTaskProc = \_ _ -> throwIO (userError "first"), execTaskRetryPolicies = []}
+          handler = handlerTask {execTaskName = "recover", execTaskProc = \_ _ -> throwIO (userError "handler failed"), execTaskRetryPolicies = []}
+      result <- try $ withBackgroundExecutor $ \submit -> do
+        let runner =
+              (newPregelRunner submit (\_ _ -> pure ()))
+                { runnerNodeErrorHandlers = Map.fromList [("flaky", "recover")]
+                , runnerScheduleErrorHandler = Just (\_ _ -> pure (Just handler))
+                }
+        tick runner (TickOptions Nothing [] True) [bad] (pure ())
+      case result of
+        Left e -> show (e :: IOException) `shouldSatisfy` isInfixOf "handler failed"
+        Right _ -> expectationFailure "expected the handler failure to be raised"
+    it "raises the interrupts before the timeout when both happen" $ do
+      asking <- mkTask "ask" []
+      long <- mkTask "long" []
+      let ask = asking {execTaskProc = \_ _ -> throwIO (GraphInterrupt [Interrupt (Aeson.String "q") Nothing Nothing]), execTaskRetryPolicies = []}
+          sleeping = long {execTaskProc = \_ _ -> threadDelay 5000000 >> pure (NodeUpdate Aeson.Null), execTaskRetryPolicies = []}
+      result <- try $ withBackgroundExecutor $ \submit ->
+        tick (newPregelRunner submit (\_ _ -> pure ())) (TickOptions (Just 0.2) [] True) [ask, sleeping] (pure ())
+      case result of
+        Left e -> [interruptValue i | GraphInterrupt is <- [e], i <- is] `shouldBe` [Aeson.String "q"]
+        Right _ -> expectationFailure "expected the interrupt"
+  describe "tick exception safety" $ do
+    let sleeping cancelled = do
+          t <- mkTask "sleeper" []
+          pure
+            t
+              { execTaskProc = \_ _ -> do
+                  threadDelay 5000000 `onException` writeIORef cancelled True
+                  pure (NodeUpdate Aeson.Null)
+              , execTaskRetryPolicies = []
+              }
+        -- A runner with no executor scope around it, so only 'tick' can
+        -- cancel the tasks it started.
+        bareRunner = newPregelRunner (\_ action -> submitAsync action) (\_ _ -> pure ())
+    it "cancels its tasks when the tick itself is cancelled" $ do
+      cancelled <- newIORef False
+      task <- sleeping cancelled
+      start <- getCurrentTime
+      r <- timeout 100000 (tick bareRunner (TickOptions Nothing [] True) [task] (pure ()))
+      end <- getCurrentTime
+      isNothing r `shouldBe` True
+      readIORef cancelled `shouldReturn` True
+      (realToFrac (diffUTCTime end start) :: Double) `shouldSatisfy` (< 2)
+    it "cancels its tasks when the yield callback throws" $ do
+      cancelled <- newIORef False
+      task <- sleeping cancelled
+      quick <- mkTask "quick" []
+      r <- try (tick bareRunner (TickOptions Nothing [] True) [task, quick {execTaskRetryPolicies = []}] (throwIO (userError "yield failed")))
+      case r of
+        Left e -> show (e :: IOException) `shouldSatisfy` isInfixOf "yield failed"
+        Right _ -> expectationFailure "expected the yield failure"
+      readIORef cancelled `shouldReturn` True
