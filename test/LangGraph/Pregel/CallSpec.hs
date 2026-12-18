@@ -4,11 +4,23 @@ import Control.Exception (displayException, try)
 import Data.Aeson qualified as Aeson
 import Data.IORef (modifyIORef, newIORef, readIORef)
 import Data.List (isInfixOf)
+import Data.Proxy (Proxy (..))
+import LangGraph.Cache.Base (Cache)
+import LangGraph.Cache.Key (defaultCacheKey)
+import LangGraph.Cache.Memory (newInMemoryCache)
+import LangGraph.Checkpoint.Serde.Allowlist (collectSerdeTags)
+import LangGraph.Checkpoint.Serde.Base (SerdeConfig, defaultSerdeConfig, withAllowedTags)
+import LangGraph.Checkpoint.Serde.Types ()
 import LangGraph.Pregel.Call
+import LangGraph.Types (CachePolicy (..))
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 
 int :: Int -> Aeson.Value
 int = Aeson.toJSON
+
+-- | A serializer configuration that allows JSON values in the cache.
+valueConfig :: SerdeConfig
+valueConfig = withAllowedTags (collectSerdeTags (Proxy :: Proxy Aeson.Value)) defaultSerdeConfig
 
 -- | A task doubling its input.
 double :: Task
@@ -75,6 +87,29 @@ spec = describe "LangGraph.Pregel.Call" $ do
     r <- runTaskReusing [(returnChannel, Aeson.Bool False)] (const (pure ())) body (int 1)
     r `shouldBe` Aeson.Bool False
     readIORef counter >>= (`shouldBe` 0)
+
+  it "clearing the cache namespace reruns a cached task and keeps saved writes" $ do
+    cache <- newInMemoryCache valueConfig :: IO (Cache Aeson.Value)
+    counter <- newIORef (0 :: Int)
+    written <- newIORef []
+    let sink ws = modifyIORef written (++ ws)
+        policy = CachePolicy {cacheKeyFunc = defaultCacheKey, cacheTtl = Nothing}
+        counted =
+          (mkTask "cached" (\v -> modifyIORef counter (+ 1) >> taskBody double v))
+            {taskOpts = taskOptions {taskCachePolicy = Just policy}}
+        run saved = runTaskCaching cache saved sink counted (int 4)
+    run [] >>= (`shouldBe` int 8)
+    run [] >>= (`shouldBe` int 8)
+    readIORef counter >>= (`shouldBe` 1)
+    clearCache cache counted >>= (`shouldBe` Right ())
+    run [] >>= (`shouldBe` int 8)
+    readIORef counter >>= (`shouldBe` 2)
+    -- a resumed run reuses the saved write, with the cache cleared
+    clearCache cache counted >>= (`shouldBe` Right ())
+    saved <- readIORef written
+    runTaskCaching cache saved sink counted (int 4) >>= (`shouldBe` int 8)
+    readIORef counter >>= (`shouldBe` 2)
+    readIORef written >>= (`shouldSatisfy` all ((== returnChannel) . fst))
 
   it "callTaskWith with no implementation fails with the documented error" $ do
     r <- try (callTaskWith Nothing double (int 1))

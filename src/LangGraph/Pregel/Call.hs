@@ -27,6 +27,9 @@ module LangGraph.Pregel.Call
   , writeTaskResult
   , runTaskWriting
   , runTaskReusing
+  , taskCacheNamespace
+  , runTaskCaching
+  , clearCache
   , call
   ) where
 
@@ -34,8 +37,10 @@ import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
 import Control.Exception (Exception (displayException), SomeException, throwIO, try)
 import Data.Text (Text)
+import LangGraph.Cache.Base (Cache (..), CacheError, Namespace (..))
+import LangGraph.Cache.Key (cacheLookup, cacheStore)
 import LangGraph.Pregel.Write (WriteSink)
-import LangGraph.Types (CachePolicy, RetryPolicy, TimeoutPolicy, Value)
+import LangGraph.Types (CachePolicy (..), RetryPolicy, TimeoutPolicy, Value)
 
 -- | The options of a task: an optional explicit name, the retry policies, the
 -- cache policy and the timeout policy.
@@ -152,6 +157,39 @@ runTaskWriting sink task input = taskBody task input >>= writeTaskResult sink
 runTaskReusing :: [(Text, Value)] -> WriteSink -> Task -> Value -> IO Value
 runTaskReusing saved sink task input =
   maybe (runTaskWriting sink task input) pure (lookup returnChannel saved)
+
+-- | The cache namespace of a task: the writes namespace paired with the task
+-- identifier, following the namespace of @_TaskFunction.clear_cache@.
+taskCacheNamespace :: Task -> Namespace
+taskCacheNamespace task = Namespace ["__pregel_task_writes", taskIdentifier task]
+
+-- | Run a task like 'runTaskReusing', and also use the graph cache when the
+-- task declares a cache policy. A saved write is reused first. Otherwise a
+-- cache hit under the task namespace and the policy key of the input is
+-- written and returned without calling the body; a miss runs the body, writes
+-- its result and stores it in the cache. A task without a cache policy never
+-- touches the cache.
+runTaskCaching :: Cache Value -> [(Text, Value)] -> WriteSink -> Task -> Value -> IO Value
+runTaskCaching cache saved sink task input =
+  case (lookup returnChannel saved, taskCachePolicy (taskOpts task)) of
+    (Just result, _) -> pure result
+    (Nothing, Nothing) -> runTaskWriting sink task input
+    (Nothing, Just policy) -> do
+      let key = cacheKeyFunc policy input
+          namespace = taskCacheNamespace task
+      hit <- cacheLookup cache namespace key
+      case hit of
+        Just result -> writeTaskResult sink result
+        Nothing -> do
+          result <- runTaskWriting sink task input
+          cacheStore cache namespace policy key result
+          pure result
+
+-- | Clear the cache namespace of a task, so that the next call runs the body
+-- again. Only the graph cache is cleared: the checkpoint writes saved under the
+-- task identity are untouched, so a resumed run still reuses its saved result.
+clearCache :: Cache v -> Task -> IO (Either CacheError ())
+clearCache cache task = cacheClear cache (Just [taskCacheNamespace task])
 
 -- | Call a task through the call function; the same as 'callTaskWith'.
 call :: Maybe CallFn -> Task -> Value -> IO Future
