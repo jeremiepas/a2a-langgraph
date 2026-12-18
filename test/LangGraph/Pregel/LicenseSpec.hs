@@ -14,6 +14,10 @@ spec = describe "LangGraph node-io and task-execution copyright notices" $ do
     it (path <> " carries the LangGraph notice in its header") $ do
       header <- headerOf path
       mapM_ (header `shouldContain`) noticeFragments
+  forM_ pregelLoopModules $ \path ->
+    it (path <> " carries the LangGraph notice in its header") $ do
+      header <- headerOf path
+      mapM_ (header `shouldContain`) noticeFragments
   it "LICENSE keeps the LangGraph notice and the MIT permission text" $ do
     license <- readFile "LICENSE"
     mapM_ (license `shouldContain`) licenseFragments
@@ -42,6 +46,19 @@ taskExecutionModules =
   , "src/LangGraph/Managed/Base.hs"
   , "src/LangGraph/Managed/IsLastStep.hs"
   , "src/LangGraph/Pregel/Validate.hs"
+  ]
+
+-- | The modules adapted from the LangGraph Pregel loop, step algorithm and public graph operations.
+pregelLoopModules :: [FilePath]
+pregelLoopModules =
+  [ "src/LangGraph/Pregel/Constants.hs"
+  , "src/LangGraph/Pregel/IO.hs"
+  , "src/LangGraph/Pregel/Algo.hs"
+  , "src/LangGraph/Pregel/TaskStatus.hs"
+  , "src/LangGraph/Pregel/Debug.hs"
+  , "src/LangGraph/Pregel/Replay.hs"
+  , "src/LangGraph/Pregel/Loop.hs"
+  , "src/LangGraph/Pregel/Graph.hs"
   ]
 
 -- | The fragments of the LangGraph copyright notice and the MIT permission text a module header must carry.
