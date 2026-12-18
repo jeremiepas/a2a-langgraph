@@ -9,9 +9,10 @@
 -- An interrupt is not a failure of its task. When several tasks of one step
 -- interrupt, the task runner does not cancel their siblings: it waits for the
 -- other tasks, collects every interrupt into one and persists each interrupt
--- value together with the resume writes of its task. The interrupt counter of
--- the task scratchpad numbers the interrupts of a task from @0@ and is reset
--- before a retry.
+-- value together with the resume writes of its task. The answer slot of the
+-- 'InterruptContext' numbers the interrupts of a task from @0@; the task runner
+-- resets it to @0@ before a retry when the task carries its context, so a
+-- retried attempt gets the same answers again.
 module LangGraph.Interrupt
   ( interrupt
   , interruptId

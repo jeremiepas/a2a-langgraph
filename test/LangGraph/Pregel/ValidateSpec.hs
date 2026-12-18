@@ -163,6 +163,18 @@ spec = describe "LangGraph.Pregel.Validate" $ do
     validateGraph two {declaredInterruptAfter = SomeNodes ["a"], declaredInterruptBefore = SomeNodes ["b"]}
       `shouldBe` Right ()
 
+  it "checks interrupt nodes against the same nodes as the node checks" $ do
+    let decl =
+          emptyGraphDeclaration
+            { declaredChannels = ["input"]
+            , declaredNodeChannels = [NodeDeclaration "ask" ["input"] ["input"]]
+            , declaredInterruptAfter = SomeNodes ["ask"]
+            , declaredInterruptBefore = SomeNodes ["ask"]
+            }
+    validateGraph decl `shouldBe` Right ()
+    validateGraph decl {declaredInterruptAfter = SomeNodes ["other"]}
+      `shouldBe` Left (UnknownInterruptNode "other")
+
   it "refuses an unknown key and accepts absent keys" $ do
     let channels = ["count"]
     validateKeys channels (Just (SingleKey "missing")) `shouldBe` Left (UnknownKey "missing")

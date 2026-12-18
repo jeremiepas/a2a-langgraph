@@ -283,7 +283,7 @@ validateInterrupts decl =
     [] -> Right ()
   where
     unknown AllNodes = []
-    unknown (SomeNodes names) = filter (`notElem` declaredNodes decl) names
+    unknown (SomeNodes names) = filter (`notElem` nodeNames decl) names
 
 validateInput :: GraphDeclaration -> Either ValidationError ()
 validateInput decl = case declaredInput decl of

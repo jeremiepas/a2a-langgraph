@@ -9,7 +9,7 @@ breaks, `C` when something is added and `D` for a fix.
 - Add the shared engine types, the run configuration, the retry policy and the cache key.
 - Add channels, the channel declaration, checkpoint building and channel errors.
 - Add the node layer: node input and output, the channel writes and sends, conditional edges (`LangGraph.Graph.Branch`), the functional API (`LangGraph.Func`: tasks, entrypoints and `Final`) and the node timeout (`LangGraph.Pregel.*`).
-- Add the task runner, the background executor, the scratchpad, the managed values and graph validation (`LangGraph.Pregel.Runner`, `LangGraph.Pregel.Executor`, `LangGraph.Scratchpad`, `LangGraph.Managed.*`, `LangGraph.Pregel.Validate`).
+- Add the task runner, the background executor, the scratchpad, the managed values and graph validation (`LangGraph.Pregel.Runner`, `LangGraph.Pregel.Executor`, `LangGraph.Scratchpad`, `LangGraph.Managed.*`, `LangGraph.Pregel.Validate`). A submitted action (`submitAsync`) always runs unmasked, whatever the mask state of the caller.
 
 ## 0.1.0.0
 

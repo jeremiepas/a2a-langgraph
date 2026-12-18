@@ -37,7 +37,7 @@ module LangGraph.Pregel.Runner
   ) where
 
 import Control.Exception (SomeAsyncException, SomeException, fromException, interruptible, mask_, onException, throwIO)
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Aeson qualified as Aeson
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
@@ -54,7 +54,9 @@ import LangGraph.Errors (LangGraphError (..), isBubbleUp)
 import LangGraph.Pregel.Executor (SubmitFlags (..))
 import LangGraph.Pregel.Node (NodeBody, NodeResult (..), NodeWriter, nodeResultWrites)
 import LangGraph.Retry (RetryHooks (..), runWithRetry)
+import LangGraph.Interrupt (InterruptContext (..))
 import LangGraph.Scratchpad (PregelScratchpad (..))
+import Control.Concurrent.STM (atomically, writeTVar)
 import LangGraph.Types
   ( CacheKey
   , GraphError (..)
@@ -98,6 +100,13 @@ data PregelExecutableTask = PregelExecutableTask
     execTaskScratchpad :: Maybe PregelScratchpad
   , -- | Whether the task is resuming; set before each retry.
     execTaskResuming :: IORef Bool
+  , -- | The context through which the node of the task calls 'interrupt', or
+    --   'Nothing' when the task has none. Its answer slot is the counter
+    --   'interrupt' numbers the interrupts of the task with, so it is reset to
+    --   @0@ before a retry, together with the scratchpad's interrupt counter:
+    --   the retried attempt asks its interrupts again from the first one and
+    --   gets the same answers.
+    execTaskInterruptContext :: Maybe InterruptContext
   }
 
 -- | The options of one tick of the runner. They mirror the @reraise@,
@@ -264,6 +273,9 @@ awaitTaskGroup handled group
 --
 -- * when 'tickReraise' is set, the first failure that is neither handled nor a
 --   bubble-up signal is raised;
+-- * otherwise, when 'tickReraise' is set, the first bubble-up signal that is
+--   not an interrupt (such as a command addressed to a parent graph) is
+--   raised; it did not stop the other tasks;
 -- * otherwise, when 'tickReraise' is set and tasks interrupted, their
 --   interrupts are raised as one 'GraphInterrupt';
 -- * otherwise, when the step timed out, an 'IOException' of type
@@ -352,10 +364,15 @@ tick runner opts tasks yield = do
               (\g (ident, outcome) -> record (handledIn known) ident outcome g)
               group {groupPending = []}
               stopped
-          failures = [failedError f | f <- groupFailed group', not (failedHandled f), not (isBubbleUp (failedError f))]
+          unhandled = [failedError f | f <- groupFailed group', not (failedHandled f)]
+          failures = filter (not . isBubbleUp) unhandled
+          -- A bubble-up signal other than an interrupt, such as a command
+          -- addressed to a parent graph: it does not stop the siblings, and is
+          -- raised once they have finished.
+          signals = [e | e <- unhandled, isBubbleUp e, isNothing (interruptsOf e)]
           interrupts =
             concat [is | f <- groupFailed group', Just is <- [interruptsOf (failedError f)]]
-      case failures of
+      case failures <> signals of
         err : _ | tickReraise opts -> throwIO err
         _
           | tickReraise opts && not (null interrupts) -> throwIO (GraphInterrupt interrupts)
@@ -393,7 +410,7 @@ hiddenTag = "langsmith:hidden"
 --   writes are handed over, so the loop can finish the step;
 -- * a task that raised an interrupt gets the interrupt and its resume writes;
 -- * a task that raised another bubble-up signal gets nothing, the signal being
---   raised later;
+--   raised by 'tick' once the other tasks have finished;
 -- * a task that failed gets an error write appended to its writes, followed,
 --   when its node has an error handler, by a write naming the node on
 --   'errorSourceNodeChannel', and all its writes are handed over;
@@ -458,6 +475,7 @@ runTask defaults task = runWithRetry hooks policies attempt
         , retryBeforeRetry = do
             writeIORef (execTaskResuming task) True
             mapM_ (\pad -> writeIORef (scratchpadInterruptCounter pad) 0) (execTaskScratchpad task)
+            mapM_ (\ctx -> atomically (writeTVar (interruptAnswerSlot ctx) 0)) (execTaskInterruptContext task)
         , retryClearWrites = writeIORef (execTaskWrites task) []
         }
     attempt = do

@@ -91,7 +91,9 @@ chainAsync (AsyncHandle source) = do
 -- is sent to all the actions before the first wait, and the whole operation is
 -- uninterruptible, as the @uninterruptibleCancel@ of @async@ is, so a second
 -- asynchronous exception cannot leave an action running. A handle whose action
--- has already ended is left as it is.
+-- has already ended is left as it is. Like @uninterruptibleCancel@, it blocks
+-- for as long as an action stays in 'Control.Exception.uninterruptibleMask'
+-- itself, and nothing can interrupt that wait.
 cancelHandles :: [AsyncHandle a] -> IO ()
 cancelHandles handles = uninterruptibleMask_ $ do
   mapM_ (\(AsyncHandle a) -> throwTo (asyncThreadId a) AsyncCancelled) handles

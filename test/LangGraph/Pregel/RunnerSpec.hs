@@ -7,7 +7,7 @@ import Control.Concurrent.MVar (newEmptyMVar, takeMVar)
 import Control.Exception (IOException, onException, throwIO, toException, try)
 import Data.List (isInfixOf)
 import Data.Aeson qualified as Aeson
-import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
 import Control.Concurrent.STM (newTVarIO)
@@ -35,7 +35,8 @@ import LangGraph.Pregel.Runner
   )
 import LangGraph.Retry (NodeConnectionError (..), defaultRetryPolicy)
 import LangGraph.Scratchpad (PregelScratchpad (..), newScratchpad, nextInterrupt)
-import LangGraph.Types (CacheKey (..), GraphError (..), Interrupt (..), PathSegment (..), RetryPolicy (..), Value, configTags)
+import LangGraph.Errors (LangGraphError (ParentCommand))
+import LangGraph.Types (CacheKey (..), Command (..), Goto (GotoNodes), GraphError (..), Interrupt (..), PathSegment (..), RetryPolicy (..), Value, configTags)
 import LangGraph.Types.Config (defaultRunConfig)
 import GHC.IO.Exception (IOErrorType (TimeExpired))
 import System.IO.Error (ioeGetErrorType)
@@ -63,6 +64,7 @@ mkTask ident path = do
       , execTaskSubgraphs = ["sub"]
       , execTaskScratchpad = Nothing
       , execTaskResuming = resuming
+      , execTaskInterruptContext = Nothing
       }
 
 -- | Read every field of a task back and check it against the expected identifier and path.
@@ -410,6 +412,56 @@ spec = describe "LangGraph.Pregel.Runner" $ do
       readIORef (execTaskResuming twoTask) `shouldReturn` True
       readIORef (scratchpadInterruptCounter pad) `shouldReturn` 0
       readIORef put >>= (`shouldSatisfy` (("one", ["value"]) `elem`))
+    it "re-asks the interrupts of a retried task from the first answer" $ do
+      t <- mkTask "ask" []
+      slot <- newTVarIO 0
+      recorded <- newTVarIO [Aeson.String "answer 0"]
+      seen <- newIORef []
+      attempts <- newIORef (0 :: Int)
+      let ctx =
+            InterruptContext
+              { interruptNamespace = "ask"
+              , interruptAnswers = recorded
+              , interruptResumeById = Map.empty
+              , interruptAnswerSlot = slot
+              , interruptRecordAnswer = \_ -> pure ()
+              }
+          policy = defaultRetryPolicy {retryMaxAttempts = 2, retryInitialInterval = 0, retryJitter = False}
+          asking =
+            t
+              { execTaskProc = \_ _ -> do
+                  answer <- interrupt ctx (Aeson.String "question")
+                  modifyIORef' seen (answer :)
+                  n <- atomicModifyIORef' attempts (\a -> (a + 1, a + 1))
+                  -- The first attempt fails after its interrupt was answered.
+                  if n == 1 then throwIO (NodeConnectionError "flaky") else pure (NodeUpdate Aeson.Null)
+              , execTaskRetryPolicies = [policy]
+              , execTaskInterruptContext = Just ctx
+              }
+      _ <- withBackgroundExecutor $ \submit ->
+        tick (newPregelRunner submit (\_ _ -> pure ())) (TickOptions Nothing [] True) [asking] (pure ())
+      readIORef attempts `shouldReturn` 2
+      readIORef seen `shouldReturn` [Aeson.String "answer 0", Aeson.String "answer 0"]
+    it "raises a parent command once its sibling has finished" $ do
+      completed <- newIORef False
+      sleeper <- mkTask "sleeper" []
+      parent <- mkTask "parent" []
+      let command = Command Nothing Nothing Nothing (GotoNodes ["elsewhere"])
+          sleeping =
+            sleeper
+              { execTaskProc = \_ _ -> do
+                  threadDelay 200000
+                  writeIORef completed True
+                  pure (NodeUpdate Aeson.Null)
+              }
+          bubbling = parent {execTaskProc = \_ _ -> throwIO (ParentCommand command), execTaskRetryPolicies = []}
+      result <- try $ withBackgroundExecutor $ \submit ->
+        tick (newPregelRunner submit (\_ _ -> pure ())) (TickOptions Nothing [] True) [sleeping, bubbling] (pure ())
+      case result of
+        Left (ParentCommand c) -> c `shouldBe` command
+        Left other -> expectationFailure ("unexpected " <> show other)
+        Right _ -> expectationFailure "expected the parent command to be raised"
+      readIORef completed `shouldReturn` True
     it "cancels the long task when the step timeout expires" $ do
       cancelled <- newIORef False
       completed <- newIORef False
