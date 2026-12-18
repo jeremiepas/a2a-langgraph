@@ -57,6 +57,17 @@ spec = describe "LangGraph.Pregel.Executor" $ do
               pure (1 :: Int)
           )
       r `shouldBe` 1
+    it "exits normally when one task interrupts and another is cancelled" $ do
+      started <- newEmptyMVar
+      r <-
+        withBackgroundExecutor
+          ( \submit -> do
+              _ <- submit (SubmitFlags True True) (putMVar started () >> threadDelay 10000000)
+              _ <- submit (SubmitFlags False True) (throwIO (GraphInterrupt []) :: IO ())
+              readMVar started
+              pure (3 :: Int)
+          )
+      r `shouldBe` 3
     it "does not re-raise a failure of an unflagged task" $ do
       r <-
         withBackgroundExecutor
