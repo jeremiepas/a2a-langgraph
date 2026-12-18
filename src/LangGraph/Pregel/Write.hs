@@ -1,0 +1,13 @@
+-- Copyright (c) 2024 LangChain, Inc.
+-- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
+-- Licensed under the MIT License; see LICENSE.
+--
+-- Permission is hereby granted, free of charge, to any person obtaining a copy
+-- of this software and associated documentation files, to deal in the software
+-- without restriction, subject to the conditions of the MIT License: the above
+-- copyright notice and this permission notice shall be included in all copies
+-- or substantial portions of the software. The software is provided "as is",
+-- without warranty of any kind.
+--
+-- | The write entries that turn the result of a node into channel writes.
+module LangGraph.Pregel.Write () where

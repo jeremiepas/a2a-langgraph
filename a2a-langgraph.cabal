@@ -177,7 +177,15 @@ library
                   , LangGraph.Checkpoint.Sqlite.Delta
                   , LangGraph.Checkpoint.Sqlite.Utils
                   , LangGraph.Errors
+                  , LangGraph.Func
+                  , LangGraph.Graph.Branch
                   , LangGraph.Interrupt
+                  , LangGraph.Pregel
+                  , LangGraph.Pregel.Call
+                  , LangGraph.Pregel.Node
+                  , LangGraph.Pregel.Read
+                  , LangGraph.Pregel.Timeout
+                  , LangGraph.Pregel.Write
                   , LangGraph.Retry
                   , LangGraph.Store.Base
                   , LangGraph.Store.Base.Embed
@@ -380,6 +388,7 @@ test-suite spec
                   , LangGraph.ErrorsSpec
                   , LangGraph.Interrupt.InterruptSpec
                   , LangGraph.LicenseSpec
+                  , LangGraph.Pregel.LicenseSpec
                   , LangGraph.Retry.RetrySpec
                   , LangGraph.Store.BaseStoreSpec
                   , LangGraph.Store.EmbedSpec
