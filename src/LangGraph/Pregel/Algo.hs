@@ -27,6 +27,10 @@ module LangGraph.Pregel.Algo
   , TaskPacket (..)
   , preparePushTask
   , prepareExecutableTasks
+  , PrepareContext (..)
+  , ScheduleSpec (..)
+  , ScheduleResult (..)
+  , scheduleTask
   ) where
 
 import Crypto.Hash.SHA256 (hash)
@@ -50,7 +54,10 @@ import LangGraph.Pregel.Constants
   , pushChannel
   )
 import LangGraph.Checkpoint.Base (ChannelVersion (..), ChannelVersions)
-import LangGraph.Types (PathSegment (..), Send (..), Value)
+import LangGraph.Cache.Base (Cache, Namespace)
+import LangGraph.Cache.Key (cacheLookup, cacheStore)
+import LangGraph.Retry (RetryHooks, runWithRetry)
+import LangGraph.Types (CacheKey, CachePolicy, PathSegment (..), RetryPolicy, Send (..), Value)
 
 -- | The writes of a task, as 'applyWrites' reads them: the path, the node name,
 -- the writes and the channels that triggered the task. It mirrors the Python
@@ -300,3 +307,53 @@ prepareNextTasks input = pushTasks ++ pullTasks
                   , plannedWrites = PregelTaskWrites (pullPath name) name [] fired
                   , plannedSend = Nothing
                   }
+
+-- | What 'scheduleTask' reads from the graph run: the cache of task writes, the
+-- namespace its entries live under, and the hooks the retry loop calls around
+-- each attempt. It is the part of the Python @prepare_next_tasks@ arguments
+-- (@cache@ and the retry bookkeeping) that does not depend on the task.
+data PrepareContext = PrepareContext
+  { -- | The cache of task writes, or 'Nothing' when the graph has none.
+    prepCache :: Maybe (Cache [(Text, Value)])
+  , -- | The namespace the cache entries of the task are stored under.
+    prepCacheNamespace :: Namespace
+  , -- | The hooks the retry loop applies around each attempt.
+    prepRetryHooks :: RetryHooks
+  }
+
+-- | The policies and the cache key of one task, as 'scheduleTask' reads them.
+data ScheduleSpec = ScheduleSpec
+  { -- | The retry policies of the task, tried in order.
+    schedRetryPolicies :: [RetryPolicy]
+  , -- | The cache policy of the task, or 'Nothing' when it is not cached.
+    schedCachePolicy :: Maybe CachePolicy
+  , -- | The cache key of the task input, or 'Nothing' when it is not cached.
+    schedCacheKey :: Maybe CacheKey
+  }
+
+-- | How 'scheduleTask' got the writes of a task.
+data ScheduleResult
+  = -- | The writes came from the cache; the node did not run.
+    FromCache [(Text, Value)]
+  | -- | The node ran, with retries, and produced these writes.
+    Executed [(Text, Value)]
+  deriving stock (Eq, Show)
+
+-- | Run a task under its retry limit and its cache. A cache hit returns the
+-- stored writes without running the node. Otherwise the node runs through
+-- 'runWithRetry': a failure the policies accept is retried up to the maximum
+-- attempts, any other failure is rethrown at once. The writes of a successful
+-- run are stored when the task has a cache policy and a key.
+scheduleTask :: PrepareContext -> ScheduleSpec -> IO [(Text, Value)] -> IO ScheduleResult
+scheduleTask ctx spec run = do
+  cached <- case (prepCache ctx, schedCachePolicy spec, schedCacheKey spec) of
+    (Just cache, Just _, Just key) -> cacheLookup cache (prepCacheNamespace ctx) key
+    _ -> pure Nothing
+  case cached of
+    Just writes -> pure (FromCache writes)
+    Nothing -> do
+      writes <- runWithRetry (prepRetryHooks ctx) (schedRetryPolicies spec) run
+      case (prepCache ctx, schedCachePolicy spec, schedCacheKey spec) of
+        (Just cache, Just policy, Just key) -> cacheStore cache (prepCacheNamespace ctx) policy key writes
+        _ -> pure ()
+      pure (Executed writes)

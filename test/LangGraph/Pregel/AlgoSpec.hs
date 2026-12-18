@@ -1,13 +1,25 @@
 module LangGraph.Pregel.AlgoSpec (spec) where
 
+import Control.Exception (SomeException, throwIO, try)
 import Data.Aeson qualified as Aeson
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Map qualified as Map
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
+import LangGraph.Cache.Base (Cache (..), Namespace (..))
+import LangGraph.Cache.Key (defaultCacheKey)
 import LangGraph.Checkpoint.Base (ChannelVersion (..))
 import LangGraph.Pregel.Algo
-import LangGraph.Types (PathSegment (..), Send (..))
-import Test.Hspec (Spec, describe, it, shouldBe, shouldNotBe, shouldSatisfy)
+import LangGraph.Retry
+  ( NodeConnectionError (..)
+  , NodeProgrammingError (..)
+  , ProgrammingErrorKind (..)
+  , RetryHooks (..)
+  , defaultRetryPolicy
+  )
+import LangGraph.Types (CacheKey (..), CachePolicy (..), PathSegment (..), RetryPolicy (..), Send (..))
+import Test.Hspec (Spec, describe, it, shouldBe, shouldNotBe, shouldReturn, shouldSatisfy)
 
 -- | The identifier of the pull task of @name@ at @step@.
 pullId :: Int -> Text -> Text
@@ -136,6 +148,49 @@ spec = describe "LangGraph.Pregel.Algo" $ do
       preparePushTask plan [PacketSend sendTwo] 3 `shouldSatisfy` either (const True) (const False)
       preparePushTask plan [PacketSend sendTwo] (-1) `shouldSatisfy` either (const True) (const False)
       preparePushTask plan [PacketSend sendTwo] 0 `shouldSatisfy` either (const False) (const True)
+
+  describe "scheduleTask" $ do
+    let hooks = RetryHooks (const (pure ())) (pure ()) (pure ())
+        fast = defaultRetryPolicy {retryInitialInterval = 0, retryJitter = False, retryMaxAttempts = 3}
+        key = CacheKey "k"
+        ns = Namespace ["writes"]
+        newCache = do
+          store <- newIORef Map.empty
+          pure
+            Cache
+              { cacheGet = \ks -> do
+                  m <- readIORef store
+                  pure (Right (Map.restrictKeys m (Set.fromList ks)))
+              , cacheSet = \es -> modifyIORef' store (Map.union (Map.map fst es)) >> pure (Right ())
+              , cacheClear = const (pure (Right ()))
+              }
+        counted :: IORef Int -> IO a -> IO a
+        counted ref act = modifyIORef' ref (+ 1) >> act
+        plain cache = PrepareContext cache ns hooks
+        noCache = ScheduleSpec [fast] Nothing Nothing
+
+    it "a retryable failure is retried to its limit" $ do
+      calls <- newIORef 0
+      r <- try (scheduleTask (plain Nothing) noCache (counted calls (throwIO (NodeConnectionError "down"))))
+      (r :: Either SomeException ScheduleResult) `shouldSatisfy` either (const True) (const False)
+      readIORef calls `shouldReturn` 3
+
+    it "a non-retryable failure is not retried" $ do
+      calls <- newIORef 0
+      r <- try (scheduleTask (plain Nothing) noCache (counted calls (throwIO (NodeProgrammingError InvalidArgument "bad"))))
+      (r :: Either SomeException ScheduleResult) `shouldSatisfy` either (const True) (const False)
+      readIORef calls `shouldReturn` 1
+
+    it "a cache hit returns the stored writes without running the node" $ do
+      cache <- newCache
+      let ctx = plain (Just cache)
+          spec' = ScheduleSpec [] (Just (CachePolicy defaultCacheKey Nothing)) (Just key)
+      calls <- newIORef 0
+      first <- scheduleTask ctx spec' (counted calls (pure [("out", Aeson.Number 1)]))
+      second <- scheduleTask ctx spec' (counted calls (pure [("out", Aeson.Number 9)]))
+      first `shouldBe` Executed [("out", Aeson.Number 1)]
+      second `shouldBe` FromCache [("out", Aeson.Number 1)]
+      readIORef calls `shouldReturn` 1
 
   describe "WritesOwner" $
     it "a source reads through the class" $ do
