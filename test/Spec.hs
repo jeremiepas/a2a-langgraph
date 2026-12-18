@@ -125,6 +125,7 @@ import LangGraph.Graph.BranchSpec qualified as GraphBranchSpec
 import LangGraph.Interrupt.InterruptSpec qualified as InterruptSpec
 import LangGraph.LicenseSpec qualified as LicenseSpec
 import LangGraph.Pregel.CallSpec qualified as PregelCallSpec
+import LangGraph.Pregel.ExecutorSpec qualified as PregelExecutorSpec
 import LangGraph.Pregel.LicenseSpec qualified as PregelLicenseSpec
 import LangGraph.Pregel.NodeIOIntegrationSpec qualified as NodeIOIntegrationSpec
 import LangGraph.Pregel.NodeSpec qualified as PregelNodeSpec
@@ -292,6 +293,7 @@ main = hspec $ do
   InterruptSpec.spec
   LicenseSpec.spec
   PregelCallSpec.spec
+  PregelExecutorSpec.spec
   PregelLicenseSpec.spec
   NodeIOIntegrationSpec.spec
   PregelNodeSpec.spec
