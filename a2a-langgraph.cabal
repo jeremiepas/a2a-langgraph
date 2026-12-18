@@ -176,17 +176,24 @@ library
                   , LangGraph.Checkpoint.Sqlite
                   , LangGraph.Checkpoint.Sqlite.Delta
                   , LangGraph.Checkpoint.Sqlite.Utils
+                  , LangGraph.Concurrency
                   , LangGraph.Errors
                   , LangGraph.Func
                   , LangGraph.Graph.Branch
                   , LangGraph.Interrupt
+                  , LangGraph.Managed.Base
+                  , LangGraph.Managed.IsLastStep
                   , LangGraph.Pregel
                   , LangGraph.Pregel.Call
+                  , LangGraph.Pregel.Executor
                   , LangGraph.Pregel.Node
                   , LangGraph.Pregel.Read
+                  , LangGraph.Pregel.Runner
                   , LangGraph.Pregel.Timeout
+                  , LangGraph.Pregel.Validate
                   , LangGraph.Pregel.Write
                   , LangGraph.Retry
+                  , LangGraph.Scratchpad
                   , LangGraph.Store.Base
                   , LangGraph.Store.Base.Embed
                   , LangGraph.Store.Filter
@@ -385,19 +392,26 @@ test-suite spec
                   , LangGraph.Checkpoint.Conformance.TestUtilsSpec
                   , LangGraph.Checkpoint.Conformance.ValidateSpec
                   , LangGraph.Checkpoint.Conformance.ValueSpec
+                  , LangGraph.ConcurrencySpec
                   , LangGraph.ErrorsSpec
                   , LangGraph.FuncSpec
                   , LangGraph.Graph.BranchSpec
                   , LangGraph.Interrupt.InterruptSpec
                   , LangGraph.LicenseSpec
+                  , LangGraph.Managed.BaseSpec
+                  , LangGraph.Managed.IsLastStepSpec
                   , LangGraph.Pregel.CallSpec
+                  , LangGraph.Pregel.ExecutorSpec
+                  , LangGraph.Pregel.RunnerSpec
                   , LangGraph.Pregel.LicenseSpec
                   , LangGraph.Pregel.NodeIOIntegrationSpec
                   , LangGraph.Pregel.NodeSpec
                   , LangGraph.Pregel.ReadSpec
                   , LangGraph.Pregel.TimeoutSpec
+                  , LangGraph.Pregel.ValidateSpec
                   , LangGraph.Pregel.WriteSpec
                   , LangGraph.Retry.RetrySpec
+                  , LangGraph.ScratchpadSpec
                   , LangGraph.Store.BaseStoreSpec
                   , LangGraph.Store.EmbedSpec
                   , LangGraph.Store.FilterSpec

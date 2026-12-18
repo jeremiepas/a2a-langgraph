@@ -16,10 +16,11 @@ module LangGraph.Errors (
     LangGraphError (..),
     GraphError (..),
     UnknownInterruptReason (..),
-    NodeError (..)
+    NodeError (..),
+    isBubbleUp
   ) where
 
-import Control.Exception (Exception, SomeException, displayException)
+import Control.Exception (Exception, SomeException, displayException, fromException)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import LangGraph.Checkpoint.Serde.Base (SerdeError)
@@ -153,3 +154,18 @@ instance Show NodeError where
 
 -- | A node error can abort a run.
 instance Exception NodeError
+
+-- | Whether an exception is a bubble-up signal rather than a failure: a
+--   'GraphInterrupt', raised as is or wrapped in a 'LangGraphError', or a
+--   command addressed to a parent graph. It mirrors the Python
+--   @isinstance(exc, GraphBubbleUp)@ test, so the runner and the executor never
+--   treat such a signal as a failure.
+isBubbleUp :: SomeException -> Bool
+isBubbleUp e =
+  maybe False isInterrupt (fromException e) || maybe False isSignal (fromException e)
+  where
+    isInterrupt (GraphInterrupt _) = True
+    isInterrupt _ = False
+    isSignal (ParentCommand _) = True
+    isSignal (GraphError err) = isInterrupt err
+    isSignal _ = False

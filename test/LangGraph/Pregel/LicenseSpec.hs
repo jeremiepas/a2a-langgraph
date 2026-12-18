@@ -3,10 +3,14 @@ module LangGraph.Pregel.LicenseSpec (spec) where
 import Control.Monad (forM_)
 import Test.Hspec (Spec, describe, it, shouldContain)
 
--- | The tests that the node-io modules and the license keep the LangGraph notice.
+-- | The tests that the node-io and task-execution modules and the license keep the LangGraph notice.
 spec :: Spec
-spec = describe "LangGraph node-io copyright notices" $ do
+spec = describe "LangGraph node-io and task-execution copyright notices" $ do
   forM_ nodeModules $ \path ->
+    it (path <> " carries the LangGraph notice in its header") $ do
+      header <- headerOf path
+      mapM_ (header `shouldContain`) noticeFragments
+  forM_ taskExecutionModules $ \path ->
     it (path <> " carries the LangGraph notice in its header") $ do
       header <- headerOf path
       mapM_ (header `shouldContain`) noticeFragments
@@ -25,6 +29,19 @@ nodeModules =
   , "src/LangGraph/Pregel/Timeout.hs"
   , "src/LangGraph/Graph/Branch.hs"
   , "src/LangGraph/Func.hs"
+  ]
+
+-- | The modules adapted from the LangGraph runner, executor, future helpers,
+-- scratchpad, managed values and validation sources.
+taskExecutionModules :: [FilePath]
+taskExecutionModules =
+  [ "src/LangGraph/Pregel/Runner.hs"
+  , "src/LangGraph/Pregel/Executor.hs"
+  , "src/LangGraph/Concurrency.hs"
+  , "src/LangGraph/Scratchpad.hs"
+  , "src/LangGraph/Managed/Base.hs"
+  , "src/LangGraph/Managed/IsLastStep.hs"
+  , "src/LangGraph/Pregel/Validate.hs"
   ]
 
 -- | The fragments of the LangGraph copyright notice and the MIT permission text a module header must carry.

@@ -11,12 +11,13 @@ import LangGraph.Errors
   , NodeError (..)
   , UnknownInterruptReason (..)
   , errorCodeName
+  , isBubbleUp
   , withTroubleshooting
   )
 import LangGraph.Types
   ( Command (..)
   , Goto (GotoNodes)
-  , GraphError (InvalidUpdateError)
+  , GraphError (GraphInterrupt, InvalidUpdateError)
   )
 import Test.Hspec (Spec, describe, it, shouldBe, shouldNotBe)
 
@@ -111,3 +112,12 @@ spec = describe "LangGraph.Errors" $ do
     it "shows a node error with the node name and its exception" $ do
       let ex = toException (InvalidUpdateError "boom")
       show (NodeError "node-1" ex) `shouldBe` "Node node-1 raised: " ++ displayException ex
+  describe "isBubbleUp" $ do
+    it "is true for an interrupt, raised as is or wrapped, and a parent command" $ do
+      isBubbleUp (toException (GraphInterrupt [])) `shouldBe` True
+      isBubbleUp (toException (GraphError (GraphInterrupt []))) `shouldBe` True
+      isBubbleUp (toException (ParentCommand (Command Nothing Nothing Nothing (GotoNodes [])))) `shouldBe` True
+    it "is false for an ordinary failure" $ do
+      isBubbleUp (toException (InvalidUpdateError "boom")) `shouldBe` False
+      isBubbleUp (toException (GraphError (InvalidUpdateError "boom"))) `shouldBe` False
+      isBubbleUp (toException (userError "boom")) `shouldBe` False
