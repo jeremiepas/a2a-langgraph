@@ -29,6 +29,21 @@
 -- chaining, @LangGraph.Scratchpad@ the per-task counters and resume values,
 -- @LangGraph.Managed.Base@ and @LangGraph.Managed.IsLastStep@ the managed
 -- values, and @LangGraph.Pregel.Validate@ the checks of a graph before a run.
+--
+-- The superstep loop is in eight further modules, also imported on their own,
+-- that follow @langgraph/pregel/_algo.py@, @_loop.py@, @_io.py@, @debug.py@ and
+-- @main.py@: @LangGraph.Pregel.Constants@ holds the reserved names and the
+-- null task identifier, @LangGraph.Pregel.IO@ maps the input of a run to writes
+-- and the writes of a step to @values@ and @updates@ chunks,
+-- @LangGraph.Pregel.Algo@ plans the tasks of a step, gives them deterministic
+-- identifiers and applies their writes to the channels,
+-- @LangGraph.Pregel.TaskStatus@ reads the status of the tasks of a checkpoint,
+-- @LangGraph.Pregel.Debug@ builds the @task@, @task_result@ and @checkpoint@
+-- events, @LangGraph.Pregel.Replay@ holds the replay and fork state,
+-- @LangGraph.Pregel.Loop@ runs a tick (plan, run, apply, save) under one of
+-- the three durability modes, and @LangGraph.Pregel.Graph@ is the compiled
+-- graph with @invoke@, @stream@, @getState@, @getStateHistory@ and
+-- @updateState@.
 module LangGraph.Pregel
   ( module LangGraph.Pregel.Node
   , module LangGraph.Pregel.Read
