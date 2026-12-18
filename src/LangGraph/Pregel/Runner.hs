@@ -27,14 +27,15 @@ module LangGraph.Pregel.Runner
   , tick
   ) where
 
-import Control.Exception (SomeException, fromException)
+import Control.Concurrent.Async (cancel)
+import Control.Exception (SomeException, fromException, throwIO)
 import Data.Aeson qualified as Aeson
 import Data.IORef (IORef, readIORef, writeIORef)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import LangGraph.Checkpoint.Serde.Types (errorChannel, interruptChannel, resumeChannel, scheduledChannel)
 import Data.Time.Clock (NominalDiffTime)
-import LangGraph.Concurrency (AsyncHandle (..),WaitOutcome (..), waitAny)
+import LangGraph.Concurrency (AsyncHandle (..), WaitOutcome (..), waitAny, waitOutcome)
 import LangGraph.Errors (LangGraphError (..))
 import LangGraph.Pregel.Call (Call)
 import LangGraph.Pregel.Executor (SubmitFlags (..))
@@ -187,11 +188,14 @@ awaitTaskGroup handled group
 -- runner at once; the yield callback is called each time a task finishes, in the
 -- order the tasks finish, which need not be the order they started. The function
 -- returns the group once no task is pending or a failure that stops the others
--- has been seen. It follows @PregelRunner.tick@.
+-- has been seen. In the second case the tasks still pending are cancelled and
+-- awaited, and when 'tickReraise' is set the first failure is re-raised. It
+-- follows @PregelRunner.tick@.
 tick :: PregelRunner -> TickOptions -> [PregelExecutableTask] -> IO () -> IO TaskGroup
 tick runner opts tasks yield = do
   pending <- mapM start tasks
-  loop (newTaskGroup pending)
+  group <- loop (newTaskGroup pending)
+  stopOthers group
   where
     flags = SubmitFlags {cancelOnExit = False, reraiseOnExit = tickReraise opts}
     start task = do
@@ -203,6 +207,21 @@ tick runner opts tasks yield = do
           group' <- awaitNextTask (\_ _ -> False) group
           yield
           loop group'
+    -- The first-failure rule: cancel the tasks still pending, wait for their
+    -- cancellation, then re-raise the first failure that stopped the others.
+    stopOthers group = do
+      let pending = map snd (groupPending group)
+      mapM_ (cancel . handleAsync) pending
+      mapM_ waitOutcome pending
+      let group' =
+            group
+              { groupPending = []
+              , groupDone = groupDone group ++ map fst (groupPending group)
+              }
+          firstFailure = [failedError f | f <- groupFailed group, not (failedHandled f), not (isBubbleUp (failedError f))]
+      case firstFailure of
+        err : _ | tickReraise opts && groupShouldStop group -> throwIO err
+        _ -> pure group'
 
 -- | The channel of the marker recorded for a task that finished with no writes
 -- of its own (the Python @NO_WRITES@).

@@ -4,7 +4,8 @@ module LangGraph.Pregel.RunnerSpec (spec) where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, takeMVar)
-import Control.Exception (throwIO, toException)
+import Control.Exception (IOException, onException, throwIO, toException, try)
+import Data.List (isInfixOf)
 import Data.Aeson qualified as Aeson
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (isJust, isNothing)
@@ -29,7 +30,7 @@ import LangGraph.Pregel.Runner
 import LangGraph.Retry (defaultRetryPolicy)
 import LangGraph.Types (CacheKey (..), GraphError (..), Interrupt (..), PathSegment (..), RetryPolicy (..), configTags)
 import LangGraph.Types.Config (defaultRunConfig)
-import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn, shouldSatisfy)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldReturn, shouldSatisfy)
 
 -- | A task with the given identifier and path, every other field set to a
 -- distinct value.
@@ -184,7 +185,29 @@ spec = describe "LangGraph.Pregel.Runner" $ do
       let ex = toException (GraphInterrupt [Interrupt (Aeson.toJSON ("a" :: Text)) Nothing Nothing])
       (put, _) <- run (Failed ex) [("__resume__", Aeson.Null), ("value", Aeson.Null)]
       map (map fst . snd) put `shouldBe` [["__interrupt__", "__resume__"]]
-  describe "tick" $
+  describe "tick" $ do
+    it "cancels a sleeping sibling after the first failure" $ do
+      cancelled <- newIORef False
+      completed <- newIORef False
+      sleeper <- mkTask "sleeper" []
+      bad <- mkTask "bad" []
+      let sleeping =
+            sleeper
+              { execTaskProc = \_ _ -> do
+                  (threadDelay 1000000 >> writeIORef completed True)
+                    `onException` writeIORef cancelled True
+                  pure (NodeUpdate Aeson.Null)
+              }
+          failing = bad {execTaskProc = \_ _ -> throwIO (userError "I am bad")}
+      result <- try $ withBackgroundExecutor $ \submit -> do
+        let runner = PregelRunner submit (\_ _ -> pure ()) Nothing
+            opts = TickOptions Nothing [] True Nothing Nothing
+        tick runner opts [sleeping, failing] (pure ())
+      case result of
+        Left e -> show (e :: IOException) `shouldSatisfy` isInfixOf "I am bad"
+        Right _ -> expectationFailure "expected the failure to be re-raised"
+      readIORef cancelled `shouldReturn` True
+      readIORef completed `shouldReturn` False
     it "runs two sleeping tasks of one step in under 3 seconds" $ do
       writes <- newIORef []
       finishedOrder <- newIORef []
