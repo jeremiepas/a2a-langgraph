@@ -2,6 +2,7 @@ module LangGraph.Pregel.NodeSpec (spec) where
 
 import Data.Aeson (object, (.=))
 import Data.Aeson qualified as Aeson
+import Data.Aeson.KeyMap qualified as KeyMap
 import Data.IORef (modifyIORef, newIORef, readIORef)
 import Data.Map qualified as Map
 import LangGraph.Pregel.Node
@@ -71,6 +72,28 @@ spec = describe "LangGraph.Pregel.Node" $ do
         values = Map.fromList [("input", Aeson.toJSON (2 :: Int)), ("total", Aeson.toJSON (0 :: Int))]
     nodeInput node values
       `shouldBe` object ["input" .= (2 :: Int), "total" .= (0 :: Int)]
+
+  it "a multi-channel node writes the sum on each invocation" $ do
+    let sumBody input _ = pure $ case input of
+          Aeson.Object o
+            | Just (Aeson.Number a) <- KeyMap.lookup "input" o
+            , Just (Aeson.Number b) <- KeyMap.lookup "total" o ->
+                NodeUpdate (Aeson.Number (a + b))
+          other -> NodeUpdate other
+        node = mkNode "n" (NodeMany ["input", "total"]) ["input"] sumBody
+        vals i t = Map.fromList [("input", Aeson.toJSON (i :: Int)), ("total", Aeson.toJSON (t :: Int))]
+    first <- adaptNodeResult node (vals 2 0) defaultRunConfig
+    first `shouldBe` [NodeUpdate (Aeson.toJSON (2 :: Int))]
+    second <- adaptNodeResult node (vals 3 2) defaultRunConfig
+    second `shouldBe` [NodeUpdate (Aeson.toJSON (5 :: Int))]
+
+  it "adaptNodeResult runs the mapper before the body and flattens the result" $ do
+    let body input _ = pure (NodeResults [NodeUpdate input, NodeResults [NodeUpdate input]])
+        node =
+          (mkNode "n" (NodeSingle "input") ["input"] body)
+            { nodeMapper = Just (const (Aeson.String "mapped")) }
+    result <- adaptNodeResult node (Map.fromList [("input", Aeson.Null)]) defaultRunConfig
+    result `shouldBe` replicate 2 (NodeUpdate (Aeson.String "mapped"))
 
   it "the mapper sees the assembled input" $ do
     let node =

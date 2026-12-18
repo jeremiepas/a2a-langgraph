@@ -19,6 +19,7 @@ module LangGraph.Pregel.Node
   , mkNode
   , nodeChannelNames
   , nodeInput
+  , adaptNodeResult
   , nodeResultWrites
   ) where
 
@@ -133,6 +134,14 @@ nodeInput node values = fromMaybe id (nodeMapper node) assembled
       NodeSingle name -> Map.findWithDefault Aeson.Null name values
       NodeMany names ->
         Aeson.toJSON (Map.filterWithKey (\k _ -> k `elem` names) values)
+
+-- | Run a node on the channel values: assemble its input with 'nodeInput' (so
+-- the mapper runs after assembly and before the body), call the body with the
+-- run configuration, and flatten the result into the ordered list of its
+-- updates and commands.
+adaptNodeResult :: Node -> Map Text Value -> RunConfig -> IO [NodeResult]
+adaptNodeResult node values config =
+  nodeResultWrites <$> nodeBody node (nodeInput node values) config
 
 -- | Flatten a node result into the ordered list of its updates and commands,
 -- so a list is applied in order and a list of one equals the single form.
