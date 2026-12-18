@@ -13,10 +13,20 @@
 module LangGraph.Pregel.Timeout
   ( TimeoutValue (..)
   , coerceTimeoutPolicy
+  , runWithTimeout
   ) where
 
+import Control.Exception (throwIO)
+import Data.Maybe (catMaybes)
+import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
-import LangGraph.Types (GraphError, TimeoutPolicy, mkTimeoutPolicy)
+import LangGraph.Types
+  ( GraphError (NodeTimeoutError)
+  , TimeoutKind (..)
+  , TimeoutPolicy (..)
+  , mkTimeoutPolicy
+  )
+import System.Timeout (timeout)
 
 -- | A node timeout as a caller gives it: a time span (a number of seconds, or
 -- any 'NominalDiffTime' such as 250 milliseconds) or an existing policy.
@@ -38,3 +48,25 @@ coerceTimeoutPolicy Nothing = Right Nothing
 coerceTimeoutPolicy (Just (TimeoutExisting policy)) = Right (Just policy)
 coerceTimeoutPolicy (Just (TimeoutDuration seconds)) =
   Just <$> mkTimeoutPolicy (Just seconds) Nothing
+
+-- | Run one attempt of the node of the given name under its timeout policy.
+--
+-- Without a policy the attempt runs unchanged. Otherwise the attempt is
+-- stopped when the shorter of its run timeout and idle timeout expires, and
+-- fails with a 'NodeTimeoutError' carrying the node name, that timeout and its
+-- kind. Without progress signals an attempt is idle for its whole duration, so
+-- the idle timeout bounds it like the run timeout. The error is an ordinary
+-- exception, so a retry policy can accept it on the next attempt.
+runWithTimeout :: Text -> Maybe TimeoutPolicy -> IO a -> IO a
+runWithTimeout _ Nothing action = action
+runWithTimeout name (Just policy) action =
+  case catMaybes
+    [ (\t -> (t, TimeoutRun)) <$> timeoutPolicyRunTimeout policy
+    , (\t -> (t, TimeoutIdle)) <$> timeoutPolicyIdleTimeout policy
+    ] of
+    [] -> action
+    limits -> do
+      let (limit, kind) = minimum limits
+          micros = ceiling (realToFrac limit * 1.0e6 :: Double)
+      result <- timeout micros action
+      maybe (throwIO (NodeTimeoutError name limit kind)) pure result

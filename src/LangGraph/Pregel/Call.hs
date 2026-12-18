@@ -26,6 +26,7 @@ module LangGraph.Pregel.Call
   , returnChannel
   , writeTaskResult
   , runTaskWriting
+  , runTaskAttempt
   , runTaskReusing
   , taskCacheNamespace
   , runTaskCaching
@@ -39,6 +40,7 @@ import Control.Exception (Exception (displayException), SomeException, throwIO, 
 import Data.Text (Text)
 import LangGraph.Cache.Base (Cache (..), CacheError, Namespace (..))
 import LangGraph.Cache.Key (cacheLookup, cacheStore)
+import LangGraph.Pregel.Timeout (runWithTimeout)
 import LangGraph.Pregel.Write (WriteSink)
 import LangGraph.Types (CachePolicy (..), RetryPolicy, TimeoutPolicy, Value)
 
@@ -144,10 +146,18 @@ writeTaskResult sink result = do
   sink [(returnChannel, result)]
   pure result
 
--- | Run the body of a task on an input and write its result with
--- 'writeTaskResult'; the result of the body is returned unchanged.
+-- | Run one attempt of the body of a task under the timeout policy of the
+-- task; an expired attempt fails with a node timeout carrying the task
+-- identifier.
+runTaskAttempt :: Task -> Value -> IO Value
+runTaskAttempt task input =
+  runWithTimeout (taskIdentifier task) (taskTimeout (taskOpts task)) (taskBody task input)
+
+-- | Run the body of a task on an input, under its timeout policy, and write
+-- its result with 'writeTaskResult'; the result of the body is returned
+-- unchanged.
 runTaskWriting :: WriteSink -> Task -> Value -> IO Value
-runTaskWriting sink task input = taskBody task input >>= writeTaskResult sink
+runTaskWriting sink task input = runTaskAttempt task input >>= writeTaskResult sink
 
 -- | Run a task on an input, reusing a saved result. The first argument holds
 -- the writes already saved under the task identity; when it has a write to

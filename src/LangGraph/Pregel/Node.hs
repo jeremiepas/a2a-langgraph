@@ -23,6 +23,7 @@ module LangGraph.Pregel.Node
   , triggeredNodes
   , adaptNodeResult
   , nodeResultWrites
+  , runNodeAttempt
   ) where
 
 import Data.Aeson qualified as Aeson
@@ -30,6 +31,7 @@ import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
+import LangGraph.Pregel.Timeout (runWithTimeout)
 import LangGraph.Types
   ( CachePolicy
   , Command
@@ -144,6 +146,13 @@ nodeInput node values = fromMaybe id (nodeMapper node) assembled
 adaptNodeResult :: Node -> Map Text Value -> RunConfig -> IO [NodeResult]
 adaptNodeResult node values config =
   nodeResultWrites <$> nodeBody node (nodeInput node values) config
+
+-- | Run one attempt of a node on the channel values under the timeout policy
+-- the node stores. The policy is applied to each attempt, so a retry runs it
+-- again; an expired attempt fails with a node timeout carrying the node name.
+runNodeAttempt :: Node -> Map Text Value -> RunConfig -> IO [NodeResult]
+runNodeAttempt node values config =
+  runWithTimeout (nodeName node) (nodeTimeout node) (adaptNodeResult node values config)
 
 -- | Whether a node runs in the next step, given the channels written in the
 -- current step: exactly when one of its trigger channels was written. A channel
