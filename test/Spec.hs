@@ -124,6 +124,7 @@ import LangGraph.FuncSpec qualified as FuncSpec
 import LangGraph.Interrupt.InterruptSpec qualified as InterruptSpec
 import LangGraph.LicenseSpec qualified as LicenseSpec
 import LangGraph.Pregel.CallSpec qualified as PregelCallSpec
+import LangGraph.Pregel.NodeIOIntegrationSpec qualified as NodeIOIntegrationSpec
 import LangGraph.Retry.RetrySpec qualified as RetrySpec
 import LangGraph.Store.BaseStoreSpec qualified as BaseStoreSpec
 import LangGraph.Store.EmbedSpec qualified as EmbedSpec
@@ -284,6 +285,7 @@ main = hspec $ do
   InterruptSpec.spec
   LicenseSpec.spec
   PregelCallSpec.spec
+  NodeIOIntegrationSpec.spec
   RetrySpec.spec
   BaseStoreSpec.spec
   EmbedSpec.spec

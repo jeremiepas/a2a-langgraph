@@ -392,6 +392,7 @@ test-suite spec
                   , LangGraph.LicenseSpec
                   , LangGraph.Pregel.CallSpec
                   , LangGraph.Pregel.LicenseSpec
+                  , LangGraph.Pregel.NodeIOIntegrationSpec
                   , LangGraph.Pregel.NodeSpec
                   , LangGraph.Pregel.ReadSpec
                   , LangGraph.Pregel.TimeoutSpec
