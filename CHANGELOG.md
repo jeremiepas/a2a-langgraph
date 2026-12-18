@@ -8,6 +8,7 @@ breaks, `C` when something is added and `D` for a fix.
 
 - Add the shared engine types, the run configuration, the retry policy and the cache key.
 - Add channels, the channel declaration, checkpoint building and channel errors.
+- Add the node layer: node input and output, the channel writes and sends, conditional edges (`LangGraph.Graph.Branch`), the functional API (`LangGraph.Func`: tasks, entrypoints and `Final`) and the node timeout (`LangGraph.Pregel.*`).
 
 ## 0.1.0.0
 

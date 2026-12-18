@@ -21,6 +21,7 @@ module LangGraph.Checkpoint.Serde.Types
   , resumeChannel
   , tasksChannel
   , reservedChannels
+  , writesCacheNamespace
   ) where
 
 import Codec.CBOR.Decoding (decodeInteger)
@@ -89,6 +90,12 @@ resumeChannel = "__resume__"
 -- | The channel that carries the tasks of a superstep.
 tasksChannel :: Text
 tasksChannel = "__pregel_tasks"
+
+-- | The first element of the cache namespace under which the writes of a node
+-- or a task are cached (the Python @CACHE_NS_WRITES@). It is a cache namespace,
+-- not a channel, so it is not one of the 'reservedChannels'.
+writesCacheNamespace :: Text
+writesCacheNamespace = "__pregel_ns_writes"
 
 -- | The five channel names the runtime reserves for itself.
 reservedChannels :: [Text]

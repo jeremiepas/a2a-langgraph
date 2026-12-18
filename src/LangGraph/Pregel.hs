@@ -1,0 +1,36 @@
+-- Copyright (c) 2024 LangChain, Inc.
+-- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
+-- Licensed under the MIT License; see LICENSE.
+--
+-- Permission is hereby granted, free of charge, to any person obtaining a copy
+-- of this software and associated documentation files, to deal in the software
+-- without restriction, subject to the conditions of the MIT License: the above
+-- copyright notice and this permission notice shall be included in all copies
+-- or substantial portions of the software. The software is provided "as is",
+-- without warranty of any kind.
+--
+-- | The node layer of the Pregel engine: the umbrella of its node modules.
+--
+-- It re-exports, unchanged:
+--
+-- * "LangGraph.Pregel.Node": the node record, its channels and its result forms.
+-- * "LangGraph.Pregel.Read": the on-demand channel read.
+-- * "LangGraph.Pregel.Write": the writer entries, 'assembleWrites' and 'doWrite'.
+-- * "LangGraph.Pregel.Call": tasks, futures, the injected call and the task cache.
+-- * "LangGraph.Pregel.Timeout": the timeout coercion and the per-attempt runner.
+--
+-- The conditional edges ("LangGraph.Graph.Branch") and the functional API
+-- ("LangGraph.Func") are not re-exported here; import them directly.
+module LangGraph.Pregel
+  ( module LangGraph.Pregel.Node
+  , module LangGraph.Pregel.Read
+  , module LangGraph.Pregel.Write
+  , module LangGraph.Pregel.Call
+  , module LangGraph.Pregel.Timeout
+  ) where
+
+import LangGraph.Pregel.Call
+import LangGraph.Pregel.Node
+import LangGraph.Pregel.Read
+import LangGraph.Pregel.Timeout
+import LangGraph.Pregel.Write
