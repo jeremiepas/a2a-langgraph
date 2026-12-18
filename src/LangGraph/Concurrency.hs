@@ -14,9 +14,11 @@ module LangGraph.Concurrency
   ( AsyncHandle (..)
   , submitAsync
   , waitAsync
+  , chainAsync
   ) where
 
-import Control.Concurrent.Async (Async, async, wait)
+import Control.Concurrent.Async (Async, async, asyncWithUnmask, cancel, wait)
+import Control.Exception (onException)
 
 -- | A handle on a running action; it can be waited on. It wraps an 'Async', so
 -- no second future type is exposed.
@@ -29,3 +31,10 @@ submitAsync action = AsyncHandle <$> async action
 -- | Wait for the action of a handle; return its result or re-throw its failure.
 waitAsync :: AsyncHandle a -> IO a
 waitAsync (AsyncHandle a) = wait a
+
+-- | Chain a source handle to a new destination handle. The destination receives
+-- the source's result or re-throws the source's failure; cancelling the
+-- destination cancels the source too.
+chainAsync :: AsyncHandle a -> IO (AsyncHandle a)
+chainAsync (AsyncHandle source) =
+  AsyncHandle <$> asyncWithUnmask (\unmask -> unmask (wait source) `onException` cancel source)
