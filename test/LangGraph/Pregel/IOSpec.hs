@@ -3,13 +3,14 @@ module LangGraph.Pregel.IOSpec (spec) where
 import Data.Aeson qualified as Aeson
 import Data.Map qualified as Map
 import Data.Text (Text)
-import LangGraph.Errors (LangGraphError (EmptyChannel, ParentCommand))
+import LangGraph.Errors (LangGraphError (EmptyChannel, GraphError, ParentCommand))
 import LangGraph.Pregel.Constants (nullTaskId, resumeChannel, tasksChannel)
 import LangGraph.Pregel.IO
 import LangGraph.Types
   ( Command (..)
   , CommandTarget (..)
   , Goto (..)
+  , GraphError (InvalidUpdateError)
   , ResumeValue (..)
   , Send (..)
   , Value
@@ -33,6 +34,25 @@ spec = describe "LangGraph.Pregel.IO" $ do
 
   it "skipEmpty False raises on an empty selected channel" $
     readChannels reader (SelectMany ["a", "b"]) False `shouldBe` Left EmptyChannel
+
+  describe "mapInput" $ do
+    let two = Aeson.toJSON (2 :: Int)
+
+    it "a single input channel receives the whole value" $ do
+      mapInput (SelectOne "input") two `shouldBe` Right (MappedInput [("input", two)] [])
+      let obj = Aeson.object ["a" Aeson..= (1 :: Int)]
+      mapInput (SelectOne "input") obj `shouldBe` Right (MappedInput [("input", obj)] [])
+
+    it "several input channels write the named keys and skip the others" $
+      mapInput
+        (SelectMany ["a", "b"])
+        (Aeson.object ["a" Aeson..= (1 :: Int), "z" Aeson..= (2 :: Int)])
+        `shouldBe` Right (MappedInput [("a", Aeson.toJSON (1 :: Int))] ["z"])
+
+    it "several input channels refuse a non-map chunk" $
+      mapInput (SelectMany ["a", "b"]) two
+        `shouldBe` Left
+          (GraphError (InvalidUpdateError "Expected a map input for several input channels"))
 
   describe "mapCommand" $ do
     let cmd = Command Nothing Nothing Nothing (GotoNodes [])

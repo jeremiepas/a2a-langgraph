@@ -19,6 +19,8 @@ module LangGraph.Pregel.IO
   , readChannelValue
   , readChannels
   , mapCommand
+  , MappedInput (..)
+  , mapInput
   ) where
 
 import Data.Aeson qualified as Aeson
@@ -28,7 +30,7 @@ import Data.Foldable (toList)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Text (Text)
-import LangGraph.Errors (LangGraphError (EmptyChannel, ParentCommand))
+import LangGraph.Errors (LangGraphError (EmptyChannel, GraphError, ParentCommand))
 import LangGraph.Pregel.Constants
   ( nullTaskId
   , resumeChannel
@@ -40,6 +42,7 @@ import LangGraph.Types
   ( Command (..)
   , CommandTarget (..)
   , Goto (..)
+  , GraphError (InvalidUpdateError)
   , ResumeValue (..)
   , Send
   , Value
@@ -128,6 +131,34 @@ mapCommand cmd = case commandGraph cmd of
       [Aeson.String k, v] -> Just (k, v)
       _ -> Nothing
     asPair _ = Nothing
+
+-- | The result of 'mapInput': the channel writes of the input and the input
+-- keys that name no input channel, which the caller reports with a warning.
+data MappedInput = MappedInput
+  { -- | The writes, as pairs of input channel and value.
+    mappedWrites :: [(Text, Value)]
+  , -- | The keys that were skipped because they name no input channel.
+    mappedSkipped :: [Text]
+  }
+  deriving stock (Eq, Show)
+
+-- | Map the input of a run to channel writes, following @map_input@. With one
+-- input channel the whole chunk is written to it. With several input channels
+-- the chunk must be a map: each key naming an input channel is written, and
+-- any other key is skipped and listed in 'mappedSkipped'. A chunk that is not
+-- a map is refused with an 'InvalidUpdateError'.
+mapInput :: ChannelSelector -> Value -> Either LangGraphError MappedInput
+mapInput (SelectOne channel) chunk = Right (MappedInput [(channel, chunk)] [])
+mapInput (SelectMany channels) (Aeson.Object o) =
+  Right
+    MappedInput
+      { mappedWrites = [(k, v) | (k, v) <- pairs, k `elem` channels]
+      , mappedSkipped = [k | (k, _) <- pairs, k `notElem` channels]
+      }
+  where
+    pairs = [(Key.toText k, v) | (k, v) <- KeyMap.toList o]
+mapInput (SelectMany _) _ =
+  Left (GraphError (InvalidUpdateError "Expected a map input for several input channels"))
 
 -- | Read one channel through a reader that gives the channel's value or a
 -- failure. An empty channel gives 'Nothing'; any other failure is returned.
