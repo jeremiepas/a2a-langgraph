@@ -13,6 +13,7 @@
 module LangGraph.Pregel.Validate
   ( ValidationError (..)
   , validationMessage
+  , InputChannels (..)
   , NodeDeclaration (..)
   , GraphDeclaration (..)
   , emptyGraphDeclaration
@@ -39,6 +40,19 @@ data ValidationError
   | -- | A node is triggered by a channel that does not exist: the node, the
     -- channel and the sorted known channels.
     UnknownNodeTrigger Text Text Text
+  | -- | The single input channel does not exist: the channel and the sorted
+    -- known channels.
+    UnknownInputChannel Text Text
+  | -- | The single input channel is not subscribed to by any node.
+    UnsubscribedInputChannel Text
+  | -- | One channel of an input channel list does not exist: the channel and
+    -- the sorted known channels.
+    UnknownInputListChannel Text Text
+  | -- | No channel of the input channel list is subscribed to by a node.
+    NoInputChannelSubscribed [Text]
+  | -- | An output or stream channel does not exist: the channel and the
+    -- sorted known channels.
+    UnknownOutputChannel Text Text
   deriving stock (Eq, Show)
 
 instance Exception ValidationError where
@@ -53,6 +67,24 @@ validationMessage (UnknownNodeRead node chan known) =
   "Node " <> node <> " reads channel '" <> chan <> "' not in known channels: '" <> known <> "'"
 validationMessage (UnknownNodeTrigger node chan known) =
   "Node " <> node <> " triggers channel '" <> chan <> "' not in known channels: '" <> known <> "'"
+validationMessage (UnknownInputChannel chan known) =
+  "Input channel '" <> chan <> "' not in known channels: '" <> known <> "'"
+validationMessage (UnsubscribedInputChannel chan) =
+  "Input channel " <> chan <> " is not subscribed to by any node"
+validationMessage (UnknownInputListChannel chan known) =
+  "Input channel '" <> chan <> "' not in '" <> known <> "'"
+validationMessage (NoInputChannelSubscribed chans) =
+  "None of the input channels " <> pyList chans <> " are subscribed to by any node"
+validationMessage (UnknownOutputChannel chan known) =
+  "Output channel '" <> chan <> "' not in known channels: '" <> known <> "'"
+
+-- | The input channels of a graph: a single channel or a list of channels.
+data InputChannels
+  = -- | One input channel.
+    SingleInput Text
+  | -- | A list of input channels.
+    ManyInputs [Text]
+  deriving stock (Eq, Show)
 
 -- | The channels a node reads and the channels that trigger it.
 data NodeDeclaration = NodeDeclaration
@@ -75,12 +107,19 @@ data GraphDeclaration = GraphDeclaration
   -- ^ The node names.
   , declaredNodeChannels :: [NodeDeclaration]
   -- ^ The reads and triggers of the nodes.
+  , declaredInput :: Maybe InputChannels
+  -- ^ The input channels; 'Nothing' skips the input check.
+  , declaredOutput :: [Text]
+  -- ^ The output channels.
+  , declaredStream :: [Text]
+  -- ^ The stream channels.
   }
   deriving stock (Eq, Show)
 
--- | A declaration with no channel, no managed value and no node.
+-- | A declaration with no channel, no managed value, no node, no input, no
+-- output and no stream channel.
 emptyGraphDeclaration :: GraphDeclaration
-emptyGraphDeclaration = GraphDeclaration [] [] [] []
+emptyGraphDeclaration = GraphDeclaration [] [] [] [] Nothing [] []
 
 -- | The names no channel, managed value or node may carry.
 reservedNames :: [Text]
@@ -117,7 +156,40 @@ validateGraph decl =
       Just name -> Left (ReservedManagedName name)
       Nothing -> case firstReserved (declaredNodes decl) of
         Just name -> Left (ReservedNodeName name)
-        Nothing -> mapM_ (validateNode decl) (declaredNodeChannels decl)
+        Nothing -> do
+          mapM_ (validateNode decl) (declaredNodeChannels decl)
+          validateInput decl
+          validateOutputs decl
+
+validateInput :: GraphDeclaration -> Either ValidationError ()
+validateInput decl = case declaredInput decl of
+  Nothing -> Right ()
+  Just (SingleInput chan)
+    | chan `notElem` channels -> Left (UnknownInputChannel chan known)
+    | chan `notElem` subscribed -> Left (UnsubscribedInputChannel chan)
+    | otherwise -> Right ()
+  Just (ManyInputs chans) ->
+    case filter (`notElem` channels) chans of
+      chan : _ -> Left (UnknownInputListChannel chan known)
+      []
+        | all (`notElem` subscribed) chans -> Left (NoInputChannelSubscribed chans)
+        | otherwise -> Right ()
+  where
+    channels = declaredChannels decl
+    known = knownChannels channels
+    subscribed = concatMap nodeDeclTriggers (declaredNodeChannels decl)
+
+validateOutputs :: GraphDeclaration -> Either ValidationError ()
+validateOutputs decl =
+  case filter (`notElem` channels) (declaredOutput decl <> declaredStream decl) of
+    chan : _ -> Left (UnknownOutputChannel chan (knownChannels channels))
+    [] -> Right ()
+  where
+    channels = declaredChannels decl
+
+-- | The Python repr of a list of strings.
+pyList :: [Text] -> Text
+pyList names = "[" <> Text.intercalate ", " (map (\c -> "'" <> c <> "'") names) <> "]"
 
 validateNode :: GraphDeclaration -> NodeDeclaration -> Either ValidationError ()
 validateNode decl node = do
@@ -134,10 +206,7 @@ validateNode decl node = do
 
 -- | The Python repr of the sorted channel names, truncated to 100 characters.
 knownChannels :: [Text] -> Text
-knownChannels channels =
-  Text.take 100 ("[" <> Text.intercalate ", " (map quote (sort channels)) <> "]")
-  where
-    quote c = "'" <> c <> "'"
+knownChannels = Text.take 100 . pyList . sort
 
 firstReserved :: [Text] -> Maybe Text
 firstReserved names = case filter (`elem` reservedNames) names of

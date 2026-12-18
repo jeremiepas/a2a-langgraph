@@ -23,12 +23,22 @@ spec = describe "LangGraph.Pregel.Validate" $ do
       `shouldBe` "Managed name '__error__' is reserved"
 
   it "checks channels, then managed values, then nodes" $ do
-    let decl = GraphDeclaration ["__input__"] ["__error__"] ["__start__"] []
+    let decl =
+          emptyGraphDeclaration
+            { declaredChannels = ["__input__"]
+            , declaredManaged = ["__error__"]
+            , declaredNodes = ["__start__"]
+            }
     validateGraph decl `shouldBe` Left (ReservedChannelName "__input__")
     validateGraph decl {declaredChannels = []} `shouldBe` Left (ReservedManagedName "__error__")
 
   it "accepts a graph with no reserved name" $
-    validateGraph (GraphDeclaration ["input", "output"] ["remaining_steps"] ["ask"] [])
+    validateGraph
+      emptyGraphDeclaration
+        { declaredChannels = ["input", "output"]
+        , declaredManaged = ["remaining_steps"]
+        , declaredNodes = ["ask"]
+        }
       `shouldBe` Right ()
 
   it "refuses a node reading an unknown channel" $ do
@@ -62,6 +72,42 @@ spec = describe "LangGraph.Pregel.Validate" $ do
     validationMessage (UnknownNodeTrigger "ask" "gone" "['input']")
       `shouldBe` "Node ask triggers channel 'gone' not in known channels: '['input']'"
 
+  it "refuses an unsubscribed input channel" $ do
+    let decl =
+          emptyGraphDeclaration
+            { declaredChannels = ["unused", "input"]
+            , declaredNodeChannels = [NodeDeclaration "ask" ["input"] ["input"]]
+            , declaredInput = Just (SingleInput "unused")
+            }
+    validateGraph decl `shouldBe` Left (UnsubscribedInputChannel "unused")
+    validationMessage (UnsubscribedInputChannel "unused")
+      `shouldBe` "Input channel unused is not subscribed to by any node"
+    validateGraph decl {declaredInput = Just (SingleInput "input")} `shouldBe` Right ()
+
+  it "refuses an unknown single input channel" $
+    fmap validationMessage (either Just (const Nothing) (validateGraph base {declaredInput = Just (SingleInput "nope")}))
+      `shouldBe` Just "Input channel 'nope' not in known channels: '['input', 'output']'"
+
+  it "checks a list of input channels" $ do
+    validateGraph base {declaredInput = Just (ManyInputs ["input", "nope"])}
+      `shouldBe` Left (UnknownInputListChannel "nope" "['input', 'output']")
+    validationMessage (UnknownInputListChannel "nope" "['input']")
+      `shouldBe` "Input channel 'nope' not in '['input']'"
+    validateGraph base {declaredInput = Just (ManyInputs ["output"])}
+      `shouldBe` Left (NoInputChannelSubscribed ["output"])
+    validationMessage (NoInputChannelSubscribed ["output", "x"])
+      `shouldBe` "None of the input channels ['output', 'x'] are subscribed to by any node"
+    validateGraph base {declaredInput = Just (ManyInputs ["output", "input"])} `shouldBe` Right ()
+
+  it "refuses an unknown output or stream channel" $ do
+    validateGraph base {declaredOutput = ["output", "gone"]}
+      `shouldBe` Left (UnknownOutputChannel "gone" "['input', 'output']")
+    validateGraph base {declaredStream = ["gone"]}
+      `shouldBe` Left (UnknownOutputChannel "gone" "['input', 'output']")
+    validationMessage (UnknownOutputChannel "gone" "['input']")
+      `shouldBe` "Output channel 'gone' not in known channels: '['input']'"
+    validateGraph base {declaredOutput = ["output"], declaredStream = ["input"]} `shouldBe` Right ()
+
   it "truncates the known channels to 100 characters" $ do
     let names = [Text.pack ("channel_" ++ show n) | n <- [10 .. 40 :: Int]]
         decl =
@@ -72,3 +118,10 @@ spec = describe "LangGraph.Pregel.Validate" $ do
     case validateGraph decl of
       Left (UnknownNodeRead _ _ known) -> Text.length known `shouldBe` 100
       other -> expectationFailure ("unexpected " <> show other)
+  where
+    base =
+      emptyGraphDeclaration
+        { declaredChannels = ["input", "output"]
+        , declaredNodes = ["ask"]
+        , declaredNodeChannels = [NodeDeclaration "ask" ["input"] ["input"]]
+        }
