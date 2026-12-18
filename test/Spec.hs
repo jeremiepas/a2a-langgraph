@@ -133,6 +133,7 @@ import LangGraph.Pregel.AlgoSpec qualified as PregelAlgoSpec
 import LangGraph.Pregel.GraphSpec qualified as PregelGraphSpec
 import LangGraph.Pregel.IOSpec qualified as PregelIOSpec
 import LangGraph.Pregel.LicenseSpec qualified as PregelLicenseSpec
+import LangGraph.Pregel.LoopSpec qualified as PregelLoopSpec
 import LangGraph.Pregel.NodeIOIntegrationSpec qualified as NodeIOIntegrationSpec
 import LangGraph.Pregel.NodeSpec qualified as PregelNodeSpec
 import LangGraph.Pregel.ReadSpec qualified as PregelReadSpec
@@ -310,6 +311,7 @@ main = hspec $ do
   PregelAlgoSpec.spec
   PregelGraphSpec.spec
   PregelLicenseSpec.spec
+  PregelLoopSpec.spec
   NodeIOIntegrationSpec.spec
   PregelNodeSpec.spec
   PregelReadSpec.spec

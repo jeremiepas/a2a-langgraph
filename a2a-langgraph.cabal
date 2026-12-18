@@ -416,6 +416,7 @@ test-suite spec
                   , LangGraph.Pregel.IOSpec
                   , LangGraph.Pregel.RunnerSpec
                   , LangGraph.Pregel.LicenseSpec
+                  , LangGraph.Pregel.LoopSpec
                   , LangGraph.Pregel.NodeIOIntegrationSpec
                   , LangGraph.Pregel.NodeSpec
                   , LangGraph.Pregel.ReadSpec
