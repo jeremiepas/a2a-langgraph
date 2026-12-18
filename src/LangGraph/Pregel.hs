@@ -21,6 +21,14 @@
 --
 -- The conditional edges ("LangGraph.Graph.Branch") and the functional API
 -- ("LangGraph.Func") are not re-exported here; import them directly.
+--
+-- The task execution of a step is in separate modules that are not re-exported
+-- either: @LangGraph.Pregel.Runner@ runs the tasks of a step concurrently and
+-- commits their writes as they finish, @LangGraph.Pregel.Executor@ is the scoped
+-- background executor, @LangGraph.Concurrency@ holds the handles and their
+-- chaining, @LangGraph.Scratchpad@ the per-task counters and resume values,
+-- @LangGraph.Managed.Base@ and @LangGraph.Managed.IsLastStep@ the managed
+-- values, and @LangGraph.Pregel.Validate@ the checks of a graph before a run.
 module LangGraph.Pregel
   ( module LangGraph.Pregel.Node
   , module LangGraph.Pregel.Read

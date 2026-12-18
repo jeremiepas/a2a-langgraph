@@ -5,6 +5,13 @@
 -- | Interrupts: the identifier of an interrupt, derived from the namespace and
 -- the slot of the interrupt, and the context in which a node handles its
 -- interrupts when the graph resumes.
+--
+-- An interrupt is not a failure of its task. When several tasks of one step
+-- interrupt, the task runner does not cancel their siblings: it waits for the
+-- other tasks, collects every interrupt into one and persists each interrupt
+-- value together with the resume writes of its task. The interrupt counter of
+-- the task scratchpad numbers the interrupts of a task from @0@ and is reset
+-- before a retry.
 module LangGraph.Interrupt
   ( interrupt
   , interruptId
