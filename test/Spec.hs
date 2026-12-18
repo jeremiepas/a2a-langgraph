@@ -121,10 +121,16 @@ import LangGraph.Checkpoint.Serde.EventHooksSpec qualified as EventHooksSpec
 import LangGraph.Checkpoint.Serde.SerdeSpec qualified as SerdeSpec
 import LangGraph.ErrorsSpec qualified as ErrorsSpec
 import LangGraph.FuncSpec qualified as FuncSpec
+import LangGraph.Graph.BranchSpec qualified as GraphBranchSpec
 import LangGraph.Interrupt.InterruptSpec qualified as InterruptSpec
 import LangGraph.LicenseSpec qualified as LicenseSpec
 import LangGraph.Pregel.CallSpec qualified as PregelCallSpec
+import LangGraph.Pregel.LicenseSpec qualified as PregelLicenseSpec
 import LangGraph.Pregel.NodeIOIntegrationSpec qualified as NodeIOIntegrationSpec
+import LangGraph.Pregel.NodeSpec qualified as PregelNodeSpec
+import LangGraph.Pregel.ReadSpec qualified as PregelReadSpec
+import LangGraph.Pregel.TimeoutSpec qualified as PregelTimeoutSpec
+import LangGraph.Pregel.WriteSpec qualified as PregelWriteSpec
 import LangGraph.Retry.RetrySpec qualified as RetrySpec
 import LangGraph.Store.BaseStoreSpec qualified as BaseStoreSpec
 import LangGraph.Store.EmbedSpec qualified as EmbedSpec
@@ -282,10 +288,16 @@ main = hspec $ do
   UntrackedValueSpec.spec
   ErrorsSpec.spec
   FuncSpec.spec
+  GraphBranchSpec.spec
   InterruptSpec.spec
   LicenseSpec.spec
   PregelCallSpec.spec
+  PregelLicenseSpec.spec
   NodeIOIntegrationSpec.spec
+  PregelNodeSpec.spec
+  PregelReadSpec.spec
+  PregelTimeoutSpec.spec
+  PregelWriteSpec.spec
   RetrySpec.spec
   BaseStoreSpec.spec
   EmbedSpec.spec
