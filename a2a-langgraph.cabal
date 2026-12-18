@@ -397,6 +397,7 @@ test-suite spec
                   , LangGraph.Graph.BranchSpec
                   , LangGraph.Interrupt.InterruptSpec
                   , LangGraph.LicenseSpec
+                  , LangGraph.Managed.BaseSpec
                   , LangGraph.Pregel.CallSpec
                   , LangGraph.Pregel.LicenseSpec
                   , LangGraph.Pregel.NodeIOIntegrationSpec
