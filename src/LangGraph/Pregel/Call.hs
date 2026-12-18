@@ -199,5 +199,9 @@ runTaskCaching cache saved sink task input =
 -- | Clear the cache namespace of a task, so that the next call runs the body
 -- again. Only the graph cache is cleared: the checkpoint writes saved under the
 -- task identity are untouched, so a resumed run still reuses its saved result.
+-- A task without a cache policy never uses the cache, so, as in Python, the
+-- cache is not touched.
 clearCache :: Cache v -> Task -> IO (Either CacheError ())
-clearCache cache task = cacheClear cache (Just [taskCacheNamespace task])
+clearCache cache task = case taskCachePolicy (taskOpts task) of
+  Nothing -> pure (Right ())
+  Just _ -> cacheClear cache (Just [taskCacheNamespace task])

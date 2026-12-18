@@ -6,7 +6,7 @@ import Data.IORef (modifyIORef, newIORef, readIORef)
 import Data.List (isInfixOf)
 import Data.Proxy (Proxy (..))
 import LangGraph.Cache.Base (Cache, Namespace (..))
-import LangGraph.Cache.Key (defaultCacheKey)
+import LangGraph.Cache.Key (cacheLookup, cacheStore, defaultCacheKey)
 import LangGraph.Cache.Memory (newInMemoryCache)
 import LangGraph.Checkpoint.Serde.Allowlist (collectSerdeTags)
 import LangGraph.Checkpoint.Serde.Base (SerdeConfig, defaultSerdeConfig, withAllowedTags)
@@ -111,6 +111,15 @@ spec = describe "LangGraph.Pregel.Call" $ do
     runTaskCaching cache saved sink counted (int 4) >>= (`shouldBe` int 8)
     readIORef counter >>= (`shouldBe` 2)
     readIORef written >>= (`shouldSatisfy` all ((== returnChannel) . fst))
+
+  it "clearing the cache of a task without a cache policy leaves the cache alone" $ do
+    cache <- newInMemoryCache valueConfig :: IO (Cache Aeson.Value)
+    let policy = CachePolicy {cacheKeyFunc = defaultCacheKey, cacheTtl = Nothing}
+        key = defaultCacheKey (int 4)
+        namespace = taskCacheNamespace double
+    cacheStore cache namespace policy key (int 8)
+    clearCache cache double >>= (`shouldBe` Right ())
+    cacheLookup cache namespace key >>= (`shouldBe` Just (int 8))
 
   it "callTaskWith with no implementation fails with the documented error" $ do
     r <- try (callTaskWith Nothing double (int 1))
