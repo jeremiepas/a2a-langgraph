@@ -40,12 +40,14 @@ import LangGraph.Errors (LangGraphError (..))
 import LangGraph.Pregel.Call (Call)
 import LangGraph.Pregel.Executor (SubmitFlags (..))
 import LangGraph.Pregel.Node (NodeBody, NodeResult (..), NodeWriter, nodeResultWrites)
+import LangGraph.Retry (RetryHooks (..), runWithRetry)
+import LangGraph.Scratchpad (PregelScratchpad (..))
 import LangGraph.Types
   ( CacheKey
   , GraphError (..)
   , Interrupt (..)
   , PathSegment
-  , RetryPolicy
+  , RetryPolicy (..)
   , RunConfig
   , Value
   )
@@ -78,6 +80,11 @@ data PregelExecutableTask = PregelExecutableTask
     execTaskWriters :: [NodeWriter]
   , -- | The names of the subgraphs the task calls directly.
     execTaskSubgraphs :: [Text]
+  , -- | The scratchpad of the task, whose interrupt counter is reset before a
+    --   retry; 'Nothing' when the task has none.
+    execTaskScratchpad :: Maybe PregelScratchpad
+  , -- | Whether the task is resuming; set before each retry.
+    execTaskResuming :: IORef Bool
   }
 
 -- | The options of one tick of the runner. They mirror the arguments of
@@ -207,7 +214,7 @@ tick runner opts tasks yield = do
   where
     flags = SubmitFlags {cancelOnExit = False, reraiseOnExit = tickReraise opts}
     start task = do
-      handle <- runnerSubmit runner flags (runTask task)
+      handle <- runnerSubmit runner flags (runTask (tickRetryPolicies opts) task)
       pure (execTaskId task, handle)
     loop group
       | null (groupPending group) || groupShouldStop group = pure group
@@ -288,10 +295,29 @@ commit runner task outcome = case outcome of
       Aeson.object ["value" Aeson..= interruptValue i, "id" Aeson..= interruptId i]
 
 -- | Run the body of a task on its input, then hand each update it returned to
--- the writers of the task.
-runTask :: PregelExecutableTask -> IO ()
-runTask task = do
-  result <- execTaskProc task (execTaskInput task) (execTaskConfig task)
-  mapM_
-    (\update -> mapM_ (\w -> w update (execTaskConfig task)) (execTaskWriters task))
-    [v | NodeUpdate v <- nodeResultWrites result]
+-- the writers of the task. The whole attempt runs under the retry policies of
+-- the task, or the given default ones when the task has none, through
+-- 'runWithRetry': before each attempt the writes of the failed attempt are
+-- cleared, and before each retry the task is marked as resuming and its
+-- interrupt counter is reset. An interrupt or another bubble-up signal is never
+-- retried. It follows the per-task call of @run_with_retry@ in @tick@.
+runTask :: [RetryPolicy] -> PregelExecutableTask -> IO ()
+runTask defaults task = runWithRetry hooks policies attempt
+  where
+    policies =
+      [ p {retryOn = \e -> not (isBubbleUp e) && retryOn p e}
+      | p <- if null (execTaskRetryPolicies task) then defaults else execTaskRetryPolicies task
+      ]
+    hooks =
+      RetryHooks
+        { retryBeforeAttempt = \_ -> pure ()
+        , retryBeforeRetry = do
+            writeIORef (execTaskResuming task) True
+            mapM_ (\pad -> writeIORef (scratchpadInterruptCounter pad) 0) (execTaskScratchpad task)
+        , retryClearWrites = writeIORef (execTaskWrites task) []
+        }
+    attempt = do
+      result <- execTaskProc task (execTaskInput task) (execTaskConfig task)
+      mapM_
+        (\update -> mapM_ (\w -> w update (execTaskConfig task)) (execTaskWriters task))
+        [v | NodeUpdate v <- nodeResultWrites result]

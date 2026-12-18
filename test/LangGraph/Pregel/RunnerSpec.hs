@@ -27,7 +27,8 @@ import LangGraph.Pregel.Runner
   , noWritesChannel
   , tick
   )
-import LangGraph.Retry (defaultRetryPolicy)
+import LangGraph.Retry (NodeConnectionError (..), defaultRetryPolicy)
+import LangGraph.Scratchpad (PregelScratchpad (..), newScratchpad, nextInterrupt)
 import LangGraph.Types (CacheKey (..), GraphError (..), Interrupt (..), PathSegment (..), RetryPolicy (..), configTags)
 import LangGraph.Types.Config (defaultRunConfig)
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldReturn, shouldSatisfy)
@@ -37,6 +38,7 @@ import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldRetur
 mkTask :: Text -> [PathSegment] -> IO PregelExecutableTask
 mkTask ident path = do
   writes <- newIORef [("chan", Aeson.toJSON (1 :: Int))]
+  resuming <- newIORef False
   pure
     PregelExecutableTask
       { execTaskName = "node"
@@ -51,6 +53,8 @@ mkTask ident path = do
       , execTaskPath = path
       , execTaskWriters = [\_ _ -> pure ()]
       , execTaskSubgraphs = ["sub"]
+      , execTaskScratchpad = Nothing
+      , execTaskResuming = resuming
       }
 
 -- | Read every field of a task back and check it against the expected identifier and path.
@@ -198,7 +202,7 @@ spec = describe "LangGraph.Pregel.Runner" $ do
                     `onException` writeIORef cancelled True
                   pure (NodeUpdate Aeson.Null)
               }
-          failing = bad {execTaskProc = \_ _ -> throwIO (userError "I am bad")}
+          failing = bad {execTaskProc = \_ _ -> throwIO (userError "I am bad"), execTaskRetryPolicies = []}
       result <- try $ withBackgroundExecutor $ \submit -> do
         let runner = PregelRunner submit (\_ _ -> pure ()) Nothing
             opts = TickOptions Nothing [] True Nothing Nothing
@@ -245,6 +249,41 @@ spec = describe "LangGraph.Pregel.Runner" $ do
       rb <- answering "tb"
       r3 <- step [rb]
       either (\e -> expectationFailure (show (e :: GraphError))) (const (pure ())) r3
+    it "retries one task twice while its sibling runs once" $ do
+      oneCalls <- newIORef (0 :: Int)
+      twoCalls <- newIORef (0 :: Int)
+      put <- newIORef []
+      one <- mkTask "one" []
+      two <- mkTask "two" []
+      pad <- newScratchpad 0 5 []
+      _ <- nextInterrupt pad
+      let policy = defaultRetryPolicy {retryMaxAttempts = 2, retryInitialInterval = 0, retryJitter = False}
+          oneTask =
+            one
+              { execTaskProc = \_ _ -> modifyIORef' oneCalls (+ 1) >> pure (NodeUpdate (Aeson.toJSON (2 :: Int)))
+              , execTaskRetryPolicies = []
+              , execTaskWriters = [\v _ -> modifyIORef' (execTaskWrites one) (("value", v) :)]
+              }
+          twoTask =
+            two
+              { execTaskProc = \_ _ -> do
+                  modifyIORef' twoCalls (+ 1)
+                  throwIO (NodeConnectionError "I'm not good")
+              , execTaskRetryPolicies = [policy]
+              , execTaskScratchpad = Just pad
+              }
+      result <- try $ withBackgroundExecutor $ \submit -> do
+        let runner = PregelRunner submit (\i ws -> modifyIORef' put ((i, map fst ws) :)) Nothing
+            opts = TickOptions Nothing [] True Nothing Nothing
+        tick runner opts [oneTask, twoTask] (pure ())
+      case result of
+        Left (NodeConnectionError m) -> m `shouldBe` "I'm not good"
+        Right _ -> expectationFailure "expected the second failure to be re-raised"
+      readIORef oneCalls `shouldReturn` 1
+      readIORef twoCalls `shouldReturn` 2
+      readIORef (execTaskResuming twoTask) `shouldReturn` True
+      readIORef (scratchpadInterruptCounter pad) `shouldReturn` 0
+      readIORef put >>= (`shouldSatisfy` (("one", ["value"]) `elem`))
     it "runs two sleeping tasks of one step in under 3 seconds" $ do
       writes <- newIORef []
       finishedOrder <- newIORef []
