@@ -394,6 +394,7 @@ test-suite spec
                   , LangGraph.Pregel.LicenseSpec
                   , LangGraph.Pregel.NodeSpec
                   , LangGraph.Pregel.ReadSpec
+                  , LangGraph.Pregel.TimeoutSpec
                   , LangGraph.Pregel.WriteSpec
                   , LangGraph.Retry.RetrySpec
                   , LangGraph.Store.BaseStoreSpec
