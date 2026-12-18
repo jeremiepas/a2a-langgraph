@@ -16,10 +16,12 @@
 module LangGraph.Pregel.Executor
   ( SubmitFlags (..)
   , withBackgroundExecutor
+  , withBackgroundExecutorLimit
   ) where
 
 import Control.Concurrent.Async (cancel)
-import Control.Exception (SomeException, fromException, throwIO, try)
+import Control.Concurrent.QSem (newQSem, signalQSem, waitQSem)
+import Control.Exception (SomeException, bracket_, fromException, throwIO, try)
 import Control.Monad (forM_, when)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import LangGraph.Concurrency (AsyncHandle (..), WaitOutcome (..), submitAsync, waitOutcome)
@@ -54,11 +56,26 @@ data Entry = Entry
 withBackgroundExecutor ::
   ((forall a. SubmitFlags -> IO a -> IO (AsyncHandle a)) -> IO b) ->
   IO b
-withBackgroundExecutor body = do
+withBackgroundExecutor = withBackgroundExecutorLimit Nothing
+
+-- | Like 'withBackgroundExecutor' with an optional concurrency limit. With
+-- @Just n@ no more than @n@ submitted actions run at the same time; the others
+-- wait for a free slot, and can be cancelled while they wait. With 'Nothing'
+-- there is no limit.
+withBackgroundExecutorLimit ::
+  Maybe Int ->
+  ((forall a. SubmitFlags -> IO a -> IO (AsyncHandle a)) -> IO b) ->
+  IO b
+withBackgroundExecutorLimit limit body = do
   entries <- newIORef []
-  let submit :: forall a. SubmitFlags -> IO a -> IO (AsyncHandle a)
+  sem <- traverse newQSem limit
+  let limited :: forall a. IO a -> IO a
+      limited action = case sem of
+        Nothing -> action
+        Just q -> bracket_ (waitQSem q) (signalQSem q) action
+      submit :: forall a. SubmitFlags -> IO a -> IO (AsyncHandle a)
       submit flags action = do
-        handle <- submitAsync action
+        handle <- submitAsync (limited action)
         let entry =
               Entry
                 { entryCancel = cancel (handleAsync handle)

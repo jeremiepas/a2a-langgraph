@@ -6,7 +6,8 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (AsyncCancelled)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
 import Control.Exception (ErrorCall (..), catch, throwIO)
-import LangGraph.Pregel.Executor (SubmitFlags (..), withBackgroundExecutor)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import LangGraph.Pregel.Executor (SubmitFlags (..), withBackgroundExecutor, withBackgroundExecutorLimit)
 import LangGraph.Types (GraphError (..))
 import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn, shouldThrow)
 
@@ -68,6 +69,19 @@ spec = describe "LangGraph.Pregel.Executor" $ do
               pure (3 :: Int)
           )
       r `shouldBe` 3
+    it "runs no more than two actions at once under a limit of two" $ do
+      running <- newIORef (0 :: Int)
+      peak <- newIORef (0 :: Int)
+      let action = do
+            n <- atomicModifyIORef' running (\c -> (c + 1, c + 1))
+            atomicModifyIORef' peak (\p -> (max p n, ()))
+            threadDelay 20000
+            atomicModifyIORef' running (\c -> (c - 1, ()))
+      withBackgroundExecutorLimit
+        (Just 2)
+        (\submit -> mapM_ (\_ -> submit (SubmitFlags False True) action) [1 .. 6 :: Int])
+      readIORef peak `shouldReturn` 2
+      readIORef running `shouldReturn` 0
     it "does not re-raise a failure of an unflagged task" $ do
       r <-
         withBackgroundExecutor
