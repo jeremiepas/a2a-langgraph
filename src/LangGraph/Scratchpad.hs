@@ -16,6 +16,7 @@ module LangGraph.Scratchpad
   , nextCall
   , nextInterrupt
   , nextSubgraph
+  , getNullResume
   ) where
 
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
@@ -37,6 +38,8 @@ data PregelScratchpad = PregelScratchpad
   -- ^ The number of subgraph calls the task has made so far.
   , scratchpadResume :: [Value]
   -- ^ The resume values supplied to the task.
+  , scratchpadUnconsumed :: IORef [Value]
+  -- ^ The resume values the null-resume reader has not returned yet.
   }
 
 -- | Build a scratchpad for the given step and stop step with the given resume
@@ -46,7 +49,8 @@ newScratchpad step stop resume = do
   calls <- newIORef 0
   interrupts <- newIORef 0
   subgraphs <- newIORef 0
-  pure (PregelScratchpad step stop calls interrupts subgraphs resume)
+  unconsumed <- newIORef resume
+  pure (PregelScratchpad step stop calls interrupts subgraphs resume unconsumed)
 
 -- | Read a counter and advance it by one, returning the value read.
 tick :: IORef Int -> IO Int
@@ -63,3 +67,11 @@ nextInterrupt = tick . scratchpadInterruptCounter
 -- | The index of the next subgraph call of the task: @0@, then @1@, and so on.
 nextSubgraph :: PregelScratchpad -> IO Int
 nextSubgraph = tick . scratchpadSubgraphCounter
+
+-- | The null-resume reader: return the next resume value not yet consumed and
+-- consume it, or the given default when none is left.
+getNullResume :: Value -> PregelScratchpad -> IO Value
+getNullResume def pad = atomicModifyIORef' (scratchpadUnconsumed pad) step
+  where
+    step [] = ([], def)
+    step (v : vs) = (vs, v)

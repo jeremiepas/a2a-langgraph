@@ -22,3 +22,14 @@ spec = describe "LangGraph.Scratchpad" $ do
     first <- nextSubgraph pad
     second <- nextSubgraph pad
     (first, second) `shouldBe` (0, 1)
+
+  it "consumes resume values in order" $ do
+    pad <- newScratchpad 0 1 [Aeson.String "a", Aeson.String "b"]
+    let def = Aeson.String "default"
+    reads' <- sequence [getNullResume def pad, getNullResume def pad, getNullResume def pad]
+    reads' `shouldBe` [Aeson.String "a", Aeson.String "b", def]
+    scratchpadResume pad `shouldBe` [Aeson.String "a", Aeson.String "b"]
+
+  it "returns the default on an empty resume list" $ do
+    pad <- newScratchpad 0 1 []
+    getNullResume Aeson.Null pad >>= (`shouldBe` Aeson.Null)
