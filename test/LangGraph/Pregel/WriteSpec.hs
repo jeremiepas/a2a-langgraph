@@ -108,3 +108,8 @@ spec = describe "LangGraph.Pregel.Write" $ do
       `shouldBe` refused
     assembleWrites (WriteSpec [WriteSpread (spreadEntry (\v -> Just [(tasksChannel, v)]))]) (int 1)
       `shouldBe` refused
+
+  it "a send to END is refused" $ do
+    let send = Send {sendNode = "__end__", sendArg = int 1, sendTimeout = Nothing}
+    assembleWrites (WriteSpec [WriteSend send]) (int 0)
+      `shouldBe` Left (InvalidUpdateError "Cannot send a packet to the END node")

@@ -33,6 +33,7 @@ import Data.Aeson.Key qualified as Key
 import Data.Maybe (fromMaybe, maybeToList)
 import Data.Text (Text)
 import LangGraph.Checkpoint.Serde.Types (tasksChannel)
+import LangGraph.Graph.Branch (endNode)
 import LangGraph.Types
   ( GraphError (InvalidUpdateError)
   , Send (..)
@@ -144,7 +145,7 @@ type WriteSink = [(Text, Value)] -> IO ()
 -- | Run the writers of a node over its result: assemble the writes and hand
 -- them to the sink in one call, then return the node result unchanged, so a
 -- node with no writer leaves the sink empty. A refused write (the reserved task
--- channel) throws the 'GraphError' and the sink is not called.
+-- channel, or a send to @END@) throws the 'GraphError' and the sink is not called.
 doWrite :: WriteSink -> WriteSpec -> Value -> IO Value
 doWrite sink spec result = do
   writes <- either throwIO pure (assembleWrites spec result)
@@ -155,14 +156,16 @@ doWrite sink spec result = do
 -- mapper runs first, then an entry writes nothing when the mapper returned the
 -- skip marker, or when the value is @null@ and the entry asks to skip it. A
 -- 'WriteSend' gives one write of the send to the task channel, so several sends
--- give several writes. A direct write to the reserved task channel, from a
--- single or a spread entry, is refused with an 'InvalidUpdateError'. The node
--- result itself is not changed.
+-- give several writes. A 'WriteSend' whose target is @END@ and a direct write
+-- to the reserved task channel, from a single or a spread entry, are refused
+-- with an 'InvalidUpdateError'. The node result itself is not changed.
 assembleWrites :: WriteSpec -> Value -> Either GraphError [(Text, Value)]
 assembleWrites (WriteSpec items) result = concat <$> traverse assembleItem items
   where
-    -- Only 'WriteSend' may reach the task channel.
-    assembleItem (WriteSend send) = Right [(tasksChannel, sendValue send)]
+    -- Only 'WriteSend' may reach the task channel, and never for @END@.
+    assembleItem (WriteSend send)
+      | sendNode send == endNode = Left (InvalidUpdateError "Cannot send a packet to the END node")
+      | otherwise = Right [(tasksChannel, sendValue send)]
     assembleItem (WriteSingle entry) = direct (maybeToList (assemble entry))
     assembleItem (WriteSpread spread) = direct (fromMaybe [] (spreadMapper spread result))
     direct writes
@@ -174,7 +177,7 @@ assembleWrites (WriteSpec items) result = concat <$> traverse assembleItem items
       let raw = case writeValue entry of
             WriteFixed v -> v
             WritePassthrough -> result
-      mapped <- maybe Just id (writeMapper entry) raw
+      mapped <- fromMaybe Just (writeMapper entry) raw
       if writeSkipNone entry && mapped == Aeson.Null
         then Nothing
         else Just (writeChannel entry, mapped)
