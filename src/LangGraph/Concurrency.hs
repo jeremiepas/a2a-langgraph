@@ -10,4 +10,22 @@
 -- without warranty of any kind.
 --
 -- | Structured concurrency helpers and the chaining of action handles.
-module LangGraph.Concurrency () where
+module LangGraph.Concurrency
+  ( AsyncHandle (..)
+  , submitAsync
+  , waitAsync
+  ) where
+
+import Control.Concurrent.Async (Async, async, wait)
+
+-- | A handle on a running action; it can be waited on. It wraps an 'Async', so
+-- no second future type is exposed.
+newtype AsyncHandle a = AsyncHandle {handleAsync :: Async a}
+
+-- | Start an action in a new task and return its handle at once.
+submitAsync :: IO a -> IO (AsyncHandle a)
+submitAsync action = AsyncHandle <$> async action
+
+-- | Wait for the action of a handle; return its result or re-throw its failure.
+waitAsync :: AsyncHandle a -> IO a
+waitAsync (AsyncHandle a) = wait a

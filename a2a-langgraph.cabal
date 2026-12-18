@@ -392,6 +392,7 @@ test-suite spec
                   , LangGraph.Checkpoint.Conformance.TestUtilsSpec
                   , LangGraph.Checkpoint.Conformance.ValidateSpec
                   , LangGraph.Checkpoint.Conformance.ValueSpec
+                  , LangGraph.ConcurrencySpec
                   , LangGraph.ErrorsSpec
                   , LangGraph.FuncSpec
                   , LangGraph.Graph.BranchSpec
