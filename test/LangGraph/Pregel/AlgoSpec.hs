@@ -9,7 +9,9 @@ import Data.Text (Text)
 import Data.Text qualified as Text
 import LangGraph.Cache.Base (Cache (..), Namespace (..))
 import LangGraph.Cache.Key (defaultCacheKey)
-import LangGraph.Channels.Base (channelStored)
+import LangGraph.Channels.Base (channelRead, channelStored)
+import LangGraph.Checkpoint.Serde.JsonPlus ()
+import LangGraph.Channels.LastValue (LastValueAfterFinish, newLastValueAfterFinish)
 import LangGraph.Checkpoint.Serde.Base (defaultSerdeConfig, dumpsTyped, loadsTyped)
 import LangGraph.Channels.BinaryOperatorAggregate (newBinaryOperatorAggregate)
 import LangGraph.Channels.Checkpoint (ChannelRestoreSpec (..), SomeChannel (..))
@@ -255,6 +257,42 @@ spec = describe "LangGraph.Pregel.Algo" $ do
         Right res -> do
           readValue res `shouldBe` Just (Aeson.Number 6)
           Map.lookup "value" (applyVersions res) `shouldBe` Just (VersionInt 2)
+
+    describe "transition order" $ do
+      let barrier =
+            SomeChannel
+              ChannelRestoreSpec
+                { restoreName = "bar"
+                , restoreChannel = newLastValueAfterFinish "bar" :: LastValueAfterFinish Int
+                , restoreNeedsHistory = False
+                , restoreDecodeStored = const (Left EmptyChannel)
+                , restoreDecodeWrite = decodeWrite
+                }
+          withBarrier = Map.insert "bar" barrier channels
+          barVersions = Map.insert "bar" (VersionInt 1) versions
+          writer = WritesSource (PregelTaskWrites (pullPath "w") "w" [("bar", Aeson.Number 5)] ["value"])
+          nextV = increment . Just . maybe (VersionInt 0) id
+          finishedBar res = case Map.lookup "bar" (applyChannels res) of
+            Just (SomeChannel sp) -> Just (either (const False) (const True) (channelRead (restoreChannel sp)))
+            Nothing -> Nothing
+
+      it "finishes every channel when no updated channel triggers a node" $
+        case applyWrites nextV withBarrier barVersions Map.empty Map.empty [writer] of
+          Left e -> expectationFailure (show e)
+          Right res -> finishedBar res `shouldBe` Just True
+
+      it "does not finish when an updated channel triggers a node" $
+        case applyWrites nextV withBarrier barVersions Map.empty (Map.fromList [("bar", ["n"]), ("value", ["a"])]) [writer, taskA] of
+          Left e -> expectationFailure (show e)
+          Right res -> finishedBar res `shouldBe` Just False
+
+      it "consumes the triggered channel and gives an untouched available channel the empty update" $ do
+        -- b triggered on "bar" (consumed), and "value" was not written: it only
+        -- gets the empty update, which leaves the additive total unchanged
+        let t = WritesSource (PregelTaskWrites (pullPath "b") "b" [] ["bar"])
+        case applyWrites nextV withBarrier barVersions Map.empty Map.empty [t] of
+          Left e -> expectationFailure (show e)
+          Right res -> readValue res `shouldBe` Just (Aeson.Number 1)
 
     it "records the version a task read before the transition" $
       case applyWrites (increment . Just . maybe (VersionInt 0) id) channels versions Map.empty trigger [taskA] of
