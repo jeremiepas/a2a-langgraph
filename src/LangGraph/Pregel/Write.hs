@@ -23,8 +23,11 @@ module LangGraph.Pregel.Write
   , declaredChannels
   , sendValue
   , assembleWrites
+  , WriteSink
+  , doWrite
   ) where
 
+import Control.Exception (throwIO)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Key qualified as Key
 import Data.Maybe (fromMaybe, maybeToList)
@@ -133,6 +136,20 @@ writeEntry channel value =
     , writeMapper = Nothing
     , writeSkipNone = False
     }
+
+-- | The write sink the loop configures: it receives the @(channel, value)@
+-- writes of a node, in order.
+type WriteSink = [(Text, Value)] -> IO ()
+
+-- | Run the writers of a node over its result: assemble the writes and hand
+-- them to the sink in one call, then return the node result unchanged, so a
+-- node with no writer leaves the sink empty. A refused write (the reserved task
+-- channel) throws the 'GraphError' and the sink is not called.
+doWrite :: WriteSink -> WriteSpec -> Value -> IO Value
+doWrite sink spec result = do
+  writes <- either throwIO pure (assembleWrites spec result)
+  if null writes then pure () else sink writes
+  pure result
 
 -- | Assemble the channel writes of a node from its result, in entry order. The
 -- mapper runs first, then an entry writes nothing when the mapper returned the

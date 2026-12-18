@@ -1,11 +1,13 @@
 module LangGraph.Pregel.WriteSpec (spec) where
 
+import Control.Exception (try)
 import Data.Aeson qualified as Aeson
+import Data.IORef (modifyIORef, newIORef, readIORef)
 import Data.Map qualified as Map
 import LangGraph.Checkpoint.Serde.Types (tasksChannel)
 import LangGraph.Pregel.Write
 import LangGraph.Types (GraphError (InvalidUpdateError), Send (..))
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn)
 
 int :: Int -> Aeson.Value
 int = Aeson.toJSON
@@ -79,6 +81,26 @@ spec = describe "LangGraph.Pregel.Write" $ do
       `shouldBe` Right [(tasksChannel, sendValue send), (tasksChannel, sendValue send)]
     map fst <$> assembleWrites spec' (int 0) `shouldBe` Right [tasksChannel, tasksChannel]
     sendValue send `shouldBe` Aeson.object ["node" Aeson..= ("2" :: String), "arg" Aeson..= int 7]
+
+  it "a node with one writer returns its input and writes to the sink" $ do
+    ref <- newIORef []
+    out <- doWrite (\ws -> modifyIORef ref (++ ws)) (WriteSpec [WriteSingle (writeEntry "output" WritePassthrough)]) (int 3)
+    out `shouldBe` int 3
+    readIORef ref `shouldReturn` [("output", int 3)]
+
+  it "a node without a writer writes nothing" $ do
+    ref <- newIORef []
+    out <- doWrite (\ws -> modifyIORef ref (++ ws)) (WriteSpec []) (int 3)
+    out `shouldBe` int 3
+    readIORef ref `shouldReturn` []
+
+  it "a refused write throws and leaves the sink empty" $ do
+    ref <- newIORef []
+    r <-
+      try
+        (doWrite (\ws -> modifyIORef ref (++ ws)) (WriteSpec [WriteSingle (writeEntry tasksChannel WritePassthrough)]) (int 1))
+    r `shouldBe` Left (InvalidUpdateError "Cannot write to the reserved channel TASKS (__pregel_tasks)")
+    readIORef ref `shouldReturn` []
 
   it "a write to the task channel is refused" $ do
     let refused = Left (InvalidUpdateError "Cannot write to the reserved channel TASKS (__pregel_tasks)")
