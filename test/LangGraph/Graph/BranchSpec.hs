@@ -4,6 +4,7 @@ import Data.Aeson qualified as Aeson
 import Data.Map qualified as Map
 import Data.Text qualified as Text
 import LangGraph.Graph.Branch
+import LangGraph.Types (Send (..))
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | A routing function that always returns the given key.
@@ -26,3 +27,13 @@ spec = describe "LangGraph.Graph.Branch" $ do
       `shouldBe` Map.fromList [("two", "two"), ("three", "three")]
     routed <- runBranch (branchSpec (returning "two") (Just (PathMapList ["two", "three"]))) Aeson.Null
     routed `shouldBe` [RoutedNode "two"]
+
+  it "no path map uses the returned node name" $ do
+    routed <- runBranch (branchSpec (returning "analyzer") Nothing) (Aeson.String "query: what is weather in sf")
+    routed `shouldBe` [RoutedNode "analyzer"]
+
+  it "a send and a node name returned in one list both survive in order" $ do
+    let packet = Send {sendNode = "two", sendArg = Aeson.String "payload", sendTimeout = Nothing}
+        route _ = pure [DestinationSend packet, DestinationKey "analyzer"]
+    routed <- runBranch (branchSpec route Nothing) Aeson.Null
+    routed `shouldBe` [RoutedSend packet, RoutedNode "analyzer"]
