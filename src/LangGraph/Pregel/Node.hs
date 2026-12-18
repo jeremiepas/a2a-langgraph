@@ -19,6 +19,8 @@ module LangGraph.Pregel.Node
   , mkNode
   , nodeChannelNames
   , nodeInput
+  , nodeTriggered
+  , triggeredNodes
   , adaptNodeResult
   , nodeResultWrites
   ) where
@@ -142,6 +144,18 @@ nodeInput node values = fromMaybe id (nodeMapper node) assembled
 adaptNodeResult :: Node -> Map Text Value -> RunConfig -> IO [NodeResult]
 adaptNodeResult node values config =
   nodeResultWrites <$> nodeBody node (nodeInput node values) config
+
+-- | Whether a node runs in the next step, given the channels written in the
+-- current step: exactly when one of its trigger channels was written. A channel
+-- the node only reads never schedules it, and a node with no trigger written
+-- does not run.
+nodeTriggered :: [Text] -> Node -> Bool
+nodeTriggered written node = any (`elem` written) (nodeTriggers node)
+
+-- | The nodes scheduled for the next step by the channels written, in the
+-- order given.
+triggeredNodes :: [Text] -> [Node] -> [Node]
+triggeredNodes written = filter (nodeTriggered written)
 
 -- | Flatten a node result into the ordered list of its updates and commands,
 -- so a list is applied in order and a list of one equals the single form.
