@@ -10,4 +10,30 @@
 -- without warranty of any kind.
 --
 -- | The compiled graph and its public operations: invoke, stream, state, history and update.
-module LangGraph.Pregel.Graph () where
+module LangGraph.Pregel.Graph
+  ( RunStart (..)
+  , selectRunStart
+  ) where
+
+-- | How a run starts, following @_first@ in @libs/langgraph/langgraph/pregel/_loop.py@.
+data RunStart
+  = -- | A checkpoint exists and the input is applied as new writes, saving an input checkpoint.
+    StartFresh
+  | -- | A checkpoint exists and the input is absent, is a @Command@, or the run repeats the previous run identifier.
+    StartResume
+  | -- | The run addresses a checkpoint identifier: the tasks after it run again and a @fork@ checkpoint is saved.
+    StartReplay
+  | -- | The thread has no checkpoint: the run starts from the empty checkpoint and applies the input.
+    StartEmpty
+  deriving stock (Eq, Show)
+
+-- | Select the start of a run from three facts: whether the thread has a stored checkpoint, whether the
+-- run addresses a checkpoint identifier, and whether the run counts as a resume (input absent, a
+-- @Command@, or a repeated run identifier). No checkpoint gives 'StartEmpty'; otherwise an addressed
+-- identifier gives 'StartReplay', a resume gives 'StartResume', and the rest 'StartFresh'.
+selectRunStart :: Bool -> Bool -> Bool -> RunStart
+selectRunStart hasCheckpoint addressed resuming
+  | not hasCheckpoint = StartEmpty
+  | addressed = StartReplay
+  | resuming = StartResume
+  | otherwise = StartFresh

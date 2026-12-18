@@ -130,6 +130,7 @@ import LangGraph.Managed.IsLastStepSpec qualified as ManagedIsLastStepSpec
 import LangGraph.Pregel.CallSpec qualified as PregelCallSpec
 import LangGraph.Pregel.ExecutorSpec qualified as PregelExecutorSpec
 import LangGraph.Pregel.AlgoSpec qualified as PregelAlgoSpec
+import LangGraph.Pregel.GraphSpec qualified as PregelGraphSpec
 import LangGraph.Pregel.IOSpec qualified as PregelIOSpec
 import LangGraph.Pregel.LicenseSpec qualified as PregelLicenseSpec
 import LangGraph.Pregel.NodeIOIntegrationSpec qualified as NodeIOIntegrationSpec
@@ -307,6 +308,7 @@ main = hspec $ do
   PregelExecutorSpec.spec
   PregelIOSpec.spec
   PregelAlgoSpec.spec
+  PregelGraphSpec.spec
   PregelLicenseSpec.spec
   NodeIOIntegrationSpec.spec
   PregelNodeSpec.spec
