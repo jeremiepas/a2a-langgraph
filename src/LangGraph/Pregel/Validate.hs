@@ -25,9 +25,12 @@ module LangGraph.Pregel.Validate
   ) where
 
 import Control.Exception (Exception (displayException))
-import Data.List (sort)
+import Control.Monad (when)
+import Data.List (nub, sort)
 import Data.Text (Text)
 import Data.Text qualified as Text
+import LangGraph.Checkpoint.Serde.Types (errorChannel, interruptChannel, resumeChannel)
+import LangGraph.Graph.Branch (startNode)
 
 -- | The reason a graph is refused before a run.
 data ValidationError
@@ -40,9 +43,9 @@ data ValidationError
   | -- | A node reads a channel that is neither a channel nor a managed value:
     -- the node, the channel and the sorted known channels.
     UnknownNodeRead Text Text Text
-  | -- | A node is triggered by a channel that does not exist: the node, the
-    -- channel and the sorted known channels.
-    UnknownNodeTrigger Text Text Text
+  | -- | A node is triggered by a channel that does not exist: the channel and
+    -- the sorted known channels.
+    UnknownSubscribedChannel Text Text
   | -- | The single input channel does not exist: the channel and the sorted
     -- known channels.
     UnknownInputChannel Text Text
@@ -72,8 +75,8 @@ validationMessage (ReservedManagedName name) = "Managed name '" <> name <> "' is
 validationMessage (ReservedNodeName name) = "Node name '" <> name <> "' is reserved"
 validationMessage (UnknownNodeRead node chan known) =
   "Node " <> node <> " reads channel '" <> chan <> "' not in known channels: '" <> known <> "'"
-validationMessage (UnknownNodeTrigger node chan known) =
-  "Node " <> node <> " triggers channel '" <> chan <> "' not in known channels: '" <> known <> "'"
+validationMessage (UnknownSubscribedChannel chan known) =
+  "Subscribed channel '" <> chan <> "' not in known channels: '" <> known <> "'"
 validationMessage (UnknownInputChannel chan known) =
   "Input channel '" <> chan <> "' not in known channels: '" <> known <> "'"
 validationMessage (UnsubscribedInputChannel chan) =
@@ -164,46 +167,112 @@ emptyGraphDeclaration :: GraphDeclaration
 emptyGraphDeclaration =
   GraphDeclaration [] [] [] [] Nothing [] [] (SomeNodes []) (SomeNodes [])
 
--- | The names no channel, managed value or node may carry.
+-- | The names no channel, managed value or node may carry: the Python
+-- @RESERVED@ set of @_internal/_constants.py@, plus @__start__@.
+--
+-- @__start__@ is not in the Python set (Python refuses it as a node name when
+-- the node is added to a @StateGraph@); it is added here so a graph validated
+-- without that builder still refuses it. The set is meant to move to the
+-- constants module of the Pregel loop, from which this module will then take
+-- it; the members stay the same.
 reservedNames :: [Text]
 reservedNames =
-  [ "langsmith:hidden"
-  , "__input__"
-  , "__interrupt__"
-  , "__resume__"
-  , "__error__"
+  [ -- The hidden tag.
+    "langsmith:hidden"
+  , -- The reserved write keys.
+    "__input__"
+  , interruptChannel
+  , resumeChannel
+  , errorChannel
+  , "__error_source_node__"
   , "__no_writes__"
-  , "__return__"
-  , "__previous__"
-  , "__start__"
-  , "__pregel_tasks"
-  , "__pregel_push"
-  , "__pregel_pull"
-  , "__pregel_send"
+  , "__snapshot_bumps__"
+  , -- The reserved configurable keys.
+    "__pregel_send"
   , "__pregel_read"
   , "__pregel_checkpointer"
   , "__pregel_stream"
-  , "__pregel_scratchpad"
-  , "__pregel_call"
-  , "__pregel_runner_submit"
+  , "checkpoint_map"
+  , "__pregel_resuming"
+  , "__pregel_replay_state"
+  , "__pregel_task_id"
+  , "checkpoint_id"
+  , "checkpoint_ns"
+  , "__pregel_timed_attempt_observer"
+  , "__pregel_resume_map"
+  , "__pregel_strict_resume"
+  , "__pregel_stream_messages_v2"
+  , -- The other constants.
+    "__pregel_push"
+  , "__pregel_pull"
+  , "|"
+  , ":"
+  , "configurable"
+  , -- Not in the Python set; see above.
+    startNode
   ]
 
--- | Check a graph declaration before a run. Channels are checked first, then
--- managed values, then nodes, and the first reserved name found is returned;
--- then each node's triggers and reads are checked against the known channels.
+-- | Check a graph declaration before a run, in the order of the Python
+-- @validate_graph@, and return the first error:
+--
+-- 1. every channel name, then every managed value name, against
+--    'reservedNames';
+-- 2. node by node, in declaration order: the node name against
+--    'reservedNames', then each channel the node reads, which must be a
+--    channel or a managed value;
+-- 3. every channel that triggers a node, which must be a channel
+--    (@Subscribed channel ... not in known channels@);
+-- 4. the input channels: a single input channel must be a channel and must
+--    trigger a node; every channel of an input list must be a channel and at
+--    least one of them must trigger a node;
+-- 5. the output channels, then the stream channels, which must be channels;
+-- 6. the nodes to interrupt after, then before, which must be nodes unless the
+--    wildcard @*@ is given.
+--
+-- The nodes are those of 'declaredNodes', followed by any node that only
+-- appears in 'declaredNodeChannels'. Python also accepts a node that reads a
+-- single channel given as a string, and does not look at the managed values
+-- for it; a 'NodeDeclaration' only has the list form, so a read is always
+-- checked against the channels and the managed values.
 validateGraph :: GraphDeclaration -> Either ValidationError ()
-validateGraph decl =
-  case firstReserved (declaredChannels decl) of
-    Just name -> Left (ReservedChannelName name)
-    Nothing -> case firstReserved (declaredManaged decl) of
-      Just name -> Left (ReservedManagedName name)
-      Nothing -> case firstReserved (declaredNodes decl) of
-        Just name -> Left (ReservedNodeName name)
-        Nothing -> do
-          mapM_ (validateNode decl) (declaredNodeChannels decl)
-          validateInput decl
-          validateOutputs decl
-          validateInterrupts decl
+validateGraph decl = do
+  mapM_ (\name -> when (isReserved name) (Left (ReservedChannelName name))) (declaredChannels decl)
+  mapM_ (\name -> when (isReserved name) (Left (ReservedManagedName name))) (declaredManaged decl)
+  mapM_ (validateNode decl) (nodeNames decl)
+  validateSubscribed decl
+  validateInput decl
+  validateOutputs decl
+  validateInterrupts decl
+
+-- | The node names of a declaration, in declaration order, without repeats.
+nodeNames :: GraphDeclaration -> [Text]
+nodeNames decl = nub (declaredNodes decl <> map nodeDeclName (declaredNodeChannels decl))
+
+-- | The reserved-name and read checks of one node.
+validateNode :: GraphDeclaration -> Text -> Either ValidationError ()
+validateNode decl name = do
+  when (isReserved name) (Left (ReservedNodeName name))
+  case filter unknown (concatMap nodeDeclReads (filter ((== name) . nodeDeclName) (declaredNodeChannels decl))) of
+    chan : _ -> Left (UnknownNodeRead name chan (knownChannels channels))
+    [] -> Right ()
+  where
+    channels = declaredChannels decl
+    unknown c = c `notElem` channels && c `notElem` declaredManaged decl
+
+-- | Every channel that triggers a node must be a channel. Python walks a set,
+-- so when several triggers are unknown the one it reports is not fixed; here it
+-- is the first in node order.
+validateSubscribed :: GraphDeclaration -> Either ValidationError ()
+validateSubscribed decl =
+  case filter (`notElem` channels) (subscribedChannels decl) of
+    chan : _ -> Left (UnknownSubscribedChannel chan (knownChannels channels))
+    [] -> Right ()
+  where
+    channels = declaredChannels decl
+
+-- | The channels that trigger a node.
+subscribedChannels :: GraphDeclaration -> [Text]
+subscribedChannels = concatMap nodeDeclTriggers . declaredNodeChannels
 
 -- The wildcard is accepted; a named node must be a node of the graph, the
 -- nodes to interrupt after being checked first as in Python.
@@ -232,7 +301,7 @@ validateInput decl = case declaredInput decl of
   where
     channels = declaredChannels decl
     known = knownChannels channels
-    subscribed = concatMap nodeDeclTriggers (declaredNodeChannels decl)
+    subscribed = subscribedChannels decl
 
 validateOutputs :: GraphDeclaration -> Either ValidationError ()
 validateOutputs decl =
@@ -242,28 +311,15 @@ validateOutputs decl =
   where
     channels = declaredChannels decl
 
--- | The Python repr of a list of strings.
+-- | The Python repr of a list of strings. It matches Python only for names
+-- without a quote or a backslash, which Python would escape or quote
+-- differently.
 pyList :: [Text] -> Text
 pyList names = "[" <> Text.intercalate ", " (map (\c -> "'" <> c <> "'") names) <> "]"
-
-validateNode :: GraphDeclaration -> NodeDeclaration -> Either ValidationError ()
-validateNode decl node = do
-  case filter (`notElem` channels) (nodeDeclTriggers node) of
-    chan : _ -> Left (UnknownNodeTrigger name chan known)
-    [] -> Right ()
-  case filter (\c -> c `notElem` channels && c `notElem` declaredManaged decl) (nodeDeclReads node) of
-    chan : _ -> Left (UnknownNodeRead name chan known)
-    [] -> Right ()
-  where
-    name = nodeDeclName node
-    channels = declaredChannels decl
-    known = knownChannels channels
 
 -- | The Python repr of the sorted channel names, truncated to 100 characters.
 knownChannels :: [Text] -> Text
 knownChannels = Text.take 100 . pyList . sort
 
-firstReserved :: [Text] -> Maybe Text
-firstReserved names = case filter (`elem` reservedNames) names of
-  [] -> Nothing
-  name : _ -> Just name
+isReserved :: Text -> Bool
+isReserved = (`elem` reservedNames)

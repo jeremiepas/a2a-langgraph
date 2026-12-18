@@ -62,15 +62,58 @@ spec = describe "LangGraph.Pregel.Validate" $ do
         }
       `shouldBe` Right ()
 
-  it "refuses a trigger naming an unknown channel" $ do
+  it "refuses a trigger naming an unknown channel with the Python message" $ do
     let decl =
           emptyGraphDeclaration
             { declaredChannels = ["input"]
             , declaredNodeChannels = [NodeDeclaration "ask" ["input"] ["gone"]]
             }
-    validateGraph decl `shouldBe` Left (UnknownNodeTrigger "ask" "gone" "['input']")
-    validationMessage (UnknownNodeTrigger "ask" "gone" "['input']")
-      `shouldBe` "Node ask triggers channel 'gone' not in known channels: '['input']'"
+    validateGraph decl `shouldBe` Left (UnknownSubscribedChannel "gone" "['input']")
+    validationMessage (UnknownSubscribedChannel "gone" "['input']")
+      `shouldBe` "Subscribed channel 'gone' not in known channels: '['input']'"
+
+  it "checks the reads of every node before any trigger" $ do
+    let decl =
+          emptyGraphDeclaration
+            { declaredChannels = ["input"]
+            , declaredNodeChannels =
+                [ NodeDeclaration "first" ["input"] ["gone"]
+                , NodeDeclaration "second" ["missing"] ["input"]
+                ]
+            }
+    validateGraph decl `shouldBe` Left (UnknownNodeRead "second" "missing" "['input']")
+
+  it "checks each node's name and reads before the next node" $ do
+    let decl =
+          emptyGraphDeclaration
+            { declaredChannels = ["input"]
+            , declaredNodes = ["ask", "__start__"]
+            , declaredNodeChannels = [NodeDeclaration "ask" ["missing"] ["input"]]
+            }
+    validateGraph decl `shouldBe` Left (UnknownNodeRead "ask" "missing" "['input']")
+    validateGraph decl {declaredNodes = ["__start__", "ask"]}
+      `shouldBe` Left (ReservedNodeName "__start__")
+
+  it "reserves the names of the Python RESERVED set" $ do
+    let refused name = validateGraph emptyGraphDeclaration {declaredChannels = [name]}
+    mapM_
+      (\name -> refused name `shouldBe` Left (ReservedChannelName name))
+      [ "checkpoint_ns"
+      , "checkpoint_id"
+      , "checkpoint_map"
+      , "configurable"
+      , "|"
+      , ":"
+      , "__error_source_node__"
+      , "__snapshot_bumps__"
+      , "__pregel_resuming"
+      , "__pregel_task_id"
+      , "__pregel_resume_map"
+      , "langsmith:hidden"
+      ]
+    mapM_
+      (\name -> refused name `shouldBe` Right ())
+      ["__return__", "__previous__", "__pregel_tasks", "__pregel_scratchpad", "__pregel_call"]
 
   it "refuses an unsubscribed input channel" $ do
     let decl =
