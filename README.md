@@ -1042,14 +1042,21 @@ the interrupt counter, and only the writes of the successful attempt are committ
 retries twice does not make its sibling run again.
 
 The runner accepts a timeout for the whole step. When it expires the runner cancels the tasks still
-running, waits for them and raises a timeout failure; the writes of the tasks that finished before the
-deadline are kept.
+running, waits for them and raises a timeout failure, an `IOException` of type `TimeExpired` with the
+message `Timed out` (the Python `TimeoutError`); the writes of the tasks that finished before the
+deadline are kept. When tasks of the step interrupted before the deadline, their interrupt is raised
+instead, as in Python.
+
+`tick` is exception-safe: if the thread running it is cancelled, an outer timeout fires, or the write
+function or the yield callback throws, every task the tick started is cancelled and awaited before the
+exception propagates, so cancelling a run does not wait for the nodes of the step to return.
 
 ### Committing writes
 
 A task's writes go to the checkpoint write function when that task finishes, whether it succeeded or
 failed. A task that produced only control writes records a no-writes marker, a cancelled or failed task
-records an error write, and each record is kept under the task's own identifier. A task that succeeded
+records an error write after the writes it already had, and each record is kept under the task's own
+identifier. A task cancelled because a sibling failed or the step timed out is recorded too. A task that succeeded
 before a sibling failed keeps its writes: after two nodes where one writes `2` and the other raises, the
 pending writes of the checkpoint hold the write `("value", 2)` and the error write, each under its own
 task.
@@ -1058,7 +1065,10 @@ task.
 
 The first failure stops the other tasks. A failure that is neither an interrupt nor another bubble-up
 signal makes the runner cancel the tasks still running, wait for their cancellation and re-raise that
-first failure. A failure that a node error handler has taken over does not stop the other tasks.
+first failure. A failure that a node error handler has taken over does not stop the other tasks: the
+runner records the failed node on `__error_source_node__`, starts the handler task built by
+`runnerScheduleErrorHandler` in the same step, and does not re-raise the failure. A failure of the
+handler node itself is not taken over.
 
 An interrupt is not a failure. It never cancels the siblings of its task. When several tasks of a step
 interrupt, the runner waits for the others to finish, collects all the interrupts into one interrupt and
@@ -1073,7 +1083,9 @@ exits it cancels every task flagged for cancellation on exit, waits for every su
 re-raises the first failure of a task flagged for re-raising. A cancelled task is not a failure, and a
 task that raises an interrupt or another bubble-up signal is never re-raised on exit. When the body of
 the scope already fails, the executor still cancels and waits, but the body's failure wins and no second
-failure is raised. An optional concurrency limit bounds how many actions run at once.
+failure is raised. When the scope is ended by an asynchronous exception, or one arrives while it waits on
+exit, every submitted task is cancelled, flagged or not. An optional concurrency limit bounds how many
+actions run at once.
 
 ### Handles and chaining
 
@@ -1088,8 +1100,9 @@ Each task has a `PregelScratchpad` with the current step, the stop step, a call 
 counter, a subgraph counter, the resume values and a null-resume reader. The call counter and the
 interrupt counter start at `0` and grow by `1` per call and per interrupt, so a task that makes three
 calls and two interrupts reads `0`, `1`, `2` and `0`, `1`. The null-resume reader returns the next
-unconsumed resume value, or the default it is given when none is left. A resume value matched to an
-interrupt identifier is used before the positional value. `newTaskScratchpad` gives a child task its own
+unconsumed resume value, or the default it is given when none is left. (Matching a resume value to an
+interrupt identifier before the positional value is done by `interrupt` in `LangGraph.Interrupt`, not by
+the scratchpad.) `newTaskScratchpad` gives a child task its own
 counters and an empty resume list, while its null-resume read goes through the parent, so a nested task
 can consume a single-value resume.
 
@@ -1101,8 +1114,9 @@ two runs pause on the first and the second interrupt, and the third returns
 ### Managed values
 
 A managed value is a specification with a `get` function from the scratchpad to a value. A state field
-declared with such a specification is registered in the managed mapping, not as a channel, whether the
-field is plain, optional or required. The library provides two:
+declared with such a specification is registered in the managed mapping, not as a channel, and a node
+may read it although it is no channel. (The declaration of a state field, plain, optional or required,
+belongs to the state graph builder.) The library provides two:
 
 - `IsLastStep` is true exactly when the current step equals the stop step minus one.
 - `RemainingSteps` is the stop step minus the current step.
@@ -1114,10 +1128,13 @@ step `2` and `1` at step `4`.
 
 `validateGraph` checks a graph before a run and reports a `ValidationError`. It refuses a channel, a
 managed value or a node whose name is reserved, with the messages `Channel name '<name>' is reserved`,
-`Managed name '<name>' is reserved` and `Node name '<name>' is reserved`. It refuses a node that reads
-or is triggered by a channel that does not exist, with
-`Node <name> reads channel '<chan>' not in known channels: '<sorted>'`; the known channels are sorted and
-truncated to 100 characters. It refuses an input channel that no node subscribes to (`Input channel
+`Managed name '<name>' is reserved` and `Node name '<name>' is reserved`; the reserved names are the
+Python `RESERVED` set plus `__start__`. It refuses a node that reads a channel that does not exist, with
+`Node <name> reads channel '<chan>' not in known channels: '<sorted>'`, and a trigger that names a
+channel that does not exist, with `Subscribed channel '<chan>' not in known channels: '<sorted>'`; the
+known channels are sorted and truncated to 100 characters. The checks run in the Python order: reserved
+channel and managed names, then node by node its name and its reads, then the triggers, the input, the
+output and stream channels and the interrupt nodes. It refuses an input channel that no node subscribes to (`Input channel
 <name> is not subscribed to by any node`) and an output or stream channel that does not exist. A node
 name in `interrupt_before` or `interrupt_after` must be a node, unless it is the wildcard `*`; an unknown
 one is refused with `Node <name> not in nodes`.
