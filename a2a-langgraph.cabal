@@ -176,17 +176,24 @@ library
                   , LangGraph.Checkpoint.Sqlite
                   , LangGraph.Checkpoint.Sqlite.Delta
                   , LangGraph.Checkpoint.Sqlite.Utils
+                  , LangGraph.Concurrency
                   , LangGraph.Errors
                   , LangGraph.Func
                   , LangGraph.Graph.Branch
                   , LangGraph.Interrupt
+                  , LangGraph.Managed.Base
+                  , LangGraph.Managed.IsLastStep
                   , LangGraph.Pregel
                   , LangGraph.Pregel.Call
+                  , LangGraph.Pregel.Executor
                   , LangGraph.Pregel.Node
                   , LangGraph.Pregel.Read
+                  , LangGraph.Pregel.Runner
                   , LangGraph.Pregel.Timeout
+                  , LangGraph.Pregel.Validate
                   , LangGraph.Pregel.Write
                   , LangGraph.Retry
+                  , LangGraph.Scratchpad
                   , LangGraph.Store.Base
                   , LangGraph.Store.Base.Embed
                   , LangGraph.Store.Filter
