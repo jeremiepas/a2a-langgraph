@@ -9,6 +9,7 @@ import Data.Aeson qualified as Aeson
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
+import Data.Time.Clock (diffUTCTime, getCurrentTime)
 import LangGraph.Concurrency (waitAsync)
 import LangGraph.Pregel.Executor (SubmitFlags (..), withBackgroundExecutor)
 import LangGraph.Pregel.Node (NodeResult (..))
@@ -21,11 +22,12 @@ import LangGraph.Pregel.Runner
   , awaitTaskGroup
   , groupShouldStop
   , newTaskGroup
+  , tick
   )
 import LangGraph.Retry (defaultRetryPolicy)
 import LangGraph.Types (CacheKey (..), GraphError (..), PathSegment (..), RetryPolicy (..), configTags)
 import LangGraph.Types.Config (defaultRunConfig)
-import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn, shouldSatisfy)
 
 -- | A task with the given identifier and path, every other field set to a
 -- distinct value.
@@ -147,3 +149,31 @@ spec = describe "LangGraph.Pregel.Runner" $ do
             map fst (groupPending group) `shouldBe` []
             groupDone group `shouldBe` ["slow"]
         )
+  describe "tick" $
+    it "runs two sleeping tasks of one step in under 3 seconds" $ do
+      writes <- newIORef []
+      finishedOrder <- newIORef []
+      yields <- newIORef (0 :: Int)
+      let sleeper name micros = do
+            t <- mkTask name []
+            pure
+              t
+                { execTaskProc = \_ _ -> do
+                    threadDelay micros
+                    modifyIORef' finishedOrder (name :)
+                    pure (NodeUpdate (Aeson.toJSON [name]))
+                , execTaskWriters = [\v _ -> modifyIORef' writes (v :)]
+                }
+      slow <- sleeper "slow" 2000000
+      fast <- sleeper "fast" 1000000
+      start <- getCurrentTime
+      group <- withBackgroundExecutor $ \submit -> do
+        let runner = PregelRunner submit (\_ _ -> pure ()) Nothing
+            opts = TickOptions Nothing [] True Nothing Nothing
+        tick runner opts [slow, fast] (modifyIORef' yields (+ 1))
+      end <- getCurrentTime
+      (realToFrac (diffUTCTime end start) :: Double) `shouldSatisfy` (< 3)
+      readIORef yields `shouldReturn` 2
+      readIORef finishedOrder `shouldReturn` ["slow", "fast"]
+      groupDone group `shouldBe` ["fast", "slow"]
+      length <$> readIORef writes `shouldReturn` 2

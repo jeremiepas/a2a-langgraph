@@ -22,6 +22,7 @@ module LangGraph.Pregel.Runner
   , groupShouldStop
   , awaitNextTask
   , awaitTaskGroup
+  , tick
   ) where
 
 import Control.Exception (SomeException, fromException)
@@ -31,8 +32,8 @@ import Data.Time.Clock (NominalDiffTime)
 import LangGraph.Concurrency (AsyncHandle (..),WaitOutcome (..), waitAny)
 import LangGraph.Errors (LangGraphError (..))
 import LangGraph.Pregel.Call (Call)
-import LangGraph.Pregel.Executor (SubmitFlags)
-import LangGraph.Pregel.Node (NodeBody, NodeWriter)
+import LangGraph.Pregel.Executor (SubmitFlags (..))
+import LangGraph.Pregel.Node (NodeBody, NodeResult (..), NodeWriter, nodeResultWrites)
 import LangGraph.Types
   ( CacheKey
   , GraphError (..)
@@ -175,3 +176,33 @@ awaitTaskGroup :: (Text -> SomeException -> Bool) -> TaskGroup -> IO TaskGroup
 awaitTaskGroup handled group
   | null (groupPending group) || groupShouldStop group = pure group
   | otherwise = awaitNextTask handled group >>= awaitTaskGroup handled
+
+-- | Run the tasks of one step concurrently. Every task is submitted to the
+-- runner at once; the yield callback is called each time a task finishes, in the
+-- order the tasks finish, which need not be the order they started. The function
+-- returns the group once no task is pending or a failure that stops the others
+-- has been seen. It follows @PregelRunner.tick@.
+tick :: PregelRunner -> TickOptions -> [PregelExecutableTask] -> IO () -> IO TaskGroup
+tick runner opts tasks yield = do
+  pending <- mapM start tasks
+  loop (newTaskGroup pending)
+  where
+    flags = SubmitFlags {cancelOnExit = False, reraiseOnExit = tickReraise opts}
+    start task = do
+      handle <- runnerSubmit runner flags (runTask task)
+      pure (execTaskId task, handle)
+    loop group
+      | null (groupPending group) || groupShouldStop group = pure group
+      | otherwise = do
+          group' <- awaitNextTask (\_ _ -> False) group
+          yield
+          loop group'
+
+-- | Run the body of a task on its input, then hand each update it returned to
+-- the writers of the task.
+runTask :: PregelExecutableTask -> IO ()
+runTask task = do
+  result <- execTaskProc task (execTaskInput task) (execTaskConfig task)
+  mapM_
+    (\update -> mapM_ (\w -> w update (execTaskConfig task)) (execTaskWriters task))
+    [v | NodeUpdate v <- nodeResultWrites result]
