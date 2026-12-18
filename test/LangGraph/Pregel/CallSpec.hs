@@ -39,6 +39,18 @@ spec = describe "LangGraph.Pregel.Call" $ do
     future <- callTaskWith (Just (\c -> newFuture (taskBody (callTask c) (callInput c)))) double (int 5)
     awaitFuture future >>= (`shouldBe` int 10)
 
+  it "a falsy result is saved and reused" $ do
+    let falsy = [Aeson.Bool False, int 0, Aeson.toJSON ([] :: [Int])]
+    mapM_
+      ( \v -> do
+          written <- newIORef []
+          let sink ws = modifyIORef written (++ ws)
+          r <- runTaskWriting sink (mkTask "falsy" (const (pure v))) (int 1)
+          r `shouldBe` v
+          readIORef written >>= (`shouldBe` [(returnChannel, v)])
+      )
+      falsy
+
   it "callTaskWith with no implementation fails with the documented error" $ do
     r <- try (callTaskWith Nothing double (int 1))
     case r of

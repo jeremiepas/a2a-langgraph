@@ -23,6 +23,9 @@ module LangGraph.Pregel.Call
   , newFuture
   , awaitFuture
   , callTaskWith
+  , returnChannel
+  , writeTaskResult
+  , runTaskWriting
   , call
   ) where
 
@@ -30,6 +33,7 @@ import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
 import Control.Exception (Exception (displayException), SomeException, throwIO, try)
 import Data.Text (Text)
+import LangGraph.Pregel.Write (WriteSink)
 import LangGraph.Types (CachePolicy, RetryPolicy, TimeoutPolicy, Value)
 
 -- | The options of a task: an optional explicit name, the retry policies, the
@@ -120,6 +124,24 @@ awaitFuture (Future wait) = wait
 callTaskWith :: Maybe CallFn -> Task -> Value -> IO Future
 callTaskWith Nothing _ _ = throwIO CallOutsideGraph
 callTaskWith (Just callFn) task input = callFn Call {callTask = task, callInput = input}
+
+-- | The channel a task result is written to (the Python @RETURN@).
+returnChannel :: Text
+returnChannel = "__return__"
+
+-- | Write a task result to 'returnChannel' through the sink of the task, which
+-- the loop binds to the task identity. The write is unconditional, so a falsy
+-- result (@False@, @0@, @[]@) is written like any other, and the result is
+-- returned unchanged.
+writeTaskResult :: WriteSink -> Value -> IO Value
+writeTaskResult sink result = do
+  sink [(returnChannel, result)]
+  pure result
+
+-- | Run the body of a task on an input and write its result with
+-- 'writeTaskResult'; the result of the body is returned unchanged.
+runTaskWriting :: WriteSink -> Task -> Value -> IO Value
+runTaskWriting sink task input = taskBody task input >>= writeTaskResult sink
 
 -- | Call a task through the call function; the same as 'callTaskWith'.
 call :: Maybe CallFn -> Task -> Value -> IO Future
