@@ -31,6 +31,8 @@ import LangGraph.Retry (NodeConnectionError (..), defaultRetryPolicy)
 import LangGraph.Scratchpad (PregelScratchpad (..), newScratchpad, nextInterrupt)
 import LangGraph.Types (CacheKey (..), GraphError (..), Interrupt (..), PathSegment (..), RetryPolicy (..), configTags)
 import LangGraph.Types.Config (defaultRunConfig)
+import GHC.IO.Exception (IOErrorType (TimeExpired))
+import System.IO.Error (ioeGetErrorType)
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldReturn, shouldSatisfy)
 
 -- | A task with the given identifier and path, every other field set to a
@@ -284,6 +286,37 @@ spec = describe "LangGraph.Pregel.Runner" $ do
       readIORef (execTaskResuming twoTask) `shouldReturn` True
       readIORef (scratchpadInterruptCounter pad) `shouldReturn` 0
       readIORef put >>= (`shouldSatisfy` (("one", ["value"]) `elem`))
+    it "cancels the long task when the step timeout expires" $ do
+      cancelled <- newIORef False
+      completed <- newIORef False
+      put <- newIORef []
+      let sleeper name micros = do
+            t <- mkTask name []
+            pure
+              t
+                { execTaskProc = \_ _ -> do
+                    (threadDelay micros >> writeIORef completed True)
+                      `onException` (if name == "long" then writeIORef cancelled True else pure ())
+                    pure (NodeUpdate Aeson.Null)
+                , execTaskRetryPolicies = []
+                }
+      long <- sleeper "long" 1500000
+      short <- sleeper "short" 600000
+      start <- getCurrentTime
+      result <- try $ withBackgroundExecutor $ \submit -> do
+        let runner = PregelRunner submit (\i ws -> modifyIORef' put ((i, map fst ws) :)) Nothing
+            opts = TickOptions (Just 1) [] True Nothing Nothing
+        tick runner opts [long, short] (pure ())
+      end <- getCurrentTime
+      case result of
+        Left e -> do
+          ioeGetErrorType e `shouldBe` TimeExpired
+          show e `shouldSatisfy` isInfixOf "Timed out"
+        Right _ -> expectationFailure "expected a timeout failure"
+      (realToFrac (diffUTCTime end start) :: Double) `shouldSatisfy` (< 1.4)
+      readIORef cancelled `shouldReturn` True
+      -- The task that finished before the deadline keeps its writes.
+      map fst <$> readIORef put `shouldReturn` ["short"]
     it "runs two sleeping tasks of one step in under 3 seconds" $ do
       writes <- newIORef []
       finishedOrder <- newIORef []

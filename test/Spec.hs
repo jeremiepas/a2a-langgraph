@@ -130,6 +130,7 @@ import LangGraph.Pregel.LicenseSpec qualified as PregelLicenseSpec
 import LangGraph.Pregel.NodeIOIntegrationSpec qualified as NodeIOIntegrationSpec
 import LangGraph.Pregel.NodeSpec qualified as PregelNodeSpec
 import LangGraph.Pregel.ReadSpec qualified as PregelReadSpec
+import LangGraph.Pregel.RunnerSpec qualified as PregelRunnerSpec
 import LangGraph.Pregel.TimeoutSpec qualified as PregelTimeoutSpec
 import LangGraph.Pregel.WriteSpec qualified as PregelWriteSpec
 import LangGraph.Retry.RetrySpec qualified as RetrySpec
@@ -298,6 +299,7 @@ main = hspec $ do
   NodeIOIntegrationSpec.spec
   PregelNodeSpec.spec
   PregelReadSpec.spec
+  PregelRunnerSpec.spec
   PregelTimeoutSpec.spec
   PregelWriteSpec.spec
   RetrySpec.spec

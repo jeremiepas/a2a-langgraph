@@ -28,13 +28,17 @@ module LangGraph.Pregel.Runner
   ) where
 
 import Control.Concurrent.Async (cancel)
-import Control.Exception (SomeException, fromException, throwIO)
+import Control.Exception (SomeAsyncException, SomeException, fromException, throwIO)
+import Data.Maybe (isJust)
 import Data.Aeson qualified as Aeson
 import Data.IORef (IORef, readIORef, writeIORef)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import LangGraph.Checkpoint.Serde.Types (errorChannel, interruptChannel, resumeChannel, scheduledChannel)
 import Data.Time.Clock (NominalDiffTime)
+import GHC.Clock (getMonotonicTimeNSec)
+import GHC.IO.Exception (IOErrorType (TimeExpired), IOException (..))
+import System.Timeout (timeout)
 import LangGraph.Concurrency (AsyncHandle (..), WaitOutcome (..), waitAny, waitOutcome)
 import LangGraph.Errors (LangGraphError (..))
 import LangGraph.Pregel.Call (Call)
@@ -163,6 +167,11 @@ isBubbleUp e =
     isParentCommand (ParentCommand _) = True
     isParentCommand _ = False
 
+-- | Whether an exception is an asynchronous one, such as the cancellation of a
+-- task; it is never retried.
+isAsync :: SomeException -> Bool
+isAsync e = isJust (fromException e :: Maybe SomeAsyncException)
+
 -- | Wait until one pending task finishes and move it to the done or the failed
 -- set; the function tells whether a failure has been handled. A group with no
 -- pending task is returned unchanged.
@@ -208,26 +217,44 @@ awaitTaskGroup handled group
 -- follows @PregelRunner.tick@.
 tick :: PregelRunner -> TickOptions -> [PregelExecutableTask] -> IO () -> IO TaskGroup
 tick runner opts tasks yield = do
+  startTime <- getMonotonicTimeNSec
   pending <- mapM start tasks
-  group <- loop (newTaskGroup pending)
-  stopOthers group
+  (group, timedOut) <- loop startTime (newTaskGroup pending)
+  stopOthers timedOut group
   where
+    -- The microseconds left before the deadline of the step, or 'Nothing' when
+    -- the step has no timeout.
+    remaining startTime = case tickTimeout opts of
+      Nothing -> pure Nothing
+      Just limit -> do
+        now <- getMonotonicTimeNSec
+        let elapsed = fromIntegral (now - startTime) `div` 1000 :: Integer
+            total = ceiling (realToFrac limit * (1000000 :: Double)) :: Integer
+        pure (Just (fromInteger (max 0 (total - elapsed)) :: Int))
     flags = SubmitFlags {cancelOnExit = False, reraiseOnExit = tickReraise opts}
     start task = do
       handle <- runnerSubmit runner flags (runTask (tickRetryPolicies opts) task)
       pure (execTaskId task, handle)
-    loop group
-      | null (groupPending group) || groupShouldStop group = pure group
+    loop startTime group
+      | null (groupPending group) || groupShouldStop group = pure (group, False)
       | otherwise = do
-          (ident, outcome, group') <- awaitNextOutcome (\_ _ -> False) group
-          -- Each finished task has its writes committed at once; an interrupt
-          -- is persisted here and does not stop the siblings.
-          mapM_ (\task -> commit runner task outcome) (filter ((== ident) . execTaskId) tasks)
-          yield
-          loop group'
+          left <- remaining startTime
+          next <- case left of
+            Nothing -> Just <$> awaitNextOutcome (\_ _ -> False) group
+            Just micros -> timeout micros (awaitNextOutcome (\_ _ -> False) group)
+          case next of
+            -- The deadline of the step has passed with tasks still pending.
+            Nothing -> pure (group, True)
+            Just (ident, outcome, group') -> do
+              -- Each finished task has its writes committed at once; an
+              -- interrupt is persisted here and does not stop the siblings.
+              mapM_ (\task -> commit runner task outcome) (filter ((== ident) . execTaskId) tasks)
+              yield
+              loop startTime group'
     -- The first-failure rule: cancel the tasks still pending, wait for their
-    -- cancellation, then re-raise the first failure that stopped the others.
-    stopOthers group = do
+    -- cancellation, then re-raise the first failure that stopped the others. On
+    -- a timeout the same cancellation runs and a timeout failure is raised.
+    stopOthers timedOut group = do
       let pending = map snd (groupPending group)
       mapM_ (cancel . handleAsync) pending
       mapM_ waitOutcome pending
@@ -238,6 +265,7 @@ tick runner opts tasks yield = do
               }
           firstFailure = [failedError f | f <- groupFailed group, not (failedHandled f), not (isBubbleUp (failedError f))]
       case firstFailure of
+        _ | timedOut -> throwIO (IOError Nothing TimeExpired "" "Timed out" Nothing Nothing)
         err : _ | tickReraise opts && groupShouldStop group -> throwIO err
         _
           -- No failure stopped the step: every task has finished, so the
@@ -305,7 +333,7 @@ runTask :: [RetryPolicy] -> PregelExecutableTask -> IO ()
 runTask defaults task = runWithRetry hooks policies attempt
   where
     policies =
-      [ p {retryOn = \e -> not (isBubbleUp e) && retryOn p e}
+      [ p {retryOn = \e -> not (isBubbleUp e) && not (isAsync e) && retryOn p e}
       | p <- if null (execTaskRetryPolicies task) then defaults else execTaskRetryPolicies task
       ]
     hooks =
