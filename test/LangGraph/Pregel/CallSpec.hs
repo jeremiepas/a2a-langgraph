@@ -1,10 +1,11 @@
 module LangGraph.Pregel.CallSpec (spec) where
 
-import Control.Exception (try)
+import Control.Exception (displayException, try)
 import Data.Aeson qualified as Aeson
 import Data.IORef (modifyIORef, newIORef, readIORef)
+import Data.List (isInfixOf)
 import LangGraph.Pregel.Call
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 
 int :: Int -> Aeson.Value
 int = Aeson.toJSON
@@ -33,3 +34,13 @@ spec = describe "LangGraph.Pregel.Call" $ do
     case r of
       Left CallOutsideGraph -> pure ()
       Right _ -> fail "expected CallOutsideGraph"
+
+  it "callTaskWith returns a future over the injected call" $ do
+    future <- callTaskWith (Just (\c -> newFuture (taskBody (callTask c) (callInput c)))) double (int 5)
+    awaitFuture future >>= (`shouldBe` int 10)
+
+  it "callTaskWith with no implementation fails with the documented error" $ do
+    r <- try (callTaskWith Nothing double (int 1))
+    case r of
+      Left e -> displayException (e :: CallError) `shouldSatisfy` ("outside an entrypoint or a graph" `isInfixOf`)
+      Right _ -> fail "expected CallError"

@@ -16,12 +16,13 @@ module LangGraph.Pregel.Call
   , Future
   , Call (..)
   , CallFn
-  , CallOutsideGraph (..)
+  , CallError (..)
   , taskOptions
   , mkTask
   , taskIdentifier
   , newFuture
   , awaitFuture
+  , callTaskWith
   , call
   ) where
 
@@ -72,11 +73,13 @@ type CallFn = Call -> IO Future
 
 -- | The error raised by 'call' outside an entrypoint or a graph, where the
 -- task would otherwise run unrecorded.
-data CallOutsideGraph = CallOutsideGraph
+data CallError
+  = -- | No call function is configured.
+    CallOutsideGraph
   deriving stock (Eq, Show)
 
 -- | The message follows the Python @RuntimeError@ of @call@.
-instance Exception CallOutsideGraph where
+instance Exception CallError where
   displayException CallOutsideGraph =
     "Cannot call a task outside an entrypoint or a graph: no call function is configured"
 
@@ -111,9 +114,13 @@ newFuture action = do
 awaitFuture :: Future -> IO Value
 awaitFuture (Future wait) = wait
 
--- | Call a task through the call function and return its future immediately.
--- Without a call function it throws 'CallOutsideGraph' rather than run the
--- body unrecorded.
+-- | Call a task through the injected call function and return its future
+-- immediately. Without a call function it throws 'CallOutsideGraph' (a
+-- 'CallError') rather than run the body unrecorded.
+callTaskWith :: Maybe CallFn -> Task -> Value -> IO Future
+callTaskWith Nothing _ _ = throwIO CallOutsideGraph
+callTaskWith (Just callFn) task input = callFn Call {callTask = task, callInput = input}
+
+-- | Call a task through the call function; the same as 'callTaskWith'.
 call :: Maybe CallFn -> Task -> Value -> IO Future
-call Nothing _ _ = throwIO CallOutsideGraph
-call (Just callFn) task input = callFn Call {callTask = task, callInput = input}
+call = callTaskWith
