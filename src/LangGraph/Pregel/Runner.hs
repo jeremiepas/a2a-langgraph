@@ -22,12 +22,17 @@ module LangGraph.Pregel.Runner
   , groupShouldStop
   , awaitNextTask
   , awaitTaskGroup
+  , noWritesChannel
+  , commit
   , tick
   ) where
 
 import Control.Exception (SomeException, fromException)
-import Data.IORef (IORef)
+import Data.Aeson qualified as Aeson
+import Data.IORef (IORef, readIORef, writeIORef)
 import Data.Text (Text)
+import Data.Text qualified as Text
+import LangGraph.Checkpoint.Serde.Types (errorChannel, interruptChannel, resumeChannel, scheduledChannel)
 import Data.Time.Clock (NominalDiffTime)
 import LangGraph.Concurrency (AsyncHandle (..),WaitOutcome (..), waitAny)
 import LangGraph.Errors (LangGraphError (..))
@@ -37,6 +42,7 @@ import LangGraph.Pregel.Node (NodeBody, NodeResult (..), NodeWriter, nodeResultW
 import LangGraph.Types
   ( CacheKey
   , GraphError (..)
+  , Interrupt (..)
   , PathSegment
   , RetryPolicy
   , RunConfig
@@ -197,6 +203,48 @@ tick runner opts tasks yield = do
           group' <- awaitNextTask (\_ _ -> False) group
           yield
           loop group'
+
+-- | The channel of the marker recorded for a task that finished with no writes
+-- of its own (the Python @NO_WRITES@).
+noWritesChannel :: Text
+noWritesChannel = "__no_writes__"
+
+-- | Hand the writes of a finished task to the checkpoint write function, as the
+-- Python @PregelRunner.commit@ does:
+--
+-- * a cancelled task loses its writes and gets an error write;
+-- * a task that raised an interrupt gets the interrupt and its resume writes;
+-- * a task that raised another bubble-up signal gets nothing, the signal being
+--   raised later;
+-- * a task that failed gets an error write;
+-- * a task that succeeded gets its writes, or a no-writes marker when it has
+--   none or only control writes, and the node-finished callback is called.
+commit :: PregelRunner -> PregelExecutableTask -> WaitOutcome () -> IO ()
+commit runner task outcome = case outcome of
+  Cancelled -> do
+    writeIORef (execTaskWrites task) []
+    put [(errorChannel, Aeson.String "cancelled")]
+  Failed err -> case fromException err of
+    Just (GraphInterrupt interrupts)
+      | not (null interrupts) -> do
+          writes <- readIORef (execTaskWrites task)
+          put ((interruptChannel, Aeson.toJSON (map interruptJson interrupts)) : filter ((== resumeChannel) . fst) writes)
+      | otherwise -> pure ()
+    _
+      | isBubbleUp err -> pure ()
+      | otherwise -> put [(errorChannel, Aeson.String (Text.pack (show err)))]
+  Completed () -> do
+    mapM_ ($ execTaskName task) (runnerNodeFinished runner)
+    writes <- readIORef (execTaskWrites task)
+    let writes'
+          | all ((`elem` controlChannels) . fst) writes = writes ++ [(noWritesChannel, Aeson.Null)]
+          | otherwise = writes
+    put writes'
+  where
+    put = runnerPutWrites runner (execTaskId task)
+    controlChannels = [errorChannel, scheduledChannel, interruptChannel, resumeChannel]
+    interruptJson i =
+      Aeson.object ["value" Aeson..= interruptValue i, "id" Aeson..= interruptId i]
 
 -- | Run the body of a task on its input, then hand each update it returned to
 -- the writers of the task.

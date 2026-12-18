@@ -6,11 +6,11 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, takeMVar)
 import Control.Exception (throwIO, toException)
 import Data.Aeson qualified as Aeson
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import Data.Time.Clock (diffUTCTime, getCurrentTime)
-import LangGraph.Concurrency (waitAsync)
+import LangGraph.Concurrency (WaitOutcome (..), waitAsync)
 import LangGraph.Pregel.Executor (SubmitFlags (..), withBackgroundExecutor)
 import LangGraph.Pregel.Node (NodeResult (..))
 import LangGraph.Pregel.Runner
@@ -20,12 +20,14 @@ import LangGraph.Pregel.Runner
   , TaskGroup (..)
   , TickOptions (..)
   , awaitTaskGroup
+  , commit
   , groupShouldStop
   , newTaskGroup
+  , noWritesChannel
   , tick
   )
 import LangGraph.Retry (defaultRetryPolicy)
-import LangGraph.Types (CacheKey (..), GraphError (..), PathSegment (..), RetryPolicy (..), configTags)
+import LangGraph.Types (CacheKey (..), GraphError (..), Interrupt (..), PathSegment (..), RetryPolicy (..), configTags)
 import LangGraph.Types.Config (defaultRunConfig)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn, shouldSatisfy)
 
@@ -149,6 +151,39 @@ spec = describe "LangGraph.Pregel.Runner" $ do
             map fst (groupPending group) `shouldBe` []
             groupDone group `shouldBe` ["slow"]
         )
+  describe "commit" $ do
+    let run outcome writes = do
+          task <- mkTask "tid" []
+          writeIORef (execTaskWrites task) writes
+          put <- newIORef []
+          finished <- newIORef []
+          withBackgroundExecutor $ \submit ->
+            commit
+              (PregelRunner submit (\i ws -> modifyIORef' put ((i, ws) :)) (Just (\n -> modifyIORef' finished (n :))))
+              task
+              outcome
+          (,) <$> readIORef put <*> readIORef finished
+    it "hands the writes of a successful task to the write function" $ do
+      (put, finished) <- run (Completed ()) [("value", Aeson.toJSON (2 :: Int))]
+      put `shouldBe` [("tid", [("value", Aeson.toJSON (2 :: Int))])]
+      finished `shouldBe` ["node"]
+    it "gives a cancelled task an error write" $ do
+      (put, _) <- run Cancelled [("value", Aeson.toJSON (2 :: Int))]
+      map (map fst . snd) put `shouldBe` [["__error__"]]
+    it "gives a task with only control writes a no-writes marker" $ do
+      (put, _) <- run (Completed ()) [("__resume__", Aeson.Null)]
+      map (map fst . snd) put `shouldBe` [["__resume__", noWritesChannel]]
+    it "gives a task with no writes a no-writes marker" $ do
+      (put, _) <- run (Completed ()) []
+      put `shouldBe` [("tid", [(noWritesChannel, Aeson.Null)])]
+    it "gives a failed task an error write" $ do
+      (put, finished) <- run (Failed (toException (userError "bad"))) []
+      map (map fst . snd) put `shouldBe` [["__error__"]]
+      finished `shouldBe` []
+    it "records an interrupt with the resume writes and no error" $ do
+      let ex = toException (GraphInterrupt [Interrupt (Aeson.toJSON ("a" :: Text)) Nothing Nothing])
+      (put, _) <- run (Failed ex) [("__resume__", Aeson.Null), ("value", Aeson.Null)]
+      map (map fst . snd) put `shouldBe` [["__interrupt__", "__resume__"]]
   describe "tick" $
     it "runs two sleeping tasks of one step in under 3 seconds" $ do
       writes <- newIORef []
