@@ -162,15 +162,23 @@ isBubbleUp e =
 awaitNextTask :: (Text -> SomeException -> Bool) -> TaskGroup -> IO TaskGroup
 awaitNextTask _ group@TaskGroup {groupPending = []} = pure group
 awaitNextTask handled group = do
+  (_, _, group') <- awaitNextOutcome handled group
+  pure group'
+
+-- | Like 'awaitNextTask', for a group with a pending task, and also returning
+-- the identifier of the task that finished and its outcome.
+awaitNextOutcome :: (Text -> SomeException -> Bool) -> TaskGroup -> IO (Text, WaitOutcome (), TaskGroup)
+awaitNextOutcome handled group = do
   (finished, outcome) <- waitAny (map snd (groupPending group))
   let isFinished = (== handleAsync finished) . handleAsync . snd
       (ours, rest) = span' isFinished (groupPending group)
       ident = maybe "" fst (safeHead ours)
       group' = group {groupPending = rest}
-  pure $ case outcome of
-    Failed err ->
-      group' {groupFailed = groupFailed group' ++ [FailedTask ident err (handled ident err)]}
-    _ -> group' {groupDone = groupDone group' ++ [ident]}
+  let group'' = case outcome of
+        Failed err ->
+          group' {groupFailed = groupFailed group' ++ [FailedTask ident err (handled ident err)]}
+        _ -> group' {groupDone = groupDone group' ++ [ident]}
+  pure (ident, outcome, group'')
   where
     span' p xs = (filter p xs, filter (not . p) xs)
     safeHead (x : _) = Just x
@@ -204,7 +212,10 @@ tick runner opts tasks yield = do
     loop group
       | null (groupPending group) || groupShouldStop group = pure group
       | otherwise = do
-          group' <- awaitNextTask (\_ _ -> False) group
+          (ident, outcome, group') <- awaitNextOutcome (\_ _ -> False) group
+          -- Each finished task has its writes committed at once; an interrupt
+          -- is persisted here and does not stop the siblings.
+          mapM_ (\task -> commit runner task outcome) (filter ((== ident) . execTaskId) tasks)
           yield
           loop group'
     -- The first-failure rule: cancel the tasks still pending, wait for their
@@ -221,7 +232,18 @@ tick runner opts tasks yield = do
           firstFailure = [failedError f | f <- groupFailed group, not (failedHandled f), not (isBubbleUp (failedError f))]
       case firstFailure of
         err : _ | tickReraise opts && groupShouldStop group -> throwIO err
-        _ -> pure group'
+        _
+          -- No failure stopped the step: every task has finished, so the
+          -- interrupts are raised as one.
+          | tickReraise opts && not (null interrupts) -> throwIO (GraphInterrupt interrupts)
+          | otherwise -> pure group'
+          where
+            interrupts =
+              concat
+                [ is
+                | f <- groupFailed group
+                , Just (GraphInterrupt is) <- [fromException (failedError f)]
+                ]
 
 -- | The channel of the marker recorded for a task that finished with no writes
 -- of its own (the Python @NO_WRITES@).

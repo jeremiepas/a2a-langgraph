@@ -208,6 +208,43 @@ spec = describe "LangGraph.Pregel.Runner" $ do
         Right _ -> expectationFailure "expected the failure to be re-raised"
       readIORef cancelled `shouldReturn` True
       readIORef completed `shouldReturn` False
+    it "collects two interrupts and resumes them one by one" $ do
+      put <- newIORef []
+      finishedNodes <- newIORef (0 :: Int)
+      let interrupting name micros val = do
+            t <- mkTask name []
+            pure
+              t
+                { execTaskProc = \_ _ -> do
+                    threadDelay micros
+                    modifyIORef' finishedNodes (+ 1)
+                    throwIO (GraphInterrupt [Interrupt (Aeson.toJSON (val :: Text)) (Just name) Nothing])
+                }
+          step tasks =
+            try $ withBackgroundExecutor $ \submit -> do
+              let runner = PregelRunner submit (\i ws -> modifyIORef' put ((i, map fst ws) :)) Nothing
+                  opts = TickOptions Nothing [] True Nothing Nothing
+              tick runner opts tasks (pure ())
+          values e = [interruptValue i | GraphInterrupt is <- [e], i <- is]
+      a <- interrupting "ta" 10000 "a"
+      b <- interrupting "tb" 100000 "b"
+      -- The first run: both tasks interrupt, the slow one is not cancelled.
+      r1 <- step [a, b]
+      case r1 of
+        Left e -> values e `shouldBe` [Aeson.toJSON ("a" :: Text), Aeson.toJSON ("b" :: Text)]
+        Right _ -> expectationFailure "expected a combined interrupt"
+      readIORef finishedNodes `shouldReturn` 2
+      readIORef put `shouldReturn` [("tb", ["__interrupt__"]), ("ta", ["__interrupt__"])]
+      -- Resumed one after the other: each answers and the step completes.
+      let answering name = do
+            t <- mkTask name []
+            pure t {execTaskProc = \_ _ -> pure (NodeUpdate Aeson.Null)}
+      ra <- answering "ta"
+      r2 <- step [ra]
+      either (\e -> expectationFailure (show (e :: GraphError))) (const (pure ())) r2
+      rb <- answering "tb"
+      r3 <- step [rb]
+      either (\e -> expectationFailure (show (e :: GraphError))) (const (pure ())) r3
     it "runs two sleeping tasks of one step in under 3 seconds" $ do
       writes <- newIORef []
       finishedOrder <- newIORef []
