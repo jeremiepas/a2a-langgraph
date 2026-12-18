@@ -34,7 +34,8 @@ waitAsync (AsyncHandle a) = wait a
 
 -- | Chain a source handle to a new destination handle. The destination receives
 -- the source's result or re-throws the source's failure; cancelling the
--- destination cancels the source too.
+-- destination while it is still pending cancels the source too; the source is
+-- observed as cancelled once the destination's cancellation has returned.
 chainAsync :: AsyncHandle a -> IO (AsyncHandle a)
 chainAsync (AsyncHandle source) =
   AsyncHandle <$> asyncWithUnmask (\unmask -> unmask (wait source) `onException` cancel source)

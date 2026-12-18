@@ -24,6 +24,7 @@ spec = describe "LangGraph.Concurrency" $ do
       boom <- submitAsync (threadDelay 1000 >> throwIO (ErrorCall "boom") :: IO ())
       chained <- chainAsync boom
       waitAsync chained `shouldThrow` (== ErrorCall "boom")
+    it "cancels a blocked source when the pending destination is cancelled" $ do
       slow <- submitAsync (threadDelay 10000000)
       destination <- chainAsync slow
       cancel (handleAsync destination)
