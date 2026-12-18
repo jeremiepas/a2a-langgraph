@@ -386,6 +386,7 @@ test-suite spec
                   , LangGraph.Checkpoint.Conformance.ValidateSpec
                   , LangGraph.Checkpoint.Conformance.ValueSpec
                   , LangGraph.ErrorsSpec
+                  , LangGraph.Graph.BranchSpec
                   , LangGraph.Interrupt.InterruptSpec
                   , LangGraph.LicenseSpec
                   , LangGraph.Pregel.LicenseSpec
