@@ -4,6 +4,7 @@ import Control.Exception (displayException, try)
 import Data.Aeson qualified as Aeson
 import Data.IORef (modifyIORef, newIORef, readIORef)
 import Data.List (isInfixOf)
+import Data.Maybe (fromMaybe)
 import Data.Proxy (Proxy (..))
 import LangGraph.Cache.Base (Cache, Namespace (..))
 import LangGraph.Cache.Key (cacheLookup, cacheStore, defaultCacheKey)
@@ -72,7 +73,7 @@ spec = describe "LangGraph.Pregel.Call" $ do
         -- One invocation of the run: it reaches every input, and the saved
         -- writes of an input are looked up under its identity.
         runInput i = do
-          saved <- maybe [] id . lookup i <$> readIORef store
+          saved <- fromMaybe [] . lookup i <$> readIORef store
           runTaskReusing saved (\ws -> modifyIORef store (\s -> (i, ws) : filter ((/= i) . fst) s)) counted (int i)
         invocation = mapM runInput [1, 2, 3]
     first <- invocation

@@ -13,6 +13,7 @@ import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Foldable (toList)
 import Data.IORef (IORef, modifyIORef, newIORef, readIORef)
 import Data.Map qualified as Map
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import LangGraph.Checkpoint.Serde.Types (tasksChannel)
 import LangGraph.Func
@@ -143,7 +144,7 @@ spec = describe "LangGraph.Pregel.NodeIOIntegration" $ do
             modifyIORef counter (+ 1)
             pure (case v of Aeson.Number n -> Aeson.Number (n * 2); _ -> v)
         taskFor i = do
-          ws <- maybe [] id . lookup i <$> readIORef saved
+          ws <- fromMaybe [] . lookup i <$> readIORef saved
           runTaskReusing ws (\w -> modifyIORef saved (\s -> (i, w) : filter ((/= i) . fst) s)) double (int i)
         -- One invocation of the entrypoint with the answers given so far.
         invoke answers = do

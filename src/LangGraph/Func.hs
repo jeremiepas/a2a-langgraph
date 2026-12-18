@@ -27,6 +27,7 @@ import Control.Monad (void)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KeyMap
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import LangGraph.Graph.Branch (endNode, startNode)
 import LangGraph.Pregel.Node
@@ -147,6 +148,9 @@ checkedEntrypoint shape options sink fn
 -- input) and the 'previousChannel' channel, and is triggered by 'startNode'
 -- only. The result of the function is written to 'endNode' (the value returned)
 -- and to 'previousChannel' (the value saved), through the given sink.
+--
+-- This builder does not run the generator and no-parameter checks of the
+-- Python @entrypoint@; use 'checkedEntrypoint' to refuse those functions first.
 newEntrypoint :: EntrypointOptions -> WriteSink -> (EntrypointInput -> IO EntrypointResult) -> Node
 newEntrypoint options sink fn =
   (mkNode (entrypointName options) (NodeMany [startNode, previousChannel]) [startNode] body)
@@ -166,7 +170,7 @@ newEntrypoint options sink fn =
       result <-
         fn
           EntrypointInput
-            { entrypointInput = maybe Aeson.Null id (field startNode)
+            { entrypointInput = fromMaybe Aeson.Null (field startNode)
             , entrypointPrevious = previous
             , entrypointConfig = config
             }

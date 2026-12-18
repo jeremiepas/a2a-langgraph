@@ -996,8 +996,8 @@ touching the saved checkpoint writes.
 `newEntrypoint` turns a one-argument function into a graph. The function receives its input and may
 receive the previous return value of the same thread, the run configuration and the runtime. Its
 return value is saved as the graph's state and returned to the caller. Without a checkpointer the
-previous value is absent on every invocation. A generator function and a function with no parameter
-are refused. `Final` returns one value to the caller and saves another for the next invocation, so
+previous value is absent on every invocation. `checkedEntrypoint` refuses a generator function and a
+function with no parameter, from the shape the caller declares; `newEntrypoint` skips that check. `Final` returns one value to the caller and saves another for the next invocation, so
 `previous` receives the saved value, not the returned one.
 
 ### Node timeout
