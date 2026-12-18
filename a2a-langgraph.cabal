@@ -2,7 +2,7 @@ cabal-version:      3.0
 name:               a2a-langgraph
 -- Package Versioning Policy (https://pvp.haskell.org): A.B.C.D. A.B changes when the API breaks,
 -- C when something is added, D for a fix. The released version equals the tag without its `v`.
-version:            0.1.0.0
+version:            0.1.1.0
 synopsis:           A port of the LangGraph agent graph engine, with agents served over A2A
 description:
   A port of the LangGraph agent graph engine, with agents served over A2A.
