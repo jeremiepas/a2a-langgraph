@@ -10,4 +10,56 @@
 -- without warranty of any kind.
 --
 -- | The per-task scratchpad: step, counters and resume values.
-module LangGraph.Scratchpad () where
+module LangGraph.Scratchpad
+  ( PregelScratchpad (..)
+  , newScratchpad
+  , nextCall
+  , nextInterrupt
+  , nextSubgraph
+  ) where
+
+import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import LangGraph.Types (Value)
+
+-- | The scratchpad of one task: the current step, the stop step, the counters
+-- of its calls, interrupts and subgraph calls, and the resume values supplied
+-- to it. The counters are mutable so every call of the task sees the next one.
+data PregelScratchpad = PregelScratchpad
+  { scratchpadStep :: !Int
+  -- ^ The current step.
+  , scratchpadStop :: !Int
+  -- ^ The stop step, the step at which the run is cut off.
+  , scratchpadCallCounter :: IORef Int
+  -- ^ The number of calls the task has made so far.
+  , scratchpadInterruptCounter :: IORef Int
+  -- ^ The number of interrupts the task has raised so far.
+  , scratchpadSubgraphCounter :: IORef Int
+  -- ^ The number of subgraph calls the task has made so far.
+  , scratchpadResume :: [Value]
+  -- ^ The resume values supplied to the task.
+  }
+
+-- | Build a scratchpad for the given step and stop step with the given resume
+-- values; every counter starts at @0@.
+newScratchpad :: Int -> Int -> [Value] -> IO PregelScratchpad
+newScratchpad step stop resume = do
+  calls <- newIORef 0
+  interrupts <- newIORef 0
+  subgraphs <- newIORef 0
+  pure (PregelScratchpad step stop calls interrupts subgraphs resume)
+
+-- | Read a counter and advance it by one, returning the value read.
+tick :: IORef Int -> IO Int
+tick ref = atomicModifyIORef' ref (\n -> (n + 1, n))
+
+-- | The index of the next call of the task: @0@, then @1@, then @2@.
+nextCall :: PregelScratchpad -> IO Int
+nextCall = tick . scratchpadCallCounter
+
+-- | The index of the next interrupt of the task: @0@, then @1@, and so on.
+nextInterrupt :: PregelScratchpad -> IO Int
+nextInterrupt = tick . scratchpadInterruptCounter
+
+-- | The index of the next subgraph call of the task: @0@, then @1@, and so on.
+nextSubgraph :: PregelScratchpad -> IO Int
+nextSubgraph = tick . scratchpadSubgraphCounter
