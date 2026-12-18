@@ -5,7 +5,7 @@ import Data.Aeson qualified as Aeson
 import Data.IORef (modifyIORef, newIORef, readIORef)
 import Data.List (isInfixOf)
 import Data.Proxy (Proxy (..))
-import LangGraph.Cache.Base (Cache)
+import LangGraph.Cache.Base (Cache, Namespace (..))
 import LangGraph.Cache.Key (defaultCacheKey)
 import LangGraph.Cache.Memory (newInMemoryCache)
 import LangGraph.Checkpoint.Serde.Allowlist (collectSerdeTags)
@@ -98,6 +98,7 @@ spec = describe "LangGraph.Pregel.Call" $ do
           (mkTask "cached" (\v -> modifyIORef counter (+ 1) >> taskBody double v))
             {taskOpts = taskOptions {taskCachePolicy = Just policy}}
         run saved = runTaskCaching cache saved sink counted (int 4)
+    taskCacheNamespace counted `shouldBe` Namespace ["__pregel_ns_writes", "cached"]
     run [] >>= (`shouldBe` int 8)
     run [] >>= (`shouldBe` int 8)
     readIORef counter >>= (`shouldBe` 1)

@@ -40,6 +40,7 @@ import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import LangGraph.Cache.Base (Cache (..), CacheError, Namespace (..))
 import LangGraph.Cache.Key (cacheLookup, cacheStore)
+import LangGraph.Checkpoint.Serde.Types (writesCacheNamespace)
 import LangGraph.Pregel.Timeout (runWithTimeout)
 import LangGraph.Pregel.Write (WriteSink)
 import LangGraph.Types (CachePolicy (..), RetryPolicy, TimeoutPolicy, Value)
@@ -168,10 +169,10 @@ runTaskReusing :: [(Text, Value)] -> WriteSink -> Task -> Value -> IO Value
 runTaskReusing saved sink task input =
   maybe (runTaskWriting sink task input) pure (lookup returnChannel saved)
 
--- | The cache namespace of a task: the writes namespace paired with the task
+-- | The cache namespace of a task: 'writesCacheNamespace' paired with the task
 -- identifier, following the namespace of @_TaskFunction.clear_cache@.
 taskCacheNamespace :: Task -> Namespace
-taskCacheNamespace task = Namespace ["__pregel_task_writes", taskIdentifier task]
+taskCacheNamespace task = Namespace [writesCacheNamespace, taskIdentifier task]
 
 -- | Run a task like 'runTaskReusing', and also use the graph cache when the
 -- task declares a cache policy. A saved write is reused first. Otherwise a
