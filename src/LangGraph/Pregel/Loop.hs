@@ -18,6 +18,7 @@ module LangGraph.Pregel.Loop
   , withLoop
   , loopStatus
   , loopStep
+  , loopStop
   , loopTasks
   , loopCheckpointNs
   , loopOutput
@@ -35,7 +36,7 @@ module LangGraph.Pregel.Loop
   ) where
 
 import Control.Exception (Exception, throwIO)
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Map (Map)
 import Data.Map qualified as Map
@@ -98,11 +99,15 @@ data LoopOptions = LoopOptions
     loopSaver :: CheckpointSaver Value
   , -- | The checkpoint configuration of the run; without an identifier the latest checkpoint loads.
     loopConfig :: CheckpointConfig
+  , -- | The recursion limit of the run; a value below @1@ is refused before the run starts.
+    loopRecursionLimit :: Int
   }
 
 -- | A failure of the loop: a saver failure, or a channel or input mapping failure.
 data LoopError
-  = -- | The saver failed.
+  = -- | The recursion limit of the run is below @1@.
+    LoopInvalidRecursionLimit Int
+  | -- | The saver failed.
     LoopSaverFailed SaverError
   | -- | The channels could not be restored, the input could not be mapped, or the writes could not be applied.
     LoopFailed LangGraphError
@@ -121,6 +126,7 @@ data PregelLoop = PregelLoop
   , plBaseVersions :: IORef (Map Text ChannelVersion)
   , plStatus :: IORef LoopStatus
   , plStep :: IORef Int
+  , plStop :: Int
   , plTasks :: IORef [PlannedTask]
   , plOutput :: IORef (Maybe Value)
   , plCheckpoint :: IORef (Checkpoint Value)
@@ -132,10 +138,13 @@ data PregelLoop = PregelLoop
 
 -- | Start a loop from the checkpoint of the thread and run the action with it. The latest checkpoint
 -- loads when the configuration has no checkpoint identifier, the addressed one when it has one, and an
--- empty checkpoint when the thread has none. The step is the stored step plus one. A saver failure
--- throws 'LoopSaverFailed'.
+-- empty checkpoint when the thread has none. The step is the stored step plus one and the stop
+-- counter is the step plus the recursion limit plus one. A recursion limit below @1@ throws
+-- 'LoopInvalidRecursionLimit' before anything loads. A saver failure throws 'LoopSaverFailed'.
 withLoop :: LoopOptions -> (PregelLoop -> IO a) -> IO a
 withLoop options action = do
+  when (loopRecursionLimit options < 1) $
+    throwIO (LoopInvalidRecursionLimit (loopRecursionLimit options))
   found <- saverGetTuple (loopSaver options) (loopConfig options)
   tuple <- either (throwIO . LoopSaverFailed) pure found
   (checkpoint, config, metadata, pending) <- case tuple of
@@ -155,6 +164,7 @@ withLoop options action = do
       <*> newIORef (checkpointChannelVersions checkpoint)
       <*> newIORef StatusInput
       <*> newIORef step
+      <*> pure (step + loopRecursionLimit options + 1)
       <*> newIORef []
       <*> newIORef Nothing
       <*> newIORef checkpoint
@@ -183,6 +193,10 @@ loopStatus = readIORef . plStatus
 -- | The current step number of the loop.
 loopStep :: PregelLoop -> IO Int
 loopStep = readIORef . plStep
+
+-- | The stop counter of the run: the first step plus the recursion limit plus one.
+loopStop :: PregelLoop -> Int
+loopStop = plStop
 
 -- | The tasks planned for the current step.
 loopTasks :: PregelLoop -> IO [PlannedTask]

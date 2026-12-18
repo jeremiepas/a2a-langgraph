@@ -12,7 +12,8 @@ import LangGraph.Channels.LastValue (LastValue, newLastValue)
 import LangGraph.Channels.Checkpoint (ChannelRestoreSpec (..), SomeChannel (..), emptyCheckpoint)
 import LangGraph.Checkpoint.Serde.Base (defaultSerdeConfig, dumpsTyped, loadsTyped, serdeTags)
 import LangGraph.Errors (LangGraphError (EmptyChannel))
-import LangGraph.Pregel.Algo (PregelTaskWrites (..), WritesSource (..), pullPath)
+import Control.Exception (try)
+import LangGraph.Pregel.Algo (BreakpointSelector (..), PregelTaskWrites (..), WritesSource (..), pullPath, shouldInterrupt)
 import LangGraph.Pregel.Graph (RunStart (..))
 import LangGraph.Pregel.IO (ChannelSelector (..))
 import LangGraph.Types (ChannelUpdate (..), Command (..), Goto (..))
@@ -41,7 +42,7 @@ spec = describe "LangGraph.Pregel.Loop" $ do
   describe "withLoop" $ do
     it "starts from an empty checkpoint when the thread has none" $ do
       saver <- newSaver
-      withLoop (LoopOptions saver (rootConfig (ThreadId "none"))) $ \loop -> do
+      withLoop (LoopOptions saver (rootConfig (ThreadId "none")) 25) $ \loop -> do
         values <- checkpointValues <$> loopCheckpoint loop
         values `shouldBe` Map.empty
         loopStep loop >>= (`shouldBe` (-1))
@@ -54,11 +55,11 @@ spec = describe "LangGraph.Pregel.Loop" $ do
       first <- store saver 0
       second <- store saver 1
       let thread = rootConfig (ThreadId "t")
-      withLoop (LoopOptions saver thread) $ \loop -> do
+      withLoop (LoopOptions saver thread 25) $ \loop -> do
         latest <- loopCheckpoint loop
         checkpointId latest `shouldBe` checkpointId second
         loopStep loop >>= (`shouldBe` 2)
-      withLoop (LoopOptions saver thread {configCheckpoint = Just (checkpointId first)}) $ \loop -> do
+      withLoop (LoopOptions saver thread {configCheckpoint = Just (checkpointId first)} 25) $ \loop -> do
         addressed <- loopCheckpoint loop
         checkpointId addressed `shouldBe` checkpointId first
         loopStep loop >>= (`shouldBe` 1)
@@ -75,12 +76,34 @@ spec = describe "LangGraph.Pregel.Loop" $ do
     it "a resume marks every channel version as seen by __interrupt__" $ do
       saver <- newSaver
       _ <- invoke saver "r" 2
-      withLoop (LoopOptions saver (rootConfig (ThreadId "r"))) $ \loop -> do
+      withLoop (LoopOptions saver (rootConfig (ThreadId "r")) 25) $ \loop -> do
         start <- loopFirst loop (firstOptions NoInput)
         start `shouldBe` StartResume
         checkpoint <- loopCheckpoint loop
         Map.lookup "__interrupt__" (checkpointVersionsSeen checkpoint)
           `shouldBe` Just (checkpointChannelVersions checkpoint)
+    it "a paused node is not triggered again by a version it already read" $ do
+      saver <- newSaver
+      _ <- invoke saver "p" 2
+      withLoop (LoopOptions saver (rootConfig (ThreadId "p")) 25) $ \loop -> do
+        before <- loopCheckpoint loop
+        let fires c = shouldInterrupt (checkpointChannelVersions c) (Map.findWithDefault Map.empty "__interrupt__" (checkpointVersionsSeen c)) AllNodes id (const []) ["node" :: Text]
+        fires before `shouldBe` ["node"]
+        _ <- loopFirst loop (firstOptions NoInput)
+        after <- loopCheckpoint loop
+        fires after `shouldBe` []
+    it "sets the step to the loaded step plus one and the stop past the recursion limit" $ do
+      saver <- newSaver
+      _ <- store saver 4
+      withLoop (LoopOptions saver (rootConfig (ThreadId "t")) 10) $ \loop -> do
+        loopStep loop >>= (`shouldBe` 5)
+        loopStop loop `shouldBe` 16
+    it "refuses a recursion limit below 1" $ do
+      saver <- newSaver
+      r <- try (withLoop (LoopOptions saver (rootConfig (ThreadId "x")) 0) (const (pure ())))
+      case r of
+        Left (LoopInvalidRecursionLimit 0) -> pure ()
+        other -> expectationFailure ("unexpected: " <> either show (const "no error") other)
     it "a second invocation on the same thread continues the state" $ do
       saver <- newSaver
       first <- invoke saver "1" 2
@@ -131,7 +154,7 @@ spec = describe "LangGraph.Pregel.Loop" $ do
     -- total channel and returns it, so the channel holds the running sum of the writes
     invoke :: CheckpointSaver Value -> Text -> Int -> IO Int
     invoke saver thread n =
-      withLoop (LoopOptions saver (rootConfig (ThreadId thread))) $ \loop -> do
+      withLoop (LoopOptions saver (rootConfig (ThreadId thread)) 25) $ \loop -> do
         _ <- loopFirst loop (firstOptions (InputValue (Aeson.toJSON n)))
         chans <- loopChannels loop
         let readInt name = Map.lookup name chans >>= encodeInt >>= Aeson.parseMaybe Aeson.parseJSON
@@ -141,7 +164,7 @@ spec = describe "LangGraph.Pregel.Loop" $ do
         loopSaveCheckpoint loop SourceLoop
         pure written
     totalOf saver thread =
-      withLoop (LoopOptions saver (rootConfig (ThreadId thread))) $ \loop ->
+      withLoop (LoopOptions saver (rootConfig (ThreadId thread)) 25) $ \loop ->
         Map.lookup "total" . checkpointValues <$> loopCheckpoint loop
     newSaver :: IO (CheckpointSaver Value)
     newSaver =
