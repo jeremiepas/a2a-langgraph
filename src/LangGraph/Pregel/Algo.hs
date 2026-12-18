@@ -23,6 +23,9 @@ module LangGraph.Pregel.Algo
   , PlanInput (..)
   , PlannedTask (..)
   , checkpointNullVersion
+  , increment
+  , ApplyResult (..)
+  , applyWrites
   , prepareNextTasks
   , TaskPacket (..)
   , preparePushTask
@@ -45,7 +48,8 @@ import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Bits (shiftL, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
-import Data.List (sort)
+import Control.Monad (foldM)
+import Data.List (sort, sortOn)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (mapMaybe)
@@ -62,8 +66,13 @@ import LangGraph.Pregel.Constants
   , namespaceSeparator
   , pullChannel
   , pushChannel
+  , reservedNames
+  , returnChannel
+  , tasksChannel
   )
 import LangGraph.Checkpoint.Base (ChannelVersion (..), ChannelVersions)
+import LangGraph.Channels.Base (Channel, channelAvailable, channelConsume, channelFinish, channelUpdate)
+import LangGraph.Channels.Checkpoint (ChannelRestoreSpec (..), SomeChannel (..))
 import LangGraph.Errors (LangGraphError)
 import LangGraph.Managed.Base (ManagedValueMapping, ManagedValueSpec (..))
 import LangGraph.Pregel.IO (ChannelSelector, ChannelValues, readChannels)
@@ -443,3 +452,138 @@ sanitizeUntrackedInSend untracked send = case sendArg send of
   Aeson.Object o ->
     send {sendArg = Aeson.Object (KeyMap.filterWithKey (\k _ -> Key.toText k `Set.notMember` untracked) o)}
   _ -> send
+
+-- | The next version of a channel: one for a channel with no version, the
+-- version plus one for an integer or a floating-point version. A text version
+-- cannot be incremented and restarts from one. It follows Python @increment@.
+increment :: Maybe ChannelVersion -> ChannelVersion
+increment Nothing = VersionInt 1
+increment (Just (VersionInt n)) = VersionInt (n + 1)
+increment (Just (VersionFloat n)) = VersionFloat (n + 1)
+increment (Just (VersionText _)) = VersionInt 1
+
+-- | The state after 'applyWrites': the channels, their versions, the versions
+-- each node has seen, the channels that were updated and available, and the
+-- warnings of the writes that were ignored.
+data ApplyResult = ApplyResult
+  { -- | The channels after the transition.
+    applyChannels :: Map Text (SomeChannel Value)
+  , -- | The channel versions after the transition.
+    applyVersions :: ChannelVersions
+  , -- | The @versions_seen@ after the transition.
+    applyVersionsSeen :: Map Text ChannelVersions
+  , -- | The channels that were updated and are available.
+    applyUpdated :: Set Text
+  , -- | The warnings of the writes to channels the graph does not declare.
+    applyWarnings :: [Text]
+  }
+
+updateSome :: [Value] -> SomeChannel Value -> Either LangGraphError (SomeChannel Value, Bool)
+updateSome vals (SomeChannel sp) = do
+  ups <- traverse (restoreDecodeWrite sp) vals
+  (c, changed) <- channelUpdate (restoreChannel sp) ups
+  pure (SomeChannel sp {restoreChannel = c}, changed)
+
+stepSome :: (forall c. Channel c => c -> Either LangGraphError (c, Bool)) -> SomeChannel Value -> Either LangGraphError (SomeChannel Value, Bool)
+stepSome f (SomeChannel sp) = do
+  (c, changed) <- f (restoreChannel sp)
+  pure (SomeChannel sp {restoreChannel = c}, changed)
+
+availableSome :: SomeChannel Value -> Bool
+availableSome (SomeChannel sp) = channelAvailable (restoreChannel sp)
+
+-- | Apply the writes of all tasks of a step in one transition, following
+-- @apply_writes@. It records the current version of every channel a task read
+-- (its triggers) in that task's @versions_seen@, consumes the non-reserved
+-- channels the tasks triggered on, groups the writes per channel and updates
+-- each channel once, gives every available channel that was not written the
+-- empty update, and, when no updated channel triggers a node, finishes every
+-- channel. A channel change advances it to the next version after the largest
+-- one. A write to a reserved name or to the task channel is not applied; a
+-- write to an undeclared channel is ignored with a warning. A channel that
+-- stays unavailable does not count as updated.
+applyWrites
+  :: (Maybe ChannelVersion -> ChannelVersion)
+  -- ^ The saver's next-version function.
+  -> Map Text (SomeChannel Value)
+  -- ^ The channels.
+  -> ChannelVersions
+  -- ^ The current channel versions.
+  -> Map Text ChannelVersions
+  -- ^ The current @versions_seen@.
+  -> Map Text [Text]
+  -- ^ The channel-to-nodes trigger map.
+  -> [WritesSource]
+  -- ^ The tasks of the step.
+  -> Either LangGraphError ApplyResult
+applyWrites nextVersion channels0 versions0 seen0 triggerToNodes tasksIn = do
+  let tasks = sortOn (taskPathText . take 3 . ownerPath) tasksIn
+      bumpStep = any (not . null . ownerTriggers) tasks
+      next = nextVersion (if Map.null versions0 then Nothing else Just (maximum (Map.elems versions0)))
+      seen1 =
+        foldl
+          ( \acc t ->
+              Map.insertWith
+                Map.union
+                (ownerName t)
+                (Map.fromList [(c, v) | c <- ownerTriggers t, Just v <- [Map.lookup c versions0]])
+                acc
+          )
+          seen0
+          tasks
+      bump changed c vs = if changed then Map.insert c next vs else vs
+      applicable c = c `Set.notMember` reservedNames && c /= tasksChannel && c /= returnChannel
+      consumed = Set.toAscList (Set.fromList [c | t <- tasks, c <- ownerTriggers t, c `Set.notMember` reservedNames])
+      grouped =
+        Map.fromListWith
+          (flip (++))
+          [(c, [v]) | t <- tasks, (c, v) <- ownerWrites t, applicable c, c `Map.member` channels0]
+      warnings =
+        [ "Task " <> ownerName t <> " wrote to unknown channel " <> c <> ", ignoring it."
+        | t <- tasks
+        , (c, _) <- ownerWrites t
+        , applicable c
+        , c `Map.notMember` channels0
+        ]
+      apply f (chs, vs, upd) c = case Map.lookup c chs of
+        Nothing -> Right (chs, vs, upd)
+        Just ch -> do
+          (ch', changed) <- f ch
+          let upd' = if availableSome ch' then Set.insert c upd else upd
+          pure (Map.insert c ch' chs, bump changed c vs, upd')
+  (chs1, vs1, _) <-
+    foldM
+      (\(chs, vs, upd) c -> case Map.lookup c chs of
+          Nothing -> Right (chs, vs, upd)
+          Just ch -> do
+            (ch', changed) <- stepSome channelConsume ch
+            pure (Map.insert c ch' chs, bump changed c vs, upd))
+      (channels0, versions0, Set.empty :: Set Text)
+      consumed
+  (chs2, vs2, upd2) <-
+    foldM
+      (\st (c, vals) -> apply (updateSome vals) st c)
+      (chs1, vs1, Set.empty)
+      (Map.toAscList grouped)
+  (chs3, vs3, upd3) <-
+    if bumpStep
+      then
+        foldM
+          (\st c -> case Map.lookup c chs2 of
+              Just ch | availableSome ch, c `Map.notMember` grouped -> apply (updateSome []) st c
+              _ -> Right st)
+          (chs2, vs2, upd2)
+          (Map.keys chs2)
+      else Right (chs2, vs2, upd2)
+  (chs4, vs4, upd4) <-
+    if bumpStep && Set.null (Set.intersection upd3 (Map.keysSet triggerToNodes))
+      then foldM (apply (stepSome channelFinish)) (chs3, vs3, upd3) (Map.keys chs3)
+      else Right (chs3, vs3, upd3)
+  pure
+    ApplyResult
+      { applyChannels = chs4
+      , applyVersions = vs4
+      , applyVersionsSeen = seen1
+      , applyUpdated = upd4
+      , applyWarnings = warnings
+      }

@@ -9,6 +9,10 @@ import Data.Text (Text)
 import Data.Text qualified as Text
 import LangGraph.Cache.Base (Cache (..), Namespace (..))
 import LangGraph.Cache.Key (defaultCacheKey)
+import LangGraph.Channels.Base (channelStored)
+import LangGraph.Checkpoint.Serde.Base (defaultSerdeConfig, dumpsTyped, loadsTyped)
+import LangGraph.Channels.BinaryOperatorAggregate (newBinaryOperatorAggregate)
+import LangGraph.Channels.Checkpoint (ChannelRestoreSpec (..), SomeChannel (..))
 import LangGraph.Checkpoint.Base (ChannelVersion (..))
 import LangGraph.Errors (LangGraphError (EmptyChannel))
 import LangGraph.Managed.Base (ManagedValueSpec (..))
@@ -22,8 +26,8 @@ import LangGraph.Retry
   , RetryHooks (..)
   , defaultRetryPolicy
   )
-import LangGraph.Types (CacheKey (..), CachePolicy (..), PathSegment (..), RetryPolicy (..), Send (..))
-import Test.Hspec (Spec, describe, it, shouldBe, shouldNotBe, shouldNotSatisfy, shouldReturn, shouldSatisfy)
+import LangGraph.Types (CacheKey (..), CachePolicy (..), ChannelUpdate (..), PathSegment (..), RetryPolicy (..), Send (..))
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldNotBe, shouldNotSatisfy, shouldReturn, shouldSatisfy)
 
 -- | The identifier of the pull task of @name@ at @step@.
 pullId :: Int -> Text -> Text
@@ -212,6 +216,67 @@ spec = describe "LangGraph.Pregel.Algo" $ do
 
     it "does not fire when no version advanced since the last interrupt" $
       run (Map.fromList [("input", VersionInt 1)]) AllNodes `shouldBe` []
+
+  describe "applyWrites" $ do
+    let decodeWrite v = case Aeson.fromJSON v of
+          Aeson.Success n -> Right (ChannelUpdateValue (n :: Int))
+          Aeson.Error _ -> Left EmptyChannel
+        additive =
+          SomeChannel
+            ChannelRestoreSpec
+              { restoreName = "value"
+              , restoreChannel = newBinaryOperatorAggregate (+) (Just (1 :: Int))
+              , restoreNeedsHistory = False
+              , restoreDecodeStored = const (Left EmptyChannel)
+              , restoreDecodeWrite = decodeWrite
+              }
+        channels = Map.fromList [("value", additive)]
+        versions = Map.fromList [("value", VersionInt 1)]
+        trigger = Map.fromList [("value", ["a"])]
+        taskA = WritesSource (PregelTaskWrites (pullPath "a") "a" [("value", Aeson.Number 2)] ["value"])
+        taskB = WritesSource (PregelTaskWrites (pullPath "b") "b" [("value", Aeson.Number 3)] ["value"])
+        -- the stored form of the channel, read back as the number it holds
+        readValue res = case Map.lookup "value" (applyChannels res) of
+          Just (SomeChannel sp) -> do
+            stored <- channelStored (restoreChannel sp)
+            n <- either (const Nothing) Just (loadsTyped defaultSerdeConfig (dumpsTyped stored))
+            Just (Aeson.Number (fromIntegral (n :: Int)))
+          Nothing -> Nothing
+
+    it "checkpointNullVersion and increment follow the version kind" $ do
+      checkpointNullVersion versions `shouldBe` Just (VersionInt 0)
+      checkpointNullVersion Map.empty `shouldBe` Nothing
+      increment Nothing `shouldBe` VersionInt 1
+      increment (Just (VersionInt 4)) `shouldBe` VersionInt 5
+
+    it "two tasks add to the same channel in one step" $
+      case applyWrites (increment . Just . maybe (VersionInt 0) id) channels versions Map.empty trigger [taskA, taskB] of
+        Left e -> expectationFailure (show e)
+        Right res -> do
+          readValue res `shouldBe` Just (Aeson.Number 6)
+          Map.lookup "value" (applyVersions res) `shouldBe` Just (VersionInt 2)
+
+    it "records the version a task read before the transition" $
+      case applyWrites (increment . Just . maybe (VersionInt 0) id) channels versions Map.empty trigger [taskA] of
+        Left e -> expectationFailure (show e)
+        Right res -> do
+          Map.lookup "a" (applyVersionsSeen res) `shouldBe` Just (Map.fromList [("value", VersionInt 1)])
+          Map.lookup "value" (applyVersions res) `shouldBe` Just (VersionInt 2)
+
+    it "ignores reserved and task-channel writes and warns on an unknown channel" $ do
+      let noisy =
+            WritesSource
+              ( PregelTaskWrites
+                  (pullPath "a")
+                  "a"
+                  [("__return__", Aeson.Number 9), ("__pregel_tasks", Aeson.Number 9), ("ghost", Aeson.Number 9)]
+                  ["value"]
+              )
+      case applyWrites (increment . Just . maybe (VersionInt 0) id) channels versions Map.empty trigger [noisy] of
+        Left e -> expectationFailure (show e)
+        Right res -> do
+          readValue res `shouldBe` Just (Aeson.Number 1)
+          length (applyWarnings res) `shouldBe` 1
 
   describe "WritesOwner" $
     it "a source reads through the class" $ do
