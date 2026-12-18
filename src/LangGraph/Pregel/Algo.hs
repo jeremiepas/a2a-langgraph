@@ -31,6 +31,8 @@ module LangGraph.Pregel.Algo
   , ScheduleSpec (..)
   , ScheduleResult (..)
   , scheduleTask
+  , BreakpointSelector (..)
+  , shouldInterrupt
   ) where
 
 import Crypto.Hash.SHA256 (hash)
@@ -48,7 +50,8 @@ import Data.Text.Encoding (encodeUtf8)
 import Data.UUID qualified as UUID
 import Data.Word (Word32)
 import LangGraph.Pregel.Constants
-  ( namespaceEnd
+  ( hiddenTag
+  , namespaceEnd
   , namespaceSeparator
   , pullChannel
   , pushChannel
@@ -357,3 +360,32 @@ scheduleTask ctx spec run = do
         (Just cache, Just policy, Just key) -> cacheStore cache (prepCacheNamespace ctx) policy key writes
         _ -> pure ()
       pure (Executed writes)
+
+-- | Which tasks a breakpoint list applies to: every task that does not carry
+-- the hidden tag (Python @"*"@), or the tasks of the named nodes.
+data BreakpointSelector
+  = -- | Every task without the hidden tag.
+    AllNodes
+  | -- | Only the tasks of the named nodes.
+    NamedNodes [Text]
+  deriving stock (Eq, Show)
+
+-- | The tasks a breakpoint stops, following @should_interrupt@. A breakpoint
+-- fires only when some channel version is greater than the version
+-- @__interrupt__@ last saw (a channel it never saw counts from the null version
+-- of the same kind). The first two arguments are the channel versions and the
+-- @__interrupt__@ entry of @versions_seen@; the accessors give the name and the
+-- tags of a task. A hidden task is never matched by 'AllNodes'.
+shouldInterrupt :: ChannelVersions -> ChannelVersions -> BreakpointSelector -> (a -> Text) -> (a -> [Text]) -> [a] -> [a]
+shouldInterrupt versions seen selector name tags tasks
+  | not advanced = []
+  | otherwise = filter matches tasks
+  where
+    advanced = or [v > Map.findWithDefault (nullVersion v) chan seen | (chan, v) <- Map.toList versions]
+    matches task = case selector of
+      AllNodes -> hiddenTag `notElem` tags task
+      NamedNodes names -> name task `elem` names
+    nullVersion v = case v of
+      VersionInt _ -> VersionInt 0
+      VersionFloat _ -> VersionFloat 0
+      VersionText _ -> VersionText ""

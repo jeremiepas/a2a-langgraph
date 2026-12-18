@@ -19,7 +19,7 @@ import LangGraph.Retry
   , defaultRetryPolicy
   )
 import LangGraph.Types (CacheKey (..), CachePolicy (..), PathSegment (..), RetryPolicy (..), Send (..))
-import Test.Hspec (Spec, describe, it, shouldBe, shouldNotBe, shouldReturn, shouldSatisfy)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldNotBe, shouldNotSatisfy, shouldReturn, shouldSatisfy)
 
 -- | The identifier of the pull task of @name@ at @step@.
 pullId :: Int -> Text -> Text
@@ -191,6 +191,23 @@ spec = describe "LangGraph.Pregel.Algo" $ do
       first `shouldBe` Executed [("out", Aeson.Number 1)]
       second `shouldBe` FromCache [("out", Aeson.Number 1)]
       readIORef calls `shouldReturn` 1
+
+  describe "shouldInterrupt" $ do
+    let versions = Map.fromList [("input", VersionInt 1)]
+        tasks = [("one", []), ("two", []), ("hid", ["langsmith:hidden"])] :: [(Text, [Text])]
+        run seen sel = map fst (shouldInterrupt versions seen sel fst snd tasks)
+
+    it "* matches every task without the hidden tag" $
+      run Map.empty AllNodes `shouldBe` ["one", "two"]
+
+    it "a named list matches only those nodes" $
+      run Map.empty (NamedNodes ["two"]) `shouldBe` ["two"]
+
+    it "a hidden task is never matched by *" $
+      run Map.empty AllNodes `shouldNotSatisfy` ("hid" `elem`)
+
+    it "does not fire when no version advanced since the last interrupt" $
+      run (Map.fromList [("input", VersionInt 1)]) AllNodes `shouldBe` []
 
   describe "WritesOwner" $
     it "a source reads through the class" $ do
