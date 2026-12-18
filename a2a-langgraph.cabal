@@ -408,6 +408,7 @@ test-suite spec
                   , LangGraph.LicenseSpec
                   , LangGraph.Managed.BaseSpec
                   , LangGraph.Managed.IsLastStepSpec
+                  , LangGraph.Pregel.AlgoSpec
                   , LangGraph.Pregel.CallSpec
                   , LangGraph.Pregel.ConstantsSpec
                   , LangGraph.Pregel.ExecutorSpec
