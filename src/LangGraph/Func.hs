@@ -17,8 +17,12 @@ module LangGraph.Func
   , entrypointOptions
   , previousChannel
   , newEntrypoint
+  , FunctionShape (..)
+  , EntrypointError (..)
+  , checkedEntrypoint
   ) where
 
+import Control.Exception (Exception)
 import Control.Monad (void)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Key qualified as Key
@@ -96,6 +100,48 @@ data EntrypointResult
         finalSave :: Value
       }
   deriving stock (Eq, Show)
+
+-- | The shape of the function given to an entrypoint, as the caller declares
+-- it: Haskell has no generator functions or signature reflection, so the
+-- checks of the Python @entrypoint.__call__@ run on this description.
+data FunctionShape = FunctionShape
+  { -- | Whether the function is a generator.
+    shapeIsGenerator :: Bool
+  , -- | The number of parameters of the function.
+    shapeParameterCount :: Int
+  }
+  deriving stock (Eq, Show)
+
+-- | The reason an entrypoint function is refused.
+data EntrypointError
+  = -- | The function is a generator.
+    EntrypointGeneratorNotSupported
+  | -- | The function has no parameter, so it cannot receive an input.
+    EntrypointNoParameter
+  deriving stock (Eq)
+
+-- | Show the message of an entrypoint error.
+instance Show EntrypointError where
+  show EntrypointGeneratorNotSupported =
+    "Generators are not supported in the functional API."
+  show EntrypointNoParameter =
+    "Entrypoint function must have at least one parameter."
+
+-- | An entrypoint error can abort a run.
+instance Exception EntrypointError
+
+-- | Build the node of an entrypoint after refusing, before any graph is built,
+-- a generator function and a function with no parameter.
+checkedEntrypoint
+  :: FunctionShape
+  -> EntrypointOptions
+  -> WriteSink
+  -> (EntrypointInput -> IO EntrypointResult)
+  -> Either EntrypointError Node
+checkedEntrypoint shape options sink fn
+  | shapeIsGenerator shape = Left EntrypointGeneratorNotSupported
+  | shapeParameterCount shape < 1 = Left EntrypointNoParameter
+  | otherwise = Right (newEntrypoint options sink fn)
 
 -- | Build the node of an entrypoint. The node reads the 'startNode' channel (its
 -- input) and the 'previousChannel' channel, and is triggered by 'startNode'

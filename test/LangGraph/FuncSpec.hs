@@ -74,6 +74,26 @@ spec = describe "LangGraph.Func" $ do
     lookup previousChannel first `shouldBe` Just out1
     lookup endNode second `shouldBe` Just out2
 
+  it "a generator is refused" $ do
+    let result =
+          checkedEntrypoint
+            (FunctionShape {shapeIsGenerator = True, shapeParameterCount = 1})
+            (entrypointOptions "ep")
+            (\_ -> pure ())
+            (pure . EntrypointReturn . entrypointInput)
+    either Just (const Nothing) result `shouldBe` Just EntrypointGeneratorNotSupported
+    maybe "" show (either Just (const Nothing) result)
+      `shouldBe` "Generators are not supported in the functional API."
+
+  it "a function with no parameter is refused" $ do
+    let result =
+          checkedEntrypoint
+            (FunctionShape {shapeIsGenerator = False, shapeParameterCount = 0})
+            (entrypointOptions "ep")
+            (\_ -> pure ())
+            (pure . EntrypointReturn . entrypointInput)
+    either Just (const Nothing) result `shouldBe` Just EntrypointNoParameter
+
   it "the returned value and the saved value differ" $ do
     written <- newIORef []
     seen <- newIORef []
