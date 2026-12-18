@@ -184,11 +184,19 @@ library
                   , LangGraph.Managed.Base
                   , LangGraph.Managed.IsLastStep
                   , LangGraph.Pregel
+                  , LangGraph.Pregel.Algo
                   , LangGraph.Pregel.Call
+                  , LangGraph.Pregel.Constants
+                  , LangGraph.Pregel.Debug
                   , LangGraph.Pregel.Executor
+                  , LangGraph.Pregel.Graph
+                  , LangGraph.Pregel.IO
+                  , LangGraph.Pregel.Loop
                   , LangGraph.Pregel.Node
                   , LangGraph.Pregel.Read
+                  , LangGraph.Pregel.Replay
                   , LangGraph.Pregel.Runner
+                  , LangGraph.Pregel.TaskStatus
                   , LangGraph.Pregel.Timeout
                   , LangGraph.Pregel.Validate
                   , LangGraph.Pregel.Write
