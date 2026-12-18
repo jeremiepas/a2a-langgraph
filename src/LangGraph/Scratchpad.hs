@@ -13,6 +13,7 @@
 module LangGraph.Scratchpad
   ( PregelScratchpad (..)
   , newScratchpad
+  , newTaskScratchpad
   , nextCall
   , nextInterrupt
   , nextSubgraph
@@ -40,6 +41,9 @@ data PregelScratchpad = PregelScratchpad
   -- ^ The resume values supplied to the task.
   , scratchpadUnconsumed :: IORef [Value]
   -- ^ The resume values the null-resume reader has not returned yet.
+  , scratchpadParent :: Maybe PregelScratchpad
+  -- ^ The scratchpad of the parent task, to which the null-resume reader
+  -- delegates; 'Nothing' for a root task.
   }
 
 -- | Build a scratchpad for the given step and stop step with the given resume
@@ -50,7 +54,15 @@ newScratchpad step stop resume = do
   interrupts <- newIORef 0
   subgraphs <- newIORef 0
   unconsumed <- newIORef resume
-  pure (PregelScratchpad step stop calls interrupts subgraphs resume unconsumed)
+  pure (PregelScratchpad step stop calls interrupts subgraphs resume unconsumed Nothing)
+
+-- | Build the scratchpad of a child task of the given parent: it has the same
+-- step and stop step, its own counters starting at @0@ and an empty resume
+-- list, and its null-resume reader delegates to the parent.
+newTaskScratchpad :: PregelScratchpad -> IO PregelScratchpad
+newTaskScratchpad parent = do
+  child <- newScratchpad (scratchpadStep parent) (scratchpadStop parent) []
+  pure child {scratchpadParent = Just parent}
 
 -- | Read a counter and advance it by one, returning the value read.
 tick :: IORef Int -> IO Int
@@ -69,9 +81,12 @@ nextSubgraph :: PregelScratchpad -> IO Int
 nextSubgraph = tick . scratchpadSubgraphCounter
 
 -- | The null-resume reader: return the next resume value not yet consumed and
--- consume it, or the given default when none is left.
+-- consume it, or the given default when none is left. A child task delegates to
+-- its parent.
 getNullResume :: Value -> PregelScratchpad -> IO Value
-getNullResume def pad = atomicModifyIORef' (scratchpadUnconsumed pad) step
+getNullResume def pad = case scratchpadParent pad of
+  Just parent -> getNullResume def parent
+  Nothing -> atomicModifyIORef' (scratchpadUnconsumed pad) step
   where
     step [] = ([], def)
     step (v : vs) = (vs, v)

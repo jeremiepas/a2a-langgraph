@@ -30,6 +30,20 @@ spec = describe "LangGraph.Scratchpad" $ do
     reads' `shouldBe` [Aeson.String "a", Aeson.String "b", def]
     scratchpadResume pad `shouldBe` [Aeson.String "a", Aeson.String "b"]
 
+  it "gives a child its own counters and lets it consume the parent's resume value" $ do
+    parent <- newScratchpad 2 5 [Aeson.String "a"]
+    _ <- nextCall parent
+    _ <- nextCall parent
+    child <- newTaskScratchpad parent
+    scratchpadResume child `shouldBe` []
+    (scratchpadStep child, scratchpadStop child) `shouldBe` (2, 5)
+    nextCall child >>= (`shouldBe` 0)
+    nextCall parent >>= (`shouldBe` 2)
+    let def = Aeson.String "default"
+    getNullResume def child >>= (`shouldBe` Aeson.String "a")
+    getNullResume def child >>= (`shouldBe` def)
+    getNullResume def parent >>= (`shouldBe` def)
+
   it "returns the default on an empty resume list" $ do
     pad <- newScratchpad 0 1 []
     getNullResume Aeson.Null pad >>= (`shouldBe` Aeson.Null)
