@@ -34,7 +34,7 @@ spec = describe "LangGraph.Pregel.Call" $ do
           modifyIORef names (taskIdentifier (callTask c) :)
           newFuture (taskBody (callTask c) (callInput c))
         named = double {taskOpts = taskOptions {taskName = Just "custom_double"}}
-    future <- call (Just stub) named (int 4)
+    future <- callTaskWith (Just stub) named (int 4)
     awaitFuture future >>= (`shouldBe` int 8)
     readIORef names >>= (`shouldBe` ["custom_double"])
 
@@ -42,7 +42,7 @@ spec = describe "LangGraph.Pregel.Call" $ do
     taskIdentifier double `shouldBe` "double"
 
   it "calling outside a graph fails" $ do
-    r <- try (call Nothing double (int 1))
+    r <- try (callTaskWith Nothing double (int 1))
     case r of
       Left CallOutsideGraph -> pure ()
       Right _ -> fail "expected CallOutsideGraph"

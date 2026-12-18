@@ -930,7 +930,8 @@ lives in eight modules:
 - `LangGraph.Pregel.Timeout`: `TimeoutValue` and `coerceTimeoutPolicy`.
 - `LangGraph.Graph.Branch`: the conditional edge, its path map and `runBranch`.
 - `LangGraph.Func`: `newEntrypoint` and the entrypoint's `Final` result.
-- `LangGraph.Pregel`: the umbrella that re-exports the modules above.
+- `LangGraph.Pregel`: the umbrella that re-exports the five `LangGraph.Pregel.*` modules above;
+  `LangGraph.Graph.Branch` and `LangGraph.Func` are imported on their own.
 
 ### Nodes
 

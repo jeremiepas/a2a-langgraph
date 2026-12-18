@@ -31,12 +31,12 @@ module LangGraph.Pregel.Call
   , taskCacheNamespace
   , runTaskCaching
   , clearCache
-  , call
   ) where
 
 import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
 import Control.Exception (Exception (displayException), SomeException, throwIO, try)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import LangGraph.Cache.Base (Cache (..), CacheError, Namespace (..))
 import LangGraph.Cache.Key (cacheLookup, cacheStore)
@@ -71,7 +71,7 @@ data Task = Task
 -- | A pending task result: awaiting it gives the result of the task body.
 newtype Future = Future (IO Value)
 
--- | A call of a task on an input: what the loop receives from 'call'.
+-- | A call of a task on an input: what the loop receives from 'callTaskWith'.
 data Call = Call
   { -- | The task called.
     callTask :: Task
@@ -83,7 +83,7 @@ data Call = Call
 -- its future immediately.
 type CallFn = Call -> IO Future
 
--- | The error raised by 'call' outside an entrypoint or a graph, where the
+-- | The error raised by 'callTaskWith' outside an entrypoint or a graph, where the
 -- task would otherwise run unrecorded.
 data CallError
   = -- | No call function is configured.
@@ -112,7 +112,7 @@ mkTask label body = Task {taskLabel = label, taskBody = body, taskOpts = taskOpt
 -- | The identifier of a task: the explicit name when one is given, otherwise
 -- the label the caller supplied. It is the name reported in the stream.
 taskIdentifier :: Task -> Text
-taskIdentifier task = maybe (taskLabel task) id (taskName (taskOpts task))
+taskIdentifier task = fromMaybe (taskLabel task) (taskName (taskOpts task))
 
 -- | Run an action in a separate thread and return its future at once. An
 -- exception of the action is raised again by 'awaitFuture'.
@@ -200,7 +200,3 @@ runTaskCaching cache saved sink task input =
 -- task identity are untouched, so a resumed run still reuses its saved result.
 clearCache :: Cache v -> Task -> IO (Either CacheError ())
 clearCache cache task = cacheClear cache (Just [taskCacheNamespace task])
-
--- | Call a task through the call function; the same as 'callTaskWith'.
-call :: Maybe CallFn -> Task -> Value -> IO Future
-call = callTaskWith
