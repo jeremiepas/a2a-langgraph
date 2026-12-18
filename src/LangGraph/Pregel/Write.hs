@@ -21,13 +21,21 @@ module LangGraph.Pregel.Write
   , writeEntry
   , spreadEntry
   , declaredChannels
+  , sendValue
   , assembleWrites
   ) where
 
 import Data.Aeson qualified as Aeson
+import Data.Aeson.Key qualified as Key
 import Data.Maybe (fromMaybe, maybeToList)
 import Data.Text (Text)
-import LangGraph.Types (Value)
+import LangGraph.Checkpoint.Serde.Types (tasksChannel)
+import LangGraph.Types
+  ( GraphError (InvalidUpdateError)
+  , Send (..)
+  , TimeoutPolicy (..)
+  , Value
+  )
 
 -- | Where the value of a write entry comes from.
 data WriteValue
@@ -74,6 +82,9 @@ data WriteItem
     WriteSingle WriteEntry
   | -- | An entry giving any number of channel writes.
     WriteSpread SpreadEntry
+  | -- | A 'Send' of the Python @Send@ write: it is written to the reserved task
+    -- channel, so the loop schedules the target node once per send.
+    WriteSend (Send Value)
 
 -- | A writer declaration: the items of one node, in order.
 newtype WriteSpec = WriteSpec [WriteItem]
@@ -90,6 +101,27 @@ declaredChannels (WriteSpec items) = concatMap channels items
   where
     channels (WriteSingle entry) = [writeChannel entry]
     channels (WriteSpread spread) = fromMaybe [] (spreadStatic spread)
+    channels (WriteSend _) = [tasksChannel]
+
+-- | The value written to the task channel for a send: an object with the target
+-- @node@ and its @arg@, and the @timeout@ (run and idle seconds) only when the
+-- send carries a timeout policy.
+sendValue :: Send Value -> Value
+sendValue send =
+  Aeson.object $
+    [ Key.fromText "node" Aeson..= sendNode send
+    , Key.fromText "arg" Aeson..= sendArg send
+    ]
+      ++ [ Key.fromText "timeout"
+             Aeson..= Aeson.object
+               [ Key.fromText "run" Aeson..= fmap realToFrac' (timeoutPolicyRunTimeout policy)
+               , Key.fromText "idle" Aeson..= fmap realToFrac' (timeoutPolicyIdleTimeout policy)
+               ]
+         | Just policy <- [sendTimeout send]
+         ]
+  where
+    realToFrac' :: Real a => a -> Double
+    realToFrac' = realToFrac
 
 -- | An entry writing the given value to a channel, with no mapper and without
 -- @skip_none@.
@@ -104,13 +136,23 @@ writeEntry channel value =
 
 -- | Assemble the channel writes of a node from its result, in entry order. The
 -- mapper runs first, then an entry writes nothing when the mapper returned the
--- skip marker, or when the value is @null@ and the entry asks to skip it. The
--- node result itself is not changed.
-assembleWrites :: WriteSpec -> Value -> [(Text, Value)]
-assembleWrites (WriteSpec items) result = concatMap assembleItem items
+-- skip marker, or when the value is @null@ and the entry asks to skip it. A
+-- 'WriteSend' gives one write of the send to the task channel, so several sends
+-- give several writes. A direct write to the reserved task channel, from a
+-- single or a spread entry, is refused with an 'InvalidUpdateError'. The node
+-- result itself is not changed.
+assembleWrites :: WriteSpec -> Value -> Either GraphError [(Text, Value)]
+assembleWrites (WriteSpec items) result = concat <$> traverse assembleItem items
   where
-    assembleItem (WriteSingle entry) = maybeToList (assemble entry)
-    assembleItem (WriteSpread spread) = fromMaybe [] (spreadMapper spread result)
+    -- Only 'WriteSend' may reach the task channel.
+    assembleItem (WriteSend send) = Right [(tasksChannel, sendValue send)]
+    assembleItem (WriteSingle entry) = direct (maybeToList (assemble entry))
+    assembleItem (WriteSpread spread) = direct (fromMaybe [] (spreadMapper spread result))
+    direct writes
+      | any ((== tasksChannel) . fst) writes = Left reservedError
+      | otherwise = Right writes
+    reservedError =
+      InvalidUpdateError ("Cannot write to the reserved channel TASKS (" <> tasksChannel <> ")")
     assemble entry = do
       let raw = case writeValue entry of
             WriteFixed v -> v
