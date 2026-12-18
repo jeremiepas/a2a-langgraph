@@ -33,9 +33,15 @@ module LangGraph.Pregel.Algo
   , scheduleTask
   , BreakpointSelector (..)
   , shouldInterrupt
+  , LocalChannels (..)
+  , localRead
+  , sanitizeUntrackedInSend
   ) where
 
 import Crypto.Hash.SHA256 (hash)
+import Data.Aeson qualified as Aeson
+import Data.Aeson.Key qualified as Key
+import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Bits (shiftL, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
@@ -47,6 +53,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
+import Data.Set (Set)
 import Data.UUID qualified as UUID
 import Data.Word (Word32)
 import LangGraph.Pregel.Constants
@@ -57,6 +64,10 @@ import LangGraph.Pregel.Constants
   , pushChannel
   )
 import LangGraph.Checkpoint.Base (ChannelVersion (..), ChannelVersions)
+import LangGraph.Errors (LangGraphError)
+import LangGraph.Managed.Base (ManagedValueMapping, ManagedValueSpec (..))
+import LangGraph.Pregel.IO (ChannelSelector, ChannelValues, readChannels)
+import LangGraph.Scratchpad (PregelScratchpad)
 import LangGraph.Cache.Base (Cache, Namespace)
 import LangGraph.Cache.Key (cacheLookup, cacheStore)
 import LangGraph.Retry (RetryHooks, runWithRetry)
@@ -389,3 +400,46 @@ shouldInterrupt versions seen selector name tags tasks
       VersionInt _ -> VersionInt 0
       VersionFloat _ -> VersionFloat 0
       VersionText _ -> VersionText ""
+
+-- | The two views of the channels that 'localRead' chooses between: the
+-- channels as the checkpoint saved them, and the channels after the writes of
+-- the task are applied to a copy of them.
+data LocalChannels = LocalChannels
+  { -- | Read a channel as the checkpoint holds it.
+    localSaved :: Text -> Either LangGraphError Value
+  , -- | Read a channel from a copy that has had the given writes applied, as
+    -- one step of 'applyWrites' would.
+    localWithWrites :: [(Text, Value)] -> Text -> Either LangGraphError Value
+  }
+
+-- | Read channels and managed values for a running task, following Python
+-- @local_read@. A fresh read (the flag is true) and a task with writes sees
+-- the channels after those writes; any other read sees the checkpoint. A name
+-- that is a managed value is computed from the scratchpad instead of read from
+-- a channel. Empty channels are left out of a multi-channel read.
+localRead
+  :: PregelScratchpad
+  -> ManagedValueMapping
+  -> LocalChannels
+  -> [(Text, Value)]
+  -> Bool
+  -> ChannelSelector
+  -> Either LangGraphError ChannelValues
+localRead scratchpad managed channels taskWrites fresh selector =
+  readChannels reader selector True
+  where
+    channelReader
+      | fresh && not (null taskWrites) = localWithWrites channels taskWrites
+      | otherwise = localSaved channels
+    reader name = case Map.lookup name managed of
+      Just spec -> Right (managedGet spec scratchpad)
+      Nothing -> channelReader name
+
+-- | Remove the values of untracked channels from the argument of a @Send@
+-- before it is written, so an untracked value is never persisted in the task
+-- channel. Only a map argument is changed: its keys in the set are dropped.
+sanitizeUntrackedInSend :: Set Text -> Send Value -> Send Value
+sanitizeUntrackedInSend untracked send = case sendArg send of
+  Aeson.Object o ->
+    send {sendArg = Aeson.Object (KeyMap.filterWithKey (\k _ -> Key.toText k `Set.notMember` untracked) o)}
+  _ -> send

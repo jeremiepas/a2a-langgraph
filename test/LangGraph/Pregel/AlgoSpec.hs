@@ -10,7 +10,11 @@ import Data.Text qualified as Text
 import LangGraph.Cache.Base (Cache (..), Namespace (..))
 import LangGraph.Cache.Key (defaultCacheKey)
 import LangGraph.Checkpoint.Base (ChannelVersion (..))
+import LangGraph.Errors (LangGraphError (EmptyChannel))
+import LangGraph.Managed.Base (ManagedValueSpec (..))
 import LangGraph.Pregel.Algo
+import LangGraph.Pregel.IO (ChannelSelector (..), ChannelValues (..))
+import LangGraph.Scratchpad (newScratchpad)
 import LangGraph.Retry
   ( NodeConnectionError (..)
   , NodeProgrammingError (..)
@@ -214,3 +218,40 @@ spec = describe "LangGraph.Pregel.Algo" $ do
       let w = PregelTaskWrites (pullPath "one") "one" [] ["a"]
       ownerName (WritesSource w) `shouldBe` "one"
       ownerTriggers (WritesSource w) `shouldBe` ["a"]
+
+  describe "localRead" $ do
+    let saved n = if n == "total" then Right (Aeson.Number 1) else Left EmptyChannel
+        -- a fresh copy where the writes of the task are added to the total
+        withWrites ws n
+          | n == "total" = Right (Aeson.Number (1 + sum [x | ("total", Aeson.Number x) <- ws]))
+          | otherwise = Left EmptyChannel
+        chans = LocalChannels saved withWrites
+        taskWrites = [("total", Aeson.Number 2)]
+        managed = Map.fromList [("is_last", ManagedValueSpec (const (Aeson.Bool True)))]
+
+    it "a fresh read sees the writes of the current step" $ do
+      pad <- newScratchpad 1 10 []
+      localRead pad Map.empty chans taskWrites True (SelectOne "total")
+        `shouldBe` Right (SingleValue (Just (Aeson.Number 3)))
+
+    it "a saved read sees the checkpoint" $ do
+      pad <- newScratchpad 1 10 []
+      localRead pad Map.empty chans taskWrites False (SelectOne "total")
+        `shouldBe` Right (SingleValue (Just (Aeson.Number 1)))
+
+    it "a managed value is read from the scratchpad and empty channels are skipped" $ do
+      pad <- newScratchpad 1 10 []
+      localRead pad managed chans [] True (SelectMany ["total", "is_last", "gone"])
+        `shouldBe` Right (ManyValues (Map.fromList [("total", Aeson.Number 1), ("is_last", Aeson.Bool True)]))
+
+  describe "sanitizeUntrackedInSend" $ do
+    let arg = Aeson.object ["keep" Aeson..= (1 :: Int), "secret" Aeson..= ("x" :: Text)]
+        send = Send {sendNode = "n", sendArg = arg, sendTimeout = Nothing}
+        untracked = Set.fromList ["secret"]
+
+    it "removes an untracked value nested in a Send" $
+      sendArg (sanitizeUntrackedInSend untracked send) `shouldBe` Aeson.object ["keep" Aeson..= (1 :: Int)]
+
+    it "leaves a Send whose argument is not a map unchanged" $ do
+      let s = send {sendArg = Aeson.Number 5}
+      sanitizeUntrackedInSend untracked s `shouldBe` s
