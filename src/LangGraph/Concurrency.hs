@@ -20,19 +20,24 @@ module LangGraph.Concurrency
   , WaitOutcome (..)
   , waitOutcome
   , waitAny
+  , cancelHandles
   ) where
 
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Concurrent.Async (Async, AsyncCancelled, async, asyncWithUnmask, cancel, wait, waitAnyCatch, waitCatch)
-import Control.Exception (SomeException, fromException, onException)
+import Control.Concurrent (throwTo)
+import Control.Concurrent.Async (Async, AsyncCancelled (..), asyncThreadId, asyncWithUnmask, cancel, wait, waitAnyCatch, waitCatch)
+import Control.Exception (SomeException, fromException, onException, uninterruptibleMask_)
 
 -- | A handle on a running action; it can be waited on. It wraps an 'Async', so
 -- no second future type is exposed.
 newtype AsyncHandle a = AsyncHandle {handleAsync :: Async a}
 
--- | Start an action in a new task and return its handle at once.
+-- | Start an action in a new task and return its handle at once. The action
+-- runs unmasked even when it is submitted from inside 'Control.Exception.mask',
+-- so a caller can submit and record the handle atomically and still cancel the
+-- action later.
 submitAsync :: IO a -> IO (AsyncHandle a)
-submitAsync action = AsyncHandle <$> async action
+submitAsync action = AsyncHandle <$> asyncWithUnmask (\unmask -> unmask action)
 
 -- | Wait for the action of a handle; return its result or re-throw its failure.
 waitAsync :: AsyncHandle a -> IO a
@@ -81,3 +86,13 @@ chainAsync (AsyncHandle source) = do
       (\unmask -> (putMVar ready () >> unmask (wait source)) `onException` cancel source)
   takeMVar ready
   pure (AsyncHandle destination)
+
+-- | Cancel every handle and wait until each action has ended. The cancellation
+-- is sent to all the actions before the first wait, and the whole operation is
+-- uninterruptible, as the @uninterruptibleCancel@ of @async@ is, so a second
+-- asynchronous exception cannot leave an action running. A handle whose action
+-- has already ended is left as it is.
+cancelHandles :: [AsyncHandle a] -> IO ()
+cancelHandles handles = uninterruptibleMask_ $ do
+  mapM_ (\(AsyncHandle a) -> throwTo (asyncThreadId a) AsyncCancelled) handles
+  mapM_ (\(AsyncHandle a) -> () <$ waitCatch a) handles

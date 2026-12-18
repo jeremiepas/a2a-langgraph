@@ -21,12 +21,12 @@ module LangGraph.Pregel.Executor
 
 import Control.Concurrent.Async (cancel)
 import Control.Concurrent.QSem (newQSem, signalQSem, waitQSem)
-import Control.Exception (SomeException, bracket_, fromException, throwIO, try)
+import Control.Exception (SomeAsyncException, SomeException, bracket_, fromException, mask, mask_, onException, throwIO, try)
 import Control.Monad (forM_, when)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
-import LangGraph.Concurrency (AsyncHandle (..), WaitOutcome (..), submitAsync, waitOutcome)
-import LangGraph.Errors (LangGraphError (..))
-import LangGraph.Types (GraphError (..))
+import Data.Maybe (isJust)
+import LangGraph.Concurrency (AsyncHandle (..), WaitOutcome (..), cancelHandles, submitAsync, waitOutcome)
+import LangGraph.Errors (isBubbleUp)
 
 -- | How the executor treats a submitted action when its scope exits.
 data SubmitFlags = SubmitFlags
@@ -37,11 +37,9 @@ data SubmitFlags = SubmitFlags
   }
   deriving (Eq, Show)
 
--- | A submitted action with its type erased: how to cancel it, how to wait for
--- it, and its flags.
+-- | A submitted action with its result type erased, and its flags.
 data Entry = Entry
-  { entryCancel :: IO ()
-  , entryWait :: IO (WaitOutcome ())
+  { entryHandle :: AsyncHandle ()
   , entryFlags :: SubmitFlags
   }
 
@@ -53,6 +51,12 @@ data Entry = Entry
 -- flagged 'reraiseOnExit'; a cancellation, an interrupt and any other bubble-up
 -- signal are not failures. If the body failed, its own failure is raised and no
 -- second failure is.
+--
+-- The scope is exception-safe. When the body is ended by an asynchronous
+-- exception (the run is cancelled, or an outer timeout fires) every submitted
+-- task is cancelled, flagged or not, before the exception is re-raised; and an
+-- asynchronous exception that arrives while the scope waits for its tasks on
+-- exit cancels the tasks still running instead of leaving them behind.
 withBackgroundExecutor ::
   ((forall a. SubmitFlags -> IO a -> IO (AsyncHandle a)) -> IO b) ->
   IO b
@@ -66,28 +70,35 @@ withBackgroundExecutorLimit ::
   Maybe Int ->
   ((forall a. SubmitFlags -> IO a -> IO (AsyncHandle a)) -> IO b) ->
   IO b
-withBackgroundExecutorLimit limit body = do
+withBackgroundExecutorLimit limit body = mask $ \restore -> do
   entries <- newIORef []
   sem <- traverse newQSem limit
   let limited :: forall a. IO a -> IO a
       limited action = case sem of
         Nothing -> action
         Just q -> bracket_ (waitQSem q) (signalQSem q) action
+      -- The handle is recorded in the same masked region that starts the
+      -- action, so an asynchronous exception cannot leave an unrecorded task.
       submit :: forall a. SubmitFlags -> IO a -> IO (AsyncHandle a)
-      submit flags action = do
+      submit flags action = mask_ $ do
         handle <- submitAsync (limited action)
-        let entry =
-              Entry
-                { entryCancel = cancel (handleAsync handle)
-                , entryWait = erase <$> waitOutcome handle
-                , entryFlags = flags
-                }
+        let entry = Entry {entryHandle = AsyncHandle (() <$ handleAsync handle), entryFlags = flags}
         atomicModifyIORef' entries (\es -> (entry : es, ()))
         pure handle
-  result <- try (body submit)
+      cancelAll = readIORef entries >>= cancelHandles . map entryHandle
+  result <- try (restore (body submit))
+  case result of
+    Left (e :: SomeException)
+      | isAsync e -> cancelAll >> throwIO e
+    _ -> pure ()
   submitted <- reverse <$> readIORef entries
-  forM_ submitted $ \e -> when (cancelOnExit (entryFlags e)) (entryCancel e)
-  outcomes <- mapM (\e -> (,) (entryFlags e) <$> entryWait e) submitted
+  outcomes <-
+    restore
+      ( do
+          forM_ submitted $ \e -> when (cancelOnExit (entryFlags e)) (cancel (handleAsync (entryHandle e)))
+          mapM (\e -> (,) (entryFlags e) <$> waitOutcome (entryHandle e)) submitted
+      )
+      `onException` cancelAll
   case result of
     Left (e :: SomeException) -> throwIO e
     Right value -> do
@@ -95,18 +106,7 @@ withBackgroundExecutorLimit limit body = do
         err : _ -> throwIO err
         [] -> pure value
 
--- | Forget the result of a wait outcome.
-erase :: WaitOutcome a -> WaitOutcome ()
-erase (Completed _) = Completed ()
-erase Cancelled = Cancelled
-erase (Failed e) = Failed e
-
--- | Whether an exception is an interrupt or another bubble-up signal.
-isBubbleUp :: SomeException -> Bool
-isBubbleUp e =
-  maybe False isInterrupt (fromException e) || maybe False isParentCommand (fromException e)
-  where
-    isInterrupt (GraphInterrupt _) = True
-    isInterrupt _ = False
-    isParentCommand (ParentCommand _) = True
-    isParentCommand _ = False
+-- | Whether an exception is an asynchronous one, such as a cancellation or the
+-- expiry of an outer timeout.
+isAsync :: SomeException -> Bool
+isAsync e = isJust (fromException e :: Maybe SomeAsyncException)
