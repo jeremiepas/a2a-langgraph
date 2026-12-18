@@ -1,8 +1,13 @@
 module LangGraph.ScratchpadSpec (spec) where
 
+import Control.Concurrent.STM (newTVarIO)
+import Control.Exception (try)
 import Data.Aeson qualified as Aeson
+import Data.Map.Strict qualified as Map
+import LangGraph.Interrupt (InterruptContext (..), interrupt)
 import LangGraph.Scratchpad
-import Test.Hspec (Spec, describe, it, shouldBe)
+import LangGraph.Types (GraphError (..), Interrupt (..))
+import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn)
 
 spec :: Spec
 spec = describe "LangGraph.Scratchpad" $ do
@@ -29,6 +34,26 @@ spec = describe "LangGraph.Scratchpad" $ do
     reads' <- sequence [getNullResume def pad, getNullResume def pad, getNullResume def pad]
     reads' `shouldBe` [Aeson.String "a", Aeson.String "b", def]
     scratchpadResume pad `shouldBe` [Aeson.String "a", Aeson.String "b"]
+    -- The scenario: a node asks "First interrupt" then "Second interrupt" and
+    -- is run three times, each run with the resume values given so far, as the
+    -- loop gives them through the task's scratchpad.
+    let node resumes = do
+          task <- newScratchpad 0 1 resumes
+          answers <- newTVarIO (scratchpadResume task)
+          slot <- newTVarIO 0
+          let ctx = InterruptContext "node" answers Map.empty slot (\_ -> pure ())
+          first <- interrupt ctx (Aeson.String "First interrupt")
+          second <- interrupt ctx (Aeson.String "Second interrupt")
+          pure (Aeson.object ["steps" Aeson..= [first, second]])
+        pausesOn resumes = do
+          r <- try (node resumes)
+          pure $ case r of
+            Left (GraphInterrupt is) -> map interruptValue is
+            _ -> []
+    pausesOn [] `shouldReturn` [Aeson.String "First interrupt"]
+    pausesOn [Aeson.String "step1"] `shouldReturn` [Aeson.String "Second interrupt"]
+    node [Aeson.String "step1", Aeson.String "step2"]
+      `shouldReturn` Aeson.object ["steps" Aeson..= [Aeson.String "step1", Aeson.String "step2"]]
 
   it "gives a child its own counters and lets it consume the parent's resume value" $ do
     parent <- newScratchpad 2 5 [Aeson.String "a"]

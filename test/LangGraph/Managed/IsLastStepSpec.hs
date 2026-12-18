@@ -5,6 +5,7 @@ import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import LangGraph.Managed.Base (ManagedValueMapping, ManagedValueSpec (..), isManagedValue)
 import LangGraph.Managed.IsLastStep (isLastStep, isLastStepSpec, remainingSteps, remainingStepsSpec)
+import LangGraph.Pregel.Validate (GraphDeclaration (..), NodeDeclaration (..), ValidationError (..), emptyGraphDeclaration, validateGraph)
 import LangGraph.Scratchpad (newScratchpad)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -40,11 +41,28 @@ spec = describe "LangGraph.Managed.IsLastStep" $ do
     isLastStep two `shouldBe` False
 
   it "registers a RemainingSteps field as managed, not a channel" $ do
+    -- A state with a channel field @count@ and a managed field
+    -- @remaining_steps@: the managed field is in the managed mapping, it is not
+    -- among the channels, and a node may read it although it is no channel.
+    -- (The plain, optional and required declaration forms of a Python state
+    -- schema belong to the state graph builder; this change has no declaration
+    -- syntax to vary.)
     let managed = Map.fromList [("remaining_steps", remainingStepsSpec)] :: ManagedValueMapping
         channels = ["count"] :: [Text]
+        decl =
+          emptyGraphDeclaration
+            { declaredChannels = channels
+            , declaredManaged = Map.keys managed
+            , declaredNodeChannels = [NodeDeclaration "agent" ["count", "remaining_steps"] ["count"]]
+            }
     isManagedValue "remaining_steps" managed `shouldBe` True
     isManagedValue "count" managed `shouldBe` False
     filter (`isManagedValue` managed) channels `shouldBe` []
+    validateGraph decl `shouldBe` Right ()
+    validateGraph decl {declaredManaged = []}
+      `shouldBe` Left (UnknownNodeRead "agent" "remaining_steps" "['count']")
+    pad <- newScratchpad 2 5 []
+    fmap (`managedGet` pad) (Map.lookup "remaining_steps" managed) `shouldBe` Just (Aeson.toJSON (3 :: Int))
 
   it "exposes the remaining steps through its managed specification" $ do
     pad <- newScratchpad 2 5 []
