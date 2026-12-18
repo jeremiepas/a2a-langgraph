@@ -2,7 +2,8 @@ module LangGraph.FuncSpec (spec) where
 
 import Data.Aeson (object, (.=))
 import Data.Aeson qualified as Aeson
-import Data.IORef (modifyIORef, newIORef, readIORef, writeIORef)
+import Data.Foldable (toList)
+import Data.IORef(modifyIORef, newIORef, readIORef, writeIORef)
 import Data.Map qualified as Map
 import Data.Text (Text)
 import LangGraph.Func
@@ -72,3 +73,35 @@ spec = describe "LangGraph.Func" $ do
     lookup endNode first `shouldBe` Just out1
     lookup previousChannel first `shouldBe` Just out1
     lookup endNode second `shouldBe` Just out2
+
+  it "the returned value and the saved value differ" $ do
+    written <- newIORef []
+    seen <- newIORef []
+    let sink ws = modifyIORef written (++ ws)
+        node =
+          newEntrypoint (entrypointOptions "ep") sink $ \i -> do
+            let previous = case entrypointPrevious i of
+                  Just (Aeson.Array a) -> toList a
+                  _ -> []
+                msg = entrypointInput i
+            modifyIORef seen (++ [entrypointPrevious i])
+            pure
+              EntrypointFinal
+                { finalValue = Aeson.toJSON (length previous)
+                , finalSave = Aeson.toJSON (previous ++ [msg])
+                }
+        run msg saved = do
+          writeIORef written []
+          invoke node ([(startNode, Aeson.String msg)] ++ [(previousChannel, s) | Just s <- [saved]])
+          readIORef written
+    first <- run "hello" Nothing
+    second <- run "goodbye" (lookup previousChannel first)
+    third <- run "definitely" (lookup previousChannel second)
+    map (lookup endNode) [first, second, third]
+      `shouldBe` [Just (Aeson.toJSON (0 :: Int)), Just (Aeson.toJSON (1 :: Int)), Just (Aeson.toJSON (2 :: Int))]
+    seenPrevious <- readIORef seen
+    seenPrevious
+      `shouldBe` [ Nothing
+                 , Just (Aeson.toJSON ["hello" :: Text])
+                 , Just (Aeson.toJSON ["hello", "goodbye" :: Text])
+                 ]
