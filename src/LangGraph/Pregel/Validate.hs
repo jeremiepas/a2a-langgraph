@@ -20,6 +20,8 @@ module LangGraph.Pregel.Validate
   , emptyGraphDeclaration
   , reservedNames
   , validateGraph
+  , Keys (..)
+  , validateKeys
   ) where
 
 import Control.Exception (Exception (displayException))
@@ -56,6 +58,8 @@ data ValidationError
     UnknownOutputChannel Text Text
   | -- | An @interrupt_before@ or @interrupt_after@ name is not a node.
     UnknownInterruptNode Text
+  | -- | A key does not name a channel.
+    UnknownKey Text
   deriving stock (Eq, Show)
 
 instance Exception ValidationError where
@@ -81,6 +85,27 @@ validationMessage (NoInputChannelSubscribed chans) =
 validationMessage (UnknownOutputChannel chan known) =
   "Output channel '" <> chan <> "' not in known channels: '" <> known <> "'"
 validationMessage (UnknownInterruptNode name) = "Node " <> name <> " not in nodes"
+validationMessage (UnknownKey key) = "Key " <> key <> " not in channels"
+
+-- | The keys to validate: a single key or a list of keys.
+data Keys
+  = -- | One key.
+    SingleKey Text
+  | -- | A list of keys.
+    ManyKeys [Text]
+  deriving stock (Eq, Show)
+
+-- | Check that every key names a channel; absent keys ('Nothing') are
+-- accepted. The first unknown key is returned.
+validateKeys :: [Text] -> Maybe Keys -> Either ValidationError ()
+validateKeys _ Nothing = Right ()
+validateKeys channels (Just keys) =
+  case filter (`notElem` channels) (keyList keys) of
+    key : _ -> Left (UnknownKey key)
+    [] -> Right ()
+  where
+    keyList (SingleKey key) = [key]
+    keyList (ManyKeys ks) = ks
 
 -- | The nodes to interrupt before or after: every node (the wildcard @*@) or
 -- a list of named nodes.

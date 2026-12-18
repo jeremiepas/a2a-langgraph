@@ -120,6 +120,15 @@ spec = describe "LangGraph.Pregel.Validate" $ do
     validateGraph two {declaredInterruptAfter = SomeNodes ["a"], declaredInterruptBefore = SomeNodes ["b"]}
       `shouldBe` Right ()
 
+  it "refuses an unknown key and accepts absent keys" $ do
+    let channels = ["count"]
+    validateKeys channels (Just (SingleKey "missing")) `shouldBe` Left (UnknownKey "missing")
+    validationMessage (UnknownKey "missing") `shouldBe` "Key missing not in channels"
+    validateKeys channels (Just (ManyKeys ["count", "missing"])) `shouldBe` Left (UnknownKey "missing")
+    validateKeys channels (Just (SingleKey "count")) `shouldBe` Right ()
+    validateKeys channels (Just (ManyKeys ["count"])) `shouldBe` Right ()
+    validateKeys channels Nothing `shouldBe` Right ()
+
   it "truncates the known channels to 100 characters" $ do
     let names = [Text.pack ("channel_" ++ show n) | n <- [10 .. 40 :: Int]]
         decl =
