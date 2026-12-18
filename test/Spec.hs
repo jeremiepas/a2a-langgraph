@@ -120,6 +120,7 @@ import LangGraph.Checkpoint.Serde.EncryptedSpec qualified as EncryptedSpec
 import LangGraph.Checkpoint.Serde.EventHooksSpec qualified as EventHooksSpec
 import LangGraph.Checkpoint.Serde.SerdeSpec qualified as SerdeSpec
 import LangGraph.ErrorsSpec qualified as ErrorsSpec
+import LangGraph.FuncSpec qualified as FuncSpec
 import LangGraph.Interrupt.InterruptSpec qualified as InterruptSpec
 import LangGraph.LicenseSpec qualified as LicenseSpec
 import LangGraph.Pregel.CallSpec qualified as PregelCallSpec
@@ -279,6 +280,7 @@ main = hspec $ do
   TopicSpec.spec
   UntrackedValueSpec.spec
   ErrorsSpec.spec
+  FuncSpec.spec
   InterruptSpec.spec
   LicenseSpec.spec
   PregelCallSpec.spec
