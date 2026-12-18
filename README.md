@@ -1004,9 +1004,12 @@ are refused. `Final` returns one value to the caller and saves another for the n
 
 `coerceTimeoutPolicy` normalizes a timeout given as a number of seconds, a time span or an existing
 policy: absent stays absent, a scalar becomes the run timeout, an existing policy is returned
-unchanged, and a run or idle timeout of zero or less is an invalid-value error. The timeout applies
-to each attempt of a node, a task or an entrypoint; an expired attempt fails with a node timeout that
-carries the node name and the timeouts of the policy, which a retry policy can accept.
+unchanged once it is checked, and a run or idle timeout of zero or less is an `InvalidUpdateError`
+(`run_timeout must be greater than 0` or `idle_timeout must be greater than 0`). The timeout applies
+to each attempt of a node, a task or an entrypoint; an expired attempt fails with a `NodeTimeoutError`
+that carries the node name, the timeout that expired and its kind (run or idle), which a retry policy
+can accept. Until the loop sends progress signals, the idle timeout bounds an attempt like the run
+timeout.
 
 ## Runnables
 

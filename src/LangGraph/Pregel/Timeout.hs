@@ -40,12 +40,17 @@ data TimeoutValue
 -- | Normalize an optional timeout into an optional timeout policy.
 --
 -- An absent value stays absent, a scalar becomes the run timeout of a new
--- policy, and an existing policy is returned unchanged. A scalar of zero or
--- less is rejected with an invalid-value error, @run_timeout must be greater
--- than 0@.
+-- policy, and a valid existing policy is returned unchanged. A run timeout or
+-- an idle timeout of zero or less is rejected with an 'InvalidUpdateError'
+-- (@run_timeout must be greater than 0@ or @idle_timeout must be greater than
+-- 0@). The 'TimeoutPolicy' constructor is public, so an existing policy is
+-- validated again through 'mkTimeoutPolicy', keeping its refresh mode, as the
+-- Python @TimeoutPolicy@ validates every instance.
 coerceTimeoutPolicy :: Maybe TimeoutValue -> Either GraphError (Maybe TimeoutPolicy)
 coerceTimeoutPolicy Nothing = Right Nothing
-coerceTimeoutPolicy (Just (TimeoutExisting policy)) = Right (Just policy)
+coerceTimeoutPolicy (Just (TimeoutExisting policy)) = do
+  checked <- mkTimeoutPolicy (timeoutPolicyRunTimeout policy) (timeoutPolicyIdleTimeout policy)
+  pure (Just checked {timeoutPolicyRefreshMode = timeoutPolicyRefreshMode policy})
 coerceTimeoutPolicy (Just (TimeoutDuration seconds)) =
   Just <$> mkTimeoutPolicy (Just seconds) Nothing
 

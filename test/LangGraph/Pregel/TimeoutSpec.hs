@@ -36,6 +36,16 @@ spec = describe "LangGraph.Pregel.Timeout" $ do
     coerceTimeoutPolicy (Just (TimeoutDuration (-1)))
       `shouldBe` Left (InvalidUpdateError "run_timeout must be greater than 0")
 
+  it "an existing policy is validated and keeps its refresh mode" $ do
+    let heartbeat = TimeoutPolicy (Just 2) (Just 1) RefreshHeartbeat
+    coerceTimeoutPolicy (Just (TimeoutExisting heartbeat)) `shouldBe` Right (Just heartbeat)
+    coerceTimeoutPolicy (Just (TimeoutExisting (TimeoutPolicy Nothing (Just 0) RefreshAuto)))
+      `shouldBe` Left (InvalidUpdateError "idle_timeout must be greater than 0")
+    coerceTimeoutPolicy (Just (TimeoutExisting (TimeoutPolicy Nothing (Just (-1)) RefreshHeartbeat)))
+      `shouldBe` Left (InvalidUpdateError "idle_timeout must be greater than 0")
+    coerceTimeoutPolicy (Just (TimeoutExisting (TimeoutPolicy (Just 0) Nothing RefreshAuto)))
+      `shouldBe` Left (InvalidUpdateError "run_timeout must be greater than 0")
+
   it "an expired attempt is a node timeout" $ do
     let slow =
           (mkNode "aslow" (NodeSingle "input") ["input"] $ \_ _ -> do
