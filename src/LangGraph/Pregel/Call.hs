@@ -26,6 +26,7 @@ module LangGraph.Pregel.Call
   , returnChannel
   , writeTaskResult
   , runTaskWriting
+  , runTaskReusing
   , call
   ) where
 
@@ -142,6 +143,15 @@ writeTaskResult sink result = do
 -- 'writeTaskResult'; the result of the body is returned unchanged.
 runTaskWriting :: WriteSink -> Task -> Value -> IO Value
 runTaskWriting sink task input = taskBody task input >>= writeTaskResult sink
+
+-- | Run a task on an input, reusing a saved result. The first argument holds
+-- the writes already saved under the task identity; when it has a write to
+-- 'returnChannel' that value is returned and the body is not called, whatever
+-- its truthiness (a saved @False@, @0@ or @[]@ is reused). Otherwise the task
+-- runs with 'runTaskWriting'.
+runTaskReusing :: [(Text, Value)] -> WriteSink -> Task -> Value -> IO Value
+runTaskReusing saved sink task input =
+  maybe (runTaskWriting sink task input) pure (lookup returnChannel saved)
 
 -- | Call a task through the call function; the same as 'callTaskWith'.
 call :: Maybe CallFn -> Task -> Value -> IO Future

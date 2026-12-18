@@ -51,6 +51,31 @@ spec = describe "LangGraph.Pregel.Call" $ do
       )
       falsy
 
+  it "a task interrupted by a resume runs once" $ do
+    counter <- newIORef (0 :: Int)
+    store <- newIORef []
+    let counted = mkTask "double" $ \v -> do
+          modifyIORef counter (+ 1)
+          taskBody double v
+        -- One invocation of the run: it reaches every input, and the saved
+        -- writes of an input are looked up under its identity.
+        runInput i = do
+          saved <- maybe [] id . lookup i <$> readIORef store
+          runTaskReusing saved (\ws -> modifyIORef store (\s -> (i, ws) : filter ((/= i) . fst) s)) counted (int i)
+        invocation = mapM runInput [1, 2, 3]
+    first <- invocation
+    second <- invocation
+    first `shouldBe` [int 2, int 4, int 6]
+    second `shouldBe` first
+    readIORef counter >>= (`shouldBe` 3)
+
+  it "a saved falsy write is reused without calling the body" $ do
+    counter <- newIORef (0 :: Int)
+    let body = mkTask "t" (\v -> modifyIORef counter (+ 1) >> pure v)
+    r <- runTaskReusing [(returnChannel, Aeson.Bool False)] (const (pure ())) body (int 1)
+    r `shouldBe` Aeson.Bool False
+    readIORef counter >>= (`shouldBe` 0)
+
   it "callTaskWith with no implementation fails with the documented error" $ do
     r <- try (callTaskWith Nothing double (int 1))
     case r of
