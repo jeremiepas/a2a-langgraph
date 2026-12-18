@@ -408,6 +408,7 @@ test-suite spec
                   , LangGraph.Pregel.NodeSpec
                   , LangGraph.Pregel.ReadSpec
                   , LangGraph.Pregel.TimeoutSpec
+                  , LangGraph.Pregel.ValidateSpec
                   , LangGraph.Pregel.WriteSpec
                   , LangGraph.Retry.RetrySpec
                   , LangGraph.ScratchpadSpec
