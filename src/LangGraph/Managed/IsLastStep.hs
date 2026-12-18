@@ -10,4 +10,24 @@
 -- without warranty of any kind.
 --
 -- | The managed values 'IsLastStep' and 'RemainingSteps'.
-module LangGraph.Managed.IsLastStep () where
+module LangGraph.Managed.IsLastStep
+  ( IsLastStep
+  , isLastStep
+  , isLastStepSpec
+  ) where
+
+import Data.Aeson qualified as Aeson
+import LangGraph.Managed.Base (ManagedValueSpec (..))
+import LangGraph.Scratchpad (PregelScratchpad (..))
+
+-- | The type of a state field holding the managed value that is true exactly
+-- when the current step is the last one before the stop step.
+type IsLastStep = Bool
+
+-- | Whether the current step equals the stop step minus one.
+isLastStep :: PregelScratchpad -> IsLastStep
+isLastStep pad = scratchpadStep pad == scratchpadStop pad - 1
+
+-- | The managed value specification of 'IsLastStep'.
+isLastStepSpec :: ManagedValueSpec
+isLastStepSpec = ManagedValueSpec (Aeson.toJSON . isLastStep)
