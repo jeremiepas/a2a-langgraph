@@ -14,13 +14,18 @@ module LangGraph.Pregel.Write
   ( WriteValue (..)
   , WriteMapper
   , WriteEntry (..)
+  , SpreadMapper
+  , SpreadEntry (..)
+  , WriteItem (..)
   , WriteSpec (..)
   , writeEntry
+  , spreadEntry
+  , declaredChannels
   , assembleWrites
   ) where
 
 import Data.Aeson qualified as Aeson
-import Data.Maybe (mapMaybe)
+import Data.Maybe (fromMaybe, maybeToList)
 import Data.Text (Text)
 import LangGraph.Types (Value)
 
@@ -49,9 +54,42 @@ data WriteEntry = WriteEntry
     writeSkipNone :: Bool
   }
 
--- | A writer declaration: the entries of one node, each giving at most one
--- channel write.
-newtype WriteSpec = WriteSpec [WriteEntry]
+-- | A mapper of a spread entry: it expands the node result into several
+-- @(channel, value)@ writes. Returning 'Nothing' writes nothing.
+type SpreadMapper = Value -> Maybe [(Text, Value)]
+
+-- | A spread entry (the Python @ChannelWriteTupleEntry@): one mapper that
+-- expands the node result into several channel writes.
+data SpreadEntry = SpreadEntry
+  { -- | Expands the node result into ordered channel writes.
+    spreadMapper :: SpreadMapper
+  , -- | The channels the mapper may write, when declared up front (the Python
+    -- @static@ declaration); 'Nothing' when they are only known at run time.
+    spreadStatic :: Maybe [Text]
+  }
+
+-- | One item of a writer declaration: a single entry or a spread entry.
+data WriteItem
+  = -- | An entry giving at most one channel write.
+    WriteSingle WriteEntry
+  | -- | An entry giving any number of channel writes.
+    WriteSpread SpreadEntry
+
+-- | A writer declaration: the items of one node, in order.
+newtype WriteSpec = WriteSpec [WriteItem]
+
+-- | A spread entry with no static declaration.
+spreadEntry :: SpreadMapper -> SpreadEntry
+spreadEntry mapper = SpreadEntry {spreadMapper = mapper, spreadStatic = Nothing}
+
+-- | The channels a writer declaration is known to write before it runs: the
+-- channel of every single entry and the static declaration of every spread
+-- entry that has one.
+declaredChannels :: WriteSpec -> [Text]
+declaredChannels (WriteSpec items) = concatMap channels items
+  where
+    channels (WriteSingle entry) = [writeChannel entry]
+    channels (WriteSpread spread) = fromMaybe [] (spreadStatic spread)
 
 -- | An entry writing the given value to a channel, with no mapper and without
 -- @skip_none@.
@@ -69,8 +107,10 @@ writeEntry channel value =
 -- skip marker, or when the value is @null@ and the entry asks to skip it. The
 -- node result itself is not changed.
 assembleWrites :: WriteSpec -> Value -> [(Text, Value)]
-assembleWrites (WriteSpec entries) result = mapMaybe assemble entries
+assembleWrites (WriteSpec items) result = concatMap assembleItem items
   where
+    assembleItem (WriteSingle entry) = maybeToList (assemble entry)
+    assembleItem (WriteSpread spread) = fromMaybe [] (spreadMapper spread result)
     assemble entry = do
       let raw = case writeValue entry of
             WriteFixed v -> v
