@@ -20,12 +20,21 @@ module LangGraph.Pregel.Algo
   , pullPath
   , pushPath
   , taskNamespace
+  , PlanInput (..)
+  , PlannedTask (..)
+  , checkpointNullVersion
+  , prepareNextTasks
   ) where
 
 import Crypto.Hash.SHA256 (hash)
 import Data.Bits (shiftL, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
+import Data.List (sort)
+import Data.Map (Map)
+import Data.Map qualified as Map
+import Data.Maybe (mapMaybe)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
@@ -37,7 +46,8 @@ import LangGraph.Pregel.Constants
   , pullChannel
   , pushChannel
   )
-import LangGraph.Types (PathSegment (..), Value)
+import LangGraph.Checkpoint.Base (ChannelVersion (..), ChannelVersions)
+import LangGraph.Types (PathSegment (..), Send (..), Value)
 
 -- | The writes of a task, as 'applyWrites' reads them: the path, the node name,
 -- the writes and the channels that triggered the task. It mirrors the Python
@@ -140,3 +150,107 @@ taskNamespace parentNs name taskId =
     <> name
     <> namespaceEnd
     <> taskId
+
+-- | Everything 'prepareNextTasks' reads: the position of the step, the nodes
+-- with their trigger channels, the versions of the checkpoint, and the pending
+-- @Send@ packets.
+data PlanInput = PlanInput
+  { -- | The identifier of the checkpoint the step is planned against.
+    planCheckpointId :: Text
+  , -- | The checkpoint namespace of the graph.
+    planParentNs :: Text
+  , -- | The step number.
+    planStep :: Int
+  , -- | The nodes of the graph with their trigger channels, in order.
+    planNodes :: [(Text, [Text])]
+  , -- | The current version of each channel.
+    planVersions :: ChannelVersions
+  , -- | The versions each node has seen, by node name.
+    planVersionsSeen :: Map Text ChannelVersions
+  , -- | Whether a channel is available (holds a value).
+    planAvailable :: Text -> Bool
+  , -- | The pending @Send@ packets of the task channel, in order.
+    planSends :: [Send Value]
+  , -- | The channels updated in the previous step, when known.
+    planUpdated :: Maybe [Text]
+  , -- | The map from a trigger channel to the nodes it triggers.
+    planTriggerToNodes :: Map Text [Text]
+  }
+
+-- | A task of the next step, before it is made executable.
+data PlannedTask = PlannedTask
+  { -- | The identifier of the task.
+    plannedId :: Text
+  , -- | The checkpoint namespace of the task.
+    plannedNamespace :: Text
+  , -- | The path, node name, (empty) writes and triggers of the task.
+    plannedWrites :: PregelTaskWrites
+  , -- | The packet of a push task; 'Nothing' for a pull task.
+    plannedSend :: Maybe (Send Value)
+  }
+  deriving stock (Eq, Show)
+
+-- | The null version of a set of channel versions: the zero of the type of its
+-- first version, 'Nothing' when no channel has a version yet. It follows
+-- Python @checkpoint_null_version@.
+checkpointNullVersion :: ChannelVersions -> Maybe ChannelVersion
+checkpointNullVersion versions = case Map.elems versions of
+  [] -> Nothing
+  VersionInt _ : _ -> Just (VersionInt 0)
+  VersionFloat _ : _ -> Just (VersionFloat 0)
+  VersionText _ : _ -> Just (VersionText "")
+
+-- | The tasks of the next step, following @prepare_next_tasks@: first one push
+-- task per pending @Send@ whose node exists, in order, then one pull task per
+-- node with a trigger channel that is available and whose version is greater
+-- than the version the node last saw (the triggers, sorted, are the names of
+-- those channels). Pull tasks are scanned over the channels updated in the
+-- previous step when 'planUpdated' and 'planTriggerToNodes' are both non-empty,
+-- and over every node otherwise; both give the same tasks. With no channel
+-- version at all, there is no pull task.
+prepareNextTasks :: PlanInput -> [PlannedTask]
+prepareNextTasks input = pushTasks ++ pullTasks
+  where
+    nodeMap = Map.fromList (planNodes input)
+    pushTasks =
+      [ PlannedTask
+          { plannedId = tid
+          , plannedNamespace = taskNamespace (planParentNs input) (sendNode s) tid
+          , plannedWrites = PregelTaskWrites (pushPath idx) (sendNode s) [] [pushChannel]
+          , plannedSend = Just s
+          }
+      | (idx, s) <- zip [0 ..] (planSends input)
+      , sendNode s `Map.member` nodeMap
+      , let tid = taskIdentifier (planCheckpointId input) (planParentNs input) (planStep input) (sendNode s) (PushKey idx)
+      ]
+    candidates = case planUpdated input of
+      Just updated@(_ : _)
+        | not (Map.null (planTriggerToNodes input)) ->
+            Set.toAscList
+              (Set.fromList (concatMap (\c -> Map.findWithDefault [] c (planTriggerToNodes input)) updated))
+      _ -> map fst (planNodes input)
+    pullTasks = case checkpointNullVersion (planVersions input) of
+      Nothing -> []
+      Just nullV -> mapMaybe (pullTask nullV) candidates
+    pullTask nullV name = do
+      triggers <- Map.lookup name nodeMap
+      let seen = Map.findWithDefault Map.empty name (planVersionsSeen input)
+          version c = Map.findWithDefault nullV c (planVersions input)
+          fired =
+            sort
+              [ c
+              | c <- triggers
+              , planAvailable input c
+              , version c > Map.findWithDefault nullV c seen
+              ]
+      if null fired
+        then Nothing
+        else
+          let tid = taskIdentifier (planCheckpointId input) (planParentNs input) (planStep input) name (PullKey fired)
+           in Just
+                PlannedTask
+                  { plannedId = tid
+                  , plannedNamespace = taskNamespace (planParentNs input) name tid
+                  , plannedWrites = PregelTaskWrites (pullPath name) name [] fired
+                  , plannedSend = Nothing
+                  }

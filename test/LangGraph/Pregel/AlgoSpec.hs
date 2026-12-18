@@ -1,9 +1,12 @@
 module LangGraph.Pregel.AlgoSpec (spec) where
 
+import Data.Aeson qualified as Aeson
+import Data.Map qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as Text
+import LangGraph.Checkpoint.Base (ChannelVersion (..))
 import LangGraph.Pregel.Algo
-import LangGraph.Types (PathSegment (..))
+import LangGraph.Types (PathSegment (..), Send (..))
 import Test.Hspec (Spec, describe, it, shouldBe, shouldNotBe, shouldSatisfy)
 
 -- | The identifier of the pull task of @name@ at @step@.
@@ -45,6 +48,59 @@ spec = describe "LangGraph.Pregel.Algo" $ do
     it "joins the parent namespace, the node name and the identifier" $ do
       taskNamespace "" "inner" "id1" `shouldBe` "inner:id1"
       taskNamespace "outer:id0" "inner" "id1" `shouldBe` "outer:id0|inner:id1"
+
+  describe "prepareNextTasks" $ do
+    let chain = [("one", ["input"]), ("two", ["inbox"])]
+        triggerMap = Map.fromList [("input", ["one"]), ("inbox", ["two"])]
+        base =
+          PlanInput
+            { planCheckpointId = "ckpt"
+            , planParentNs = ""
+            , planStep = 1
+            , planNodes = chain
+            , planVersions = Map.fromList [("input", VersionInt 1)]
+            , planVersionsSeen = Map.empty
+            , planAvailable = const True
+            , planSends = []
+            , planUpdated = Nothing
+            , planTriggerToNodes = triggerMap
+            }
+        names = map (twName . plannedWrites)
+        afterOne =
+          base
+            { planStep = 2
+            , planVersions = Map.fromList [("input", VersionInt 1), ("inbox", VersionInt 2)]
+            , planVersionsSeen = Map.fromList [("one", Map.fromList [("input", VersionInt 1)])]
+            }
+
+    it "a chain of two nodes runs one node per step" $ do
+      names (prepareNextTasks base) `shouldBe` ["one"]
+      names (prepareNextTasks afterOne) `shouldBe` ["two"]
+      map (twTriggers . plannedWrites) (prepareNextTasks afterOne) `shouldBe` [["inbox"]]
+
+    it "a node whose versions did not change is not scheduled" $ do
+      let done =
+            afterOne
+              { planVersionsSeen =
+                  Map.fromList
+                    [ ("one", Map.fromList [("input", VersionInt 1)])
+                    , ("two", Map.fromList [("inbox", VersionInt 2)])
+                    ]
+              }
+      names (prepareNextTasks done) `shouldBe` []
+
+    it "no channel version means no pull task" $
+      names (prepareNextTasks base {planVersions = Map.empty}) `shouldBe` []
+
+    it "a pending Send becomes a push task before the pull tasks" $ do
+      let packet = Send "two" (Aeson.Number 5) Nothing
+          plan = prepareNextTasks base {planSends = [packet]}
+      names plan `shouldBe` ["two", "one"]
+      map plannedSend plan `shouldBe` [Just packet, Nothing]
+
+    it "the narrowed plan equals the full scan" $ do
+      prepareNextTasks afterOne {planUpdated = Just ["inbox"]} `shouldBe` prepareNextTasks afterOne
+      prepareNextTasks base {planUpdated = Just ["input"]} `shouldBe` prepareNextTasks base
 
   describe "WritesOwner" $
     it "a source reads through the class" $ do
