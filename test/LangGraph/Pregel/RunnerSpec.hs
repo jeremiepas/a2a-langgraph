@@ -96,6 +96,7 @@ spec = describe "LangGraph.Pregel.Runner" $ do
               , tickReraise = True
               , tickGetWaiter = Just (pure ())
               , tickScheduleTask = Nothing
+              , tickIsHandled = \_ _ -> False
               }
       tickTimeout opts `shouldBe` Just 1.5
       length (tickRetryPolicies opts) `shouldBe` 1
@@ -207,7 +208,7 @@ spec = describe "LangGraph.Pregel.Runner" $ do
           failing = bad {execTaskProc = \_ _ -> throwIO (userError "I am bad"), execTaskRetryPolicies = []}
       result <- try $ withBackgroundExecutor $ \submit -> do
         let runner = PregelRunner submit (\_ _ -> pure ()) Nothing
-            opts = TickOptions Nothing [] True Nothing Nothing
+            opts = TickOptions Nothing [] True Nothing Nothing (\_ _ -> False)
         tick runner opts [sleeping, failing] (pure ())
       case result of
         Left e -> show (e :: IOException) `shouldSatisfy` isInfixOf "I am bad"
@@ -229,7 +230,7 @@ spec = describe "LangGraph.Pregel.Runner" $ do
           step tasks =
             try $ withBackgroundExecutor $ \submit -> do
               let runner = PregelRunner submit (\i ws -> modifyIORef' put ((i, map fst ws) :)) Nothing
-                  opts = TickOptions Nothing [] True Nothing Nothing
+                  opts = TickOptions Nothing [] True Nothing Nothing (\_ _ -> False)
               tick runner opts tasks (pure ())
           values e = [interruptValue i | GraphInterrupt is <- [e], i <- is]
       a <- interrupting "ta" 10000 "a"
@@ -276,7 +277,7 @@ spec = describe "LangGraph.Pregel.Runner" $ do
               }
       result <- try $ withBackgroundExecutor $ \submit -> do
         let runner = PregelRunner submit (\i ws -> modifyIORef' put ((i, map fst ws) :)) Nothing
-            opts = TickOptions Nothing [] True Nothing Nothing
+            opts = TickOptions Nothing [] True Nothing Nothing (\_ _ -> False)
         tick runner opts [oneTask, twoTask] (pure ())
       case result of
         Left (NodeConnectionError m) -> m `shouldBe` "I'm not good"
@@ -305,7 +306,7 @@ spec = describe "LangGraph.Pregel.Runner" $ do
       start <- getCurrentTime
       result <- try $ withBackgroundExecutor $ \submit -> do
         let runner = PregelRunner submit (\i ws -> modifyIORef' put ((i, map fst ws) :)) Nothing
-            opts = TickOptions (Just 1) [] True Nothing Nothing
+            opts = TickOptions (Just 1) [] True Nothing Nothing (\_ _ -> False)
         tick runner opts [long, short] (pure ())
       end <- getCurrentTime
       case result of
@@ -336,7 +337,7 @@ spec = describe "LangGraph.Pregel.Runner" $ do
       start <- getCurrentTime
       group <- withBackgroundExecutor $ \submit -> do
         let runner = PregelRunner submit (\_ _ -> pure ()) Nothing
-            opts = TickOptions Nothing [] True Nothing Nothing
+            opts = TickOptions Nothing [] True Nothing Nothing (\_ _ -> False)
         tick runner opts [slow, fast] (modifyIORef' yields (+ 1))
       end <- getCurrentTime
       (realToFrac (diffUTCTime end start) :: Double) `shouldSatisfy` (< 3)
@@ -344,3 +345,25 @@ spec = describe "LangGraph.Pregel.Runner" $ do
       readIORef finishedOrder `shouldReturn` ["slow", "fast"]
       groupDone group `shouldBe` ["fast", "slow"]
       length <$> readIORef writes `shouldReturn` 2
+    it "lets a handled failing task and a pending task both finish without raising" $ do
+      completed <- newIORef False
+      put <- newIORef []
+      pendingTask <- mkTask "pending" []
+      failing <- mkTask "handled" []
+      let slow =
+            pendingTask
+              { execTaskProc = \_ _ -> do
+                  threadDelay 200000
+                  writeIORef completed True
+                  pure (NodeUpdate Aeson.Null)
+              }
+          bad = failing {execTaskProc = \_ _ -> throwIO (userError "handled"), execTaskRetryPolicies = []}
+      group <- withBackgroundExecutor $ \submit -> do
+        let runner = PregelRunner submit (\i ws -> modifyIORef' put ((i, map fst ws) :)) Nothing
+            opts = TickOptions Nothing [] True Nothing Nothing (\ident _ -> ident == "handled")
+        tick runner opts [slow, bad] (pure ())
+      readIORef completed `shouldReturn` True
+      groupDone group `shouldBe` ["pending"]
+      map failedHandled (groupFailed group) `shouldBe` [True]
+      readIORef put >>= (`shouldSatisfy` (("handled", ["__error__"]) `elem`))
+      readIORef put >>= (`shouldSatisfy` (("pending", [noWritesChannel]) `elem`))

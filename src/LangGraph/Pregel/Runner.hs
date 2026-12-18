@@ -107,6 +107,11 @@ data TickOptions = TickOptions
     --   the calling task, the index of the call and the call; 'Nothing' when
     --   the call needs no new task.
     tickScheduleTask :: Maybe (PregelExecutableTask -> Int -> Call -> IO (Maybe PregelExecutableTask))
+  , -- | Whether a node error handler has taken over the failure of a task, given
+    --   the identifier of the task and its failure. A handled failure leaves the
+    --   other tasks running and is not re-raised; the handler task runs in the
+    --   next step.
+    tickIsHandled :: Text -> SomeException -> Bool
   }
 
 -- | The runner of the tasks of a step, with the functions it uses to start a
@@ -231,7 +236,9 @@ tick runner opts tasks yield = do
         let elapsed = fromIntegral (now - startTime) `div` 1000 :: Integer
             total = ceiling (realToFrac limit * (1000000 :: Double)) :: Integer
         pure (Just (fromInteger (max 0 (total - elapsed)) :: Int))
-    flags = SubmitFlags {cancelOnExit = False, reraiseOnExit = tickReraise opts}
+    -- The executor never re-raises: 'stopOthers' re-raises the first failure that
+    -- is not handled, and a handled failure must not reach the caller.
+    flags = SubmitFlags {cancelOnExit = False, reraiseOnExit = False}
     start task = do
       handle <- runnerSubmit runner flags (runTask (tickRetryPolicies opts) task)
       pure (execTaskId task, handle)
@@ -240,8 +247,8 @@ tick runner opts tasks yield = do
       | otherwise = do
           left <- remaining startTime
           next <- case left of
-            Nothing -> Just <$> awaitNextOutcome (\_ _ -> False) group
-            Just micros -> timeout micros (awaitNextOutcome (\_ _ -> False) group)
+            Nothing -> Just <$> awaitNextOutcome (tickIsHandled opts) group
+            Just micros -> timeout micros (awaitNextOutcome (tickIsHandled opts) group)
           case next of
             -- The deadline of the step has passed with tasks still pending.
             Nothing -> pure (group, True)
