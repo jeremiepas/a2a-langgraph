@@ -14,6 +14,9 @@ module LangGraph.Managed.IsLastStep
   ( IsLastStep
   , isLastStep
   , isLastStepSpec
+  , RemainingSteps
+  , remainingSteps
+  , remainingStepsSpec
   ) where
 
 import Data.Aeson qualified as Aeson
@@ -31,3 +34,15 @@ isLastStep pad = scratchpadStep pad == scratchpadStop pad - 1
 -- | The managed value specification of 'IsLastStep'.
 isLastStepSpec :: ManagedValueSpec
 isLastStepSpec = ManagedValueSpec (Aeson.toJSON . isLastStep)
+
+-- | The type of a state field holding the managed value equal to the number of
+-- steps left before the stop step.
+type RemainingSteps = Int
+
+-- | The stop step minus the current step.
+remainingSteps :: PregelScratchpad -> RemainingSteps
+remainingSteps pad = scratchpadStop pad - scratchpadStep pad
+
+-- | The managed value specification of 'RemainingSteps'.
+remainingStepsSpec :: ManagedValueSpec
+remainingStepsSpec = ManagedValueSpec (Aeson.toJSON . remainingSteps)

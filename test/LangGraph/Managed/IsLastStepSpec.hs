@@ -2,7 +2,7 @@ module LangGraph.Managed.IsLastStepSpec (spec) where
 
 import Data.Aeson qualified as Aeson
 import LangGraph.Managed.Base (ManagedValueSpec (..))
-import LangGraph.Managed.IsLastStep (isLastStep, isLastStepSpec)
+import LangGraph.Managed.IsLastStep (isLastStep, isLastStepSpec, remainingSteps, remainingStepsSpec)
 import LangGraph.Scratchpad (newScratchpad)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -23,3 +23,20 @@ spec = describe "LangGraph.Managed.IsLastStep" $ do
   it "exposes the value through its managed specification" $ do
     pad <- newScratchpad 4 5 []
     managedGet isLastStepSpec pad `shouldBe` Aeson.toJSON True
+
+  it "gives 3 at step 2 and 1 at step 4 for stop 5" $ do
+    early <- newScratchpad 2 5 []
+    late <- newScratchpad 4 5 []
+    remainingSteps early `shouldBe` 3
+    remainingSteps late `shouldBe` 1
+
+  it "gives 1 exactly when it is the last step" $ do
+    single <- newScratchpad 0 1 []
+    two <- newScratchpad 0 2 []
+    remainingSteps single `shouldBe` 1
+    remainingSteps two `shouldBe` 2
+    isLastStep two `shouldBe` False
+
+  it "exposes the remaining steps through its managed specification" $ do
+    pad <- newScratchpad 2 5 []
+    managedGet remainingStepsSpec pad `shouldBe` Aeson.toJSON (3 :: Int)
