@@ -24,6 +24,9 @@ module LangGraph.Pregel.Algo
   , PlannedTask (..)
   , checkpointNullVersion
   , prepareNextTasks
+  , TaskPacket (..)
+  , preparePushTask
+  , prepareExecutableTasks
   ) where
 
 import Crypto.Hash.SHA256 (hash)
@@ -189,6 +192,49 @@ data PlannedTask = PlannedTask
     plannedSend :: Maybe (Send Value)
   }
   deriving stock (Eq, Show)
+
+-- | A packet read from the task channel: a @Send@, or any other value, which
+-- the planner ignores with a warning.
+data TaskPacket
+  = -- | A @Send@ packet.
+    PacketSend (Send Value)
+  | -- | A packet that is not a @Send@.
+    PacketOther Value
+  deriving stock (Eq, Show)
+
+-- | The push task at an index of the task channel, following the @PUSH@ branch
+-- of @prepare_single_task@. It is a warning, not a task, when the index is out
+-- of range, the packet is not a @Send@, or the send node is unknown.
+preparePushTask :: PlanInput -> [TaskPacket] -> Int -> Either Text PlannedTask
+preparePushTask input packets idx
+  | idx < 0 || idx >= length packets =
+      Left ("Ignoring invalid packet index " <> Text.pack (show idx) <> " in the task channel")
+  | otherwise = case packets !! idx of
+      PacketOther _ ->
+        Left ("Ignoring invalid packet at index " <> Text.pack (show idx) <> ": it is not a Send")
+      PacketSend s
+        | sendNode s `Map.member` Map.fromList (planNodes input) ->
+            let tid = taskIdentifier (planCheckpointId input) (planParentNs input) (planStep input) (sendNode s) (PushKey idx)
+             in Right
+                  PlannedTask
+                    { plannedId = tid
+                    , plannedNamespace = taskNamespace (planParentNs input) (sendNode s) tid
+                    , plannedWrites = PregelTaskWrites (pushPath idx) (sendNode s) [] [pushChannel]
+                    , plannedSend = Just s
+                    }
+        | otherwise ->
+            Left ("Ignoring unknown node name " <> sendNode s <> " in the packet at index " <> Text.pack (show idx))
+
+-- | The warnings and the tasks of the next step, following
+-- @prepare_next_tasks@: the task-channel @Send@ pass first, one push task per
+-- valid packet at its index, then the pull tasks of 'prepareNextTasks'
+-- ('planSends' is not read; the packets come from the argument).
+prepareExecutableTasks :: PlanInput -> [TaskPacket] -> ([Text], [PlannedTask])
+prepareExecutableTasks input packets = (warnings, pushes ++ prepareNextTasks input {planSends = []})
+  where
+    results = map (preparePushTask input packets) [0 .. length packets - 1]
+    warnings = [w | Left w <- results]
+    pushes = [t | Right t <- results]
 
 -- | The null version of a set of channel versions: the zero of the type of its
 -- first version, 'Nothing' when no channel has a version yet. It follows

@@ -102,6 +102,41 @@ spec = describe "LangGraph.Pregel.Algo" $ do
       prepareNextTasks afterOne {planUpdated = Just ["inbox"]} `shouldBe` prepareNextTasks afterOne
       prepareNextTasks base {planUpdated = Just ["input"]} `shouldBe` prepareNextTasks base
 
+  describe "prepareExecutableTasks" $ do
+    let nodes = [("one", ["input"]), ("two", ["inbox"])]
+        plan =
+          PlanInput
+            { planCheckpointId = "ckpt"
+            , planParentNs = ""
+            , planStep = 1
+            , planNodes = nodes
+            , planVersions = Map.empty
+            , planVersionsSeen = Map.empty
+            , planAvailable = const True
+            , planSends = []
+            , planUpdated = Nothing
+            , planTriggerToNodes = Map.empty
+            }
+        sendTwo = Send "two" (Aeson.Number 5) Nothing
+
+    it "each available Send becomes a push task at its index with the send node" $ do
+      let (warnings, tasks) = prepareExecutableTasks plan [PacketSend sendTwo, PacketSend sendTwo {sendNode = "one"}]
+      warnings `shouldBe` []
+      map (twName . plannedWrites) tasks `shouldBe` ["two", "one"]
+      map (twPath . plannedWrites) tasks `shouldBe` [pushPath 0, pushPath 1]
+      map plannedSend tasks `shouldBe` [Just sendTwo, Just sendTwo {sendNode = "one"}]
+
+    it "an unknown node and a non-Send packet are ignored with a warning" $ do
+      let (warnings, tasks) =
+            prepareExecutableTasks plan [PacketSend sendTwo {sendNode = "ghost"}, PacketOther (Aeson.String "x"), PacketSend sendTwo]
+      length warnings `shouldBe` 2
+      map (twPath . plannedWrites) tasks `shouldBe` [pushPath 2]
+
+    it "an out-of-range index is ignored with a warning" $ do
+      preparePushTask plan [PacketSend sendTwo] 3 `shouldSatisfy` either (const True) (const False)
+      preparePushTask plan [PacketSend sendTwo] (-1) `shouldSatisfy` either (const True) (const False)
+      preparePushTask plan [PacketSend sendTwo] 0 `shouldSatisfy` either (const False) (const True)
+
   describe "WritesOwner" $
     it "a source reads through the class" $ do
       let w = PregelTaskWrites (pullPath "one") "one" [] ["a"]
