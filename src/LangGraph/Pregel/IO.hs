@@ -14,15 +14,36 @@ module LangGraph.Pregel.IO
   ( ChannelSelector (..)
   , ChannelValues (..)
   , OutputSource (..)
+  , CommandWrite (..)
+  , CommandWriteValue (..)
   , readChannelValue
   , readChannels
+  , mapCommand
   ) where
 
+import Data.Aeson qualified as Aeson
+import Data.Aeson.Key qualified as Key
+import Data.Aeson.KeyMap qualified as KeyMap
+import Data.Foldable (toList)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Text (Text)
-import LangGraph.Errors (LangGraphError (EmptyChannel))
-import LangGraph.Types (Value)
+import LangGraph.Errors (LangGraphError (EmptyChannel, ParentCommand))
+import LangGraph.Pregel.Constants
+  ( nullTaskId
+  , resumeChannel
+  , rootChannel
+  , startChannel
+  , tasksChannel
+  )
+import LangGraph.Types
+  ( Command (..)
+  , CommandTarget (..)
+  , Goto (..)
+  , ResumeValue (..)
+  , Send
+  , Value
+  )
 
 -- | Which channels to read: one channel by name, or several channels.
 data ChannelSelector
@@ -48,6 +69,65 @@ data OutputSource
   | -- | Read the writes of the tasks to the selected channels.
     OutputFromWrites ChannelSelector
   deriving stock (Eq, Show)
+
+-- | The value of a write produced by 'mapCommand': a pushed 'Send' for the
+-- task channel, or a plain value for any other channel.
+data CommandWriteValue
+  = -- | A @Send@ packet written to the task channel.
+    SendWrite (Send Value)
+  | -- | A plain value written to a channel.
+    PlainWrite Value
+  deriving stock (Eq, Show)
+
+-- | One write yielded by 'mapCommand': the task identifier, the channel and
+-- the value.
+data CommandWrite = CommandWrite
+  { -- | The task the write is attributed to; always the null task identifier.
+    commandWriteTask :: Text
+  , -- | The channel the write goes to.
+    commandWriteChannel :: Text
+  , -- | The value of the write.
+    commandWriteValue :: CommandWriteValue
+  }
+  deriving stock (Eq, Show)
+
+-- | Map a 'Command' to channel writes, following @map_command@: each goto
+-- node gives a @branch:to:<node>@ write and each @Send@ a write to the task
+-- channel; the resume gives resume writes (one per identifier for a map); and
+-- each pair of the update gives a write to its channel. All writes are under
+-- the null task identifier. A command addressed to the parent graph is refused
+-- with 'ParentCommand'.
+mapCommand :: Command -> Either LangGraphError [CommandWrite]
+mapCommand cmd = case commandGraph cmd of
+  Just ParentGraph -> Left (ParentCommand cmd)
+  _ -> Right (gotoWrites ++ resumeWrites ++ updateWrites)
+  where
+    write channel = CommandWrite nullTaskId channel
+    gotoWrites = case commandGoto cmd of
+      GotoNodes nodes ->
+        [ write ("branch:to:" <> node) (PlainWrite (Aeson.String startChannel))
+        | node <- nodes
+        ]
+      GotoSends sends -> [write tasksChannel (SendWrite s) | s <- sends]
+    resumeWrites = case commandResume cmd of
+      Nothing -> []
+      Just (ResumeOne v) -> [write resumeChannel (PlainWrite v)]
+      Just (ResumeById m) ->
+        [ write resumeChannel (PlainWrite (Aeson.object [(Key.fromText i, v)]))
+        | (i, v) <- Map.toList m
+        ]
+    updateWrites = case commandUpdate cmd of
+      Nothing -> []
+      Just (Aeson.Object o) ->
+        [write (Key.toText k) (PlainWrite v) | (k, v) <- KeyMap.toList o]
+      Just (Aeson.Array xs)
+        | Just pairs <- traverse asPair (toList xs) ->
+            [write k (PlainWrite v) | (k, v) <- pairs]
+      Just v -> [write rootChannel (PlainWrite v)]
+    asPair (Aeson.Array p) = case toList p of
+      [Aeson.String k, v] -> Just (k, v)
+      _ -> Nothing
+    asPair _ = Nothing
 
 -- | Read one channel through a reader that gives the channel's value or a
 -- failure. An empty channel gives 'Nothing'; any other failure is returned.
