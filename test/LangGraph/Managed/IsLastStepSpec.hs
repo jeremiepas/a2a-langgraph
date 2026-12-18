@@ -1,7 +1,9 @@
 module LangGraph.Managed.IsLastStepSpec (spec) where
 
 import Data.Aeson qualified as Aeson
-import LangGraph.Managed.Base (ManagedValueSpec (..))
+import Data.Map.Strict qualified as Map
+import Data.Text (Text)
+import LangGraph.Managed.Base (ManagedValueMapping, ManagedValueSpec (..), isManagedValue)
 import LangGraph.Managed.IsLastStep (isLastStep, isLastStepSpec, remainingSteps, remainingStepsSpec)
 import LangGraph.Scratchpad (newScratchpad)
 import Test.Hspec (Spec, describe, it, shouldBe)
@@ -36,6 +38,13 @@ spec = describe "LangGraph.Managed.IsLastStep" $ do
     remainingSteps single `shouldBe` 1
     remainingSteps two `shouldBe` 2
     isLastStep two `shouldBe` False
+
+  it "registers a RemainingSteps field as managed, not a channel" $ do
+    let managed = Map.fromList [("remaining_steps", remainingStepsSpec)] :: ManagedValueMapping
+        channels = ["count"] :: [Text]
+    isManagedValue "remaining_steps" managed `shouldBe` True
+    isManagedValue "count" managed `shouldBe` False
+    filter (`isManagedValue` managed) channels `shouldBe` []
 
   it "exposes the remaining steps through its managed specification" $ do
     pad <- newScratchpad 2 5 []

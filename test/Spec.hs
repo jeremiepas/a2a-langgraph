@@ -119,11 +119,14 @@ import LangGraph.Checkpoint.Serde.AllowlistSpec qualified as AllowlistSpec
 import LangGraph.Checkpoint.Serde.EncryptedSpec qualified as EncryptedSpec
 import LangGraph.Checkpoint.Serde.EventHooksSpec qualified as EventHooksSpec
 import LangGraph.Checkpoint.Serde.SerdeSpec qualified as SerdeSpec
+import LangGraph.ConcurrencySpec qualified as ConcurrencySpec
 import LangGraph.ErrorsSpec qualified as ErrorsSpec
 import LangGraph.FuncSpec qualified as FuncSpec
 import LangGraph.Graph.BranchSpec qualified as GraphBranchSpec
 import LangGraph.Interrupt.InterruptSpec qualified as InterruptSpec
 import LangGraph.LicenseSpec qualified as LicenseSpec
+import LangGraph.Managed.BaseSpec qualified as ManagedBaseSpec
+import LangGraph.Managed.IsLastStepSpec qualified as ManagedIsLastStepSpec
 import LangGraph.Pregel.CallSpec qualified as PregelCallSpec
 import LangGraph.Pregel.ExecutorSpec qualified as PregelExecutorSpec
 import LangGraph.Pregel.LicenseSpec qualified as PregelLicenseSpec
@@ -132,8 +135,10 @@ import LangGraph.Pregel.NodeSpec qualified as PregelNodeSpec
 import LangGraph.Pregel.ReadSpec qualified as PregelReadSpec
 import LangGraph.Pregel.RunnerSpec qualified as PregelRunnerSpec
 import LangGraph.Pregel.TimeoutSpec qualified as PregelTimeoutSpec
+import LangGraph.Pregel.ValidateSpec qualified as PregelValidateSpec
 import LangGraph.Pregel.WriteSpec qualified as PregelWriteSpec
 import LangGraph.Retry.RetrySpec qualified as RetrySpec
+import LangGraph.ScratchpadSpec qualified as ScratchpadSpec
 import LangGraph.Store.BaseStoreSpec qualified as BaseStoreSpec
 import LangGraph.Store.EmbedSpec qualified as EmbedSpec
 import LangGraph.Store.FilterSpec qualified as FilterSpec
@@ -288,11 +293,14 @@ main = hspec $ do
   NamedBarrierValueSpec.spec
   TopicSpec.spec
   UntrackedValueSpec.spec
+  ConcurrencySpec.spec
   ErrorsSpec.spec
   FuncSpec.spec
   GraphBranchSpec.spec
   InterruptSpec.spec
   LicenseSpec.spec
+  ManagedBaseSpec.spec
+  ManagedIsLastStepSpec.spec
   PregelCallSpec.spec
   PregelExecutorSpec.spec
   PregelLicenseSpec.spec
@@ -301,8 +309,10 @@ main = hspec $ do
   PregelReadSpec.spec
   PregelRunnerSpec.spec
   PregelTimeoutSpec.spec
+  PregelValidateSpec.spec
   PregelWriteSpec.spec
   RetrySpec.spec
+  ScratchpadSpec.spec
   BaseStoreSpec.spec
   EmbedSpec.spec
   FilterSpec.spec

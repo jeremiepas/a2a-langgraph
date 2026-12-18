@@ -215,6 +215,34 @@ spec = describe "LangGraph.Pregel.Runner" $ do
         Right _ -> expectationFailure "expected the failure to be re-raised"
       readIORef cancelled `shouldReturn` True
       readIORef completed `shouldReturn` False
+    it "keeps the write of a finished task when a sibling raises" $ do
+      put <- newIORef []
+      one <- mkTask "one" []
+      two <- mkTask "two" []
+      writeIORef (execTaskWrites one) []
+      let oneTask =
+            one
+              { execTaskProc = \_ _ -> pure (NodeUpdate (Aeson.toJSON (2 :: Int)))
+              , execTaskRetryPolicies = []
+              , execTaskWriters = [\v _ -> modifyIORef' (execTaskWrites one) (("value", v) :)]
+              }
+          twoTask =
+            two
+              { execTaskProc = \_ _ -> do
+                  threadDelay 200000
+                  throwIO (NodeConnectionError "I'm not good")
+              , execTaskRetryPolicies = []
+              }
+      result <- try $ withBackgroundExecutor $ \submit -> do
+        let runner = PregelRunner submit (\i ws -> modifyIORef' put ((i, ws) :)) Nothing
+            opts = TickOptions Nothing [] True Nothing Nothing (\_ _ -> False)
+        tick runner opts [oneTask, twoTask] (pure ())
+      case result of
+        Left (NodeConnectionError m) -> m `shouldBe` "I'm not good"
+        Right _ -> expectationFailure "expected the failure to be re-raised"
+      committed <- readIORef put
+      committed `shouldSatisfy` (("one", [("value", Aeson.toJSON (2 :: Int))]) `elem`)
+      map (map fst . snd) (filter ((== "two") . fst) committed) `shouldBe` [["__error__"]]
     it "collects two interrupts and resumes them one by one" $ do
       put <- newIORef []
       finishedNodes <- newIORef (0 :: Int)

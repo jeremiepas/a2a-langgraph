@@ -22,6 +22,7 @@ module LangGraph.Concurrency
   , waitAny
   ) where
 
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.Async (Async, AsyncCancelled, async, asyncWithUnmask, cancel, wait, waitAnyCatch, waitCatch)
 import Control.Exception (SomeException, fromException, onException)
 
@@ -71,5 +72,12 @@ waitAny handles = do
 -- destination while it is still pending cancels the source too; the source is
 -- observed as cancelled once the destination's cancellation has returned.
 chainAsync :: AsyncHandle a -> IO (AsyncHandle a)
-chainAsync (AsyncHandle source) =
-  AsyncHandle <$> asyncWithUnmask (\unmask -> unmask (wait source) `onException` cancel source)
+chainAsync (AsyncHandle source) = do
+  -- Return only once the destination has installed its cancellation handler,
+  -- so a cancel issued at once cannot slip in before the source is guarded.
+  ready <- newEmptyMVar
+  destination <-
+    asyncWithUnmask
+      (\unmask -> (putMVar ready () >> unmask (wait source)) `onException` cancel source)
+  takeMVar ready
+  pure (AsyncHandle destination)
