@@ -44,6 +44,7 @@ module LangGraph.Pregel.Loop
   , loopSetTaskWrites
   , PutWritesOptions (..)
   , loopPutWrites
+  , loopFailTask
   , acceptPush
   , matchCachedWrites
   , AfterTickOptions (..)
@@ -483,6 +484,15 @@ loopPutWrites loop options taskId writes0 =
         go seen (w : rest)
           | fst w `Set.member` seen = go seen rest
           | otherwise = w : go (Set.insert (fst w) seen) rest
+
+-- | Record the failure of a task, following the error write of @put_writes@ in @_loop.py@: the error
+-- is stored as an @__error__@ write of the task, next to the committed writes of the tasks that
+-- succeeded. Nothing else changes: no loop checkpoint is saved, the step does not advance and the
+-- channels are not touched, so the next run of the thread hands the stored writes back to the
+-- finished tasks and runs only the unfinished ones.
+loopFailTask :: PregelLoop -> Text -> Value -> IO ()
+loopFailTask loop taskId err =
+  loopPutWrites loop (PutWritesOptions {putFinalize = const id, putEmitOutput = \_ _ -> pure ()}) taskId [(errorChannel, err)]
 
 -- | Accept a push task produced by a running task, following @accept_push@ of @_loop.py@. The task
 -- joins the tasks of the current step (the step does not change), its identifier is computed from
