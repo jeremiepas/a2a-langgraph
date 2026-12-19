@@ -37,6 +37,8 @@ module LangGraph.Pregel.Loop
   , tick
   , loopRaiseOutOfSteps
   , loopSaveCheckpoint
+  , loopSetDurability
+  , loopExit
   , loopResuming
   , loopExitWrites
   , loopSetTaskWrites
@@ -44,8 +46,10 @@ module LangGraph.Pregel.Loop
   , afterTick
   ) where
 
-import Control.Exception (Exception, throwIO)
-import Control.Monad (unless, when)
+import Control.Concurrent (forkIO)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
+import Control.Exception (Exception, SomeException, throwIO, try)
+import Control.Monad (forM_, unless, when)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map (Map)
 import Data.Map qualified as Map
@@ -152,6 +156,9 @@ data PregelLoop = PregelLoop
   , plLimit :: Int
   , plResuming :: IORef Bool
   , plExitWrites :: IORef [PendingWrite Value]
+  , plDurability :: IORef Durability
+  , plInflight :: IORef (Maybe (MVar (Either SomeException (Either SaverError CheckpointConfig))))
+  , plDeferred :: IORef Bool
   }
 
 -- | Start a loop from the checkpoint of the thread and run the action with it. The latest checkpoint
@@ -193,6 +200,9 @@ withLoop options action = do
       <*> pure (loopRecursionLimit options)
       <*> newIORef False
       <*> newIORef []
+      <*> newIORef DurabilitySync
+      <*> newIORef Nothing
+      <*> newIORef False
   action loop
 
 -- | The metadata of a thread that has no checkpoint: step @-2@, as @empty_checkpoint@ implies.
@@ -402,6 +412,7 @@ afterTick loop options = do
   chunk <- either (throwIO . LoopFailed) pure (mapOutputValues reader (afterOutput options) (Just writes))
   mapM_ (afterEmitValues options) chunk
   pending <- readIORef (plPending loop)
+  loopSetDurability loop (afterDurability options)
   when (afterDurability options == DurabilityExit) $
     modifyIORef' (plExitWrites loop) (<> pending)
   writeIORef (plPending loop) []
@@ -517,6 +528,7 @@ loopRaiseOutOfSteps loop = do
 -- the stored forms given by 'firstEncode'.
 loopSaveCheckpoint :: PregelLoop -> CheckpointSource -> IO ()
 loopSaveCheckpoint loop source = do
+  awaitSave loop
   checkpoint <- readIORef (plCheckpoint loop)
   channels <- readIORef (plChannels loop)
   encode <- readIORef (plEncode loop)
@@ -543,10 +555,61 @@ loopSaveCheckpoint loop source = do
           , metadataCountersSinceDeltaSnapshot = Map.empty
           , metadataExtra = Map.empty
           }
-  config <- saverPut (plSaver loop) parent saved metadata fresh >>= either (throwIO . LoopSaverFailed) pure
-  writeIORef (plCheckpoint loop) saved
-  writeIORef (plConfig loop) config
-  writeIORef (plMetadata loop) metadata
-  writeIORef (plPending loop) []
-  writeIORef (plBaseVersions loop) versions
-  writeIORef (plStep loop) (step + 1)
+  mode <- readIORef (plDurability loop)
+  let commit config newBase = do
+        writeIORef (plCheckpoint loop) saved
+        writeIORef (plConfig loop) config
+        writeIORef (plMetadata loop) metadata
+        writeIORef (plPending loop) []
+        writeIORef (plBaseVersions loop) newBase
+        writeIORef (plStep loop) (step + 1)
+  case mode of
+    DurabilitySync -> do
+      config <- saverPut (plSaver loop) parent saved metadata fresh >>= either (throwIO . LoopSaverFailed) pure
+      commit config versions
+    DurabilityAsync -> do
+      -- the save runs beside the next step; the next save and the exit wait for it
+      done <- newEmptyMVar
+      _ <- forkIO (try (saverPut (plSaver loop) parent saved metadata fresh) >>= putMVar done)
+      writeIORef (plInflight loop) (Just done)
+      commit parent {configCheckpoint = Just newId} versions
+    DurabilityExit -> do
+      -- nothing is saved until 'loopExit'; the base versions stay so the exit save carries them all
+      writeIORef (plDeferred loop) True
+      commit parent base
+
+-- | Set the durability mode of the loop: @sync@ waits for each save, @async@ lets the save run beside
+-- the next step, and @exit@ saves only at 'loopExit'. The default is @sync@; 'afterTick' sets it from
+-- its options.
+loopSetDurability :: PregelLoop -> Durability -> IO ()
+loopSetDurability loop = writeIORef (plDurability loop)
+
+-- | Wait for the save an @async@ step left running and rethrow its failure.
+awaitSave :: PregelLoop -> IO ()
+awaitSave loop = do
+  inflight <- readIORef (plInflight loop)
+  writeIORef (plInflight loop) Nothing
+  forM_ inflight $ \done -> do
+    result <- takeMVar done
+    case result of
+      Left e -> throwIO (e :: SomeException)
+      Right (Left failure) -> throwIO (LoopSaverFailed failure)
+      Right (Right _) -> pure ()
+
+-- | Finish the run: wait for a running @async@ save, and under durability @exit@ save the checkpoint
+-- the loop holds, once, with the parent the run started from. It does nothing when nothing is waiting.
+loopExit :: PregelLoop -> IO ()
+loopExit loop = do
+  awaitSave loop
+  deferred <- readIORef (plDeferred loop)
+  when deferred $ do
+    writeIORef (plDeferred loop) False
+    checkpoint <- readIORef (plCheckpoint loop)
+    parent <- readIORef (plConfig loop)
+    metadata <- readIORef (plMetadata loop)
+    base <- readIORef (plBaseVersions loop)
+    let versions = checkpointChannelVersions checkpoint
+        fresh = Map.filterWithKey (\k v -> Map.lookup k base /= Just v) versions
+    config <- saverPut (plSaver loop) parent checkpoint metadata fresh >>= either (throwIO . LoopSaverFailed) pure
+    writeIORef (plConfig loop) config
+    writeIORef (plBaseVersions loop) versions

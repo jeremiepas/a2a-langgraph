@@ -198,7 +198,55 @@ spec = describe "LangGraph.Pregel.Loop" $ do
         _ <- tick loop (tickOptions 1)
         afterTick loop (afterOptions (SelectOne "c1") (pure ()) Nothing DurabilityExit)
         loopPendingWrites loop >>= (`shouldBe` [])
+  describe "durability" $ do
+    it "the durability mode changes how many checkpoints a paused run keeps" $ do
+      let counts mode = do
+            saver <- newSaver
+            let run input = pausedRun saver mode input
+            _ <- run (InputValue (Aeson.toJSON (2 :: Int)))
+            a <- countCheckpoints saver
+            _ <- run NoInput
+            b <- countCheckpoints saver
+            _ <- run NoInput
+            c <- countCheckpoints saver
+            pure [a, b, c]
+      counts DurabilitySync `shouldReturn` [3, 4, 5]
+      counts DurabilityAsync `shouldReturn` [3, 4, 5]
+      counts DurabilityExit `shouldReturn` [1, 2, 3]
   where
+    -- the four-node chain with a breakpoint after n1, n2 and n3 (n0 plays the hidden start node)
+    pausedRun saver mode input =
+      withLoop (LoopOptions saver (rootConfig (ThreadId "dur")) 25) $ \loop -> do
+        loopSetDurability loop mode
+        _ <- loopFirst loop (chainOptions 4 input)
+        let go = do
+              more <- tick loop (tickOptions 4)
+              if more
+                then do
+                  tasks <- loopTasks loop
+                  chans <- loopChannels loop
+                  let readInt name = Map.lookup name chans >>= encodeInt >>= Aeson.parseMaybe Aeson.parseJSON
+                  mapM_
+                    ( \t ->
+                        let i = read (Text.unpack (Text.drop 1 (twName (plannedWrites t)))) :: Int
+                         in loopSetTaskWrites
+                              loop
+                              (plannedId t)
+                              [(chainName (i + 1), Aeson.toJSON ((fromMaybe 0 (readInt (chainName i)) :: Int) + 1))]
+                    )
+                    tasks
+                  afterTick loop (afterOptions (SelectOne "c4") (const (pure ()) =<< pure ()) (Just (NamedNodes ["n1", "n2", "n3"])) mode)
+                  go
+                else pure ()
+        r <- try go
+        loopExit loop
+        case r of
+          Left (GraphError (GraphInterrupt _)) -> pure ()
+          Left other -> expectationFailure (show other)
+          Right () -> pure ()
+    countCheckpoints saver = do
+      listed <- saverList saver (Just (rootConfig (ThreadId "dur"))) Map.empty Nothing Nothing
+      either (\e -> expectationFailure (show e) >> pure 0) (pure . length) listed
     afterOptions selector emit interruptAfter durability =
       AfterTickOptions
         { afterOutput = selector
