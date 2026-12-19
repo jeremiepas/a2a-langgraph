@@ -24,7 +24,7 @@ import LangGraph.Checkpoint.Serde.JsonPlus ()
 import LangGraph.Checkpoint.Serde.Types ()
 import LangGraph.Errors (LangGraphError (EmptyChannel, GraphError))
 import LangGraph.Interrupt (interrupt)
-import LangGraph.Pregel.Constants (nullTaskId)
+import LangGraph.Pregel.Constants (interruptChannel, nullTaskId)
 import LangGraph.Pregel.IO (ChannelSelector (..))
 import LangGraph.Pregel.Loop
 import LangGraph.Types
@@ -40,7 +40,66 @@ import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | The tests of the interrupt of a node.
 spec :: Spec
-spec = describe "LangGraph.Pregel.Loop interrupt" $
+spec = describe "LangGraph.Pregel.Loop interrupt" $ do
+  it "two questions in one node are answered in order" $ do
+    saver <- newSaver
+    let thread = rootConfig (ThreadId "two")
+        node context = do
+          a <- interrupt context (Aeson.object ["value" Aeson..= (1 :: Int)])
+          b <- interrupt context (Aeson.object ["value" Aeson..= (2 :: Int)])
+          pure (Aeson.toJSON [a, b])
+        invoke input = withLoop (LoopOptions saver thread 25) $ \loop -> do
+          _ <- loopFirst loop (firstOptions input)
+          True <- tick loop tickOpts
+          [task] <- loopTasks loop
+          ti <- loopTaskInterrupts loop task
+          raised <- try (node (tiContext ti))
+          case raised of
+            Right answers -> pure (Right answers)
+            Left (GraphInterrupt interrupts) -> do
+              paused <- try (loopInterruptAll loop [(task, ti, interrupts)])
+              case paused of
+                Left (GraphError (GraphInterrupt is)) -> pure (Left (map interruptValue is))
+                Left other -> fail (show other)
+                Right () -> fail "the run did not pause"
+            Left other -> fail (show other)
+    first <- invoke (InputValue (Aeson.toJSON (0 :: Int)))
+    first `shouldBe` Left [Aeson.object ["value" Aeson..= (1 :: Int)]]
+    second <- invoke (resumeWith (ResumeOne (Aeson.String "answer 1")))
+    second `shouldBe` Left [Aeson.object ["value" Aeson..= (2 :: Int)]]
+    final <- invoke (resumeWith (ResumeOne (Aeson.String "answer 2")))
+    -- the state of the Python test appends the update " foofoo " to the starting "DE"
+    let joined = case final of
+          Right (Aeson.Array xs) -> Text.unwords [t | Aeson.String t <- foldr (:) [] xs]
+          _ -> ""
+    Aeson.object ["my_key" Aeson..= ("DE" <> " foofoo " <> joined)]
+      `shouldBe` Aeson.object ["my_key" Aeson..= ("DE foofoo answer 1 answer 2" :: Text.Text)]
+  it "refuses a null answer and a bare answer while several interrupts wait" $ do
+    saver <- newSaver
+    let thread = rootConfig (ThreadId "several")
+        run input action = withLoop (LoopOptions saver thread 25) $ \loop -> do
+          _ <- loopFirst loop (firstOptions input)
+          action loop
+        waiting taskId interruptKey loop =
+          loopPutWrites
+            loop
+            (PutWritesOptions {putFinalize = const id, putEmitOutput = \_ _ -> pure ()})
+            taskId
+            [(interruptChannel, Aeson.toJSON [Aeson.object ["value" Aeson..= Aeson.Null, "id" Aeson..= (interruptKey :: Text.Text)]])]
+    run (InputValue (Aeson.toJSON (0 :: Int))) (\_ -> pure ())
+    nullAnswer <- try (run (resumeWith (ResumeOne Aeson.Null)) (\_ -> pure ()))
+    case nullAnswer of
+      Left LoopNullResume -> pure ()
+      other -> fail ("expected a null resume refusal, got " <> either show (const "success") other)
+    run NoInput (\loop -> waiting "t1" "id-a" loop >> waiting "t2" "id-b" loop)
+    bare <- try (run (resumeWith (ResumeOne (Aeson.String "x"))) (\_ -> pure ()))
+    case bare of
+      Left (LoopAmbiguousResume ids) -> ids `shouldBe` ["id-a", "id-b"]
+      other -> fail ("expected an ambiguous resume refusal, got " <> either show (const "success") other)
+    byId <- try (run (resumeWith (ResumeById (Map.fromList [("id-a", Aeson.String "x")]))) (\_ -> pure ()))
+    case byId of
+      Left e -> fail ("a resume by identifier was refused: " <> show (e :: LoopError))
+      Right () -> pure ()
   it "a node asks again until the answer is valid" $ do
     saver <- newSaver
     let thread = rootConfig (ThreadId "age")
@@ -78,6 +137,7 @@ spec = describe "LangGraph.Pregel.Loop interrupt" $
     fmap (\age -> Aeson.object ["node" Aeson..= age]) final
       `shouldBe` Right (Aeson.object ["node" Aeson..= Aeson.object ["age" Aeson..= (19 :: Int)]])
   where
+    resumeWith r = InputCommand (Command Nothing Nothing (Just r) (GotoNodes []))
     -- the node of the Python test: ask, then ask again while the answer is not an adult age
     ageNode context = do
       answer <- interrupt context (Aeson.String "How old are you?")

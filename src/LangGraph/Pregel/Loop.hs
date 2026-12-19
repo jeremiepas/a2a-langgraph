@@ -50,6 +50,7 @@ module LangGraph.Pregel.Loop
   , TaskInterrupts (..)
   , loopTaskInterrupts
   , loopInterrupt
+  , loopInterruptAll
   , AfterTickOptions (..)
   , afterTick
   ) where
@@ -60,6 +61,8 @@ import Control.Concurrent.STM (newTVarIO)
 import Control.Exception (Exception, SomeException, throwIO, try)
 import Control.Monad (forM_, unless, when)
 import Data.Aeson qualified as Aeson
+import Data.Aeson.KeyMap qualified as KeyMap
+import Data.Foldable (toList)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map (Map)
 import Data.Map qualified as Map
@@ -109,6 +112,7 @@ import LangGraph.Pregel.Algo
 import LangGraph.Pregel.Constants (errorChannel, inputChannel, interruptChannel, nullTaskId, pushChannel, resumeChannel)
 import LangGraph.Pregel.Graph (RunStart, selectRunStart)
 import LangGraph.Interrupt (InterruptContext (..))
+import LangGraph.Interrupt qualified as Interrupts
 import LangGraph.Pregel.IO
   ( ChannelSelector
   , ChannelValues
@@ -157,6 +161,10 @@ data LoopError
     LoopSaverFailed SaverError
   | -- | The channels could not be restored, the input could not be mapped, or the writes could not be applied.
     LoopFailed LangGraphError
+  | -- | A resume value is @null@, which could not be told apart from a missing answer.
+    LoopNullResume
+  | -- | A resume without an interrupt identifier while several interrupts wait; the identifiers.
+    LoopAmbiguousResume [Text]
   deriving stock (Show)
 
 instance Exception LoopError
@@ -361,6 +369,8 @@ loopFirst loop options = do
           written <- either (throwIO . LoopFailed) pure (mapCommand command)
           -- the resume of a command is stored under the null task, where the tasks read it
           let resumes = [(resumeChannel, v) | w <- written, commandWriteChannel w == resumeChannel, PlainWrite v <- [commandWriteValue w]]
+          waiting <- readIORef (plPending loop)
+          either throwIO pure (checkResume waiting (map snd resumes))
           loopPutWrites loop (PutWritesOptions {putFinalize = const id, putEmitOutput = \_ _ -> pure ()}) nullTaskId resumes
         _ -> pure ()
     else case firstInput options of
@@ -801,11 +811,14 @@ loopTaskInterrupts loop task = do
   answers <- newTVarIO (scratchpadResume pad)
   slot <- newTVarIO 0
   recorded <- newIORef []
-  let context =
+  let -- the slot answers come first: an identifier only answers a slot no answer covers
+      covered = [Interrupts.interruptId (plannedNamespace task) i | i <- [0 .. length (scratchpadResume pad) - 1]]
+      byId = foldr Map.delete (taskResumeById pending) covered
+      context =
         InterruptContext
           { interruptNamespace = plannedNamespace task
           , interruptAnswers = answers
-          , interruptResumeById = taskResumeById pending
+          , interruptResumeById = byId
           , interruptAnswerSlot = slot
           , interruptRecordAnswer = writeIORef recorded
           }
@@ -817,7 +830,47 @@ loopTaskInterrupts loop task = do
 -- interrupt carrying the interrupt values. The saved checkpoint, the step and the channels do not
 -- change, so the next run of the thread asks the next question.
 loopInterrupt :: PregelLoop -> PlannedTask -> TaskInterrupts -> [Interrupt] -> IO a
-loopInterrupt loop task interrupts raised = do
+loopInterrupt loop task interrupts raised = loopInterruptAll loop [(task, interrupts, raised)]
+
+-- | Collect every interrupt of a step into the one graph interrupt of the run, following the
+-- commit of the runner: each task persists its own @__interrupt__@ write (and its answers), and
+-- the run pauses once, with the interrupts of all the tasks in order.
+loopInterruptAll :: PregelLoop -> [(PlannedTask, TaskInterrupts, [Interrupt])] -> IO a
+loopInterruptAll loop entries = do
+  forM_ entries $ \(task, interrupts, raised) -> persistInterrupt loop task interrupts raised
+  throwIO (GraphError (GraphInterrupt (concat [raised | (_, _, raised) <- entries])))
+
+-- | The interrupt identifiers still waiting for an answer: the last @__interrupt__@ write of
+-- each task, which the later attempt of the task replaces.
+waitingInterruptIds :: [PendingWrite Value] -> [Maybe Text]
+waitingInterruptIds pending =
+  concatMap entries (Map.elems lastWrites)
+  where
+    lastWrites = Map.fromList [(pendingTaskId w, pendingValue w) | w <- pending, pendingChannel w == interruptChannel, pendingTaskId w /= nullTaskId]
+    entries (Aeson.Array xs) = map entryId (toList xs)
+    entries _ = []
+    entryId (Aeson.Object o) = case KeyMap.lookup "id" o of
+      Just (Aeson.String t) -> Just t
+      _ -> Nothing
+    entryId _ = Nothing
+
+-- | Refuse a resume that cannot be applied: a @null@ answer, or a bare answer while several
+-- interrupts wait, which would not say which one it answers.
+checkResume :: [PendingWrite Value] -> [Value] -> Either LoopError ()
+checkResume pending resumes = do
+  when (any hasNull resumes) (Left LoopNullResume)
+  let waiting = waitingInterruptIds pending
+  when (length waiting > 1 && any bare resumes) (Left (LoopAmbiguousResume [i | Just i <- waiting]))
+  where
+    hasNull Aeson.Null = True
+    hasNull (Aeson.Object o) = any (== Aeson.Null) (KeyMap.elems o)
+    hasNull _ = False
+    bare (Aeson.Object _) = False
+    bare _ = True
+
+-- | Persist the @__interrupt__@ write of a task, next to the answers it already consumed.
+persistInterrupt :: PregelLoop -> PlannedTask -> TaskInterrupts -> [Interrupt] -> IO ()
+persistInterrupt loop task interrupts raised = do
   answers <- readIORef (tiRecorded interrupts)
   let interruptWrite =
         ( interruptChannel
@@ -829,4 +882,3 @@ loopInterrupt loop task interrupts raised = do
     (PutWritesOptions {putFinalize = const id, putEmitOutput = \_ _ -> pure ()})
     (plannedId task)
     (interruptWrite : resumeWrite)
-  throwIO (GraphError (GraphInterrupt raised))
