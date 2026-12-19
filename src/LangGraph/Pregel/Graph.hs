@@ -23,24 +23,50 @@ module LangGraph.Pregel.Graph
   , StreamOptions (..)
   , StreamResult (..)
   , stream
+  , getState
+  , prepareStateSnapshot
   ) where
 
-import Control.Exception (SomeException, fromException, throwIO, try)
+import Control.Exception (ErrorCall (..), SomeException, fromException, throwIO, toException, try)
 import Control.Monad (forM_, unless, when)
 import Data.Aeson qualified as Aeson
+import Data.Aeson.KeyMap qualified as KeyMap
+import Data.Foldable (toList)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (find)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
-import LangGraph.Channels.Checkpoint (SomeChannel)
-import LangGraph.Checkpoint.Base (CheckpointConfig, CheckpointSaver)
+import Data.Text qualified as Text
+import LangGraph.Channels.Base (channelAvailable)
+import LangGraph.Channels.Checkpoint (ChannelRestoreSpec (..), SomeChannel (..), channelsFromCheckpoint)
+import LangGraph.Checkpoint.Base
+  ( Checkpoint (..)
+  , CheckpointConfig (configCheckpoint, configNamespace, configThreadId)
+  , CheckpointId (..)
+  , CheckpointMetadata (..)
+  , CheckpointNamespace (..)
+  , CheckpointSaver (..)
+  , CheckpointTuple (..)
+  , PendingWrite (..)
+  , ThreadId (..)
+  )
 import LangGraph.Errors (LangGraphError (EmptyChannel, GraphError))
 import LangGraph.Interrupt (InterruptContext)
-import LangGraph.Pregel.Algo (BreakpointSelector, PlannedTask (..), PregelTaskWrites (..))
+import LangGraph.Pregel.Algo
+  ( ApplyResult (..)
+  , BreakpointSelector
+  , PlanInput (..)
+  , PlannedTask (..)
+  , PregelTaskWrites (..)
+  , WritesSource (..)
+  , applyWrites
+  , prepareNextTasks
+  )
+import LangGraph.Pregel.Constants (errorChannel, interruptChannel, resumeChannel, returnChannel)
 import LangGraph.Pregel.IO
-  ( ChannelSelector
+  ( ChannelSelector (..)
   , ChannelValues (..)
   , OutputTask (..)
   , mapOutputUpdates
@@ -50,6 +76,7 @@ import LangGraph.Pregel.Loop
   ( AfterTickOptions (..)
   , FirstOptions (..)
   , LoopInput
+  , LoopError (..)
   , LoopOptions (..)
   , PregelLoop
   , PutWritesOptions (..)
@@ -71,7 +98,18 @@ import LangGraph.Pregel.Loop
   , withLoop
   )
 import LangGraph.Pregel.Start (RunStart (..), selectRunStart)
-import LangGraph.Types (Durability (..), GraphError (..), Interrupt, StreamMode (..), Value)
+import LangGraph.Types
+  ( ConfigValue (..)
+  , Durability (..)
+  , GraphError (..)
+  , Interrupt (..)
+  , PregelTask (..)
+  , RunConfig (configConfigurable)
+  , StateSnapshot (..)
+  , StreamMode (..)
+  , Value
+  )
+import LangGraph.Types.Config (defaultRunConfig)
 
 -- | What a node body sees while it runs: the channels as the step started and the context through
 -- which it asks questions with the interrupt action.
@@ -240,17 +278,184 @@ runGraph graph options modes input =
       Left (GraphError (GraphInterrupt raised)) -> pure raised
       Left err -> throwIO err
     channels <- loopChannels loop
-    let reader name = maybe (Left EmptyChannel) Right (Map.lookup name channels >>= pregelEncode graph)
-    read' <- either throwIO pure (readChannels reader (pregelOutput graph) True)
+    output <- either throwIO pure (outputValues graph channels)
     collected <- readIORef chunks
-    pure (channelValuesJson read', collected, interrupts)
+    pure (output, collected, interrupts)
   where
-    channelValuesJson :: ChannelValues -> Value
-    channelValuesJson (SingleValue v) = fromMaybe Aeson.Null v
-    channelValuesJson (ManyValues m) = Aeson.toJSON m
+    triggerMap = triggerMapOf graph
 
-    triggerMap :: Map Text [Text]
-    triggerMap = Map.fromListWith (flip (<>)) [(c, [graphNodeName n]) | n <- pregelNodes graph, c <- graphNodeTriggers n]
+-- | The JSON form of the values read from the output channels.
+channelValuesJson :: ChannelValues -> Value
+channelValuesJson (SingleValue v) = fromMaybe Aeson.Null v
+channelValuesJson (ManyValues m) = Aeson.toJSON m
+
+-- | The channel-to-nodes trigger map of the graph.
+triggerMapOf :: Pregel -> Map Text [Text]
+triggerMapOf graph =
+  Map.fromListWith (flip (<>)) [(c, [graphNodeName n]) | n <- pregelNodes graph, c <- graphNodeTriggers n]
+
+-- | The values of the output channels of the graph, skipping the empty ones.
+outputValues :: Pregel -> Map Text (SomeChannel Value) -> Either LangGraphError Value
+outputValues graph channels =
+  channelValuesJson <$> readChannels reader (pregelOutput graph) True
+  where
+    reader name = maybe (Left EmptyChannel) Right (Map.lookup name channels >>= pregelEncode graph)
+
+-- | The state of a thread, following @get_state@ and @_prepare_state_snapshot@ of @main.py@. A
+-- configuration without a checkpoint identifier gives the live snapshot: the values include the
+-- writes of the tasks that already finished, @next@ names only the tasks still to run and the
+-- interrupts are the questions still waiting. A configuration with a checkpoint identifier describes
+-- the step as it was: the values at its start, every task of the step and every interrupt it raised.
+-- A thread without a checkpoint gives an empty snapshot.
+getState :: Pregel -> CheckpointConfig -> IO StateSnapshot
+getState graph config = do
+  found <- saverGetTuple (pregelSaver graph) config
+  tuple <- either (throwIO . LoopSaverFailed) pure found
+  case tuple of
+    Nothing ->
+      pure (StateSnapshot (Aeson.object []) [] (runConfigOf config) Nothing Nothing Nothing [] [])
+    Just t -> prepareStateSnapshot graph (configCheckpoint config == Nothing) t
+
+-- | Build the snapshot of one checkpoint tuple, live or as the step was.
+prepareStateSnapshot :: Pregel -> Bool -> CheckpointTuple Value -> IO StateSnapshot
+prepareStateSnapshot graph live t = do
+  let checkpoint = tupleCheckpoint t
+      pending = fromMaybe [] (tuplePendingWrites t)
+      metadata = tupleMetadata t
+      ns = maybe "" unCheckpointNamespace (configNamespace (tupleConfig t))
+  restored <- channelsFromCheckpoint (pregelChannels graph) checkpoint (Just (pregelSaver graph)) (Just (tupleConfig t))
+  chans <- either throwIO pure restored
+  let channels = Map.fromList [(restoreName sp, c) | c@(SomeChannel sp) <- chans]
+      plan =
+        PlanInput
+          { planCheckpointId = unCheckpointId (checkpointId checkpoint)
+          , planParentNs = ns
+          , planStep = fromMaybe (-2) (metadataStep metadata) + 1
+          , planNodes = [(graphNodeName n, graphNodeTriggers n) | n <- pregelNodes graph]
+          , planVersions = checkpointChannelVersions checkpoint
+          , planVersionsSeen = checkpointVersionsSeen checkpoint
+          , planAvailable = maybe False channelIsAvailable . (`Map.lookup` channels)
+          , planSends = []
+          , planUpdated = checkpointUpdatedChannels checkpoint
+          , planTriggerToNodes = triggerMapOf graph
+          }
+      tasks = [withStored pending p | p <- prepareNextTasks plan]
+      finished p = not (null (twWrites (plannedWrites p)))
+      outputNames = case pregelOutput graph of
+        SelectOne c -> [c]
+        SelectMany cs -> cs
+  applied <-
+    if live && any finished tasks
+      then do
+        let versions = checkpointChannelVersions checkpoint
+        next <-
+          saverNextVersion (pregelSaver graph) (if Map.null versions then Nothing else Just (maximum (Map.elems versions)))
+            >>= either (throwIO . LoopSaverFailed) pure
+        result <-
+          either throwIO pure $
+            applyWrites
+              (const next)
+              channels
+              versions
+              (checkpointVersionsSeen checkpoint)
+              (triggerMapOf graph)
+              [WritesSource (plannedWrites p) | p <- tasks, finished p]
+        pure (applyChannels result)
+      else pure channels
+  values <- either throwIO pure (outputValues graph applied)
+  let remaining = [p | p <- tasks, not live || not (finished p)]
+      raisedBy p = interruptsOf pending (plannedId p)
+      snapshotTask p =
+        PregelTask
+          { pregelTaskId = plannedId p
+          , pregelTaskName = twName (plannedWrites p)
+          , pregelTaskPath = twPath (plannedWrites p)
+          , pregelTaskError = toException . ErrorCall . errorText <$> errorOf pending (plannedId p)
+          , pregelTaskInterrupts = raisedBy p
+          , pregelTaskState = Nothing
+          , pregelTaskResult = taskResult outputNames (twWrites (plannedWrites p))
+          }
+      waiting = concat [raisedBy p | p <- remaining]
+  pure
+    StateSnapshot
+      { stateSnapshotValues = values
+      , stateSnapshotNext = [twName (plannedWrites p) | p <- remaining]
+      , stateSnapshotConfig = runConfigOf (tupleConfig t)
+      , stateSnapshotMetadata = Just metadata
+      , stateSnapshotCreatedAt = Nothing
+      , stateSnapshotParentConfig = runConfigOf <$> tupleParentConfig t
+      , stateSnapshotTasks = map snapshotTask tasks
+      , stateSnapshotInterrupts = if live then waiting else concatMap raisedBy tasks
+      }
+  where
+    channelIsAvailable (SomeChannel sp) = channelAvailable (restoreChannel sp)
+    -- the writes of the task that the checkpoint stores, without the error, interrupt and resume writes
+    withStored pending p =
+      p
+        { plannedWrites =
+            (plannedWrites p)
+              { twWrites =
+                  [ (pendingChannel w, pendingValue w)
+                  | w <- pending
+                  , pendingTaskId w == plannedId p
+                  , pendingChannel w `notElem` [errorChannel, interruptChannel, resumeChannel]
+                  ]
+              }
+        }
+
+-- | The result of a task: its @return@ write when it has one, otherwise its writes to the output
+-- channels. A repeated write to one channel is reported as @{"$writes": [...]}@.
+taskResult :: [Text] -> [(Text, Value)] -> Maybe Value
+taskResult outputNames writes = case lookup returnChannel writes of
+  Just v -> Just v
+  Nothing
+    | null outputWrites -> Nothing
+    | otherwise -> Just (Aeson.toJSON (Map.fromList [(c, collapse vs) | (c, vs) <- grouped]))
+  where
+    outputWrites = [(c, v) | (c, v) <- writes, c `elem` outputNames]
+    grouped = Map.toList (Map.fromListWith (flip (<>)) [(c, [v]) | (c, v) <- outputWrites])
+    collapse [v] = v
+    collapse vs = Aeson.object ["$writes" Aeson..= vs]
+
+-- | The text of the error write a task recorded, if any.
+errorOf :: [PendingWrite Value] -> Text -> Maybe Value
+errorOf pending tid =
+  case [pendingValue w | w <- pending, pendingTaskId w == tid, pendingChannel w == errorChannel] of
+    [] -> Nothing
+    vs -> Just (last vs)
+
+-- | The message of a recorded error value.
+errorText :: Value -> String
+errorText (Aeson.String s) = Text.unpack s
+errorText v = show v
+
+-- | The interrupts a task raised, from its last @__interrupt__@ write.
+interruptsOf :: [PendingWrite Value] -> Text -> [Interrupt]
+interruptsOf pending tid =
+  case [pendingValue w | w <- pending, pendingTaskId w == tid, pendingChannel w == interruptChannel] of
+    [] -> []
+    vs -> case last vs of
+      Aeson.Array xs -> [Interrupt (entryValue e) (entryId e) Nothing | e <- toList xs]
+      _ -> []
+  where
+    entryValue (Aeson.Object o) = fromMaybe Aeson.Null (KeyMap.lookup "value" o)
+    entryValue v = v
+    entryId (Aeson.Object o) = case KeyMap.lookup "id" o of
+      Just (Aeson.String s) -> Just s
+      _ -> Nothing
+    entryId _ = Nothing
+
+-- | The run configuration that addresses a checkpoint.
+runConfigOf :: CheckpointConfig -> RunConfig
+runConfigOf config =
+  defaultRunConfig
+    { configConfigurable =
+        Map.fromList $
+          [ ("thread_id", ConfigText (unThreadId (configThreadId config)))
+          , ("checkpoint_ns", ConfigText (maybe "" unCheckpointNamespace (configNamespace config)))
+          ]
+            <> [("checkpoint_id", ConfigText (unCheckpointId i)) | Just i <- [configCheckpoint config]]
+    }
 
 -- | Run the node of a planned task and record its writes. A task that already has writes (handed
 -- back from the pending writes of the checkpoint) is not run again. An interrupt raised by the body

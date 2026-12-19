@@ -1,6 +1,10 @@
 module LangGraph.Pregel.GraphSpec (spec) where
 
+import Control.Exception (Exception (..), SomeException, throwIO, try)
 import Data.Aeson qualified as Aeson
+import LangGraph.Channels.BinaryOperatorAggregate (BinaryOperatorAggregate, newBinaryOperatorAggregate)
+import LangGraph.Types (PregelTask (..), StateSnapshot (..))
+import LangGraph.Types.Config (toCheckpointConfig)
 import Data.Aeson.Types qualified as Aeson
 import Data.Maybe (fromMaybe)
 import Data.Proxy (Proxy (..))
@@ -19,7 +23,15 @@ import LangGraph.Pregel.Graph
 import LangGraph.Pregel.IO (ChannelSelector (..))
 import LangGraph.Pregel.Loop (LoopInput (..))
 import LangGraph.Types (ChannelUpdate (..), Interrupt (..), StreamMode (..), Value)
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
+
+-- | The failure of the second node of the state test.
+newtype ConnectionError = ConnectionError String
+
+instance Show ConnectionError where
+  show (ConnectionError m) = m
+
+instance Exception ConnectionError
 
 -- | The tests of the compiled graph module.
 spec :: Spec
@@ -78,7 +90,52 @@ spec = describe "LangGraph.Pregel.Graph" $ do
       map fst (streamChunks result) `shouldBe` [StreamUpdates, StreamValues, StreamUpdates, StreamValues]
       lookup StreamValues (reverse (streamChunks result))
         `shouldBe` Just (Aeson.object ["inbox" Aeson..= (3 :: Int), "output" Aeson..= (4 :: Int)])
+  describe "getState" $
+    it "the live snapshot applies the write of the finished sibling" $ do
+      saver <- newSaver
+      let thread = rootConfig (ThreadId "state")
+          num n = Aeson.toJSON (n :: Int)
+          graph =
+            Pregel
+              { pregelNodes =
+                  [ GraphNode "one" ["input"] (\_ -> pure [("value", num 2)])
+                  , GraphNode "two" ["input"] (\_ -> throwIO (ConnectionError "I'm not good"))
+                  ]
+              , pregelChannels = [intChannel "input", additiveChannel "value"]
+              , pregelInput = SelectMany ["input", "value"]
+              , pregelOutput = SelectMany ["value"]
+              , pregelSaver = saver
+              , pregelEncode = encodeInt
+              , pregelInterruptBefore = Nothing
+              , pregelInterruptAfter = Nothing
+              }
+      failed <-
+        try (invoke graph (defaultInvokeOptions thread) (InputValue (Aeson.object ["input" Aeson..= num 0, "value" Aeson..= num 1])))
+          :: IO (Either SomeException InvokeResult)
+      case failed of
+        Left _ -> pure ()
+        Right _ -> expectationFailure "the second node should fail"
+      live <- getState graph thread
+      stateSnapshotValues live `shouldBe` Aeson.object ["value" Aeson..= num 3]
+      stateSnapshotNext live `shouldBe` ["two"]
+      let byName name = [t | t <- stateSnapshotTasks live, pregelTaskName t == name]
+      map pregelTaskResult (byName "one") `shouldBe` [Just (Aeson.object ["value" Aeson..= num 2])]
+      map (fmap show . pregelTaskError) (byName "two") `shouldBe` [Just "I'm not good"]
+      checkpointConfig <- maybe (fail "no checkpoint configuration") pure (toCheckpointConfig (stateSnapshotConfig live))
+      atCheckpoint <- getState graph checkpointConfig
+      stateSnapshotValues atCheckpoint `shouldBe` Aeson.object ["value" Aeson..= num 1]
+      stateSnapshotNext atCheckpoint `shouldBe` ["one", "two"]
   where
+    additiveChannel :: Text -> SomeChannel Value
+    additiveChannel name =
+      SomeChannel
+        ChannelRestoreSpec
+          { restoreName = name
+          , restoreChannel = newBinaryOperatorAggregate (+) Nothing :: BinaryOperatorAggregate Int
+          , restoreNeedsHistory = False
+          , restoreDecodeStored = decodeInt
+          , restoreDecodeWrite = fmap ChannelUpdateValue . decodeInt
+          }
     newSaver :: IO (CheckpointSaver Value)
     newSaver =
       withAllowlist (serdeTags (Proxy :: Proxy Value)) . memoryCheckpointSaver
