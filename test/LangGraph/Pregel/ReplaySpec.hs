@@ -2,7 +2,6 @@ module LangGraph.Pregel.ReplaySpec (spec) where
 
 import Data.Aeson qualified as Aeson
 import Data.IORef (modifyIORef, newIORef, readIORef, writeIORef)
-import Data.Maybe (fromMaybe)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import LangGraph.Channels.BinaryOperatorAggregate (BinaryOperatorAggregate, newBinaryOperatorAggregate)
@@ -80,7 +79,7 @@ spec = describe "LangGraph.Pregel.Replay" $ do
     tuples <- either (fail . show) pure found
     case tuples of
       newest : older : _ -> do
-        replay <- newReplayState (fromMaybe (error "no id") (configCheckpoint (tupleConfig newest)))
+        replay <- maybe (fail "no checkpoint identifier") newReplayState (configCheckpoint (tupleConfig newest))
         let ids = fmap (fmap (configCheckpoint . tupleConfig))
         first <- replayCheckpoint replay (pregelSaver graph) inner
         second <- replayCheckpoint replay (pregelSaver graph) inner

@@ -26,7 +26,11 @@ module LangGraph.Pregel.Loop
   , loopCheckpointConfig
   , loopMetadata
   , loopPendingWrites
+  , loopPendingSends
+  , savedSends
   , loopChannels
+  , loopSetTags
+  , loopSetAddressed
   , LoopInput (..)
   , FirstOptions (..)
   , isResuming
@@ -62,11 +66,13 @@ import Control.Exception (Exception, SomeException, throwIO, try)
 import Control.Monad (forM_, unless, when)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.KeyMap qualified as KeyMap
+import Data.Aeson.Key qualified as Key
 import Data.Foldable (toList)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.List (nub, sortOn)
 import Data.Map (Map)
 import Data.Map qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time (getCurrentTime)
@@ -102,14 +108,27 @@ import LangGraph.Pregel.Algo
   , TaskKey (..)
   , WritesSource (..)
   , applyWrites
+  , interruptIdsOf
+  , isResumeIdMap
   , prepareNextTasks
   , shouldInterrupt
   , taskIdentifier
   , taskNamespace
+  , taskPathText
   , taskResumeById
   , taskScratchpad
   )
-import LangGraph.Pregel.Constants (errorChannel, inputChannel, interruptChannel, nullTaskId, pushChannel, resumeChannel)
+import LangGraph.Pregel.Constants
+  ( errorChannel
+  , inputChannel
+  , interruptChannel
+  , noWritesChannel
+  , nullTaskId
+  , pushChannel
+  , resumeChannel
+  , tasksChannel
+  )
+import LangGraph.Pregel.Write (sendFromValue, sendValue)
 import LangGraph.Pregel.Start (RunStart, selectRunStart)
 import LangGraph.Interrupt (InterruptContext (..))
 import LangGraph.Interrupt qualified as Interrupts
@@ -124,7 +143,16 @@ import LangGraph.Pregel.IO
   , mapOutputValues
   )
 import LangGraph.Scratchpad (PregelScratchpad (..))
-import LangGraph.Types (Command, Durability (..), GraphError (..), Interrupt (..), PathSegment (..), Send (..), Value)
+import LangGraph.Types
+  ( Command (..)
+  , Durability (..)
+  , GraphError (..)
+  , Interrupt (..)
+  , PathSegment (..)
+  , ResumeValue (..)
+  , Send (..)
+  , Value
+  )
 
 -- | Where the loop stands, following the @status@ of @PregelLoop@ in @_loop.py@.
 data LoopStatus
@@ -172,7 +200,7 @@ instance Exception LoopError
 -- | The state of one run, as the Python @PregelLoop@ holds it.
 data PregelLoop = PregelLoop
   { plSaver :: CheckpointSaver Value
-  , plAddressed :: Bool
+  , plAddressed :: IORef Bool
   , plChannels :: IORef (Map Text (SomeChannel Value))
   , plEncode :: IORef (SomeChannel Value -> Maybe Value)
   , plTriggers :: IORef (Map Text [Text])
@@ -194,6 +222,8 @@ data PregelLoop = PregelLoop
   , plDurability :: IORef Durability
   , plInflight :: IORef (Maybe (MVar (Either SomeException (Either SaverError CheckpointConfig))))
   , plDeferred :: IORef Bool
+  , plSends :: IORef [Send Value]
+  , plTags :: IORef (Text -> [Text])
   }
 
 -- | Start a loop from the checkpoint of the thread and run the action with it. The latest checkpoint
@@ -216,8 +246,9 @@ withLoop options action = do
   let step = fromMaybe (-2) (metadataStep metadata) + 1
       ns = fromMaybe (CheckpointNamespace "") (configNamespace (loopConfig options))
   loop <-
-    PregelLoop (loopSaver options) (configCheckpoint (loopConfig options) /= Nothing)
-      <$> newIORef Map.empty
+    PregelLoop (loopSaver options)
+      <$> newIORef (configCheckpoint (loopConfig options) /= Nothing)
+      <*> newIORef Map.empty
       <*> newIORef (const Nothing)
       <*> newIORef Map.empty
       <*> newIORef (metadataRunId metadata)
@@ -238,6 +269,8 @@ withLoop options action = do
       <*> newIORef DurabilitySync
       <*> newIORef Nothing
       <*> newIORef False
+      <*> newIORef []
+      <*> newIORef (const [])
   action loop
 
 -- | The metadata of a thread that has no checkpoint: step @-2@, as @empty_checkpoint@ implies.
@@ -292,9 +325,25 @@ loopMetadata = readIORef . plMetadata
 loopPendingWrites :: PregelLoop -> IO [PendingWrite Value]
 loopPendingWrites = readIORef . plPending
 
+-- | The @Send@ packets waiting for the next step: the ones the checkpoint saved, the ones a
+-- @Command@ gave, and the ones the tasks of the last step wrote. They become push tasks.
+loopPendingSends :: PregelLoop -> IO [Send Value]
+loopPendingSends = readIORef . plSends
+
 -- | The channels of the loop, restored by 'loopFirst' and advanced by 'loopApply'.
 loopChannels :: PregelLoop -> IO (Map Text (SomeChannel Value))
 loopChannels = readIORef . plChannels
+
+-- | Tell the loop the tags of each node, by node name, so the @*@ breakpoints skip the tasks that
+-- carry the hidden tag. Without it no task has a tag.
+loopSetTags :: PregelLoop -> (Text -> [Text]) -> IO ()
+loopSetTags loop = writeIORef (plTags loop)
+
+-- | Say whether the run addresses a checkpoint identifier it must replay. 'withLoop' sets it from
+-- the configuration; a subgraph of a replayed run loads its checkpoint by identifier and is not a
+-- replay of its own, so its caller clears it before 'loopFirst'.
+loopSetAddressed :: PregelLoop -> Bool -> IO ()
+loopSetAddressed loop = writeIORef (plAddressed loop)
 
 -- | The input of a run.
 data LoopInput
@@ -339,9 +388,13 @@ isResuming hasCheckpoint input runId stored =
     InputValue _ -> runId /= Nothing && runId == stored
 
 -- | Start the run on the loaded checkpoint, following @_first@. The channels are restored from the
--- checkpoint. A resume marks every current channel version as seen by @__interrupt__@. Otherwise the
--- input is mapped to writes, applied as the @__input__@ task, and saved as an input checkpoint. The
--- result is the start the run took; replaying an addressed checkpoint is not handled here.
+-- checkpoint. A @Command@ stores all its writes under the null task: the @branch:to:<node>@ and
+-- @Send@ writes of its @goto@, its resume, and the writes of its @update@. Every null-task write
+-- the checkpoint holds is then applied before the first step, as the Python @_first@ does, and a
+-- @Send@ among them becomes a pending push task. A resume marks every current channel version as
+-- seen by @__interrupt__@. Otherwise the input is mapped to writes, applied as the @__input__@
+-- task, and saved as an input checkpoint. An addressed checkpoint is forked first (see the replay
+-- start of 'selectRunStart'). The result is the start the run took.
 loopFirst :: PregelLoop -> FirstOptions -> IO RunStart
 loopFirst loop options = do
   checkpoint <- readIORef (plCheckpoint loop)
@@ -353,10 +406,39 @@ loopFirst loop options = do
   writeIORef (plEncode loop) (firstEncode options)
   writeIORef (plTriggers loop) (firstTriggerToNodes options)
   writeIORef (plRunId loop) (firstRunId options)
+  writeIORef (plSends loop) (savedSends checkpoint)
+  addressed <- readIORef (plAddressed loop)
   let hasCheckpoint = not (Map.null (checkpointChannelVersions checkpoint))
       resuming = isResuming hasCheckpoint (firstInput options) (firstRunId options) (metadataRunId metadata)
   writeIORef (plResuming loop) resuming
-  when (hasCheckpoint && plAddressed loop) $ loopFork loop (firstRunId options)
+  when (hasCheckpoint && addressed) $ loopFork loop (firstRunId options)
+  -- a command is stored under the null task, where the tasks read its resume
+  case firstInput options of
+    InputCommand command -> do
+      written <- either (throwIO . LoopFailed) pure (mapCommand command)
+      waiting <- readIORef (plPending loop)
+      either throwIO pure (checkResume waiting (commandResume command))
+      let plainValue w = case commandWriteValue w of
+            SendWrite s -> sendValue s
+            PlainWrite v -> v
+          others = [(commandWriteChannel w, plainValue w) | w <- written, commandWriteChannel w /= resumeChannel]
+          -- every identifier of a resume by identifier goes in the one write, so none is lost
+          resumes = case commandResume command of
+            Nothing -> []
+            Just (ResumeOne v) -> [(resumeChannel, v)]
+            Just (ResumeById m) -> [(resumeChannel, Aeson.Object (KeyMap.fromList [(Key.fromText i, v) | (i, v) <- Map.toList m]))]
+      loopPutWrites loop (PutWritesOptions {putFinalize = const id, putEmitOutput = \_ _ -> pure ()}) nullTaskId (others <> resumes)
+    _ -> pure ()
+  -- apply the null-task writes the checkpoint holds, as a task of the input channel would
+  pending <- readIORef (plPending loop)
+  let nullWrites = [(pendingChannel w, pendingValue w) | w <- pending, pendingTaskId w == nullTaskId]
+  unless (null nullWrites) $ do
+    updatedBefore <- checkpointUpdatedChannels <$> readIORef (plCheckpoint loop)
+    loopApply loop [WritesSource (PregelTaskWrites [] inputChannel nullWrites [])]
+    -- the channels the step before updated still trigger their nodes: the narrowed plan keeps them
+    modifyIORef' (plCheckpoint loop) $ \held ->
+      held {checkpointUpdatedChannels = nub <$> ((<>) <$> updatedBefore <*> checkpointUpdatedChannels held)}
+    modifyIORef' (plSends loop) (<> sendsOf nullWrites)
   if resuming
     then do
       held <- readIORef (plCheckpoint loop)
@@ -366,15 +448,6 @@ loopFirst loop options = do
           { checkpointVersionsSeen =
               Map.insert interruptChannel (checkpointChannelVersions held) (checkpointVersionsSeen held)
           }
-      case firstInput options of
-        InputCommand command -> do
-          written <- either (throwIO . LoopFailed) pure (mapCommand command)
-          -- the resume of a command is stored under the null task, where the tasks read it
-          let resumes = [(resumeChannel, v) | w <- written, commandWriteChannel w == resumeChannel, PlainWrite v <- [commandWriteValue w]]
-          waiting <- readIORef (plPending loop)
-          either throwIO pure (checkResume waiting (map snd resumes))
-          loopPutWrites loop (PutWritesOptions {putFinalize = const id, putEmitOutput = \_ _ -> pure ()}) nullTaskId resumes
-        _ -> pure ()
     else case firstInput options of
       InputValue value -> do
         mapped <- either (throwIO . LoopFailed) pure (mapInput (firstInputChannels options) value)
@@ -383,9 +456,19 @@ loopFirst loop options = do
           loopSaveCheckpoint loop SourceInput
       _ -> pure ()
   writeIORef (plStatus loop) StatusPending
-  pure (selectRunStart hasCheckpoint (plAddressed loop) resuming)
+  pure (selectRunStart hasCheckpoint addressed resuming)
   where
     nameOf (SomeChannel spec) = restoreName spec
+
+-- | The @Send@ packets among writes: the writes to the task channel.
+sendsOf :: [(Text, Value)] -> [Send Value]
+sendsOf ws = [s | (c, v) <- ws, c == tasksChannel, Just s <- [sendFromValue v]]
+
+-- | The @Send@ packets a checkpoint saved with its channel values, under the task channel.
+savedSends :: Checkpoint Value -> [Send Value]
+savedSends checkpoint = case Map.lookup tasksChannel (checkpointValues checkpoint) of
+  Just (Aeson.Array xs) -> mapMaybe sendFromValue (toList xs)
+  _ -> []
 
 -- | Fork the addressed checkpoint before the replayed execution writes anything, following the
 -- replay branch of @_first@: the cached @__resume__@ writes of the addressed checkpoint are dropped
@@ -482,6 +565,10 @@ afterTick :: PregelLoop -> AfterTickOptions -> IO ()
 afterTick loop options = do
   tasks <- readIORef (plTasks loop)
   loopApply loop [WritesSource (plannedWrites t) | t <- tasks]
+  -- the Send packets of the step are the push tasks of the next one; the ones this step ran are spent
+  writeIORef
+    (plSends loop)
+    (sendsOf (concatMap (twWrites . plannedWrites) (sortOn (taskPathText . take 3 . twPath . plannedWrites) tasks)))
   encode <- readIORef (plEncode loop)
   channels <- readIORef (plChannels loop)
   let reader name = maybe (Left EmptyChannel) Right (Map.lookup name channels >>= encode)
@@ -495,11 +582,12 @@ afterTick loop options = do
   writeIORef (plPending loop) []
   loopSaveCheckpoint loop SourceLoop
   checkpoint <- readIORef (plCheckpoint loop)
+  tagsOf <- readIORef (plTags loop)
   let seen = Map.findWithDefault Map.empty interruptChannel (checkpointVersionsSeen checkpoint)
       breaks = case afterInterruptAfter options of
         Nothing -> []
         Just selector ->
-          shouldInterrupt (checkpointChannelVersions checkpoint) seen selector (twName . plannedWrites) (const []) tasks
+          shouldInterrupt (checkpointChannelVersions checkpoint) seen selector (twName . plannedWrites) (tagsOf . twName . plannedWrites) tasks
   unless (null breaks) $ do
     writeIORef (plStatus loop) StatusInterruptAfter
     writeIORef (plResuming loop) False
@@ -517,8 +605,10 @@ data PutWritesOptions = PutWritesOptions
 
 -- | Record the writes of a task, following @put_writes@ of @_loop.py@. A call without writes does
 -- nothing. When every write goes to a special channel (see 'writesIdxMap') the last write to each
--- channel wins. A write to a channel the loop does not track and that is not a special channel is
--- skipped. The writes get their final form from 'putFinalize'. The entries of the task replace its
+-- channel wins, kept at the position of the first write to that channel, as a Python dict keeps
+-- it. A write to a channel the loop does not track and that is not a special channel is skipped;
+-- the task channel and the no-writes marker are tracked. The writes get their final form from
+-- 'putFinalize'. The entries of the task replace its
 -- earlier ones, except that the null task only replaces its entries on special channels. Unless the
 -- durability is @exit@, the writes are submitted to the saver against the checkpoint the loop holds.
 -- The task output chunk is emitted once with 'putEmitOutput'.
@@ -530,7 +620,7 @@ loopPutWrites loop options taskId writes0 =
         deduped
           | all (special . fst) writes0 = lastWins writes0
           | otherwise = writes0
-        tracked (c, _) = special c || Map.member c channels
+        tracked (c, _) = special c || Map.member c channels || c == tasksChannel || c == noWritesChannel
         writes = [(c, putFinalize options c v) | (c, v) <- filter tracked deduped]
         stale w
           | taskId == nullTaskId = pendingTaskId w == taskId && special (pendingChannel w)
@@ -545,13 +635,8 @@ loopPutWrites loop options taskId writes0 =
       saverPutWrites (plSaver loop) target writes taskId "" >>= either (throwIO . LoopSaverFailed) pure
     putEmitOutput options taskId writes
   where
-    -- keep the last write of each channel, at the position of that last write
-    lastWins ws = reverse (go Set.empty (reverse ws))
-      where
-        go _ [] = []
-        go seen (w : rest)
-          | fst w `Set.member` seen = go seen rest
-          | otherwise = w : go (Set.insert (fst w) seen) rest
+    -- keep the last write of each channel, at the position of the first write to that channel
+    lastWins ws = [(c, v) | c <- nub (map fst ws), Just v <- [lookup c (reverse ws)]]
 
 -- | Record the failure of a task, following the error write of @put_writes@ in @_loop.py@: the error
 -- is stored as an @__error__@ write of the task, next to the committed writes of the tasks that
@@ -678,6 +763,8 @@ tick loop options = do
       metadata <- readIORef (plMetadata loop)
       pending <- readIORef (plPending loop)
       triggers <- readIORef (plTriggers loop)
+      sends <- readIORef (plSends loop)
+      tagsOf <- readIORef (plTags loop)
       let plan =
             PlanInput
               { planCheckpointId = unCheckpointId (checkpointId checkpoint)
@@ -687,7 +774,7 @@ tick loop options = do
               , planVersions = checkpointChannelVersions checkpoint
               , planVersionsSeen = checkpointVersionsSeen checkpoint
               , planAvailable = maybe False availableOf . (`Map.lookup` channels)
-              , planSends = tickSends options channels
+              , planSends = tickSends options channels <> sends
               , planUpdated = checkpointUpdatedChannels checkpoint
               , planTriggerToNodes = triggers
               }
@@ -710,7 +797,7 @@ tick loop options = do
               breaks = case tickInterruptBefore options of
                 Nothing -> []
                 Just selector ->
-                  shouldInterrupt (checkpointChannelVersions checkpoint) seen selector (twName . plannedWrites) (const []) tasks'
+                  shouldInterrupt (checkpointChannelVersions checkpoint) seen selector (twName . plannedWrites) (tagsOf . twName . plannedWrites) tasks'
           unless (null breaks) $ do
             writeIORef (plStatus loop) StatusInterruptBefore
             throwIO (GraphError (GraphInterrupt []))
@@ -743,13 +830,27 @@ loopSaveCheckpoint loop source = do
   parent <- readIORef (plConfig loop)
   base <- readIORef (plBaseVersions loop)
   runId <- readIORef (plRunId loop)
+  sends <- readIORef (plSends loop)
   newId <- newCheckpointId (Just step)
   now <- getCurrentTime
-  let saved =
+  let held = checkpointChannelVersions checkpoint
+  -- the pending Send packets are saved with the channel values, under the task channel, which has a
+  -- version of its own so the saver stores its value
+  sendVersions <-
+    if null sends
+      then pure (Map.delete tasksChannel held)
+      else do
+        next <-
+          saverNextVersion (plSaver loop) (if Map.null held then Nothing else Just (maximum (Map.elems held)))
+            >>= either (throwIO . LoopSaverFailed) pure
+        pure (Map.insert tasksChannel next held)
+  let sendValues = [(tasksChannel, Aeson.toJSON (map sendValue sends)) | not (null sends)]
+      saved =
         checkpoint
           { checkpointId = newId
           , checkpointTimestamp = now
-          , checkpointValues = Map.mapMaybe encode channels
+          , checkpointValues = Map.mapMaybe encode channels <> Map.fromList sendValues
+          , checkpointChannelVersions = sendVersions
           }
       versions = checkpointChannelVersions saved
       fresh = Map.filterWithKey (\k v -> Map.lookup k base /= Just v) versions
@@ -803,8 +904,11 @@ awaitSave loop = do
       Right (Left failure) -> throwIO (LoopSaverFailed failure)
       Right (Right _) -> pure ()
 
--- | Finish the run: wait for a running @async@ save, and under durability @exit@ save the checkpoint
--- the loop holds, once, with the parent the run started from. It does nothing when nothing is waiting.
+-- | Finish the run, whether it ended, paused or failed, following @__exit__@ of @_loop.py@: wait
+-- for a running @async@ save, and under durability @exit@ save the checkpoint the loop holds, once,
+-- with the parent the run started from, and then the pending writes the loop kept in memory (the
+-- interrupt and resume writes of a paused task, the committed writes of the finished tasks of a
+-- failed step) against that checkpoint. It does nothing when nothing is waiting.
 loopExit :: PregelLoop -> IO ()
 loopExit loop = do
   awaitSave loop
@@ -820,6 +924,20 @@ loopExit loop = do
     config <- saverPut (plSaver loop) parent checkpoint metadata fresh >>= either (throwIO . LoopSaverFailed) pure
     writeIORef (plConfig loop) config
     writeIORef (plBaseVersions loop) versions
+  mode <- readIORef (plDurability loop)
+  when (mode == DurabilityExit) $ do
+    pending <- readIORef (plPending loop)
+    config <- readIORef (plConfig loop)
+    checkpoint <- readIORef (plCheckpoint loop)
+    let target = config {configCheckpoint = Just (checkpointId checkpoint)}
+    forM_ (nub (map pendingTaskId pending)) $ \taskId ->
+      saverPutWrites
+        (plSaver loop)
+        target
+        [(pendingChannel w, pendingValue w) | w <- pending, pendingTaskId w == taskId]
+        taskId
+        ""
+        >>= either (throwIO . LoopSaverFailed) pure
 
 -- | What a task needs to ask questions: its scratchpad, whose resume slot holds the answers the
 -- stored writes carry, the context its node calls the interrupt action with, and the answers the
@@ -888,18 +1006,26 @@ waitingInterruptIds pending =
     entryId _ = Nothing
 
 -- | Refuse a resume that cannot be applied: a @null@ answer, or a bare answer while several
--- interrupts wait, which would not say which one it answers.
-checkResume :: [PendingWrite Value] -> [Value] -> Either LoopError ()
-checkResume pending resumes = do
-  when (any hasNull resumes) (Left LoopNullResume)
+-- interrupts wait, which would not say which one it answers. A value that is a JSON object is a
+-- bare answer unless all its keys are the identifiers of waiting interrupts, so a structured
+-- answer such as @{"approved": true}@ is a plain answer and an object with a @null@ field is not
+-- a @null@ answer.
+checkResume :: [PendingWrite Value] -> Maybe ResumeValue -> Either LoopError ()
+checkResume _ Nothing = Right ()
+checkResume pending (Just resume) = do
+  when hasNull (Left LoopNullResume)
   let waiting = waitingInterruptIds pending
-  when (length waiting > 1 && any bare resumes) (Left (LoopAmbiguousResume [i | Just i <- waiting]))
+  when (length waiting > 1 && bare) (Left (LoopAmbiguousResume [i | Just i <- waiting]))
   where
-    hasNull Aeson.Null = True
-    hasNull (Aeson.Object o) = any (== Aeson.Null) (KeyMap.elems o)
-    hasNull _ = False
-    bare (Aeson.Object _) = False
-    bare _ = True
+    ids = interruptIdsOf pending
+    hasNull = case resume of
+      ResumeOne Aeson.Null -> True
+      ResumeOne v@(Aeson.Object o) -> isResumeIdMap ids v && any (== Aeson.Null) (KeyMap.elems o)
+      ResumeOne _ -> False
+      ResumeById m -> any (== Aeson.Null) (Map.elems m)
+    bare = case resume of
+      ResumeOne v -> not (isResumeIdMap ids v)
+      ResumeById _ -> False
 
 -- | Persist the @__interrupt__@ write of a task, next to the answers it already consumed.
 persistInterrupt :: PregelLoop -> PlannedTask -> TaskInterrupts -> [Interrupt] -> IO ()

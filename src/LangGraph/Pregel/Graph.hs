@@ -9,12 +9,15 @@
 -- or substantial portions of the software. The software is provided "as is",
 -- without warranty of any kind.
 --
+{-# LANGUAGE PatternSynonyms #-}
+
 -- | The compiled graph and its public operations: invoke, stream, state, history and update.
 module LangGraph.Pregel.Graph
   ( RunStart (..)
   , selectRunStart
   , NodeContext (..)
   , GraphNode (..)
+  , pattern GraphNode
   , StreamLink (..)
   , subgraphNamespace
   , runSubgraph
@@ -26,6 +29,7 @@ module LangGraph.Pregel.Graph
   , StreamOptions (..)
   , StreamResult (..)
   , stream
+  , streamTo
   , SubgraphStreamResult (..)
   , streamSubgraphs
   , StateOptions (..)
@@ -44,12 +48,13 @@ module LangGraph.Pregel.Graph
   ) where
 
 import Control.Exception (ErrorCall (..), SomeException, fromException, throwIO, toException, try)
-import Control.Monad (forM_, unless, when)
+import Control.Monad (unless, when)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.KeyMap qualified as KeyMap
-import Data.Foldable (toList)
-import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
+import Data.Foldable (for_, toList)
+import Data.IORef (IORef, atomicModifyIORef',modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (find, nub, sort)
+import Data.Maybe (isJust, isNothing)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe)
@@ -57,6 +62,9 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Time (getCurrentTime)
+import Data.Traversable (for)
+import LangGraph.Cache.Base (Cache, Namespace (..))
+import LangGraph.Cache.Key (cacheLookup, cacheStore)
 import LangGraph.Checkpoint.Id (newCheckpointId)
 import LangGraph.Channels.Base (channelAvailable)
 import LangGraph.Channels.Checkpoint (ChannelRestoreSpec (..), SomeChannel (..), channelsFromCheckpoint)
@@ -85,7 +93,7 @@ import LangGraph.Pregel.Algo
   , applyWrites
   , prepareNextTasks
   )
-import LangGraph.Pregel.Constants (namespaceEnd, namespaceSeparator, errorChannel, interruptChannel, resumeChannel, returnChannel)
+import LangGraph.Pregel.Constants (errorChannel, hiddenTag, interruptChannel, namespaceEnd, namespaceSeparator, resumeChannel, returnChannel)
 import LangGraph.Pregel.Debug
   ( debugEvent
   , mapDebugCheckpoint
@@ -106,6 +114,7 @@ import LangGraph.Pregel.Loop
   , LoopInput
   , LoopError (..)
   , LoopOptions (..)
+  , LoopStatus (..)
   , PregelLoop
   , PutWritesOptions (..)
   , TaskInterrupts (..)
@@ -113,29 +122,42 @@ import LangGraph.Pregel.Loop
   , TickOptions (..)
   , afterTick
   , loopChannels
+  , loopCheckpoint
   , loopCheckpointConfig
+  , loopMetadata
+  , loopPendingWrites
+  , loopStatus
   , loopStep
   , loopExit
-  , loopFailTask
   , loopFirst
-  , loopInterrupt
   , loopPutWrites
   , loopRaiseOutOfSteps
+  , loopSetAddressed
   , loopSetDurability
+  , loopSetTags
   , loopSetTaskWrites
   , loopTaskInterrupts
   , loopTasks
+  , savedSends
   , tick
   , withLoop
   )
+import LangGraph.Pregel.Executor (withBackgroundExecutor)
+import LangGraph.Pregel.Node (NodeResult (NodeUpdate))
+import LangGraph.Pregel.Replay (ReplayState, newReplayState, replayCheckpoint)
+import LangGraph.Pregel.Runner (PregelExecutableTask (..), newPregelRunner)
+import LangGraph.Pregel.Runner qualified as Runner
 import LangGraph.Pregel.Start (RunStart (..), selectRunStart)
 import LangGraph.Types
-  ( ConfigValue (..)
+  ( CachePolicy (..)
+  , ConfigValue (..)
   , Durability (..)
   , GraphError (..)
   , Interrupt (..)
   , PregelTask (..)
-  , RunConfig (configConfigurable)
+  , RetryPolicy
+  , RunConfig (configConfigurable, configTags)
+  , Send (..)
   , StateSnapshot (..)
   , StreamMode (..)
   , TaskState (..)
@@ -158,6 +180,14 @@ data NodeContext = NodeContext
   , -- | Where a subgraph run by this task sends its chunks: the namespace of the child, which is
     -- the namespace of the parent followed by the node name, and the sink of the whole run.
     nodeStream :: StreamLink
+  , -- | The argument of the @Send@ that made this task, 'Nothing' for a task a channel triggered.
+    nodeSend :: Maybe Value
+  , -- | The options of the running graph. A subgraph run by this task inherits its recursion
+    -- limit, durability and cache.
+    nodeRun :: InvokeOptions
+  , -- | The replay state of the run when it replays a checkpoint, which a subgraph reads to load
+    -- the checkpoint it had before the replayed point.
+    nodeReplay :: Maybe ReplayState
   }
 
 -- | The link between a running graph and the stream it feeds: the namespace its chunks carry, the
@@ -188,22 +218,46 @@ subgraphNamespace taskNs name n
 runSubgraph :: Pregel -> NodeContext -> LoopInput -> IO InvokeResult
 runSubgraph sub context input = do
   config <- nodeSubgraphConfig context
+  let childOptions =
+        (nodeRun context)
+          { invokeConfig = config
+          , invokeMode = StreamValues
+          , invokeRunId = Nothing
+          , invokeReplay = nodeReplay context
+          }
   (output, _, interrupts) <-
-    runGraphIn (nodeStream context) sub {pregelSaver = nodeSaver context} (defaultInvokeOptions config) input
+    runGraphIn (nodeStream context) sub {pregelSaver = nodeSaver context} childOptions input
   unless (null interrupts) $
     throwIO (GraphError (GraphInterrupt interrupts))
   pure InvokeResult {invokeValue = output, invokeInterrupts = interrupts}
 
--- | A node of the graph: its name, the channels it subscribes to, and its body, which returns the
--- writes of the task as pairs of channel and value.
-data GraphNode = GraphNode
+-- | A node of the graph: its name, the channels it subscribes to, its body, which returns the
+-- writes of the task as pairs of channel and value, its tags, its retry policies and its cache
+-- policy. The 'GraphNode' pattern builds a node with no tag, no retry policy and no cache policy.
+data GraphNode = MkGraphNode
   { -- | The name of the node.
     graphNodeName :: Text
   , -- | The channels whose new versions trigger the node.
     graphNodeTriggers :: [Text]
   , -- | The body of the node.
     graphNodeBody :: NodeContext -> IO [(Text, Value)]
+  , -- | The tags of the node. A task of a node that carries the hidden tag is left out of the
+    -- @*@ breakpoints, of the @updates@ chunks and of the @task@ debug events.
+    graphNodeTags :: [Text]
+  , -- | The retry policies of the node, tried in order when its body fails; none means one attempt.
+    graphNodeRetryPolicies :: [RetryPolicy]
+  , -- | The cache policy of the node. It takes effect when the run options hold a cache.
+    graphNodeCachePolicy :: Maybe CachePolicy
   }
+
+-- | A node from its name, its trigger channels and its body, with no tag, no retry policy and no
+-- cache policy.
+pattern GraphNode :: Text -> [Text] -> (NodeContext -> IO [(Text, Value)]) -> GraphNode
+pattern GraphNode name triggers body <- MkGraphNode name triggers body _ _ _
+  where
+    GraphNode name triggers body = MkGraphNode name triggers body [] [] Nothing
+
+{-# COMPLETE GraphNode #-}
 
 -- | A compiled graph: its nodes, channels, input and output channels, saver and breakpoints.
 data Pregel = Pregel
@@ -245,9 +299,15 @@ data InvokeOptions = InvokeOptions
     invokeDurability :: Durability
   , -- | The run identifier, compared with the one of the stored checkpoint.
     invokeRunId :: Maybe Text
+  , -- | The cache of task writes, for the nodes that have a cache policy; 'Nothing' for none.
+    invokeCache :: Maybe (Cache [(Text, Value)])
+  , -- | The replay state a subgraph of a replayed run receives from its parent; 'Nothing' for a
+    -- root run, which makes its own when it replays an addressed checkpoint.
+    invokeReplay :: Maybe ReplayState
   }
 
--- | The default options for a thread: mode @values@, a recursion limit of @25@ and durability @sync@.
+-- | The default options for a thread: mode @values@, a recursion limit of @25@, durability @sync@
+-- and no cache.
 defaultInvokeOptions :: CheckpointConfig -> InvokeOptions
 defaultInvokeOptions config =
   InvokeOptions
@@ -256,6 +316,8 @@ defaultInvokeOptions config =
     , invokeRecursionLimit = 25
     , invokeDurability = DurabilitySync
     , invokeRunId = Nothing
+    , invokeCache = Nothing
+    , invokeReplay = Nothing
     }
 
 -- | The result of an invocation.
@@ -307,6 +369,16 @@ stream graph options input = do
   (_, chunks, interrupts) <- runGraph graph (streamRun options) (streamModes options) input
   pure (StreamResult chunks interrupts)
 
+-- | Run the graph and hand every chunk to the sink as the run advances, instead of returning the
+-- list when the run ends. The sink receives the namespace of the graph that produced the chunk
+-- (the empty namespace for this graph, the path of node names for a subgraph), the mode and the
+-- chunk, in event order, and the result is the interrupts of a run that paused. Failures other
+-- than an interrupt are thrown, after the chunks already sent.
+streamTo :: Pregel -> StreamOptions -> ([Text] -> StreamMode -> Value -> IO ()) -> LoopInput -> IO [Interrupt]
+streamTo graph options sink input = do
+  (_, _, interrupts) <- runGraphIn (StreamLink [] (streamModes options) sink) graph (streamRun options) input
+  pure interrupts
+
 -- | The chunks of a run streamed with @subgraphs=True@: each chunk carries the namespace of its
 -- graph, and the interrupts of a run that paused.
 data SubgraphStreamResult = SubgraphStreamResult
@@ -337,13 +409,26 @@ runGraph graph options modes = runGraphIn (StreamLink [] modes (\_ _ _ -> pure (
 -- | The run of a graph under a stream link: the final output, the chunks of this graph in event
 -- order, and the interrupts. The chunks are also sent to the sink of the link with its namespace.
 runGraphIn :: StreamLink -> Pregel -> InvokeOptions -> LoopInput -> IO (Value, [(StreamMode, Value)], [Interrupt])
-runGraphIn link graph options input =
-  withLoop (LoopOptions (pregelSaver graph) (invokeConfig options) (invokeRecursionLimit options)) $ \loop -> do
+runGraphIn link graph options input = do
+  -- a subgraph of a replayed run loads the checkpoint it had before the replayed point
+  (config0, fromReplay) <- case invokeReplay options of
+    Nothing -> pure (invokeConfig options, False)
+    Just replay -> do
+      found <- replayCheckpoint replay (pregelSaver graph) (invokeConfig options)
+      pure $ case found of
+        Right (Just t) -> (tupleConfig t, True)
+        _ -> (invokeConfig options, False)
+  withLoop (LoopOptions (pregelSaver graph) config0 (invokeRecursionLimit options)) $ \loop -> do
     chunks <- newIORef []
+    replayRef <- newIORef (invokeReplay options)
+    cachedRef <- newIORef Set.empty
     let emit mode chunk = when (mode `elem` linkModes link) $ do
           modifyIORef' chunks (<> [(mode, chunk)])
           linkEmit link (linkNamespace link) mode chunk
     loopSetDurability loop (invokeDurability options)
+    loopSetTags loop tagsOf
+    -- the subgraph loads its checkpoint by identifier and continues it: it is not a replay of its own
+    when fromReplay (loopSetAddressed loop False)
     let first =
           FirstOptions
             { firstInput = input
@@ -364,26 +449,27 @@ runGraphIn link graph options input =
                 EventTask planned -> do
                   step <- loopStep loop
                   channels <- loopChannels loop
-                  exe <- plannedExecutable defaultRunConfig (taskInput channels planned) [] planned
+                  exe <- plannedExecutable (configOf (twName (plannedWrites planned))) (taskInput graph channels planned) [] planned
                   mapM_ (emit StreamDebug . debugEvent "task" step) (mapDebugTasks [exe])
                 EventCachedWrites _ -> pure ()
             }
         debugOn = StreamDebug `elem` linkModes link
-        taskInput channels planned =
-          fromMaybe Aeson.Null $
-            case twTriggers (plannedWrites planned) of
-              c : _ -> Map.lookup c channels >>= pregelEncode graph
-              [] -> Nothing
+        configOf name = defaultRunConfig {configTags = tagsOf name}
         -- the checkpoint event of the checkpoint the loop holds, read back from the saver so that it
-        -- agrees with the history entry of the same checkpoint
+        -- agrees with the history entry of the same checkpoint; when the saver does not hold it yet
+        -- (durability exit, or a save still running) it describes the checkpoint the loop holds
         emitCheckpoint = do
           config <- loopCheckpointConfig loop
           found <- saverGetTuple (pregelSaver graph) config
           planned <- loopTasks loop
           channels <- loopChannels loop
+          held <- loopCheckpoint loop
+          metadata <- loopMetadata loop
+          pending <- loopPendingWrites loop
+          let step m = fromMaybe (-1) (metadataStep m)
           case (found, outputValues graph channels) of
-            (Right (Just t), Right values) ->
-              emit StreamDebug . debugEvent "checkpoint" (fromMaybe (-1) (metadataStep (tupleMetadata t))) $
+            (Right (Just t), Right values) | checkpointId (tupleCheckpoint t) == checkpointId held ->
+              emit StreamDebug . debugEvent "checkpoint" (step (tupleMetadata t)) $
                 mapDebugCheckpoint
                   (pregelOutput graph)
                   (runConfigOf (tupleConfig t))
@@ -391,6 +477,16 @@ runGraphIn link graph options input =
                   values
                   (Just (tupleMetadata t))
                   (fromMaybe [] (tuplePendingWrites t))
+                  planned
+            (Right _, Right values) ->
+              emit StreamDebug . debugEvent "checkpoint" (step metadata) $
+                mapDebugCheckpoint
+                  (pregelOutput graph)
+                  (runConfigOf config {configCheckpoint = Just (checkpointId held)})
+                  (if isJust (configCheckpoint config) then Just (runConfigOf config) else Nothing)
+                  values
+                  (Just metadata)
+                  pending
                   planned
             _ -> pure ()
         afterOpts =
@@ -405,38 +501,59 @@ runGraphIn link graph options input =
           if more
             then do
               tasks <- loopTasks loop
-              mapM_ (runTask loop graph (invokeConfig options) link) tasks
+              -- the tasks the checkpoint holds the writes of are not run again
+              runStep loop graph options link replayRef cachedRef [t | t <- tasks, null (twWrites (plannedWrites t))]
               done <- loopTasks loop
+              cached <- readIORef cachedRef
               when debugOn $ do
                 step <- loopStep loop
                 channels <- loopChannels loop
                 exes <-
                   mapM
-                    (\p -> (\e -> (e, twWrites (plannedWrites p))) <$> plannedExecutable defaultRunConfig (taskInput channels p) [] p)
+                    ( \p ->
+                        (\e -> (e, twWrites (plannedWrites p)))
+                          <$> plannedExecutable (configOf (twName (plannedWrites p))) (taskInput graph channels p) [] p
+                    )
                     done
                 mapM_ (emit StreamDebug . debugEvent "task_result" step) (mapDebugTaskResults (pregelOutput graph) exes)
               mapM_ (emit StreamUpdates) $
                 mapOutputUpdates
                   (pregelOutput graph)
-                  [OutputTask (twName w) False False (twWrites w) | t <- done, let w = plannedWrites t]
+                  [ OutputTask (twName w) (hiddenTag `elem` tagsOf (twName w)) (plannedId t `Set.member` cached) (twWrites w)
+                  | t <- done
+                  , let w = plannedWrites t
+                  ]
               afterTick loop afterOpts
               go
             else do
               -- the last saved checkpoint has no task; it is streamed before a recursion error
               when debugOn emitCheckpoint
               loopRaiseOutOfSteps loop
-    outcome <- try (loopFirst loop first >> go) :: IO (Either LangGraphError ())
-    loopExit loop
+        -- a run that replays an addressed checkpoint hands its subgraphs a replay state
+        start = do
+          began <- loopFirst loop first
+          when (began == StartReplay && isNothing (invokeReplay options)) $
+            for_ (configCheckpoint (invokeConfig options)) $ \cid ->
+              newReplayState cid >>= writeIORef replayRef . Just
+    outcome <- try (start >> go) :: IO (Either SomeException ())
+    -- the loop exits whether the run ended, paused or failed: a save still running is awaited and,
+    -- under durability exit, the checkpoint and the pending writes are saved now
+    exited <- try (loopExit loop) :: IO (Either SomeException ())
     interrupts <- case outcome of
-      Right () -> pure []
-      Left (GraphError (GraphInterrupt raised)) -> pure raised
-      Left err -> throwIO err
+      Right () -> either throwIO (const (pure [])) exited
+      Left err -> case raisedInterrupts err of
+        Just raised -> do
+          status <- loopStatus loop
+          when (debugOn && status == StatusInterruptAfter) emitCheckpoint
+          either throwIO (const (pure raised)) exited
+        Nothing -> throwIO err
     channels <- loopChannels loop
     output <- either throwIO pure (outputValues graph channels)
     collected <- readIORef chunks
     pure (output, collected, interrupts)
   where
     triggerMap = triggerMapOf graph
+    tagsOf name = maybe [] graphNodeTags (find ((== name) . graphNodeName) (pregelNodes graph))
 
 -- | The JSON form of the values read from the output channels.
 channelValuesJson :: ChannelValues -> Value
@@ -576,7 +693,9 @@ bulkUpdateState graph config supersteps = do
               , checkpointValues = Map.mapMaybe (pregelEncode graph) (applyChannels result)
               , checkpointChannelVersions = newVersions
               , checkpointVersionsSeen = applyVersionsSeen result
-              , checkpointUpdatedChannels = Just (Set.toList (applyUpdated result))
+              , -- an update does not know which channels the nodes still have to read, so the next
+                -- plan scans every node
+                checkpointUpdatedChannels = Nothing
               }
           fresh = Map.filterWithKey (\k v -> Map.lookup k versions /= Just v) newVersions
           newMetadata =
@@ -626,7 +745,7 @@ prepareStateSnapshotWith options graph live t = do
           , planVersions = checkpointChannelVersions checkpoint
           , planVersionsSeen = checkpointVersionsSeen checkpoint
           , planAvailable = maybe False channelIsAvailable . (`Map.lookup` channels)
-          , planSends = []
+          , planSends = savedSends checkpoint
           , planUpdated = checkpointUpdatedChannels checkpoint
           , planTriggerToNodes = triggerMapOf graph
           }
@@ -769,44 +888,134 @@ runConfigOf config =
             <> [("checkpoint_id", ConfigText (unCheckpointId i)) | Just i <- [configCheckpoint config]]
     }
 
--- | Run the node of a planned task and record its writes. A task that already has writes (handed
--- back from the pending writes of the checkpoint) is not run again. An interrupt raised by the body
--- is persisted and pauses the run; any other failure is recorded as the error write of the task and
--- thrown, so the committed writes of the sibling tasks stay for the resume.
-runTask :: PregelLoop -> Pregel -> CheckpointConfig -> StreamLink -> PlannedTask -> IO ()
-runTask loop graph runConfig link task =
-  unless (not (null (twWrites (plannedWrites task)))) $
-    forM_ (find ((== twName (plannedWrites task)) . graphNodeName) (pregelNodes graph)) $ \node -> do
-      interrupts <- loopTaskInterrupts loop task
-      channels <- loopChannels loop
-      calls <- newIORef (0 :: Int)
-      let nodeName = twName (plannedWrites task)
-          subConfig = do
-            n <- atomicModifyIORef' calls (\k -> (k + 1, k))
-            pure
-              runConfig
-                { configNamespace = Just (CheckpointNamespace (subgraphNamespace (plannedNamespace task) nodeName n))
-                , configCheckpoint = Nothing
-                }
-          context =
-            NodeContext
-              (\c -> Map.lookup c channels >>= pregelEncode graph)
-              (tiContext interrupts)
-              (pregelSaver graph)
-              subConfig
-              link {linkNamespace = linkNamespace link <> [nodeName]}
-      result <- try (graphNodeBody node context) :: IO (Either SomeException [(Text, Value)])
-      case result of
-        Right writes -> do
-          loopPutWrites loop (PutWritesOptions {putFinalize = const id, putEmitOutput = \_ _ -> pure ()}) (plannedId task) writes
-          loopSetTaskWrites loop (plannedId task) writes
-        Left err -> case raisedInterrupts err of
-          Just raised -> loopInterrupt loop task interrupts raised
-          Nothing -> loopFailTask loop (plannedId task) (Aeson.toJSON (show err)) >> throwIO err
+-- | The input a task reads, for the debug events and the cache key: the argument of its @Send@ for
+-- a push task, otherwise the stored value of its first trigger channel; @null@ when there is none.
+taskInput :: Pregel -> Map Text (SomeChannel Value) -> PlannedTask -> Value
+taskInput graph channels planned = case plannedSend planned of
+  Just send -> sendArg send
+  Nothing ->
+    fromMaybe Aeson.Null $
+      case twTriggers (plannedWrites planned) of
+        c : _ -> Map.lookup c channels >>= pregelEncode graph
+        [] -> Nothing
+
+-- | The interrupts an exception carries, if it is the graph interrupt. The interrupt action throws
+-- the bare graph error and the runner raises it bare too; a wrapped one is accepted as well.
+raisedInterrupts :: SomeException -> Maybe [Interrupt]
+raisedInterrupts err = case (fromException err, fromException err) of
+  (Just (GraphError (GraphInterrupt raised)), _) -> Just raised
+  (_, Just (GraphInterrupt raised)) -> Just raised
+  _ -> Nothing
+
+-- | Run the tasks of one step that have no writes yet, together, through the runner: each task
+-- runs under its retry policies and its cache, and its writes are committed to the loop as it
+-- finishes, so a failing task does not keep a sibling from being recorded. The first failure is
+-- thrown once the tasks have stopped, with the error write of the failed task kept in the pending
+-- writes. The tasks that interrupted are collected in one graph interrupt.
+runStep
+  :: PregelLoop
+  -> Pregel
+  -> InvokeOptions
+  -> StreamLink
+  -> IORef (Maybe ReplayState)
+  -> IORef (Set.Set Text)
+  -> [PlannedTask]
+  -> IO ()
+runStep _ _ _ _ _ _ [] = pure ()
+runStep loop graph options link replayRef cachedRef tasks = do
+  executables <- mapM (executableOf loop graph options link replayRef cachedRef) tasks
+  withBackgroundExecutor $ \submit -> do
+    let commitWrites taskId writes = do
+          loopPutWrites loop (PutWritesOptions {putFinalize = const id, putEmitOutput = \_ _ -> pure ()}) taskId writes
+          -- the writes of a failed or interrupted task are not the output of the task
+          unless (any ((`elem` [errorChannel, interruptChannel]) . fst) writes) $
+            loopSetTaskWrites loop taskId writes
+        runner = newPregelRunner submit commitWrites
+    _ <- Runner.tick runner (Runner.TickOptions Nothing [] True) [e | Just e <- executables] (pure ())
+    pure ()
+
+-- | The executable form of a planned task: the body of its node run with a context, under the
+-- retry policies of the node. The body is looked up in the cache first when the node has a cache
+-- policy and the run has a cache. An interrupt the body raises records the answers it already
+-- consumed as a @__resume__@ write, so the next run gives the same answers back. A task whose node
+-- the graph does not have gives 'Nothing'.
+executableOf
+  :: PregelLoop
+  -> Pregel
+  -> InvokeOptions
+  -> StreamLink
+  -> IORef (Maybe ReplayState)
+  -> IORef (Set.Set Text)
+  -> PlannedTask
+  -> IO (Maybe PregelExecutableTask)
+executableOf loop graph options link replayRef cachedRef task =
+  for (find ((== nodeName) . graphNodeName) (pregelNodes graph)) $ \node -> do
+    interrupts <- tiOf
+    channels <- loopChannels loop
+    replay <- readIORef replayRef
+    calls <- newIORef (0 :: Int)
+    writes <- newIORef []
+    resuming <- newIORef False
+    let subConfig = do
+          n <- atomicModifyIORef' calls (\k -> (k + 1, k))
+          pure
+            (invokeConfig options)
+              { configNamespace = Just (CheckpointNamespace (subgraphNamespace (plannedNamespace task) nodeName n))
+              , configCheckpoint = Nothing
+              }
+        context =
+          NodeContext
+            { nodeRead = \c -> Map.lookup c channels >>= pregelEncode graph
+            , nodeInterrupt = tiContext interrupts
+            , nodeSaver = pregelSaver graph
+            , nodeSubgraphConfig = subConfig
+            , nodeStream = link {linkNamespace = linkNamespace link <> [nodeName]}
+            , nodeSend = sendArg <$> plannedSend task
+            , nodeRun = options
+            , nodeReplay = replay
+            }
+        input = taskInput graph channels task
+        cacheEntry = case (invokeCache options, graphNodeCachePolicy node) of
+          (Just cache, Just policy) -> Just (cache, policy, Namespace ["pregel", nodeName], cacheKeyFunc policy input)
+          _ -> Nothing
+        attempt = do
+          hit <- case cacheEntry of
+            Just (cache, _, namespace, key) -> cacheLookup cache namespace key
+            Nothing -> pure Nothing
+          case hit of
+            Just stored -> do
+              writeIORef writes stored
+              modifyIORef' cachedRef (Set.insert (plannedId task))
+            Nothing -> do
+              result <- try (graphNodeBody node context) :: IO (Either SomeException [(Text, Value)])
+              case result of
+                Right produced -> do
+                  writeIORef writes produced
+                  for_ cacheEntry $ \(cache, policy, namespace, key) -> cacheStore cache namespace policy key produced
+                Left err -> do
+                  when (isJust (raisedInterrupts err)) $ do
+                    answers <- readIORef (tiRecorded interrupts)
+                    unless (null answers) $ modifyIORef' writes (<> [(resumeChannel, Aeson.toJSON answers)])
+                  throwIO err
+          pure (NodeUpdate Aeson.Null)
+    pure
+      PregelExecutableTask
+        { execTaskName = nodeName
+        , execTaskInput = input
+        , execTaskProc = \_ _ -> attempt
+        , execTaskWrites = writes
+        , execTaskConfig = defaultRunConfig {configTags = graphNodeTags node}
+        , execTaskTriggers = twTriggers (plannedWrites task)
+        , execTaskRetryPolicies = graphNodeRetryPolicies node
+        , execTaskCacheKey = Nothing
+        , execTaskId = plannedId task
+        , execTaskPath = twPath (plannedWrites task)
+        , execTaskWriters = []
+        , execTaskSubgraphs = []
+        , execTaskScratchpad = Just (tiScratchpad interrupts)
+        , execTaskResuming = resuming
+        , execTaskInterruptContext = Just (tiContext interrupts)
+        }
   where
-    -- the interrupt action throws the bare graph error; a wrapped one is accepted too
-    raisedInterrupts :: SomeException -> Maybe [Interrupt]
-    raisedInterrupts err = case (fromException err, fromException err) of
-      (Just (GraphError (GraphInterrupt raised)), _) -> Just raised
-      (_, Just (GraphInterrupt raised)) -> Just raised
-      _ -> Nothing
+    nodeName = twName (plannedWrites task)
+    tiOf = loopTaskInterrupts loop task

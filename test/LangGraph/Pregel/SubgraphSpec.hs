@@ -107,7 +107,7 @@ spec = describe "LangGraph.Pregel.Subgraph" $ do
             _ -> fail "the parent has no checkpoint under the root namespace"
         [] -> fail "no leaf run"
   describe "streamSubgraphs" $
-    it "gives every chunk the namespace of its graph and the parent history four checkpoints" $ do
+    it "a subgraph's chunks carry the child namespace" $ do
       saver <- newSaver
       let thread = rootConfig (ThreadId "stream-sub")
           step name from to delta =

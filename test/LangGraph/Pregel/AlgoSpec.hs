@@ -18,7 +18,8 @@ import LangGraph.Channels.LastValue (LastValueAfterFinish, newLastValueAfterFini
 import LangGraph.Checkpoint.Serde.Base (defaultSerdeConfig, dumpsTyped, loadsTyped)
 import LangGraph.Channels.BinaryOperatorAggregate (newBinaryOperatorAggregate)
 import LangGraph.Channels.Checkpoint (ChannelRestoreSpec (..), SomeChannel (..))
-import LangGraph.Checkpoint.Base (ChannelVersion (..))
+import LangGraph.Checkpoint.Base (ChannelVersion (..), PendingWrite (..))
+import LangGraph.Pregel.Constants (nullTaskId)
 import LangGraph.Errors (LangGraphError (EmptyChannel))
 import LangGraph.Managed.Base (ManagedValueSpec (..))
 import LangGraph.Pregel.Algo
@@ -316,6 +317,15 @@ spec = describe "LangGraph.Pregel.Algo" $ do
           Left e -> expectationFailure (show e)
           Right res -> finishedBar res `shouldBe` Just False
 
+      it "finishes the channels when the channel that triggers a node holds a value the step did not change" $
+        -- "value" triggers node a and is available, but the step only writes "bar": the empty update
+        -- leaves "value" unchanged, so it is not an updated channel and the barrier is finished
+        case applyWrites nextV withBarrier barVersions Map.empty (Map.fromList [("value", ["a"])]) [writer] of
+          Left e -> expectationFailure (show e)
+          Right res -> do
+            finishedBar res `shouldBe` Just True
+            Set.member "value" (applyUpdated res) `shouldBe` False
+
       it "consumes the triggered channel and gives an untouched available channel the empty update" $ do
         -- b triggered on "bar" (consumed), and "value" was not written: it only
         -- gets the empty update, which leaves the additive total unchanged
@@ -402,12 +412,33 @@ spec = describe "LangGraph.Pregel.Algo" $ do
           Left e -> expectationFailure (show e)
           Right res -> Map.lookup "rec" (applyVersions res) `shouldBe` Just (VersionInt 1)
 
+      it "a channel the update did not change does not count" $
+        case run (Recorder [] False True) [writeRec 2] of
+          Left e -> expectationFailure (show e)
+          Right res -> Set.member "rec" (applyUpdated res) `shouldBe` False
+
       it "a channel that stays unavailable is not counted as updated" $
         case run (Recorder [] True False) [writeRec 2] of
           Left e -> expectationFailure (show e)
           Right res -> do
             recorded res "rec" `shouldBe` Just [[2]]
             Set.member "rec" (applyUpdated res) `shouldBe` False
+
+  describe "resume values" $ do
+    let approved = Aeson.object ["approved" Aeson..= True]
+        asked = PendingWrite "t1" "__interrupt__" (Aeson.toJSON [Aeson.object ["value" Aeson..= Aeson.Null, "id" Aeson..= ("abc" :: Text)]])
+        resume = PendingWrite nullTaskId "__resume__"
+
+    it "an object that is not a map of interrupt identifiers is a plain answer" $ do
+      let pending = [asked, resume approved]
+      taskResumeValues pending "t1" `shouldBe` [approved]
+      taskResumeById pending `shouldBe` Map.empty
+
+    it "an object keyed by interrupt identifiers answers by identifier" $ do
+      let byId = Aeson.object ["abc" Aeson..= ("yes" :: Text)]
+          pending = [asked, resume byId]
+      taskResumeValues pending "t1" `shouldBe` []
+      taskResumeById pending `shouldBe` Map.fromList [("abc", Aeson.String "yes")]
 
   describe "WritesOwner" $
     it "a source reads through the class" $ do

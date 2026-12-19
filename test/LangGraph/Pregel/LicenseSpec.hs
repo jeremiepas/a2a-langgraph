@@ -57,6 +57,7 @@ pregelLoopModules =
   , "src/LangGraph/Pregel/TaskStatus.hs"
   , "src/LangGraph/Pregel/Debug.hs"
   , "src/LangGraph/Pregel/Replay.hs"
+  , "src/LangGraph/Pregel/Start.hs"
   , "src/LangGraph/Pregel/Loop.hs"
   , "src/LangGraph/Pregel/Graph.hs"
   ]

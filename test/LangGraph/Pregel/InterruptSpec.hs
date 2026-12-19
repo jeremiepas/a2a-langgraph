@@ -50,39 +50,7 @@ data Paused = PausedBefore | PausedAfter
 -- | The tests of the interrupt of a node.
 spec :: Spec
 spec = describe "LangGraph.Pregel.Loop interrupt" $ do
-  it "two questions in one node are answered in order" $ do
-    saver <- newSaver
-    let thread = rootConfig (ThreadId "two")
-        node context = do
-          a <- interrupt context (Aeson.object ["value" Aeson..= (1 :: Int)])
-          b <- interrupt context (Aeson.object ["value" Aeson..= (2 :: Int)])
-          pure (Aeson.toJSON [a, b])
-        invoke input = withLoop (LoopOptions saver thread 25) $ \loop -> do
-          _ <- loopFirst loop (firstOptions input)
-          True <- tick loop tickOpts
-          [task] <- loopTasks loop
-          ti <- loopTaskInterrupts loop task
-          raised <- try (node (tiContext ti))
-          case raised of
-            Right answers -> pure (Right answers)
-            Left (GraphInterrupt interrupts) -> do
-              paused <- try (loopInterruptAll loop [(task, ti, interrupts)])
-              case paused of
-                Left (GraphError (GraphInterrupt is)) -> pure (Left (map interruptValue is))
-                Left other -> fail (show other)
-                Right () -> fail "the run did not pause"
-            Left other -> fail (show other)
-    first <- invoke (InputValue (Aeson.toJSON (0 :: Int)))
-    first `shouldBe` Left [Aeson.object ["value" Aeson..= (1 :: Int)]]
-    second <- invoke (resumeWith (ResumeOne (Aeson.String "answer 1")))
-    second `shouldBe` Left [Aeson.object ["value" Aeson..= (2 :: Int)]]
-    final <- invoke (resumeWith (ResumeOne (Aeson.String "answer 2")))
-    -- the state of the Python test appends the update " foofoo " to the starting "DE"
-    let joined = case final of
-          Right (Aeson.Array xs) -> Text.unwords [t | Aeson.String t <- foldr (:) [] xs]
-          _ -> ""
-    Aeson.object ["my_key" Aeson..= ("DE" <> " foofoo " <> joined)]
-      `shouldBe` Aeson.object ["my_key" Aeson..= ("DE foofoo answer 1 answer 2" :: Text.Text)]
+  -- the scenario "two questions in one node are answered in order" runs through invoke in GraphSpec
   it "refuses a null answer and a bare answer while several interrupts wait" $ do
     saver <- newSaver
     let thread = rootConfig (ThreadId "several")
@@ -109,6 +77,15 @@ spec = describe "LangGraph.Pregel.Loop interrupt" $ do
     case byId of
       Left e -> fail ("a resume by identifier was refused: " <> show (e :: LoopError))
       Right () -> pure ()
+  it "a structured answer with a null field is not a null resume" $ do
+    saver <- newSaver
+    let thread = rootConfig (ThreadId "structured")
+        run input = withLoop (LoopOptions saver thread 25) $ \loop -> loopFirst loop (firstOptions input)
+    _ <- run (InputValue (Aeson.toJSON (0 :: Int)))
+    result <- try (run (resumeWith (ResumeOne (Aeson.object ["answer" Aeson..= Aeson.Null]))))
+    case result of
+      Left e -> fail ("a structured answer was refused: " <> show (e :: LoopError))
+      Right _ -> pure ()
   it "a node asks again until the answer is valid" $ do
     saver <- newSaver
     let thread = rootConfig (ThreadId "age")

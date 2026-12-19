@@ -41,6 +41,8 @@ module LangGraph.Pregel.Algo
   , sanitizeUntrackedInSend
   , taskResumeValues
   , taskResumeById
+  , isResumeIdMap
+  , interruptIdsOf
   , taskScratchpad
   ) where
 
@@ -65,6 +67,7 @@ import Data.UUID qualified as UUID
 import Data.Word (Word32)
 import LangGraph.Pregel.Constants
   ( hiddenTag
+  , interruptChannel
   , namespaceEnd
   , namespaceSeparator
   , nullTaskId
@@ -428,17 +431,19 @@ taskResumeValues pending tid = ownValues <> nullValue
       vs -> case last vs of
         Aeson.Array xs -> toList xs
         v -> [v]
-    nullValue = case reverse [v | v <- nullResumes pending, not (isObject v)] of
+    nullValue = case reverse [v | v <- nullResumes pending, not (isResumeIdMap ids v)] of
       v : _ -> [v]
       [] -> []
+    ids = interruptIdsOf pending
 
 -- | The resume values the null task holds for interrupts, by interrupt identifier: the
--- entries of its map resume writes, the later write winning.
+-- entries of its map resume writes, the later write winning. Only an object whose keys are all
+-- interrupt identifiers counts as a map by identifier; any other object is a plain answer.
 taskResumeById :: [PendingWrite Value] -> Map Text Value
 taskResumeById pending =
   Map.fromList
     [ (Key.toText k, v)
-    | Aeson.Object o <- nullResumes pending
+    | Aeson.Object o <- filter (isResumeIdMap (interruptIdsOf pending)) (nullResumes pending)
     , (k, v) <- KeyMap.toList o
     ]
 
@@ -446,9 +451,28 @@ taskResumeById pending =
 nullResumes :: [PendingWrite Value] -> [Value]
 nullResumes pending = [pendingValue w | w <- pending, pendingTaskId w == nullTaskId, pendingChannel w == resumeChannel]
 
-isObject :: Value -> Bool
-isObject (Aeson.Object _) = True
-isObject _ = False
+-- | Whether a resume value answers interrupts by identifier, following the check of
+-- @_scratchpad@: it is a non-empty object whose keys are all interrupt identifiers the pending
+-- writes know. Any other value, an object with other keys included, is a plain answer.
+isResumeIdMap :: Set Text -> Value -> Bool
+isResumeIdMap ids (Aeson.Object o) =
+  not (KeyMap.null o) && all ((`Set.member` ids) . Key.toText) (KeyMap.keys o)
+isResumeIdMap _ _ = False
+
+-- | The identifiers of the interrupts the pending writes record: the entries of the last
+-- @__interrupt__@ write of each task, which a later attempt of the task replaces.
+interruptIdsOf :: [PendingWrite Value] -> Set Text
+interruptIdsOf pending = Set.fromList (concatMap entries (Map.elems lastWrites))
+  where
+    lastWrites =
+      Map.fromList
+        [ (pendingTaskId w, pendingValue w)
+        | w <- pending
+        , pendingChannel w == interruptChannel
+        , pendingTaskId w /= nullTaskId
+        ]
+    entries (Aeson.Array xs) = [t | Aeson.Object o <- toList xs, Just (Aeson.String t) <- [KeyMap.lookup "id" o]]
+    entries _ = []
 
 -- | The scratchpad of a task, following @_scratchpad@: the step, the stop step and the resume
 -- slot filled from the pending writes by 'taskResumeValues'.
@@ -545,8 +569,10 @@ availableSome (SomeChannel sp) = channelAvailable (restoreChannel sp)
 -- empty update, and, when no updated channel triggers a node, finishes every
 -- channel. A channel change advances it to the next version after the largest
 -- one. A write to a reserved name or to the task channel is not applied; a
--- write to an undeclared channel is ignored with a warning. A channel that
--- stays unavailable does not count as updated.
+-- write to an undeclared channel is ignored with a warning. A channel counts as
+-- updated only when its update changed it and it is available afterwards: a
+-- channel that stays unavailable, or that the update left unchanged, does not
+-- count.
 applyWrites
   :: (Maybe ChannelVersion -> ChannelVersion)
   -- ^ The saver's next-version function.
@@ -590,11 +616,12 @@ applyWrites nextVersion channels0 versions0 seen0 triggerToNodes tasksIn = do
         , applicable c
         , c `Map.notMember` channels0
         ]
+      -- a channel counts as updated only when the update changed it and it is available
       apply f (chs, vs, upd) c = case Map.lookup c chs of
         Nothing -> Right (chs, vs, upd)
         Just ch -> do
           (ch', changed) <- f ch
-          let upd' = if availableSome ch' then Set.insert c upd else upd
+          let upd' = if changed && availableSome ch' then Set.insert c upd else upd
           pure (Map.insert c ch' chs, bump changed c vs, upd')
   (chs1, vs1, _) <-
     foldM
@@ -614,8 +641,8 @@ applyWrites nextVersion channels0 versions0 seen0 triggerToNodes tasksIn = do
     if bumpStep
       then
         foldM
-          (\st c -> case Map.lookup c chs2 of
-              Just ch | availableSome ch, c `Map.notMember` grouped -> apply (updateSome []) st c
+          (\st@(chs, _, upd) c -> case Map.lookup c chs of
+              Just ch | availableSome ch, c `Set.notMember` upd -> apply (updateSome []) st c
               _ -> Right st)
           (chs2, vs2, upd2)
           (Map.keys chs2)

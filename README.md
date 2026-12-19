@@ -1148,7 +1148,7 @@ The loop plans the tasks of each step, runs them, applies their writes to the ch
 checkpoint and repeats until no task remains. Around it, a compiled graph runs, streams, reports its
 state, lists its history and takes updates. The layer follows `langgraph/pregel/_algo.py`, `_loop.py`,
 `_io.py`, `_task_status.py`, `debug.py`, `main.py` and `langgraph/_internal/_replay.py`. It lives in
-eight modules, imported on their own:
+nine modules, imported on their own:
 
 - `LangGraph.Pregel.Constants`: the reserved names, the push and pull markers, the namespace
   separators and the null task identifier.
@@ -1157,6 +1157,7 @@ eight modules, imported on their own:
 - `LangGraph.Pregel.TaskStatus`: the status of the tasks of a checkpoint, read from its pending writes.
 - `LangGraph.Pregel.Debug`: the `task`, `task_result` and `checkpoint` events.
 - `LangGraph.Pregel.Replay`: the replay and fork state.
+- `LangGraph.Pregel.Start`: how a run starts (empty, fresh, resume or replay).
 - `LangGraph.Pregel.Loop`: the loop handle, its start, its tick and its durability modes.
 - `LangGraph.Pregel.Graph`: the compiled graph and its public operations.
 
@@ -1190,8 +1191,10 @@ a task read in that task's `versions_seen`, consumes the non-reserved channels t
 groups the writes per channel and updates each channel once with all its writes, gives every available
 channel that was not written the empty update, and, when no updated channel triggers a node any more,
 finishes every channel. A write to a channel the graph does not declare is ignored with a warning. An
-update that changes a channel moves it to the next version the saver returns, and a channel that stays
-unavailable does not count as updated. Two tasks that write `2` and `3` to an additive channel holding
+update that changes a channel moves it to the next version the saver returns. A channel counts as updated
+only when its update changed it and it is available afterwards, so a channel that stays unavailable, or
+that the update left unchanged, does not count, and the channels are finished as soon as no changed
+channel triggers a node. Two tasks that write `2` and `3` to an additive channel holding
 `1` leave it at `6` in one version transition.
 
 ### Input and output
@@ -1200,7 +1203,10 @@ With one input channel the whole input is written to it. With several, the input
 names no input channel is skipped with a warning, and an input that is not a map is refused. A `Command`
 input becomes a task-channel write or a `branch:to:<node>` write for its `goto`, a resume write, and the
 writes of its `update`, all under the null task identifier; a `Command` addressed to the parent graph is
-refused at the root.
+refused at the root. The loop stores all of them as pending writes of the null task and applies the
+null-task writes before the first step, so the `update` of a resume reaches the state and a `goto` starts
+its node. A `Send` becomes a push task of the next step; the pending `Send` packets are saved with the
+checkpoint, under the task channel name, so a paused run keeps them.
 
 A `values` chunk is produced only when an output channel changed, and holds the output channels. An
 `updates` chunk groups the writes of each task under the task name: a `return` write is the value, a task
@@ -1229,8 +1235,14 @@ and returns `102` for the input `2`.
 
 The durability mode decides when the checkpoint is saved. `sync` waits for the save before the next step,
 `async` lets it run beside the next step, and `exit` saves only when the run exits and keeps the writes in
-memory until then. A three-node chain compiled with `interrupt_after="*"` keeps 3 checkpoints after one
-invocation with `sync` or `async` and 1 with `exit`, then 4 and 2, then 5 and 3.
+memory until then; when the run exits, whether it ended, paused or failed, it saves that checkpoint and the
+pending writes kept in memory against it. A three-node chain compiled with `interrupt_after="*"` keeps 3
+checkpoints after one invocation with `sync` or `async` and 1 with `exit`, then 4 and 2, then 5 and 3; the
+node that starts the chain carries the hidden tag, so `*` skips it.
+
+The tasks of a step run together through the runner, each under the retry policies of its node, and a
+node with a cache policy is served from the cache of the run options when it holds the entry. A task is
+committed as it finishes, so a failing task does not keep its siblings from being recorded.
 
 ### Failures and resumes
 
@@ -1252,14 +1264,17 @@ write and in the resume slot of its scratchpad, and pauses the run. A resume val
 `__resume__` writes of the task, first by slot and then by interrupt identifier, so a node that interrupts
 in a loop gets one answer per call and pauses again at the next question. When several interrupts wait
 for an answer, a resume without an interrupt identifier is refused with an error that asks for it, and a
-resume given as a map from identifier to value answers the interrupts it names. A resume value is never
+resume given as a map from identifier to value answers the interrupts it names; the tasks of a step that
+interrupt together give all their interrupts in one graph interrupt. A resume value that is a JSON
+object is an answer unless all its keys are identifiers of waiting interrupts. A resume value is never
 `null`.
 
 ### Invoke and stream
 
 `invoke` runs a graph to the end and returns the values of the output channels for the mode `values`, or
 the list of chunks for any other mode, with the interrupts when the run paused. `stream` returns the
-chunks of one or several modes in the order the events happen. Invoking the chain with `2` returns `4`.
+chunks of one or several modes in the order the events happen, once the run has ended; `streamTo` hands
+each chunk to a sink as the run advances. Invoking the chain with `2` returns `4`.
 
 ### State, history and updates
 
