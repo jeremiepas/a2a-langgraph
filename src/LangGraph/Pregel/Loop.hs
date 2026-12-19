@@ -42,6 +42,8 @@ module LangGraph.Pregel.Loop
   , loopResuming
   , loopExitWrites
   , loopSetTaskWrites
+  , PutWritesOptions (..)
+  , loopPutWrites
   , AfterTickOptions (..)
   , afterTick
   ) where
@@ -76,6 +78,7 @@ import LangGraph.Checkpoint.Base
   , ChannelVersion
   , PendingWrite (..)
   , SaverError
+  , writesIdxMap
   )
 import LangGraph.Checkpoint.Id (newCheckpointId)
 import LangGraph.Errors (LangGraphError (EmptyChannel, GraphDrained, GraphError))
@@ -90,7 +93,7 @@ import LangGraph.Pregel.Algo
   , prepareNextTasks
   , shouldInterrupt
   )
-import LangGraph.Pregel.Constants (errorChannel, inputChannel, interruptChannel, resumeChannel)
+import LangGraph.Pregel.Constants (errorChannel, inputChannel, interruptChannel, nullTaskId, resumeChannel)
 import LangGraph.Pregel.Graph (RunStart, selectRunStart)
 import LangGraph.Pregel.IO (ChannelSelector, ChannelValues, MappedInput (..), mapInput, mapOutputValues)
 import LangGraph.Types (Command, Durability (..), GraphError (..), Send, Value)
@@ -428,6 +431,53 @@ afterTick loop options = do
     writeIORef (plResuming loop) False
     throwIO (GraphError (GraphInterrupt []))
   writeIORef (plResuming loop) False
+
+-- | What 'loopPutWrites' needs from the graph.
+data PutWritesOptions = PutWritesOptions
+  { -- | Give a write its final form, as a message write gets its final identifier: it is called
+    -- with the channel and the value of every write that is kept.
+    putFinalize :: Text -> Value -> Value
+  , -- | The sink of the task output chunk; it is called once per call with the task and its writes.
+    putEmitOutput :: Text -> [(Text, Value)] -> IO ()
+  }
+
+-- | Record the writes of a task, following @put_writes@ of @_loop.py@. A call without writes does
+-- nothing. When every write goes to a special channel (see 'writesIdxMap') the last write to each
+-- channel wins. A write to a channel the loop does not track and that is not a special channel is
+-- skipped. The writes get their final form from 'putFinalize'. The entries of the task replace its
+-- earlier ones, except that the null task only replaces its entries on special channels. Unless the
+-- durability is @exit@, the writes are submitted to the saver against the checkpoint the loop holds.
+-- The task output chunk is emitted once with 'putEmitOutput'.
+loopPutWrites :: PregelLoop -> PutWritesOptions -> Text -> [(Text, Value)] -> IO ()
+loopPutWrites loop options taskId writes0 =
+  unless (null writes0) $ do
+    channels <- readIORef (plChannels loop)
+    let special c = Map.member c writesIdxMap
+        deduped
+          | all (special . fst) writes0 = lastWins writes0
+          | otherwise = writes0
+        tracked (c, _) = special c || Map.member c channels
+        writes = [(c, putFinalize options c v) | (c, v) <- filter tracked deduped]
+        stale w
+          | taskId == nullTaskId = pendingTaskId w == taskId && special (pendingChannel w)
+          | otherwise = pendingTaskId w == taskId
+    modifyIORef' (plPending loop) $ \pending ->
+      filter (not . stale) pending <> [PendingWrite taskId c v | (c, v) <- writes]
+    mode <- readIORef (plDurability loop)
+    unless (mode == DurabilityExit || null writes) $ do
+      config <- readIORef (plConfig loop)
+      checkpoint <- readIORef (plCheckpoint loop)
+      let target = config {configCheckpoint = Just (checkpointId checkpoint)}
+      saverPutWrites (plSaver loop) target writes taskId "" >>= either (throwIO . LoopSaverFailed) pure
+    putEmitOutput options taskId writes
+  where
+    -- keep the last write of each channel, at the position of that last write
+    lastWins ws = reverse (go Set.empty (reverse ws))
+      where
+        go _ [] = []
+        go seen (w : rest)
+          | fst w `Set.member` seen = go seen rest
+          | otherwise = w : go (Set.insert (fst w) seen) rest
 
 -- | An event 'tick' emits to the caller while it plans a step.
 data TickEvent

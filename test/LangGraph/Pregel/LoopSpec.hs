@@ -25,6 +25,8 @@ import LangGraph.Checkpoint.Base
   , CheckpointNamespace (..)
   , CheckpointSaver (..)
   , CheckpointSource (..)
+  , CheckpointTuple (..)
+  , PendingWrite (..)
   , SaverError (..)
   , ThreadId (..)
   , checkpointSerdeConfig
@@ -213,6 +215,69 @@ spec = describe "LangGraph.Pregel.Loop" $ do
       counts DurabilitySync `shouldReturn` [3, 4, 5]
       counts DurabilityAsync `shouldReturn` [3, 4, 5]
       counts DurabilityExit `shouldReturn` [1, 2, 3]
+  describe "loopPutWrites" $ do
+    let num n = Aeson.toJSON (n :: Int)
+        put loop emitted taskId writes =
+          loopPutWrites loop (putOptions emitted) taskId writes
+        putOptions emitted =
+          PutWritesOptions
+            { putFinalize = \c v -> if c == "total" then Aeson.toJSON ("final-" <> Text.pack (show (fromMaybe 0 (Aeson.parseMaybe Aeson.parseJSON v :: Maybe Int)))) else v
+            , putEmitOutput = \t ws -> modifyIORef' emitted (<> [(t, ws)])
+            }
+        -- the finalizer only touches "total", so the other tests write through "input"
+        plain emitted = (putOptions emitted) {putFinalize = const id}
+        started saver thread mode act =
+          withLoop (LoopOptions saver (rootConfig (ThreadId thread)) 25) $ \loop -> do
+            _ <- loopFirst loop (firstOptions (InputValue (num 1)))
+            loopSetDurability loop mode
+            act loop
+        stored saver loop = do
+          config <- loopCheckpointConfig loop
+          found <- saverGetTuple saver config
+          pure (either (const []) (maybe [] (fromMaybe [] . tuplePendingWrites)) found)
+    it "keeps the last control write of a task" $ do
+      saver <- newSaver
+      emitted <- newIORef []
+      started saver "pw-last" DurabilitySync $ \loop -> do
+        loopPutWrites loop (plain emitted) "t1" [("__interrupt__", num 1), ("__interrupt__", num 2)]
+        loopPendingWrites loop >>= (`shouldBe` [PendingWrite "t1" "__interrupt__" (num 2)])
+    it "gives a message write its final identifier" $ do
+      saver <- newSaver
+      emitted <- newIORef []
+      started saver "pw-final" DurabilitySync $ \loop -> do
+        put loop emitted "t1" [("total", num 3)]
+        loopPendingWrites loop >>= (`shouldBe` [PendingWrite "t1" "total" (Aeson.toJSON ("final-3" :: Text))])
+    it "replaces the earlier entries of the task and keeps those of other tasks" $ do
+      saver <- newSaver
+      emitted <- newIORef []
+      started saver "pw-replace" DurabilitySync $ \loop -> do
+        loopPutWrites loop (plain emitted) "t1" [("total", num 1)]
+        loopPutWrites loop (plain emitted) "t2" [("total", num 5)]
+        loopPutWrites loop (plain emitted) "t1" [("total", num 2)]
+        loopPendingWrites loop
+          >>= (`shouldBe` [PendingWrite "t2" "total" (num 5), PendingWrite "t1" "total" (num 2)])
+    it "skips an untracked channel" $ do
+      saver <- newSaver
+      emitted <- newIORef []
+      started saver "pw-skip" DurabilitySync $ \loop -> do
+        loopPutWrites loop (plain emitted) "t1" [("ghost", num 1), ("total", num 2)]
+        loopPendingWrites loop >>= (`shouldBe` [PendingWrite "t1" "total" (num 2)])
+    it "submits the write to the saver unless the durability is exit" $ do
+      saver <- newSaver
+      emitted <- newIORef []
+      started saver "pw-sync" DurabilitySync $ \loop -> do
+        loopPutWrites loop (plain emitted) "t1" [("total", num 2)]
+        stored saver loop >>= (`shouldBe` [PendingWrite "t1" "total" (num 2)])
+      started saver "pw-exit" DurabilityExit $ \loop -> do
+        loopPutWrites loop (plain emitted) "t1" [("total", num 2)]
+        stored saver loop >>= (`shouldBe` [])
+        loopPendingWrites loop >>= (`shouldBe` [PendingWrite "t1" "total" (num 2)])
+    it "emits the task output chunk once" $ do
+      saver <- newSaver
+      emitted <- newIORef []
+      started saver "pw-emit" DurabilitySync $ \loop -> do
+        loopPutWrites loop (plain emitted) "t1" [("total", num 2), ("input", num 3)]
+        readIORef emitted >>= (`shouldBe` [("t1", [("total", num 2), ("input", num 3)])])
   where
     -- the four-node chain with a breakpoint after n1, n2 and n3 (n0 plays the hidden start node)
     pausedRun saver mode input =
