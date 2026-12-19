@@ -2,20 +2,53 @@
 
 module LangGraph.Pregel.DebugSpec (spec) where
 
+import Control.Monad (forM_)
 import Data.Aeson qualified as Aeson
+import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KeyMap
+import Data.Aeson.Types qualified as Aeson
+import Data.Foldable (toList)
 import Data.IORef (newIORef)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
+import Data.Proxy (Proxy (..))
 import Data.Text (Text)
-import LangGraph.Checkpoint.Base (CheckpointMetadata (..), CheckpointSource (..), MetadataValue (..), PendingWrite (..))
+import LangGraph.Channels.Base (channelStored)
+import LangGraph.Channels.Checkpoint (ChannelRestoreSpec (..), SomeChannel (..))
+import LangGraph.Channels.LastValue (LastValue, newLastValue)
+import LangGraph.Checkpoint.Base
+  ( CheckpointMetadata (..)
+  , CheckpointSource (..)
+  , MetadataValue (..)
+  , PendingWrite (..)
+  , ThreadId (..)
+  , checkpointSerdeConfig
+  , rootConfig
+  , withAllowlist
+  )
+import LangGraph.Checkpoint.Memory (memoryCheckpointSaver, newMemorySaver)
+import LangGraph.Checkpoint.Serde.Base (defaultSerdeConfig, dumpsTyped, loadsTyped, serdeTags)
+import LangGraph.Checkpoint.Serde.JsonPlus ()
+import LangGraph.Checkpoint.Serde.Types ()
+import LangGraph.Errors (LangGraphError (EmptyChannel))
 import LangGraph.Pregel.Algo (PlannedTask (..), PregelTaskWrites (..))
 import LangGraph.Pregel.Debug (mapDebugCheckpoint, mapDebugTaskResults, mapDebugTasks)
+import LangGraph.Pregel.Graph
 import LangGraph.Pregel.IO (ChannelSelector (..))
+import LangGraph.Pregel.Loop (LoopInput (..))
 import LangGraph.Pregel.Node (NodeResult (..))
 import LangGraph.Pregel.Runner (PregelExecutableTask (..))
-import LangGraph.Types (ConfigValue (..), RunConfig (..), Value)
+import LangGraph.Types
+  ( ChannelUpdate (..)
+  , ConfigValue (..)
+  , PregelTask (..)
+  , RunConfig (..)
+  , StateSnapshot (..)
+  , StreamMode (..)
+  , Value
+  )
 import LangGraph.Types.Config (defaultRunConfig)
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 
 -- | A task named @name@ that runs under the given configuration.
 mkTask :: Text -> RunConfig -> IO PregelExecutableTask
@@ -131,3 +164,88 @@ spec = describe "LangGraph.Pregel.Debug" $ do
     hidden <- mkTask "hidden" defaultRunConfig {configTags = ["langsmith:hidden"]}
     shown <- mkTask "shown" defaultRunConfig
     map (field "name") (mapDebugTasks [hidden, shown]) `shouldBe` [Just (Aeson.toJSON ("shown" :: Text))]
+  it "checkpoint events match the history" $ do
+    saver <-
+      withAllowlist (serdeTags (Proxy :: Proxy Value)) . memoryCheckpointSaver
+        <$> newMemorySaver checkpointSerdeConfig
+    let thread = rootConfig (ThreadId "debug-sub")
+        step name from to =
+          GraphNode name [from] $ \context -> pure [(to, Aeson.toJSON (readInt context from + 1))]
+        graphOn names input output nodes =
+          Pregel
+            { pregelNodes = nodes
+            , pregelChannels = map intChannel names
+            , pregelInput = SelectOne input
+            , pregelOutput = SelectOne output
+            , pregelSaver = saver
+            , pregelEncode = encodeInt
+            , pregelInterruptBefore = Nothing
+            , pregelInterruptAfter = Nothing
+            , pregelWriters = defaultWriters
+            }
+        child = graphOn ["input", "mid", "output"] "input" "output" [step "inner_1" "input" "mid", step "inner_2" "mid" "output"]
+        inner =
+          GraphNode "inner" ["a"] $ \context -> do
+            result <- runSubgraph child context (InputValue (Aeson.toJSON (readInt context "a")))
+            pure [("b", invokeValue result)]
+        parent =
+          graphOn ["input", "a", "b", "output"] "input" "output" [step "start" "input" "a", inner, step "finish" "b" "output"]
+    result <-
+      streamSubgraphs parent (StreamOptions (defaultInvokeOptions thread) [StreamDebug]) (InputValue (Aeson.toJSON (2 :: Int)))
+    history <- getStateHistory parent thread defaultHistoryOptions
+    let payloadsOf kind =
+          [ p
+          | ([], StreamDebug, chunk) <- subgraphChunks result
+          , field "type" chunk == Just (Aeson.toJSON (kind :: Text))
+          , Just p <- [field "payload" chunk]
+          ]
+        events = payloadsOf "checkpoint"
+        childEvents = [() | (ns, StreamDebug, _) <- subgraphChunks result, ns == ["inner"]]
+    length events `shouldBe` length history
+    length history `shouldBe` 4
+    childEvents `shouldSatisfy` (not . null)
+    length (payloadsOf "task") `shouldBe` 3
+    length (payloadsOf "task_result") `shouldBe` 3
+    -- events come oldest first, the history newest first
+    forM_ (zip events (reverse history)) $ \(event, snap) -> do
+      field "values" event `shouldBe` Just (stateSnapshotValues snap)
+      field "next" event `shouldBe` Just (Aeson.toJSON (stateSnapshotNext snap))
+      field "config" event `shouldBe` Just (configOf (stateSnapshotConfig snap))
+      field "parent_config" event `shouldBe` Just (maybe Aeson.Null configOf (stateSnapshotParentConfig snap))
+      case field "tasks" event of
+        Just (Aeson.Array ts) -> do
+          map (field "id") (toList ts) `shouldBe` [Just (Aeson.toJSON (pregelTaskId t)) | t <- stateSnapshotTasks snap]
+          map (field "name") (toList ts) `shouldBe` [Just (Aeson.toJSON (pregelTaskName t)) | t <- stateSnapshotTasks snap]
+        other -> fail ("expected tasks, got " <> show other)
+  where
+    readInt :: NodeContext -> Text -> Int
+    readInt context name = fromMaybe 0 (nodeRead context name >>= Aeson.parseMaybe Aeson.parseJSON)
+    configOf :: RunConfig -> Value
+    configOf c =
+      Aeson.object
+        [ "configurable"
+            Aeson..= Aeson.object
+              [ Key.fromText k Aeson..= t
+              | (k, ConfigText t) <- Map.toList (configConfigurable c)
+              , k `elem` ["thread_id", "checkpoint_ns", "checkpoint_id"]
+              ]
+        ]
+    decodeInt :: Value -> Either LangGraphError Int
+    decodeInt v = case Aeson.fromJSON v of
+      Aeson.Success n -> Right n
+      Aeson.Error _ -> Left EmptyChannel
+    intChannel :: Text -> SomeChannel Value
+    intChannel name =
+      SomeChannel
+        ChannelRestoreSpec
+          { restoreName = name
+          , restoreChannel = newLastValue name :: LastValue Int
+          , restoreNeedsHistory = False
+          , restoreDecodeStored = decodeInt
+          , restoreDecodeWrite = fmap ChannelUpdateValue . decodeInt
+          }
+    encodeInt :: SomeChannel Value -> Maybe Value
+    encodeInt (SomeChannel sp) = do
+      stored <- channelStored (restoreChannel sp)
+      n <- either (const Nothing) Just (loadsTyped defaultSerdeConfig (dumpsTyped stored))
+      Just (Aeson.toJSON (n :: Int))

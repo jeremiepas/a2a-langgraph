@@ -16,9 +16,13 @@ module LangGraph.Pregel.Debug
   ( mapDebugTasks
   , mapDebugTaskResults
   , mapDebugCheckpoint
+  , debugEvent
+  , plannedExecutable
   ) where
 
 import Control.Exception (displayException)
+import Data.IORef (newIORef)
+import LangGraph.Pregel.Node (NodeResult (..))
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Key qualified as Key
 import Data.Foldable (toList)
@@ -35,7 +39,7 @@ import LangGraph.Checkpoint.Base
   , unCheckpointId
   , unCheckpointNamespace
   )
-import LangGraph.Pregel.Algo (PlannedTask)
+import LangGraph.Pregel.Algo (PlannedTask (..), PregelTaskWrites (..))
 import LangGraph.Pregel.TaskStatus (tasksWithWrites)
 import LangGraph.Pregel.Constants
   ( configKeyCheckpointId
@@ -55,6 +59,38 @@ import LangGraph.Types
   , RunConfig (..)
   , Value
   )
+
+-- | The chunk a debug event becomes in @stream_mode="debug"@: an object with the @type@ of the event
+-- (@task@, @task_result@ or @checkpoint@), the @step@ and the @payload@ a producer built.
+debugEvent :: Text -> Int -> Value -> Value
+debugEvent kind step payload =
+  Aeson.object ["type" Aeson..= kind, "step" Aeson..= step, "payload" Aeson..= payload]
+
+-- | The executable form of a planned task, for the producers of the @task@ and @task_result@
+-- events: it carries the identifier, name, path and triggers of the plan, the given input and the
+-- given configuration, and the given writes as the writes of the task.
+plannedExecutable :: RunConfig -> Value -> [(Text, Value)] -> PlannedTask -> IO PregelExecutableTask
+plannedExecutable config input writes planned = do
+  ref <- newIORef writes
+  resuming <- newIORef False
+  pure
+    PregelExecutableTask
+      { execTaskName = twName (plannedWrites planned)
+      , execTaskInput = input
+      , execTaskProc = \i _ -> pure (NodeUpdate i)
+      , execTaskWrites = ref
+      , execTaskConfig = config
+      , execTaskTriggers = twTriggers (plannedWrites planned)
+      , execTaskRetryPolicies = []
+      , execTaskCacheKey = Nothing
+      , execTaskId = plannedId planned
+      , execTaskPath = twPath (plannedWrites planned)
+      , execTaskWriters = []
+      , execTaskSubgraphs = []
+      , execTaskScratchpad = Nothing
+      , execTaskResuming = resuming
+      , execTaskInterruptContext = Nothing
+      }
 
 -- | The @checkpoint@ event of a step, following @map_debug_checkpoint@. It is
 -- an object with the @config@ and the @parent_config@ (the thread, namespace

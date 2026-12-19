@@ -86,6 +86,13 @@ import LangGraph.Pregel.Algo
   , prepareNextTasks
   )
 import LangGraph.Pregel.Constants (namespaceEnd, namespaceSeparator, errorChannel, interruptChannel, resumeChannel, returnChannel)
+import LangGraph.Pregel.Debug
+  ( debugEvent
+  , mapDebugCheckpoint
+  , mapDebugTaskResults
+  , mapDebugTasks
+  , plannedExecutable
+  )
 import LangGraph.Pregel.IO
   ( ChannelSelector (..)
   , ChannelValues (..)
@@ -102,9 +109,12 @@ import LangGraph.Pregel.Loop
   , PregelLoop
   , PutWritesOptions (..)
   , TaskInterrupts (..)
+  , TickEvent (..)
   , TickOptions (..)
   , afterTick
   , loopChannels
+  , loopCheckpointConfig
+  , loopStep
   , loopExit
   , loopFailTask
   , loopFirst
@@ -349,8 +359,40 @@ runGraphIn link graph options input =
             , tickSends = const []
             , tickInterruptBefore = pregelInterruptBefore graph
             , tickDrain = pure Nothing
-            , tickEmit = const (pure ())
+            , tickEmit = \event -> when debugOn $ case event of
+                EventCheckpoint {} -> emitCheckpoint
+                EventTask planned -> do
+                  step <- loopStep loop
+                  channels <- loopChannels loop
+                  exe <- plannedExecutable defaultRunConfig (taskInput channels planned) [] planned
+                  mapM_ (emit StreamDebug . debugEvent "task" step) (mapDebugTasks [exe])
+                EventCachedWrites _ -> pure ()
             }
+        debugOn = StreamDebug `elem` linkModes link
+        taskInput channels planned =
+          fromMaybe Aeson.Null $
+            case twTriggers (plannedWrites planned) of
+              c : _ -> Map.lookup c channels >>= pregelEncode graph
+              [] -> Nothing
+        -- the checkpoint event of the checkpoint the loop holds, read back from the saver so that it
+        -- agrees with the history entry of the same checkpoint
+        emitCheckpoint = do
+          config <- loopCheckpointConfig loop
+          found <- saverGetTuple (pregelSaver graph) config
+          planned <- loopTasks loop
+          channels <- loopChannels loop
+          case (found, outputValues graph channels) of
+            (Right (Just t), Right values) ->
+              emit StreamDebug . debugEvent "checkpoint" (fromMaybe (-1) (metadataStep (tupleMetadata t))) $
+                mapDebugCheckpoint
+                  (pregelOutput graph)
+                  (runConfigOf (tupleConfig t))
+                  (runConfigOf <$> tupleParentConfig t)
+                  values
+                  (Just (tupleMetadata t))
+                  (fromMaybe [] (tuplePendingWrites t))
+                  planned
+            _ -> pure ()
         afterOpts =
           AfterTickOptions
             { afterOutput = pregelOutput graph
@@ -365,13 +407,24 @@ runGraphIn link graph options input =
               tasks <- loopTasks loop
               mapM_ (runTask loop graph (invokeConfig options) link) tasks
               done <- loopTasks loop
+              when debugOn $ do
+                step <- loopStep loop
+                channels <- loopChannels loop
+                exes <-
+                  mapM
+                    (\p -> (\e -> (e, twWrites (plannedWrites p))) <$> plannedExecutable defaultRunConfig (taskInput channels p) [] p)
+                    done
+                mapM_ (emit StreamDebug . debugEvent "task_result" step) (mapDebugTaskResults (pregelOutput graph) exes)
               mapM_ (emit StreamUpdates) $
                 mapOutputUpdates
                   (pregelOutput graph)
                   [OutputTask (twName w) False False (twWrites w) | t <- done, let w = plannedWrites t]
               afterTick loop afterOpts
               go
-            else loopRaiseOutOfSteps loop
+            else do
+              -- the last saved checkpoint has no task; it is streamed before a recursion error
+              when debugOn emitCheckpoint
+              loopRaiseOutOfSteps loop
     outcome <- try (loopFirst loop first >> go) :: IO (Either LangGraphError ())
     loopExit loop
     interrupts <- case outcome of
