@@ -32,6 +32,10 @@ module LangGraph.Pregel.Loop
   , isResuming
   , loopFirst
   , loopApply
+  , TickEvent (..)
+  , TickOptions (..)
+  , tick
+  , loopRaiseOutOfSteps
   , loopSaveCheckpoint
   ) where
 
@@ -44,6 +48,7 @@ import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time (getCurrentTime)
+import LangGraph.Channels.Base (channelAvailable)
 import LangGraph.Channels.Checkpoint
   ( ChannelRestoreSpec (..)
   , SomeChannel (..)
@@ -54,27 +59,32 @@ import LangGraph.Checkpoint.Base
   ( Checkpoint (..)
   , CheckpointConfig (..)
   , CheckpointMetadata (..)
+  , CheckpointId (..)
   , CheckpointNamespace (..)
   , CheckpointSaver (..)
   , CheckpointSource (..)
   , CheckpointTuple (..)
   , ChannelVersion
-  , PendingWrite
+  , PendingWrite (..)
   , SaverError
   )
 import LangGraph.Checkpoint.Id (newCheckpointId)
-import LangGraph.Errors (LangGraphError)
+import LangGraph.Errors (LangGraphError (GraphDrained, GraphError))
 import LangGraph.Pregel.Algo
   ( ApplyResult (..)
-  , PlannedTask
+  , BreakpointSelector
+  , PlanInput (..)
+  , PlannedTask (..)
   , PregelTaskWrites (..)
   , WritesSource (..)
   , applyWrites
+  , prepareNextTasks
+  , shouldInterrupt
   )
-import LangGraph.Pregel.Constants (inputChannel, interruptChannel)
+import LangGraph.Pregel.Constants (errorChannel, inputChannel, interruptChannel, resumeChannel)
 import LangGraph.Pregel.Graph (RunStart, selectRunStart)
 import LangGraph.Pregel.IO (ChannelSelector, MappedInput (..), mapInput)
-import LangGraph.Types (Command, Value)
+import LangGraph.Types (Command, GraphError (..), Send, Value)
 
 -- | Where the loop stands, following the @status@ of @PregelLoop@ in @_loop.py@.
 data LoopStatus
@@ -134,6 +144,7 @@ data PregelLoop = PregelLoop
   , plMetadata :: IORef CheckpointMetadata
   , plPending :: IORef [PendingWrite Value]
   , plNamespace :: CheckpointNamespace
+  , plLimit :: Int
   }
 
 -- | Start a loop from the checkpoint of the thread and run the action with it. The latest checkpoint
@@ -172,6 +183,7 @@ withLoop options action = do
       <*> newIORef metadata
       <*> newIORef pending
       <*> pure ns
+      <*> pure (loopRecursionLimit options)
   action loop
 
 -- | The metadata of a thread that has no checkpoint: step @-2@, as @empty_checkpoint@ implies.
@@ -332,6 +344,100 @@ loopApply loop tasks = do
       , checkpointVersionsSeen = applyVersionsSeen result
       , checkpointUpdatedChannels = Just (Set.toAscList (applyUpdated result))
       }
+
+-- | An event 'tick' emits to the caller while it plans a step.
+data TickEvent
+  = -- | The checkpoint the step is planned against: its configuration, metadata and value.
+    EventCheckpoint CheckpointConfig CheckpointMetadata (Checkpoint Value)
+  | -- | A task of the step, before it runs.
+    EventTask PlannedTask
+  | -- | A task whose writes came back from the pending writes of the checkpoint or from the cache.
+    EventCachedWrites PlannedTask
+
+-- | What 'tick' needs from the graph.
+data TickOptions = TickOptions
+  { -- | The nodes of the graph with their trigger channels, in order.
+    tickNodes :: [(Text, [Text])]
+  , -- | The pending @Send@ packets, read from the channels of the loop.
+    tickSends :: Map Text (SomeChannel Value) -> [Send Value]
+  , -- | The before-breakpoint of the graph, if any.
+    tickInterruptBefore :: Maybe BreakpointSelector
+  , -- | The reason the run is drained, if it is.
+    tickDrain :: IO (Maybe Text)
+  , -- | The sink of the debug events.
+    tickEmit :: TickEvent -> IO ()
+  }
+
+-- | Plan the next step, following @tick@ of @_loop.py@. A step past the stop counter sets the status
+-- to 'StatusOutOfSteps' and returns 'False'; use 'loopRaiseOutOfSteps' to raise the recursion error.
+-- An empty plan sets 'StatusDone' and returns 'False'. Otherwise the checkpoint and task events are
+-- emitted, the pending writes of the checkpoint are handed back to the tasks with the same
+-- identifier (the error, interrupt and resume writes are not), a before-breakpoint pauses the run
+-- with an empty 'GraphInterrupt' and status 'StatusInterruptBefore', a drain throws 'GraphDrained',
+-- the cached writes are emitted, and the result is 'True': the step should run.
+tick :: PregelLoop -> TickOptions -> IO Bool
+tick loop options = do
+  step <- readIORef (plStep loop)
+  if step > plStop loop
+    then writeIORef (plStatus loop) StatusOutOfSteps >> pure False
+    else do
+      checkpoint <- readIORef (plCheckpoint loop)
+      channels <- readIORef (plChannels loop)
+      config <- readIORef (plConfig loop)
+      metadata <- readIORef (plMetadata loop)
+      pending <- readIORef (plPending loop)
+      triggers <- readIORef (plTriggers loop)
+      let plan =
+            PlanInput
+              { planCheckpointId = unCheckpointId (checkpointId checkpoint)
+              , planParentNs = unCheckpointNamespace (plNamespace loop)
+              , planStep = step
+              , planNodes = tickNodes options
+              , planVersions = checkpointChannelVersions checkpoint
+              , planVersionsSeen = checkpointVersionsSeen checkpoint
+              , planAvailable = maybe False availableOf . (`Map.lookup` channels)
+              , planSends = tickSends options channels
+              , planUpdated = checkpointUpdatedChannels checkpoint
+              , planTriggerToNodes = triggers
+              }
+          handBack t =
+            let writes =
+                  [ (pendingChannel w, pendingValue w)
+                  | w <- pending
+                  , pendingTaskId w == plannedId t
+                  , pendingChannel w `notElem` [errorChannel, interruptChannel, resumeChannel]
+                  ]
+             in t {plannedWrites = (plannedWrites t) {twWrites = writes}}
+          tasks' = map handBack (prepareNextTasks plan)
+      writeIORef (plTasks loop) tasks'
+      if null tasks'
+        then writeIORef (plStatus loop) StatusDone >> pure False
+        else do
+          tickEmit options (EventCheckpoint config metadata checkpoint)
+          mapM_ (tickEmit options . EventTask) tasks'
+          let seen = Map.findWithDefault Map.empty interruptChannel (checkpointVersionsSeen checkpoint)
+              breaks = case tickInterruptBefore options of
+                Nothing -> []
+                Just selector ->
+                  shouldInterrupt (checkpointChannelVersions checkpoint) seen selector (twName . plannedWrites) (const []) tasks'
+          unless (null breaks) $ do
+            writeIORef (plStatus loop) StatusInterruptBefore
+            throwIO (GraphError (GraphInterrupt []))
+          drained <- tickDrain options
+          mapM_ (throwIO . GraphDrained) drained
+          mapM_ (tickEmit options . EventCachedWrites) (filter (not . null . twWrites . plannedWrites) tasks')
+          pure True
+  where
+    availableOf (SomeChannel sp) = channelAvailable (restoreChannel sp)
+
+-- | Raise the recursion error of a run whose status is 'StatusOutOfSteps': the limit is the stop
+-- counter minus the first step minus one. It does nothing in any other status. The caller raises it
+-- after the last saved checkpoint has been streamed.
+loopRaiseOutOfSteps :: PregelLoop -> IO ()
+loopRaiseOutOfSteps loop = do
+  status <- readIORef (plStatus loop)
+  when (status == StatusOutOfSteps) $
+    throwIO (GraphError (GraphRecursionError (plLimit loop)))
 
 -- | Save the checkpoint the loop holds as a new checkpoint of the given source, then advance the
 -- step, clear the pending writes and move the loop to the saved checkpoint. The channel values are

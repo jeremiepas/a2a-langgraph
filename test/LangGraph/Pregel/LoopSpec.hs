@@ -11,9 +11,10 @@ import LangGraph.Channels.Base (channelStored)
 import LangGraph.Channels.LastValue (LastValue, newLastValue)
 import LangGraph.Channels.Checkpoint (ChannelRestoreSpec (..), SomeChannel (..), emptyCheckpoint)
 import LangGraph.Checkpoint.Serde.Base (defaultSerdeConfig, dumpsTyped, loadsTyped, serdeTags)
-import LangGraph.Errors (LangGraphError (EmptyChannel))
+import Data.Text qualified as Text
+import LangGraph.Errors (LangGraphError (EmptyChannel, GraphError))
 import Control.Exception (try)
-import LangGraph.Pregel.Algo (BreakpointSelector (..), PregelTaskWrites (..), WritesSource (..), pullPath, shouldInterrupt)
+import LangGraph.Pregel.Algo (BreakpointSelector (..), PlannedTask (..), PregelTaskWrites (..), WritesSource (..), pullPath, shouldInterrupt)
 import LangGraph.Pregel.Graph (RunStart (..))
 import LangGraph.Pregel.IO (ChannelSelector (..))
 import LangGraph.Types (ChannelUpdate (..), Command (..), Goto (..))
@@ -33,7 +34,7 @@ import LangGraph.Checkpoint.Memory (memoryCheckpointSaver, newMemorySaver)
 import LangGraph.Checkpoint.Serde.JsonPlus ()
 import LangGraph.Checkpoint.Serde.Types ()
 import LangGraph.Pregel.Loop
-import LangGraph.Types (Value)
+import LangGraph.Types (GraphError (..), Value)
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldReturn)
 
 -- | The tests of the checkpoint-driven loop.
@@ -112,7 +113,83 @@ spec = describe "LangGraph.Pregel.Loop" $ do
       (first, second, other) `shouldBe` (2, 5, 5)
       totalOf saver "1" `shouldReturn` Just (Aeson.Number 7)
       totalOf saver "2" `shouldReturn` Just (Aeson.Number 5)
+  describe "tick" $ do
+    it "a hundred chained nodes need a limit of a hundred" $ do
+      saver <- newSaver
+      chain saver "hundred" 100 100 2 `shouldReturn` Right 102
+      saver2 <- newSaver
+      chain saver2 "two" 2 1 2 `shouldReturn` Left (GraphError (GraphRecursionError 1))
+    it "stops with the status done when no task remains" $ do
+      saver <- newSaver
+      withLoop (LoopOptions saver (rootConfig (ThreadId "empty")) 5) $ \loop -> do
+        _ <- loopFirst loop (chainOptions 1 (InputValue (Aeson.toJSON (1 :: Int))))
+        _ <- tick loop (tickOptions 0)
+        loopStatus loop >>= (`shouldBe` StatusDone)
+    it "pauses before a breakpoint and hands back the pending writes" $ do
+      saver <- newSaver
+      withLoop (LoopOptions saver (rootConfig (ThreadId "brk")) 5) $ \loop -> do
+        _ <- loopFirst loop (chainOptions 1 (InputValue (Aeson.toJSON (1 :: Int))))
+        r <- try (tick loop (tickOptions 1) {tickInterruptBefore = Just AllNodes})
+        case r of
+          Left (GraphError (GraphInterrupt [])) -> pure ()
+          other -> expectationFailure ("unexpected: " <> either show show other)
+        loopStatus loop >>= (`shouldBe` StatusInterruptBefore)
   where
+    chainName i = "c" <> Text.pack (show (i :: Int))
+    chainSpecs n =
+      [ SomeChannel
+          ChannelRestoreSpec
+            { restoreName = chainName i
+            , restoreChannel = newLastValue (chainName i) :: LastValue Int
+            , restoreNeedsHistory = False
+            , restoreDecodeStored = decodeInt
+            , restoreDecodeWrite = fmap ChannelUpdateValue . decodeInt
+            }
+      | i <- [0 .. n]
+      ]
+    chainOptions n input =
+      (firstOptions input)
+        { firstSpecs = chainSpecs n
+        , firstInputChannels = SelectOne "c0"
+        , firstTriggerToNodes = Map.fromList [(chainName i, ["n" <> Text.pack (show i)]) | i <- [0 .. n - 1]]
+        }
+    tickOptions n =
+      TickOptions
+        { tickNodes = [("n" <> Text.pack (show i), [chainName i]) | i <- [0 .. n - 1]]
+        , tickSends = const []
+        , tickInterruptBefore = Nothing
+        , tickDrain = pure Nothing
+        , tickEmit = const (pure ())
+        }
+    -- a chain of n nodes: node i reads c_i and writes c_i plus one to c_(i+1)
+    chain :: CheckpointSaver Value -> Text -> Int -> Int -> Int -> IO (Either LangGraphError Int)
+    chain saver thread n limit input =
+      try $ withLoop (LoopOptions saver (rootConfig (ThreadId thread)) limit) $ \loop -> do
+        _ <- loopFirst loop (chainOptions n (InputValue (Aeson.toJSON input)))
+        let go = do
+              more <- tick loop (tickOptions n)
+              if more
+                then do
+                  tasks <- loopTasks loop
+                  chans <- loopChannels loop
+                  let readInt name = Map.lookup name chans >>= encodeInt >>= Aeson.parseMaybe Aeson.parseJSON
+                  loopApply
+                    loop
+                    [ WritesSource
+                        (plannedWrites t)
+                          { twWrites =
+                              [ (chainName (i + 1), Aeson.toJSON ((fromMaybe 0 (readInt (chainName i)) :: Int) + 1))
+                              ]
+                          }
+                    | t <- tasks
+                    , let i = read (Text.unpack (Text.drop 1 (twName (plannedWrites t)))) :: Int
+                    ]
+                  loopSaveCheckpoint loop SourceLoop
+                  go
+                else loopRaiseOutOfSteps loop
+        go
+        chans <- loopChannels loop
+        pure (fromMaybe 0 (Map.lookup (chainName n) chans >>= encodeInt >>= Aeson.parseMaybe Aeson.parseJSON))
     decodeInt :: Value -> Either LangGraphError Int
     decodeInt v = case Aeson.fromJSON v of
       Aeson.Success n -> Right n
