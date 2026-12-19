@@ -13,7 +13,8 @@ import LangGraph.Channels.Base (channelStored)
 import LangGraph.Channels.Checkpoint (ChannelRestoreSpec (..), SomeChannel (..))
 import LangGraph.Channels.LastValue (LastValue, newLastValue)
 import Data.Map qualified as Map
-import LangGraph.Checkpoint.Base (CheckpointMetadata (..), CheckpointSaver, MetadataValue (..), ThreadId (..), checkpointSerdeConfig, rootConfig, withAllowlist)
+import Data.IORef (modifyIORef, newIORef, readIORef, writeIORef)
+import LangGraph.Checkpoint.Base (CheckpointConfig (..), CheckpointMetadata (..), CheckpointSaver, CheckpointSource (..), MetadataValue (..), ThreadId (..), checkpointSerdeConfig, rootConfig, withAllowlist)
 import LangGraph.Pregel.Algo (BreakpointSelector (..))
 import LangGraph.Checkpoint.Memory (memoryCheckpointSaver, newMemorySaver)
 import LangGraph.Checkpoint.Serde.Base (defaultSerdeConfig, dumpsTyped, loadsTyped, serdeTags)
@@ -110,6 +111,7 @@ spec = describe "LangGraph.Pregel.Graph" $ do
               , pregelEncode = encodeInt
               , pregelInterruptBefore = Nothing
               , pregelInterruptAfter = Nothing
+              , pregelWriters = defaultWriters
               }
       failed <-
         try (invoke graph (defaultInvokeOptions thread) (InputValue (Aeson.object ["input" Aeson..= num 0, "value" Aeson..= num 1])))
@@ -148,6 +150,7 @@ spec = describe "LangGraph.Pregel.Graph" $ do
               , pregelEncode = encodeInt
               , pregelInterruptBefore = Nothing
               , pregelInterruptAfter = Just (NamedNodes ["step_1", "step_2", "step_3"])
+              , pregelWriters = defaultWriters
               }
           nexts = map stateSnapshotNext
       _ <- invoke graph (defaultInvokeOptions thread) (InputValue (num 0))
@@ -168,7 +171,87 @@ spec = describe "LangGraph.Pregel.Graph" $ do
       nexts older `shouldBe` [["step_2"], ["step_1"], ["start"]]
       filtered <- getStateHistory graph thread defaultHistoryOptions {historyFilter = Map.fromList [("source", MetaText "input")]}
       nexts filtered `shouldBe` [["start"]]
+  describe "updateState" $ do
+    it "an update at an older checkpoint forks the run" $ do
+      (graph, thread, calls) <- forkGraph
+      _ <- invoke graph (defaultInvokeOptions thread) (InputValue (Aeson.toJSON (1 :: Int)))
+      history <- getStateHistory graph thread defaultHistoryOptions
+      beforeB <- case [s | s <- history, stateSnapshotNext s == ["node_b"]] of
+        s : _ -> maybe (fail "no checkpoint configuration") pure (toCheckpointConfig (stateSnapshotConfig s))
+        [] -> fail "no checkpoint before node_b"
+      forked <- updateState graph beforeB (Just "node_a") [("value", Aeson.toJSON ["x" :: Text])]
+      updated <- getState graph forked
+      fmap metadataSource (stateSnapshotMetadata updated) `shouldBe` Just (Just SourceUpdate)
+      parent <- maybe (fail "no parent configuration") pure (stateSnapshotParentConfig updated >>= toCheckpointConfig)
+      configCheckpoint parent `shouldBe` configCheckpoint beforeB
+      stateSnapshotNext updated `shouldBe` ["node_b"]
+      writeIORef calls []
+      result <- invoke graph (defaultInvokeOptions forked) NoInput
+      invokeValue result `shouldBe` Aeson.toJSON ["a" :: Text, "x", "b"]
+      readIORef calls >>= (`shouldBe` ["node_b"])
+    it "infers the last advancing node and refuses an unknown node or a missing as_node" $ do
+      (graph, thread, _) <- forkGraph
+      _ <- invoke graph (defaultInvokeOptions thread) (InputValue (Aeson.toJSON (1 :: Int)))
+      let refused action = do
+            outcome <- try action :: IO (Either SomeException CheckpointConfig)
+            either (const (pure ())) (const (expectationFailure "the update should be refused")) outcome
+      refused (updateState graph thread (Just "nowhere") [("value", Aeson.toJSON ["y" :: Text])])
+      refused $
+        bulkUpdateState
+          graph
+          thread
+          [[StateUpdateRequest Nothing [("value", Aeson.toJSON ["y" :: Text])], StateUpdateRequest (Just "node_a") []]]
+      inferred <- updateState graph thread Nothing [("value", Aeson.toJSON ["y" :: Text])]
+      after <- getState graph inferred
+      stateSnapshotValues after `shouldBe` Aeson.toJSON ["a" :: Text, "b", "y"]
   where
+    -- node_a writes to value and starts node_b through the channel to_b, which its writers also write
+    forkGraph = do
+      saver <- newSaver
+      calls <- newIORef ([] :: [Text])
+      let texts xs = Aeson.toJSON (xs :: [Text])
+          node name trigger writes =
+            GraphNode name [trigger] (\_ -> modifyIORef calls (<> [name]) >> pure writes)
+          graph =
+            Pregel
+              { pregelNodes =
+                  [ node "node_a" "start" [("value", texts ["a"]), ("to_b", Aeson.toJSON (1 :: Int))]
+                  , node "node_b" "to_b" [("value", texts ["b"])]
+                  ]
+              , pregelChannels = [intChannel "start", intChannel "to_b", listChannel "value"]
+              , pregelInput = SelectOne "start"
+              , pregelOutput = SelectOne "value"
+              , pregelSaver = saver
+              , pregelEncode = encodeAny
+              , pregelInterruptBefore = Nothing
+              , pregelInterruptAfter = Nothing
+              , pregelWriters = \name writes -> if name == "node_a" then writes <> [("to_b", Aeson.toJSON (1 :: Int))] else writes
+              }
+      pure (graph, rootConfig (ThreadId "fork"), calls)
+    listChannel :: Text -> SomeChannel Value
+    listChannel name =
+      SomeChannel
+        ChannelRestoreSpec
+          { restoreName = name
+          , restoreChannel = newBinaryOperatorAggregate (<>) Nothing :: BinaryOperatorAggregate [Text]
+          , restoreNeedsHistory = False
+          , restoreDecodeStored = decodeAny
+          , restoreDecodeWrite = fmap ChannelUpdateValue . decodeAny
+          }
+    decodeAny :: Aeson.FromJSON a => Value -> Either LangGraphError a
+    decodeAny v = case Aeson.fromJSON v of
+      Aeson.Success n -> Right n
+      Aeson.Error _ -> Left EmptyChannel
+    -- the stored form of any channel is its JSON value, read back through the typed serializer
+    encodeAny :: SomeChannel Value -> Maybe Value
+    encodeAny sp = case encodeInt sp of
+      Just v -> Just v
+      Nothing -> encodeTexts sp
+    encodeTexts :: SomeChannel Value -> Maybe Value
+    encodeTexts (SomeChannel sp) = do
+      stored <- channelStored (restoreChannel sp)
+      xs <- either (const Nothing) Just (loadsTyped defaultSerdeConfig (dumpsTyped stored))
+      Just (Aeson.toJSON (xs :: [Text]))
     additiveChannel :: Text -> SomeChannel Value
     additiveChannel name =
       SomeChannel
@@ -199,6 +282,7 @@ spec = describe "LangGraph.Pregel.Graph" $ do
         , pregelEncode = encodeInt
         , pregelInterruptBefore = Nothing
         , pregelInterruptAfter = Nothing
+        , pregelWriters = defaultWriters
         }
     decodeInt :: Value -> Either LangGraphError Int
     decodeInt v = case Aeson.fromJSON v of

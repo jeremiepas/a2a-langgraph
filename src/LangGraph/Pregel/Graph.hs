@@ -28,6 +28,10 @@ module LangGraph.Pregel.Graph
   , HistoryOptions (..)
   , defaultHistoryOptions
   , getStateHistory
+  , defaultWriters
+  , StateUpdateRequest (..)
+  , updateState
+  , bulkUpdateState
   ) where
 
 import Control.Exception (ErrorCall (..), SomeException, fromException, throwIO, toException, try)
@@ -36,16 +40,20 @@ import Data.Aeson qualified as Aeson
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Foldable (toList)
 import Data.IORef (modifyIORef', newIORef, readIORef)
-import Data.List (find)
+import Data.List (find, nub, sort)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
+import Data.Time (getCurrentTime)
+import LangGraph.Checkpoint.Id (newCheckpointId)
 import LangGraph.Channels.Base (channelAvailable)
 import LangGraph.Channels.Checkpoint (ChannelRestoreSpec (..), SomeChannel (..), channelsFromCheckpoint)
 import LangGraph.Checkpoint.Base
   ( Checkpoint (..)
+  , CheckpointSource (..)
   , CheckpointConfig (configCheckpoint, configNamespace, configThreadId)
   , CheckpointId (..)
   , CheckpointMetadata (..)
@@ -153,7 +161,15 @@ data Pregel = Pregel
     pregelInterruptBefore :: Maybe BreakpointSelector
   , -- | The after-breakpoint of the graph, if any.
     pregelInterruptAfter :: Maybe BreakpointSelector
+  , -- | The writers of the nodes: from a node name and the values an update gives, the writes the
+    -- node would make, such as the writes that trigger its successors. 'defaultWriters' keeps the
+    -- values as they are.
+    pregelWriters :: Text -> [(Text, Value)] -> [(Text, Value)]
   }
+
+-- | The writers that add nothing to the values of an update.
+defaultWriters :: Text -> [(Text, Value)] -> [(Text, Value)]
+defaultWriters _ = id
 
 -- | The options of one invocation.
 data InvokeOptions = InvokeOptions
@@ -343,6 +359,95 @@ getStateHistory graph config options = do
   found <- saverList (pregelSaver graph) (Just config) (historyFilter options) (historyBefore options) (historyLimit options)
   tuples <- either (throwIO . LoopSaverFailed) pure found
   mapM (prepareStateSnapshot graph False) tuples
+
+-- | One update of a superstep: the node the values are written as, if named, and the values as
+-- pairs of channel and value.
+data StateUpdateRequest = StateUpdateRequest
+  { -- | The node the update is written as; 'Nothing' asks the engine to infer it.
+    updateAsNode :: Maybe Text
+  , -- | The values to write, as pairs of channel and value.
+    updateValues :: [(Text, Value)]
+  }
+
+-- | Write values to a thread as if a node had written them, following @update_state@ of
+-- @main.py@. It returns the configuration of the new @update@ checkpoint, whose parent is the
+-- checkpoint the configuration addressed.
+updateState :: Pregel -> CheckpointConfig -> Maybe Text -> [(Text, Value)] -> IO CheckpointConfig
+updateState graph config asNode values = bulkUpdateState graph config [[StateUpdateRequest asNode values]]
+
+-- | Apply supersteps of updates one after the other, following @bulk_update_state@ of @main.py@.
+-- Each superstep saves one @update@ checkpoint whose parent is the previous one, the first being
+-- the addressed checkpoint. A superstep of several updates needs @as_node@ on each of them; an
+-- omitted @as_node@ is the last node that advanced the state and is refused as ambiguous when two
+-- nodes advanced it in the same step; an unknown node is refused. The chosen node's writers run, and
+-- their writes are applied in one transition. It returns the configuration of the last checkpoint.
+bulkUpdateState :: Pregel -> CheckpointConfig -> [[StateUpdateRequest]] -> IO CheckpointConfig
+bulkUpdateState graph config supersteps = do
+  when (null supersteps || any null supersteps) $ refuse "No updates to apply"
+  found <- saverGetTuple (pregelSaver graph) config
+  tuple <- either (throwIO . LoopSaverFailed) pure found
+  start <- maybe (refuse "No checkpoint to update") pure tuple
+  go (tupleConfig start) (tupleCheckpoint start) (tupleMetadata start) supersteps
+  where
+    refuse :: Text -> IO a
+    refuse = throwIO . GraphError . InvalidUpdateError
+    nodeNames = map graphNodeName (pregelNodes graph)
+    go cfg _ _ [] = pure cfg
+    go cfg checkpoint metadata (updates : rest) = do
+      restored <- channelsFromCheckpoint (pregelChannels graph) checkpoint (Just (pregelSaver graph)) (Just cfg)
+      chans <- either throwIO pure restored
+      let channels = Map.fromList [(restoreName sp, c) | c@(SomeChannel sp) <- chans]
+      when (length updates > 1 && any ((== Nothing) . updateAsNode) updates) $
+        refuse "Passing as_node is required when there are multiple updates in a superstep"
+      names <- mapM (resolveNode checkpoint . updateAsNode) updates
+      let versions = checkpointChannelVersions checkpoint
+          tasks =
+            [ WritesSource (PregelTaskWrites [] name (pregelWriters graph name (updateValues u)) [interruptChannel])
+            | (name, u) <- zip names updates
+            ]
+      next <-
+        saverNextVersion (pregelSaver graph) (if Map.null versions then Nothing else Just (maximum (Map.elems versions)))
+          >>= either (throwIO . LoopSaverFailed) pure
+      result <-
+        either throwIO pure $
+          applyWrites (const next) channels versions (checkpointVersionsSeen checkpoint) (triggerMapOf graph) tasks
+      let step = fromMaybe (-1) (metadataStep metadata) + 1
+      newId <- newCheckpointId (Just step)
+      now <- getCurrentTime
+      let newVersions = applyVersions result
+          saved =
+            checkpoint
+              { checkpointId = newId
+              , checkpointTimestamp = now
+              , checkpointValues = Map.mapMaybe (pregelEncode graph) (applyChannels result)
+              , checkpointChannelVersions = newVersions
+              , checkpointVersionsSeen = applyVersionsSeen result
+              , checkpointUpdatedChannels = Just (Set.toList (applyUpdated result))
+              }
+          fresh = Map.filterWithKey (\k v -> Map.lookup k versions /= Just v) newVersions
+          newMetadata =
+            CheckpointMetadata
+              { metadataSource = Just SourceUpdate
+              , metadataStep = Just step
+              , metadataParents = Map.empty
+              , metadataRunId = Nothing
+              , metadataCountersSinceDeltaSnapshot = Map.empty
+              , metadataExtra = Map.empty
+              }
+      cfg' <- saverPut (pregelSaver graph) cfg saved newMetadata fresh >>= either (throwIO . LoopSaverFailed) pure
+      go cfg' saved newMetadata rest
+    resolveNode _ (Just name)
+      | name `elem` nodeNames = pure name
+      | otherwise = refuse ("Node " <> name <> " does not exist")
+    resolveNode checkpoint Nothing =
+      case sort (nub [(v, n) | (n, seen) <- Map.toList (checkpointVersionsSeen checkpoint), n `elem` nodeNames, v <- Map.elems seen]) of
+        [] -> case nodeNames of
+          [only] -> pure only
+          _ -> refuse "Ambiguous update, specify as_node"
+        advanced -> case reverse advanced of
+          (v1, n1) : (v2, n2) : _ | v1 == v2 && n1 /= n2 -> refuse "Ambiguous update, specify as_node"
+          (_, n) : _ -> pure n
+          [] -> refuse "Ambiguous update, specify as_node"
 
 -- | Build the snapshot of one checkpoint tuple, live or as the step was.
 prepareStateSnapshot :: Pregel -> Bool -> CheckpointTuple Value -> IO StateSnapshot
