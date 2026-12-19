@@ -9,5 +9,66 @@
 -- or substantial portions of the software. The software is provided "as is",
 -- without warranty of any kind.
 --
+{-# LANGUAGE OverloadedStrings #-}
+
 -- | The debug events that describe the tasks and checkpoints of a step.
-module LangGraph.Pregel.Debug () where
+module LangGraph.Pregel.Debug
+  ( mapDebugTasks
+  ) where
+
+import Data.Aeson qualified as Aeson
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Text (Text)
+import Data.Text qualified as Text
+import LangGraph.Checkpoint.Base (MetadataValue (..))
+import LangGraph.Pregel.Constants
+  ( configKeyCheckpointId
+  , configKeyCheckpointMap
+  , configKeyCheckpointNs
+  , configKeyThreadId
+  , hiddenTag
+  )
+import LangGraph.Pregel.Runner (PregelExecutableTask (..))
+import LangGraph.Types (RunConfig (..), Value)
+
+-- | The @task@ events of a step, one per task that does not carry the hidden
+-- tag, following @map_debug_tasks@. Each event is an object with the task
+-- @id@, @name@, @input@ and @triggers@, and a @metadata@ object holding the
+-- user metadata of the task with the framework keys removed; the @metadata@
+-- key is left out when nothing remains.
+mapDebugTasks :: [PregelExecutableTask] -> [Value]
+mapDebugTasks tasks = [taskEvent task | task <- tasks, hiddenTag `notElem` configTags (execTaskConfig task)]
+
+-- | The @task@ event of one task.
+taskEvent :: PregelExecutableTask -> Value
+taskEvent task =
+  Aeson.object $
+    [ "id" Aeson..= execTaskId task
+    , "name" Aeson..= execTaskName task
+    , "input" Aeson..= execTaskInput task
+    , "triggers" Aeson..= execTaskTriggers task
+    ]
+      <> [ "metadata" Aeson..= Map.map metadataJson user
+         | not (Map.null user)
+         ]
+  where
+    user = userMetadata (configMetadata (execTaskConfig task))
+
+-- | The metadata of a task without the framework keys: the checkpoint and
+-- thread keys and every key that starts with @langgraph_@.
+userMetadata :: Map Text MetadataValue -> Map Text MetadataValue
+userMetadata = Map.filterWithKey (\k _ -> k `notElem` frameworkKeys && not ("langgraph_" `Text.isPrefixOf` k))
+  where
+    frameworkKeys =
+      [configKeyCheckpointId, configKeyCheckpointNs, configKeyCheckpointMap, configKeyThreadId]
+
+-- | The JSON form of a metadata value.
+metadataJson :: MetadataValue -> Value
+metadataJson value = case value of
+  MetaText t -> Aeson.toJSON t
+  MetaInt n -> Aeson.toJSON n
+  MetaBool b -> Aeson.toJSON b
+  MetaDouble d -> Aeson.toJSON d
+  MetaMap m -> Aeson.toJSON (Map.map metadataJson m)
+  MetaList vs -> Aeson.toJSON (map metadataJson vs)
