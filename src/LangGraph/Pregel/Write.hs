@@ -22,6 +22,7 @@ module LangGraph.Pregel.Write
   , spreadEntry
   , declaredChannels
   , sendValue
+  , sendFromValue
   , assembleWrites
   , WriteSink
   , doWrite
@@ -30,6 +31,7 @@ module LangGraph.Pregel.Write
 import Control.Exception (throwIO)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Key qualified as Key
+import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Maybe (fromMaybe, maybeToList)
 import Data.Text (Text)
 import LangGraph.Checkpoint.Serde.Types (tasksChannel)
@@ -126,6 +128,15 @@ sendValue send =
   where
     realToFrac' :: Real a => a -> Double
     realToFrac' = realToFrac
+
+-- | The send a task-channel value stands for: the inverse of 'sendValue' for the target @node@
+-- and its @arg@. The timeout policy is not read back, so the send has none; a value that is not
+-- an object with a text @node@ gives 'Nothing'.
+sendFromValue :: Value -> Maybe (Send Value)
+sendFromValue (Aeson.Object o) = case KeyMap.lookup (Key.fromText "node") o of
+  Just (Aeson.String node) -> Just (Send node (fromMaybe Aeson.Null (KeyMap.lookup (Key.fromText "arg") o)) Nothing)
+  _ -> Nothing
+sendFromValue _ = Nothing
 
 -- | An entry writing the given value to a channel, with no mapper and without
 -- @skip_none@.

@@ -4,6 +4,10 @@ All notable changes to `a2a-langgraph` are listed here. Versions follow the
 [Package Versioning Policy](https://pvp.haskell.org): `A.B.C.D`, where `A.B` changes when the API
 breaks, `C` when something is added and `D` for a fix.
 
+## Unreleased
+
+- Add the task planner, the superstep loop, interrupts, replay and the state operations (`LangGraph.Pregel.*`).
+
 ## 0.1.1.0
 
 - Add the shared engine types, the run configuration, the retry policy and the cache key.
