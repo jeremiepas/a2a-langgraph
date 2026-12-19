@@ -44,6 +44,8 @@ module LangGraph.Pregel.Loop
   , loopSetTaskWrites
   , PutWritesOptions (..)
   , loopPutWrites
+  , acceptPush
+  , matchCachedWrites
   , AfterTickOptions (..)
   , afterTick
   ) where
@@ -88,15 +90,18 @@ import LangGraph.Pregel.Algo
   , PlanInput (..)
   , PlannedTask (..)
   , PregelTaskWrites (..)
+  , TaskKey (..)
   , WritesSource (..)
   , applyWrites
   , prepareNextTasks
   , shouldInterrupt
+  , taskIdentifier
+  , taskNamespace
   )
-import LangGraph.Pregel.Constants (errorChannel, inputChannel, interruptChannel, nullTaskId, resumeChannel)
+import LangGraph.Pregel.Constants (errorChannel, inputChannel, interruptChannel, nullTaskId, pushChannel, resumeChannel)
 import LangGraph.Pregel.Graph (RunStart, selectRunStart)
 import LangGraph.Pregel.IO (ChannelSelector, ChannelValues, MappedInput (..), mapInput, mapOutputValues)
-import LangGraph.Types (Command, Durability (..), GraphError (..), Send, Value)
+import LangGraph.Types (Command, Durability (..), GraphError (..), PathSegment (..), Send (..), Value)
 
 -- | Where the loop stands, following the @status@ of @PregelLoop@ in @_loop.py@.
 data LoopStatus
@@ -478,6 +483,80 @@ loopPutWrites loop options taskId writes0 =
         go seen (w : rest)
           | fst w `Set.member` seen = go seen rest
           | otherwise = w : go (Set.insert (fst w) seen) rest
+
+-- | Accept a push task produced by a running task, following @accept_push@ of @_loop.py@. The task
+-- joins the tasks of the current step (the step does not change), its identifier is computed from
+-- the checkpoint, the step, the node and the index of the write, and the identifier of the producing
+-- task, so the same push planned again gets the same identifier. The task event is emitted, and the
+-- pending writes stored under its identifier are handed back to it. It is 'Nothing' when the node is
+-- not one of the given nodes.
+acceptPush
+  :: PregelLoop
+  -> [Text]
+  -- ^ The node names of the graph.
+  -> (TickEvent -> IO ())
+  -- ^ The sink of the task event.
+  -> PlannedTask
+  -- ^ The task that produced the push.
+  -> Int
+  -- ^ The index of the write that produced it.
+  -> Send Value
+  -> IO (Maybe PlannedTask)
+acceptPush loop nodes emit parent idx send
+  | sendNode send `notElem` nodes = pure Nothing
+  | otherwise = do
+      checkpoint <- readIORef (plCheckpoint loop)
+      step <- readIORef (plStep loop)
+      pending <- readIORef (plPending loop)
+      let parentNs = unCheckpointNamespace (plNamespace loop)
+          name = sendNode send
+          tid =
+            taskIdentifier
+              (unCheckpointId (checkpointId checkpoint) <> ":" <> plannedId parent)
+              parentNs
+              step
+              name
+              (PushKey idx)
+          path = [PathText pushChannel, PathTuple (twPath (plannedWrites parent)), PathInt idx, PathText (plannedId parent)]
+          task =
+            PlannedTask
+              { plannedId = tid
+              , plannedNamespace = taskNamespace parentNs name tid
+              , plannedWrites = PregelTaskWrites path name (storedWrites pending tid) [pushChannel]
+              , plannedSend = Just send
+              }
+      modifyIORef' (plTasks loop) (\ts -> filter ((/= tid) . plannedId) ts <> [task])
+      emit (EventTask task)
+      pure (Just task)
+
+-- | The stored writes of a task, without the error, interrupt and resume writes.
+storedWrites :: [PendingWrite Value] -> Text -> [(Text, Value)]
+storedWrites pending tid =
+  [ (pendingChannel w, pendingValue w)
+  | w <- pending
+  , pendingTaskId w == tid
+  , pendingChannel w `notElem` [errorChannel, interruptChannel, resumeChannel]
+  ]
+
+-- | Give the tasks of the step that have no writes the writes the checkpoint stores for them,
+-- following @_match_writes@ of @_loop.py@, and report each restored task once with
+-- 'EventCachedWrites'. A task that already has writes is left alone, so a second call restores and
+-- emits nothing. The result is the tasks restored by this call.
+matchCachedWrites :: PregelLoop -> (TickEvent -> IO ()) -> IO [PlannedTask]
+matchCachedWrites loop emit = do
+  pending <- readIORef (plPending loop)
+  tasks <- readIORef (plTasks loop)
+  let restore t
+        | null (twWrites (plannedWrites t)) =
+            case storedWrites pending (plannedId t) of
+              [] -> (t, Nothing)
+              ws -> let t' = t {plannedWrites = (plannedWrites t) {twWrites = ws}} in (t', Just t')
+        | otherwise = (t, Nothing)
+      results = map restore tasks
+      matched = [t | (_, Just t) <- results]
+  writeIORef (plTasks loop) (map fst results)
+  mapM_ (emit . EventCachedWrites) matched
+  pure matched
 
 -- | An event 'tick' emits to the caller while it plans a step.
 data TickEvent

@@ -17,7 +17,7 @@ import Control.Exception (try)
 import LangGraph.Pregel.Algo (BreakpointSelector (..), PlannedTask (..), PregelTaskWrites (..), WritesSource (..), pullPath, shouldInterrupt)
 import LangGraph.Pregel.Graph (RunStart (..))
 import LangGraph.Pregel.IO (ChannelSelector (..))
-import LangGraph.Types (ChannelUpdate (..), Command (..), Goto (..))
+import LangGraph.Types (ChannelUpdate (..), Command (..), Goto (..), Send (..))
 import LangGraph.Checkpoint.Base
   ( Checkpoint (..)
   , CheckpointConfig (..)
@@ -39,7 +39,7 @@ import LangGraph.Checkpoint.Serde.Types ()
 import LangGraph.Pregel.Loop
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import LangGraph.Types (Durability (..), GraphError (..), Value)
-import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldReturn)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldNotBe, shouldReturn)
 
 -- | The tests of the checkpoint-driven loop.
 spec :: Spec
@@ -278,6 +278,56 @@ spec = describe "LangGraph.Pregel.Loop" $ do
       started saver "pw-emit" DurabilitySync $ \loop -> do
         loopPutWrites loop (plain emitted) "t1" [("total", num 2), ("input", num 3)]
         readIORef emitted >>= (`shouldBe` [("t1", [("total", num 2), ("input", num 3)])])
+  describe "acceptPush and matchCachedWrites" $ do
+    let num n = Aeson.toJSON (n :: Int)
+        planned thread act = do
+          saver <- newSaver
+          withLoop (LoopOptions saver (rootConfig (ThreadId thread)) 25) $ \loop -> do
+            _ <- loopFirst loop (chainOptions 2 (InputValue (num 1)))
+            _ <- tick loop (tickOptions 2)
+            act loop
+        names = ["n0", "n1"]
+        noEmit = const (pure ())
+        output = PutWritesOptions {putFinalize = const id, putEmitOutput = \_ _ -> pure ()}
+    it "a task produced by a running task starts in the same step" $
+      planned "push-step" $ \loop -> do
+        [parent] <- loopTasks loop
+        stepBefore <- loopStep loop
+        events <- newIORef (0 :: Int)
+        pushed <- acceptPush loop names (const (modifyIORef' events (+ 1))) parent 0 (Send "n1" (num 7) Nothing)
+        case pushed of
+          Nothing -> expectationFailure "the push was refused"
+          Just task -> do
+            plannedSend task `shouldBe` Just (Send "n1" (num 7) Nothing)
+            plannedId task `shouldNotBe` plannedId parent
+            tasks <- loopTasks loop
+            map plannedId tasks `shouldBe` [plannedId parent, plannedId task]
+            loopStep loop >>= (`shouldBe` stepBefore)
+            readIORef events `shouldReturn` 1
+        again <- acceptPush loop names noEmit parent 0 (Send "n1" (num 7) Nothing)
+        fmap plannedId again `shouldBe` fmap plannedId pushed
+        length <$> loopTasks loop >>= (`shouldBe` 2)
+        refused <- acceptPush loop names noEmit parent 1 (Send "ghost" (num 7) Nothing)
+        refused `shouldBe` Nothing
+    it "a restored cached task reports its stored writes" $
+      planned "cached-restore" $ \loop -> do
+        [task] <- loopTasks loop
+        loopPutWrites loop output (plannedId task) [("c1", num 5)]
+        reported <- newIORef []
+        matched <- matchCachedWrites loop (\e -> case e of EventCachedWrites t -> modifyIORef' reported (<> [plannedId t]); _ -> pure ())
+        map (twWrites . plannedWrites) matched `shouldBe` [[("c1", num 5)]]
+        readIORef reported `shouldReturn` [plannedId task]
+        map (twWrites . plannedWrites) <$> loopTasks loop >>= (`shouldBe` [[("c1", num 5)]])
+    it "a cached write is not emitted twice" $
+      planned "cached-once" $ \loop -> do
+        [task] <- loopTasks loop
+        loopPutWrites loop output (plannedId task) [("c1", num 5)]
+        count <- newIORef (0 :: Int)
+        let emit e = case e of EventCachedWrites _ -> modifyIORef' count (+ 1); _ -> pure ()
+        _ <- matchCachedWrites loop emit
+        second <- matchCachedWrites loop emit
+        second `shouldBe` []
+        readIORef count `shouldReturn` 1
   where
     -- the four-node chain with a breakpoint after n1, n2 and n3 (n0 plays the hidden start node)
     pausedRun saver mode input =
