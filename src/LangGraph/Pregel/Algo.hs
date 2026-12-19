@@ -39,6 +39,9 @@ module LangGraph.Pregel.Algo
   , LocalChannels (..)
   , localRead
   , sanitizeUntrackedInSend
+  , taskResumeValues
+  , taskResumeById
+  , taskScratchpad
   ) where
 
 import Crypto.Hash.SHA256 (hash)
@@ -64,19 +67,22 @@ import LangGraph.Pregel.Constants
   ( hiddenTag
   , namespaceEnd
   , namespaceSeparator
+  , nullTaskId
   , pullChannel
   , pushChannel
   , reservedNames
+  , resumeChannel
   , returnChannel
   , tasksChannel
   )
-import LangGraph.Checkpoint.Base (ChannelVersion (..), ChannelVersions)
+import LangGraph.Checkpoint.Base (ChannelVersion (..), ChannelVersions, PendingWrite (..))
+import Data.Foldable (toList)
 import LangGraph.Channels.Base (Channel, channelAvailable, channelConsume, channelFinish, channelUpdate)
 import LangGraph.Channels.Checkpoint (ChannelRestoreSpec (..), SomeChannel (..))
 import LangGraph.Errors (LangGraphError)
 import LangGraph.Managed.Base (ManagedValueMapping, ManagedValueSpec (..))
 import LangGraph.Pregel.IO (ChannelSelector, ChannelValues, readChannels)
-import LangGraph.Scratchpad (PregelScratchpad)
+import LangGraph.Scratchpad (PregelScratchpad, newScratchpad)
 import LangGraph.Cache.Base (Cache, Namespace)
 import LangGraph.Cache.Key (cacheLookup, cacheStore)
 import LangGraph.Retry (RetryHooks, runWithRetry)
@@ -409,6 +415,45 @@ shouldInterrupt versions seen selector name tags tasks
       VersionInt _ -> VersionInt 0
       VersionFloat _ -> VersionFloat 0
       VersionText _ -> VersionText ""
+
+-- | The resume values of a task, following @_scratchpad@: the list its own
+-- @__resume__@ write holds (a value that is not a list counts as one answer),
+-- then the plain value the null task resumed with, which answers the next
+-- interrupt the task raises. A map resume is not a plain value: see 'taskResumeById'.
+taskResumeValues :: [PendingWrite Value] -> Text -> [Value]
+taskResumeValues pending tid = ownValues <> nullValue
+  where
+    ownValues = case [pendingValue w | w <- pending, pendingTaskId w == tid, pendingChannel w == resumeChannel] of
+      [] -> []
+      vs -> case last vs of
+        Aeson.Array xs -> toList xs
+        v -> [v]
+    nullValue = case reverse [v | v <- nullResumes pending, not (isObject v)] of
+      v : _ -> [v]
+      [] -> []
+
+-- | The resume values the null task holds for interrupts, by interrupt identifier: the
+-- entries of its map resume writes, the later write winning.
+taskResumeById :: [PendingWrite Value] -> Map Text Value
+taskResumeById pending =
+  Map.fromList
+    [ (Key.toText k, v)
+    | Aeson.Object o <- nullResumes pending
+    , (k, v) <- KeyMap.toList o
+    ]
+
+-- | The @__resume__@ writes of the null task, in order.
+nullResumes :: [PendingWrite Value] -> [Value]
+nullResumes pending = [pendingValue w | w <- pending, pendingTaskId w == nullTaskId, pendingChannel w == resumeChannel]
+
+isObject :: Value -> Bool
+isObject (Aeson.Object _) = True
+isObject _ = False
+
+-- | The scratchpad of a task, following @_scratchpad@: the step, the stop step and the resume
+-- slot filled from the pending writes by 'taskResumeValues'.
+taskScratchpad :: [PendingWrite Value] -> Text -> Int -> Int -> IO PregelScratchpad
+taskScratchpad pending tid step stop = newScratchpad step stop (taskResumeValues pending tid)
 
 -- | The two views of the channels that 'localRead' chooses between: the
 -- channels as the checkpoint saved them, and the channels after the writes of

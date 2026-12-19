@@ -47,14 +47,19 @@ module LangGraph.Pregel.Loop
   , loopFailTask
   , acceptPush
   , matchCachedWrites
+  , TaskInterrupts (..)
+  , loopTaskInterrupts
+  , loopInterrupt
   , AfterTickOptions (..)
   , afterTick
   ) where
 
 import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.STM (newTVarIO)
 import Control.Exception (Exception, SomeException, throwIO, try)
 import Control.Monad (forM_, unless, when)
+import Data.Aeson qualified as Aeson
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map (Map)
 import Data.Map qualified as Map
@@ -98,11 +103,24 @@ import LangGraph.Pregel.Algo
   , shouldInterrupt
   , taskIdentifier
   , taskNamespace
+  , taskResumeById
+  , taskScratchpad
   )
 import LangGraph.Pregel.Constants (errorChannel, inputChannel, interruptChannel, nullTaskId, pushChannel, resumeChannel)
 import LangGraph.Pregel.Graph (RunStart, selectRunStart)
-import LangGraph.Pregel.IO (ChannelSelector, ChannelValues, MappedInput (..), mapInput, mapOutputValues)
-import LangGraph.Types (Command, Durability (..), GraphError (..), PathSegment (..), Send (..), Value)
+import LangGraph.Interrupt (InterruptContext (..))
+import LangGraph.Pregel.IO
+  ( ChannelSelector
+  , ChannelValues
+  , CommandWrite (..)
+  , CommandWriteValue (..)
+  , MappedInput (..)
+  , mapCommand
+  , mapInput
+  , mapOutputValues
+  )
+import LangGraph.Scratchpad (PregelScratchpad (..))
+import LangGraph.Types (Command, Durability (..), GraphError (..), Interrupt (..), PathSegment (..), Send (..), Value)
 
 -- | Where the loop stands, following the @status@ of @PregelLoop@ in @_loop.py@.
 data LoopStatus
@@ -331,13 +349,20 @@ loopFirst loop options = do
       resuming = isResuming hasCheckpoint (firstInput options) (firstRunId options) (metadataRunId metadata)
   writeIORef (plResuming loop) resuming
   if resuming
-    then
+    then do
       writeIORef
         (plCheckpoint loop)
         checkpoint
           { checkpointVersionsSeen =
               Map.insert interruptChannel (checkpointChannelVersions checkpoint) (checkpointVersionsSeen checkpoint)
           }
+      case firstInput options of
+        InputCommand command -> do
+          written <- either (throwIO . LoopFailed) pure (mapCommand command)
+          -- the resume of a command is stored under the null task, where the tasks read it
+          let resumes = [(resumeChannel, v) | w <- written, commandWriteChannel w == resumeChannel, PlainWrite v <- [commandWriteValue w]]
+          loopPutWrites loop (PutWritesOptions {putFinalize = const id, putEmitOutput = \_ _ -> pure ()}) nullTaskId resumes
+        _ -> pure ()
     else case firstInput options of
       InputValue value -> do
         mapped <- either (throwIO . LoopFailed) pure (mapInput (firstInputChannels options) value)
@@ -752,3 +777,56 @@ loopExit loop = do
     config <- saverPut (plSaver loop) parent checkpoint metadata fresh >>= either (throwIO . LoopSaverFailed) pure
     writeIORef (plConfig loop) config
     writeIORef (plBaseVersions loop) versions
+
+-- | What a task needs to ask questions: its scratchpad, whose resume slot holds the answers the
+-- stored writes carry, the context its node calls the interrupt action with, and the answers the
+-- node has consumed in this attempt.
+data TaskInterrupts = TaskInterrupts
+  { -- | The scratchpad of the task, with the resume values of its stored writes.
+    tiScratchpad :: PregelScratchpad
+  , -- | The context the node calls the interrupt action with.
+    tiContext :: InterruptContext
+  , -- | The answers the node has consumed so far, as the interrupt action recorded them.
+    tiRecorded :: IORef [Value]
+  }
+
+-- | Build the interrupt state of a planned task, following @_scratchpad@: the answers come from
+-- the @__resume__@ writes of the task, by slot, and from the resume of the null task, which answers
+-- the next question; a map resume is looked up by interrupt identifier.
+loopTaskInterrupts :: PregelLoop -> PlannedTask -> IO TaskInterrupts
+loopTaskInterrupts loop task = do
+  pending <- readIORef (plPending loop)
+  step <- readIORef (plStep loop)
+  pad <- taskScratchpad pending (plannedId task) step (plStop loop)
+  answers <- newTVarIO (scratchpadResume pad)
+  slot <- newTVarIO 0
+  recorded <- newIORef []
+  let context =
+        InterruptContext
+          { interruptNamespace = plannedNamespace task
+          , interruptAnswers = answers
+          , interruptResumeById = taskResumeById pending
+          , interruptAnswerSlot = slot
+          , interruptRecordAnswer = writeIORef recorded
+          }
+  pure (TaskInterrupts pad context recorded)
+
+-- | Record the interrupt of a node on its task and pause the run, following @output_writes@ and
+-- the commit of the runner: the interrupts are persisted as an @__interrupt__@ write of the task,
+-- next to the answers already consumed in the @__resume__@ slot, and the run pauses with the graph
+-- interrupt carrying the interrupt values. The saved checkpoint, the step and the channels do not
+-- change, so the next run of the thread asks the next question.
+loopInterrupt :: PregelLoop -> PlannedTask -> TaskInterrupts -> [Interrupt] -> IO a
+loopInterrupt loop task interrupts raised = do
+  answers <- readIORef (tiRecorded interrupts)
+  let interruptWrite =
+        ( interruptChannel
+        , Aeson.toJSON [Aeson.object ["value" Aeson..= interruptValue i, "id" Aeson..= interruptId i] | i <- raised]
+        )
+      resumeWrite = [(resumeChannel, Aeson.toJSON answers) | not (null answers)]
+  loopPutWrites
+    loop
+    (PutWritesOptions {putFinalize = const id, putEmitOutput = \_ _ -> pure ()})
+    (plannedId task)
+    (interruptWrite : resumeWrite)
+  throwIO (GraphError (GraphInterrupt raised))
