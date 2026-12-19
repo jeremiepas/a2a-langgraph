@@ -110,7 +110,7 @@ import LangGraph.Pregel.Algo
   , taskScratchpad
   )
 import LangGraph.Pregel.Constants (errorChannel, inputChannel, interruptChannel, nullTaskId, pushChannel, resumeChannel)
-import LangGraph.Pregel.Graph (RunStart, selectRunStart)
+import LangGraph.Pregel.Start (RunStart, selectRunStart)
 import LangGraph.Interrupt (InterruptContext (..))
 import LangGraph.Interrupt qualified as Interrupts
 import LangGraph.Pregel.IO

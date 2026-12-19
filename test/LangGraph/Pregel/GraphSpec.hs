@@ -1,6 +1,24 @@
 module LangGraph.Pregel.GraphSpec (spec) where
 
-import LangGraph.Pregel.Graph (RunStart (..), selectRunStart)
+import Data.Aeson qualified as Aeson
+import Data.Aeson.Types qualified as Aeson
+import Data.Maybe (fromMaybe)
+import Data.Proxy (Proxy (..))
+import Data.Text (Text)
+import LangGraph.Channels.Base (channelStored)
+import LangGraph.Channels.Checkpoint (ChannelRestoreSpec (..), SomeChannel (..))
+import LangGraph.Channels.LastValue (LastValue, newLastValue)
+import LangGraph.Checkpoint.Base (CheckpointSaver, ThreadId (..), checkpointSerdeConfig, rootConfig, withAllowlist)
+import LangGraph.Checkpoint.Memory (memoryCheckpointSaver, newMemorySaver)
+import LangGraph.Checkpoint.Serde.Base (defaultSerdeConfig, dumpsTyped, loadsTyped, serdeTags)
+import LangGraph.Checkpoint.Serde.JsonPlus ()
+import LangGraph.Checkpoint.Serde.Types ()
+import LangGraph.Errors (LangGraphError (EmptyChannel))
+import LangGraph.Interrupt (interrupt)
+import LangGraph.Pregel.Graph
+import LangGraph.Pregel.IO (ChannelSelector (..))
+import LangGraph.Pregel.Loop (LoopInput (..))
+import LangGraph.Types (ChannelUpdate (..), Interrupt (..), StreamMode (..), Value)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | The tests of the compiled graph module.
@@ -17,3 +35,69 @@ spec = describe "LangGraph.Pregel.Graph" $ do
       selectRunStart True False True `shouldBe` StartResume
     it "selects the fresh start when a checkpoint exists and the input is new" $
       selectRunStart True False False `shouldBe` StartFresh
+  describe "invoke" $ do
+    it "the same run through invoke and through stream" $ do
+      saver <- newSaver
+      result <- invoke (chainGraph saver) (defaultInvokeOptions (rootConfig (ThreadId "values"))) (InputValue (Aeson.toJSON (2 :: Int)))
+      invokeValue result `shouldBe` Aeson.toJSON (4 :: Int)
+      invokeInterrupts result `shouldBe` []
+    it "returns the chunk list for a mode other than values" $ do
+      saver <- newSaver
+      let options = (defaultInvokeOptions (rootConfig (ThreadId "updates"))) {invokeMode = StreamUpdates}
+          graph = (chainGraph saver) {pregelOutput = SelectMany ["inbox", "output"]}
+      result <- invoke graph options (InputValue (Aeson.toJSON (2 :: Int)))
+      invokeValue result
+        `shouldBe` Aeson.toJSON
+          [ Aeson.object ["one" Aeson..= Aeson.object ["inbox" Aeson..= (3 :: Int)]]
+          , Aeson.object ["two" Aeson..= Aeson.object ["output" Aeson..= (4 :: Int)]]
+          ]
+    it "includes the interrupts of a paused run" $ do
+      saver <- newSaver
+      let ask =
+            GraphNode "ask" ["input"] $ \context -> do
+              answer <- interrupt (nodeInterrupt context) (Aeson.String "How old are you?")
+              pure [("output", answer)]
+          graph = (chainGraph saver) {pregelNodes = [ask]}
+      result <- invoke graph (defaultInvokeOptions (rootConfig (ThreadId "paused"))) (InputValue (Aeson.toJSON (2 :: Int)))
+      map interruptValue (invokeInterrupts result) `shouldBe` [Aeson.String "How old are you?"]
+  where
+    newSaver :: IO (CheckpointSaver Value)
+    newSaver =
+      withAllowlist (serdeTags (Proxy :: Proxy Value)) . memoryCheckpointSaver
+        <$> newMemorySaver checkpointSerdeConfig
+    intOf :: NodeContext -> Text -> Int
+    intOf context name = fromMaybe 0 (nodeRead context name >>= Aeson.parseMaybe Aeson.parseJSON)
+    -- node one reads input and writes input plus one to inbox; node two does the same from inbox to output
+    chainGraph saver =
+      Pregel
+        { pregelNodes =
+            [ GraphNode "one" ["input"] (\c -> pure [("inbox", Aeson.toJSON (intOf c "input" + 1))])
+            , GraphNode "two" ["inbox"] (\c -> pure [("output", Aeson.toJSON (intOf c "inbox" + 1))])
+            ]
+        , pregelChannels = map intChannel ["input", "inbox", "output"]
+        , pregelInput = SelectOne "input"
+        , pregelOutput = SelectOne "output"
+        , pregelSaver = saver
+        , pregelEncode = encodeInt
+        , pregelInterruptBefore = Nothing
+        , pregelInterruptAfter = Nothing
+        }
+    decodeInt :: Value -> Either LangGraphError Int
+    decodeInt v = case Aeson.fromJSON v of
+      Aeson.Success n -> Right n
+      Aeson.Error _ -> Left EmptyChannel
+    intChannel :: Text -> SomeChannel Value
+    intChannel name =
+      SomeChannel
+        ChannelRestoreSpec
+          { restoreName = name
+          , restoreChannel = newLastValue name :: LastValue Int
+          , restoreNeedsHistory = False
+          , restoreDecodeStored = decodeInt
+          , restoreDecodeWrite = fmap ChannelUpdateValue . decodeInt
+          }
+    encodeInt :: SomeChannel Value -> Maybe Value
+    encodeInt (SomeChannel sp) = do
+      stored <- channelStored (restoreChannel sp)
+      n <- either (const Nothing) Just (loadsTyped defaultSerdeConfig (dumpsTyped stored))
+      Just (Aeson.toJSON (n :: Int))

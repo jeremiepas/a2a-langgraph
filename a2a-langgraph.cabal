@@ -196,6 +196,7 @@ library
                   , LangGraph.Pregel.Read
                   , LangGraph.Pregel.Replay
                   , LangGraph.Pregel.Runner
+                  , LangGraph.Pregel.Start
                   , LangGraph.Pregel.TaskStatus
                   , LangGraph.Pregel.Timeout
                   , LangGraph.Pregel.Validate
