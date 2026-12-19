@@ -25,6 +25,9 @@ module LangGraph.Pregel.Graph
   , stream
   , getState
   , prepareStateSnapshot
+  , HistoryOptions (..)
+  , defaultHistoryOptions
+  , getStateHistory
   ) where
 
 import Control.Exception (ErrorCall (..), SomeException, fromException, throwIO, toException, try)
@@ -47,6 +50,7 @@ import LangGraph.Checkpoint.Base
   , CheckpointId (..)
   , CheckpointMetadata (..)
   , CheckpointNamespace (..)
+  , MetadataValue
   , CheckpointSaver (..)
   , CheckpointTuple (..)
   , PendingWrite (..)
@@ -315,6 +319,30 @@ getState graph config = do
     Nothing ->
       pure (StateSnapshot (Aeson.object []) [] (runConfigOf config) Nothing Nothing Nothing [] [])
     Just t -> prepareStateSnapshot graph (configCheckpoint config == Nothing) t
+
+-- | The options of 'getStateHistory'.
+data HistoryOptions = HistoryOptions
+  { -- | Keep only the checkpoints whose metadata holds every entry.
+    historyFilter :: Map Text MetadataValue
+  , -- | Keep only the checkpoints older than the one this configuration addresses.
+    historyBefore :: Maybe CheckpointConfig
+  , -- | Keep at most this many checkpoints.
+    historyLimit :: Maybe Int
+  }
+
+-- | No filter, no cursor and no limit.
+defaultHistoryOptions :: HistoryOptions
+defaultHistoryOptions = HistoryOptions Map.empty Nothing Nothing
+
+-- | The checkpoints of a thread, newest first, following @get_state_history@ of @main.py@. Every
+-- tuple is read before the function returns, so the saver's cursor is not held while the caller
+-- walks the history. Each entry describes its checkpoint as it was, with its own configuration, its
+-- parent configuration and its metadata.
+getStateHistory :: Pregel -> CheckpointConfig -> HistoryOptions -> IO [StateSnapshot]
+getStateHistory graph config options = do
+  found <- saverList (pregelSaver graph) (Just config) (historyFilter options) (historyBefore options) (historyLimit options)
+  tuples <- either (throwIO . LoopSaverFailed) pure found
+  mapM (prepareStateSnapshot graph False) tuples
 
 -- | Build the snapshot of one checkpoint tuple, live or as the step was.
 prepareStateSnapshot :: Pregel -> Bool -> CheckpointTuple Value -> IO StateSnapshot

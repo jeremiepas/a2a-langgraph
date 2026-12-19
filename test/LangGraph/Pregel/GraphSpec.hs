@@ -12,7 +12,9 @@ import Data.Text (Text)
 import LangGraph.Channels.Base (channelStored)
 import LangGraph.Channels.Checkpoint (ChannelRestoreSpec (..), SomeChannel (..))
 import LangGraph.Channels.LastValue (LastValue, newLastValue)
-import LangGraph.Checkpoint.Base (CheckpointSaver, ThreadId (..), checkpointSerdeConfig, rootConfig, withAllowlist)
+import Data.Map qualified as Map
+import LangGraph.Checkpoint.Base (CheckpointMetadata (..), CheckpointSaver, MetadataValue (..), ThreadId (..), checkpointSerdeConfig, rootConfig, withAllowlist)
+import LangGraph.Pregel.Algo (BreakpointSelector (..))
 import LangGraph.Checkpoint.Memory (memoryCheckpointSaver, newMemorySaver)
 import LangGraph.Checkpoint.Serde.Base (defaultSerdeConfig, dumpsTyped, loadsTyped, serdeTags)
 import LangGraph.Checkpoint.Serde.JsonPlus ()
@@ -125,6 +127,47 @@ spec = describe "LangGraph.Pregel.Graph" $ do
       atCheckpoint <- getState graph checkpointConfig
       stateSnapshotValues atCheckpoint `shouldBe` Aeson.object ["value" Aeson..= num 1]
       stateSnapshotNext atCheckpoint `shouldBe` ["one", "two"]
+  describe "getStateHistory" $
+    it "a paused run has one history entry per saved checkpoint" $ do
+      saver <- newSaver
+      let thread = rootConfig (ThreadId "history")
+          num n = Aeson.toJSON (n :: Int)
+          node name from to = GraphNode name [from] (\_ -> pure [(to, num 1)])
+          graph =
+            Pregel
+              { pregelNodes =
+                  [ node "start" "input" "a"
+                  , node "step_1" "a" "b"
+                  , node "step_2" "b" "c"
+                  , node "step_3" "c" "d"
+                  ]
+              , pregelChannels = map intChannel ["input", "a", "b", "c", "d"]
+              , pregelInput = SelectOne "input"
+              , pregelOutput = SelectOne "d"
+              , pregelSaver = saver
+              , pregelEncode = encodeInt
+              , pregelInterruptBefore = Nothing
+              , pregelInterruptAfter = Just (NamedNodes ["step_1", "step_2", "step_3"])
+              }
+          nexts = map stateSnapshotNext
+      _ <- invoke graph (defaultInvokeOptions thread) (InputValue (num 0))
+      first <- getStateHistory graph thread defaultHistoryOptions
+      nexts first `shouldBe` [["step_2"], ["step_1"], ["start"]]
+      _ <- invoke graph (defaultInvokeOptions thread) NoInput
+      second <- getStateHistory graph thread defaultHistoryOptions
+      length second `shouldBe` 4
+      nexts second `shouldBe` [["step_3"], ["step_2"], ["step_1"], ["start"]]
+      map (fmap metadataStep . stateSnapshotMetadata) second `shouldBe` map (Just . Just) [2, 1, 0, -1]
+      limited <- getStateHistory graph thread defaultHistoryOptions {historyLimit = Just 2}
+      nexts limited `shouldBe` [["step_3"], ["step_2"]]
+      newest <- case second of
+        s : _ -> pure s
+        [] -> fail "empty history"
+      cursor <- maybe (fail "no checkpoint configuration") pure (toCheckpointConfig (stateSnapshotConfig newest))
+      older <- getStateHistory graph thread defaultHistoryOptions {historyBefore = Just cursor}
+      nexts older `shouldBe` [["step_2"], ["step_1"], ["start"]]
+      filtered <- getStateHistory graph thread defaultHistoryOptions {historyFilter = Map.fromList [("source", MetaText "input")]}
+      nexts filtered `shouldBe` [["start"]]
   where
     additiveChannel :: Text -> SomeChannel Value
     additiveChannel name =
