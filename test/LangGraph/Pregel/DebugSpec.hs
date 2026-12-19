@@ -8,7 +8,8 @@ import Data.IORef (newIORef)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import LangGraph.Checkpoint.Base (MetadataValue (..))
-import LangGraph.Pregel.Debug (mapDebugTasks)
+import LangGraph.Pregel.Debug (mapDebugTaskResults, mapDebugTasks)
+import LangGraph.Pregel.IO (ChannelSelector (..))
 import LangGraph.Pregel.Node (NodeResult (..))
 import LangGraph.Pregel.Runner (PregelExecutableTask (..))
 import LangGraph.Types (RunConfig (..), Value)
@@ -71,6 +72,30 @@ spec = describe "LangGraph.Pregel.Debug" $ do
   it "a task without user metadata has no metadata key" $ do
     task <- mkTask "one" defaultRunConfig {configMetadata = Map.fromList [("langgraph_node", MetaText "one")]}
     map (field "metadata") (mapDebugTasks [task]) `shouldBe` [Nothing]
+  it "a task_result event carries identifier, name, error, output writes and interrupts" $ do
+    task <- mkTask "one" defaultRunConfig
+    let writes =
+          [ ("output", Aeson.toJSON (4 :: Int))
+          , ("other", Aeson.toJSON (9 :: Int))
+          , ("__error__", Aeson.toJSON ("boom" :: Text))
+          , ("__interrupt__", Aeson.toJSON [Aeson.object ["value" Aeson..= ("q" :: Text)]])
+          ]
+    case mapDebugTaskResults (SelectOne "output") [(task, writes)] of
+      [event] -> do
+        field "id" event `shouldBe` Just (Aeson.toJSON ("id-one" :: Text))
+        field "name" event `shouldBe` Just (Aeson.toJSON ("one" :: Text))
+        field "error" event `shouldBe` Just (Aeson.toJSON ("boom" :: Text))
+        field "result" event `shouldBe` Just (Aeson.toJSON [("output" :: Text, 4 :: Int)])
+        field "interrupts" event `shouldBe` Just (Aeson.toJSON [Aeson.object ["value" Aeson..= ("q" :: Text)]])
+      other -> fail ("expected one event, got " <> show (length other))
+  it "a task_result event without output writes has null error and result" $ do
+    task <- mkTask "one" defaultRunConfig
+    case mapDebugTaskResults (SelectMany ["output"]) [(task, [("other", Aeson.toJSON (1 :: Int))])] of
+      [event] -> do
+        field "error" event `shouldBe` Just Aeson.Null
+        field "result" event `shouldBe` Just Aeson.Null
+        field "interrupts" event `shouldBe` Just (Aeson.toJSON ([] :: [Int]))
+      other -> fail ("expected one event, got " <> show (length other))
   it "a hidden task produces no event" $ do
     hidden <- mkTask "hidden" defaultRunConfig {configTags = ["langsmith:hidden"]}
     shown <- mkTask "shown" defaultRunConfig
