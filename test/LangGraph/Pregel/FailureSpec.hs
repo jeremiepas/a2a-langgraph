@@ -107,6 +107,13 @@ spec = describe "LangGraph.Pregel.Loop failed step" $
       _ <- loopFirst loop (firstOptions NoInput)
       True <- tick loop tickOpts
       two <- byName loop "two"
+      -- only the unfinished task is run: the identifiers are the ones of the first run and the
+      -- first node holds its old write, so it is not called a second time
+      plannedId two `shouldBe` twoId
+      nextOf loop >>= (`shouldBe` ["two"])
+      one <- byName loop "one"
+      plannedId one `shouldBe` oneId
+      twWrites (plannedWrites one) `shouldBe` [("value", num 2)]
       loopSetTaskWrites loop (plannedId two) [("value", num 3)]
       afterTick loop (AfterTickOptions (SelectOne "value") (const (pure ())) Nothing DurabilitySync)
       valueOf loop >>= (`shouldBe` Just 6)
