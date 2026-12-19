@@ -3,6 +3,7 @@ module LangGraph.Pregel.InterruptSpec (spec) where
 
 import Control.Exception (try)
 import Data.Aeson qualified as Aeson
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Map qualified as Map
 import Data.Proxy (Proxy (..))
 import Data.Text qualified as Text
@@ -11,7 +12,9 @@ import LangGraph.Channels.Base (channelStored)
 import LangGraph.Channels.Checkpoint (ChannelRestoreSpec (..), SomeChannel (..))
 import LangGraph.Channels.LastValue (LastValue, newLastValue)
 import LangGraph.Checkpoint.Base
-  ( CheckpointSaver
+  ( CheckpointMetadata (..)
+  , CheckpointSaver
+  , CheckpointSource (..)
   , PendingWrite (..)
   , ThreadId (..)
   , checkpointSerdeConfig
@@ -24,12 +27,14 @@ import LangGraph.Checkpoint.Serde.JsonPlus ()
 import LangGraph.Checkpoint.Serde.Types ()
 import LangGraph.Errors (LangGraphError (EmptyChannel, GraphError))
 import LangGraph.Interrupt (interrupt)
+import LangGraph.Pregel.Algo (BreakpointSelector (..), PlannedTask (..), PregelTaskWrites (..))
 import LangGraph.Pregel.Constants (interruptChannel, nullTaskId)
 import LangGraph.Pregel.IO (ChannelSelector (..))
 import LangGraph.Pregel.Loop
 import LangGraph.Types
   ( ChannelUpdate (..)
   , Command (..)
+  , Durability (..)
   , Goto (..)
   , GraphError (GraphInterrupt)
   , Interrupt (..)
@@ -37,6 +42,10 @@ import LangGraph.Types
   , Value
   )
 import Test.Hspec (Spec, describe, it, shouldBe)
+
+-- | Where a run of the two-node chain paused.
+data Paused = PausedBefore | PausedAfter
+  deriving stock (Eq, Show)
 
 -- | The tests of the interrupt of a node.
 spec :: Spec
@@ -136,8 +145,113 @@ spec = describe "LangGraph.Pregel.Loop interrupt" $ do
     final <- invoke (resume "19")
     fmap (\age -> Aeson.object ["node" Aeson..= age]) final
       `shouldBe` Right (Aeson.object ["node" Aeson..= Aeson.object ["age" Aeson..= (19 :: Int)]])
+  it "a breakpoint before the first node delays it by one resume" $ do
+    saver <- newSaver
+    ran <- newIORef []
+    let thread = rootConfig (ThreadId "before")
+        before = Just (NamedNodes ["node1"])
+    -- the first invocation pauses before node1 and changes nothing
+    paused <- chainRun saver thread ran (InputValue (Aeson.toJSON (1 :: Int))) before Nothing
+    paused `shouldBe` Left PausedBefore
+    readIORef ran >>= (`shouldBe` [])
+    -- the resume runs node1, then node2: the breakpoint does not fire again
+    done <- chainRun saver thread ran (resumeWith (ResumeOne (Aeson.String "node1"))) before Nothing
+    done `shouldBe` Right ()
+    readIORef ran >>= (`shouldBe` ["node1", "node2"])
+  it "an after-breakpoint pauses after the saved checkpoint" $ do
+    saver <- newSaver
+    ran <- newIORef []
+    let thread = rootConfig (ThreadId "after")
+        after = Just (NamedNodes ["node1"])
+    paused <- chainRun saver thread ran (InputValue (Aeson.toJSON (1 :: Int))) Nothing after
+    paused `shouldBe` Left PausedAfter
+    readIORef ran >>= (`shouldBe` ["node1"])
+    -- the loop checkpoint of node1 was saved before the pause
+    sources <- withLoop (LoopOptions saver thread 25) $ \loop -> do
+      _ <- loopFirst loop (chainFirst NoInput)
+      metadataSource <$> loopMetadata loop
+    sources `shouldBe` Just SourceLoop
+    done <- chainRun saver thread ran NoInput Nothing after
+    done `shouldBe` Right ()
+    readIORef ran >>= (`shouldBe` ["node1", "node2"])
+  it "a breakpoint fires only when a channel version advanced" $ do
+    saver <- newSaver
+    ran <- newIORef []
+    let thread = rootConfig (ThreadId "advanced")
+        every = Just AllNodes
+    -- a fresh input advanced a version: the star breakpoint fires
+    first <- chainRun saver thread ran (InputValue (Aeson.toJSON (1 :: Int))) every Nothing
+    first `shouldBe` Left PausedBefore
+    -- the resume marks every version seen: node1 runs, and the advance it makes stops node2
+    second <- chainRun saver thread ran NoInput every Nothing
+    second `shouldBe` Left PausedBefore
+    readIORef ran >>= (`shouldBe` ["node1"])
+    third <- chainRun saver thread ran NoInput every Nothing
+    third `shouldBe` Right ()
+    readIORef ran >>= (`shouldBe` ["node1", "node2"])
   where
     resumeWith r = InputCommand (Command Nothing Nothing (Just r) (GotoNodes []))
+    -- a chain: node1 reads @input@ and writes @mid@, node2 reads @mid@ and writes @out@
+    chainRun saver thread ran input before after =
+      withLoop (LoopOptions saver thread 25) $ \loop -> do
+        _ <- loopFirst loop (chainFirst input)
+        let tickOptions =
+              TickOptions
+                { tickNodes = [("node1", ["input"]), ("node2", ["mid"])]
+                , tickSends = const []
+                , tickInterruptBefore = before
+                , tickDrain = pure Nothing
+                , tickEmit = const (pure ())
+                }
+            afterOptions =
+              AfterTickOptions
+                { afterOutput = SelectOne "out"
+                , afterEmitValues = const (pure ())
+                , afterInterruptAfter = after
+                , afterDurability = DurabilitySync
+                }
+            go = do
+              more <- try (tick loop tickOptions)
+              case more of
+                Left (GraphError (GraphInterrupt _)) -> pure (Left PausedBefore)
+                Left other -> fail (show other)
+                Right False -> pure (Right ())
+                Right True -> do
+                  tasks <- loopTasks loop
+                  mapM_
+                    ( \t -> do
+                        let name = twName (plannedWrites t)
+                        modifyIORef' ran (<> [name])
+                        loopSetTaskWrites loop (plannedId t) [(if name == "node1" then "mid" else "out", Aeson.toJSON (1 :: Int))]
+                    )
+                    tasks
+                  stepped <- try (afterTick loop afterOptions)
+                  case stepped of
+                    Left (GraphError (GraphInterrupt _)) -> pure (Left PausedAfter)
+                    Left other -> fail (show other)
+                    Right () -> go
+        go
+    chainSpecs :: [SomeChannel Value]
+    chainSpecs =
+      [ SomeChannel
+          ChannelRestoreSpec
+            { restoreName = name
+            , restoreChannel = newLastValue name :: LastValue Int
+            , restoreNeedsHistory = False
+            , restoreDecodeStored = decodeInt
+            , restoreDecodeWrite = fmap ChannelUpdateValue . decodeInt
+            }
+      | name <- ["input", "mid", "out"]
+      ]
+    chainFirst input =
+      FirstOptions
+        { firstInput = input
+        , firstRunId = Nothing
+        , firstSpecs = chainSpecs
+        , firstInputChannels = SelectOne "input"
+        , firstTriggerToNodes = Map.fromList [("input", ["node1"]), ("mid", ["node2"])]
+        , firstEncode = encodeInt
+        }
     -- the node of the Python test: ask, then ask again while the answer is not an adult age
     ageNode context = do
       answer <- interrupt context (Aeson.String "How old are you?")
