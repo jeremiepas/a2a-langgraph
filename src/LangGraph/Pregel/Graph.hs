@@ -508,7 +508,9 @@ defaultHistoryOptions = HistoryOptions Map.empty Nothing Nothing
 -- parent configuration and its metadata.
 getStateHistory :: Pregel -> CheckpointConfig -> HistoryOptions -> IO [StateSnapshot]
 getStateHistory graph config options = do
-  found <- saverList (pregelSaver graph) (Just config) (historyFilter options) (historyBefore options) (historyLimit options)
+  -- a configuration without a namespace lists the root namespace only, not the nested subgraphs
+  let rooted = config {configNamespace = Just (fromMaybe (CheckpointNamespace "") (configNamespace config))}
+  found <- saverList (pregelSaver graph) (Just rooted) (historyFilter options) (historyBefore options) (historyLimit options)
   tuples <- either (throwIO . LoopSaverFailed) pure found
   mapM (prepareStateSnapshot graph False) tuples
 

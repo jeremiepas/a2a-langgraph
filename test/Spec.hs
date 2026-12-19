@@ -128,6 +128,12 @@ import LangGraph.LicenseSpec qualified as LicenseSpec
 import LangGraph.Managed.BaseSpec qualified as ManagedBaseSpec
 import LangGraph.Managed.IsLastStepSpec qualified as ManagedIsLastStepSpec
 import LangGraph.Pregel.CallSpec qualified as PregelCallSpec
+import LangGraph.Pregel.ConstantsSpec qualified as PregelConstantsSpec
+import LangGraph.Pregel.DebugSpec qualified as PregelDebugSpec
+import LangGraph.Pregel.InterruptSpec qualified as PregelInterruptSpec
+import LangGraph.Pregel.ReplaySpec qualified as PregelReplaySpec
+import LangGraph.Pregel.SubgraphSpec qualified as PregelSubgraphSpec
+import LangGraph.Pregel.TaskStatusSpec qualified as PregelTaskStatusSpec
 import LangGraph.Pregel.ExecutorSpec qualified as PregelExecutorSpec
 import LangGraph.Pregel.AlgoSpec qualified as PregelAlgoSpec
 import LangGraph.Pregel.FailureSpec qualified as PregelFailureSpec
@@ -321,6 +327,12 @@ main = hspec $ do
   PregelTimeoutSpec.spec
   PregelValidateSpec.spec
   PregelWriteSpec.spec
+  PregelConstantsSpec.spec
+  PregelDebugSpec.spec
+  PregelInterruptSpec.spec
+  PregelReplaySpec.spec
+  PregelSubgraphSpec.spec
+  PregelTaskStatusSpec.spec
   RetrySpec.spec
   ScratchpadSpec.spec
   BaseStoreSpec.spec

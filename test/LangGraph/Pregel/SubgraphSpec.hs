@@ -124,14 +124,16 @@ spec = describe "LangGraph.Pregel.Subgraph" $ do
             graphOn saver ["input", "a", "b", "output"] "input" "output" $
               [step "start" "input" "a" 1, inner, step "finish" "b" "output" 1]
           options = StreamOptions (defaultInvokeOptions thread) [StreamUpdates]
-          update name channel n = Aeson.object [(Key.fromText name, Aeson.object [(Key.fromText channel, Aeson.toJSON (n :: Int))])]
+          -- the updates chunk reports the writes to the output channel only; a task that wrote
+          -- elsewhere is reported with null
+          update name value = Aeson.object [(Key.fromText name, maybe Aeson.Null (Aeson.toJSON :: Int -> Value) value)]
       result <- streamSubgraphs parent options (InputValue (Aeson.toJSON (2 :: Int)))
       subgraphChunks result
-        `shouldBe` [ ([], StreamUpdates, update "start" "a" 3)
-                   , (["inner"], StreamUpdates, update "inner_1" "mid" 4)
-                   , (["inner"], StreamUpdates, update "inner_2" "output" 5)
-                   , ([], StreamUpdates, update "inner" "b" 5)
-                   , ([], StreamUpdates, update "finish" "output" 6)
+        `shouldBe` [ ([], StreamUpdates, update "start" Nothing)
+                   , (["inner"], StreamUpdates, update "inner_1" Nothing)
+                   , (["inner"], StreamUpdates, update "inner_2" (Just 5))
+                   , ([], StreamUpdates, update "inner" Nothing)
+                   , ([], StreamUpdates, update "finish" (Just 6))
                    ]
       history <- getStateHistory parent thread defaultHistoryOptions
       length history `shouldBe` 4

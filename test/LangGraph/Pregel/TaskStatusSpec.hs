@@ -1,6 +1,5 @@
 module LangGraph.Pregel.TaskStatusSpec (spec) where
 
-import Control.Exception (displayException)
 import Data.Aeson qualified as Aeson
 import Data.Map qualified as Map
 import Data.Text (Text)
@@ -43,7 +42,7 @@ spec = describe "LangGraph.Pregel.TaskStatus" $ do
         ts = tasksWithWrites out False pending [task "t"]
         statuses = readTaskStatuses pending
     map pregelTaskResult ts `shouldBe` [Nothing]
-    map (fmap displayException . pregelTaskError) ts `shouldBe` [Just "boom"]
+    map (fmap show . pregelTaskError) ts `shouldBe` [Just "boom"]
     Map.keys statuses `shouldBe` ["t"]
     fmap taskFinished (Map.lookup "t" statuses) `shouldBe` Just False
 
