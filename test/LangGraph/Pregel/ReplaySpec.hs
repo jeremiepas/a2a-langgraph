@@ -32,7 +32,8 @@ import LangGraph.Pregel.Loop (LoopInput (..))
 import LangGraph.Pregel.Replay (newReplayState, replayCheckpoint)
 import LangGraph.Types (ChannelUpdate (..), StateSnapshot (..), Value)
 import LangGraph.Types.Config (toCheckpointConfig)
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Control.Monad ((<=<))
+import Test.Hspec (Spec, describe, it, shouldBe, shouldNotBe, shouldSatisfy)
 
 -- | The tests of the replay of an older checkpoint.
 spec :: Spec
@@ -53,6 +54,24 @@ spec = describe "LangGraph.Pregel.Replay" $ do
     length after `shouldBe` length history + 2
     let sources = [metadataSource =<< stateSnapshotMetadata s | s <- after]
     length (filter (== Just SourceFork) sources) `shouldBe` 1
+  it "two forks of the same checkpoint do not mix" $ do
+    (graph, thread, _) <- replayGraph
+    _ <- invoke graph (defaultInvokeOptions thread) (InputValue (Aeson.toJSON (1 :: Int)))
+    history <- getStateHistory graph thread defaultHistoryOptions
+    beforeB <- case [s | s <- history, stateSnapshotNext s == ["node_b"]] of
+      s : _ -> maybe (fail "no checkpoint configuration") pure (toCheckpointConfig (stateSnapshotConfig s))
+      [] -> fail "no checkpoint before node_b"
+    fork1 <- updateState graph beforeB (Just "node_a") [("value", Aeson.toJSON ["fork1" :: Text])]
+    fork2 <- updateState graph beforeB (Just "node_a") [("value", Aeson.toJSON ["fork2" :: Text])]
+    configCheckpoint fork1 `shouldNotBe` configCheckpoint fork2
+    r1 <- invoke graph (defaultInvokeOptions fork1) NoInput
+    r2 <- invoke graph (defaultInvokeOptions fork2) NoInput
+    invokeValue r1 `shouldBe` Aeson.toJSON ["a" :: Text, "fork1", "b"]
+    invokeValue r2 `shouldBe` Aeson.toJSON ["a" :: Text, "fork2", "b"]
+    -- the original branch keeps its checkpoints
+    after <- getStateHistory graph thread defaultHistoryOptions
+    let ids = map (configCheckpoint <=< (toCheckpointConfig . stateSnapshotConfig))
+    mapM_ (\i -> ids after `shouldSatisfy` (i `elem`)) (ids history)
   it "loads the pre-replay subgraph checkpoint on the first visit and the latest after" $ do
     (graph, _, _) <- replayGraph
     let inner = (rootConfig (ThreadId "inner")) {configNamespace = Just (CheckpointNamespace "inner")}
