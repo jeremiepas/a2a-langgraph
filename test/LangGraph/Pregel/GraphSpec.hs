@@ -60,6 +60,24 @@ spec = describe "LangGraph.Pregel.Graph" $ do
           graph = (chainGraph saver) {pregelNodes = [ask]}
       result <- invoke graph (defaultInvokeOptions (rootConfig (ThreadId "paused"))) (InputValue (Aeson.toJSON (2 :: Int)))
       map interruptValue (invokeInterrupts result) `shouldBe` [Aeson.String "How old are you?"]
+  describe "stream" $ do
+    it "yields one updates chunk per finished node" $ do
+      saver <- newSaver
+      let options = StreamOptions (defaultInvokeOptions (rootConfig (ThreadId "stream-updates"))) [StreamUpdates]
+      let graph = (chainGraph saver) {pregelOutput = SelectMany ["inbox", "output"]}
+      result <- stream graph options (InputValue (Aeson.toJSON (2 :: Int)))
+      streamChunks result
+        `shouldBe` [ (StreamUpdates, Aeson.object ["one" Aeson..= Aeson.object ["inbox" Aeson..= (3 :: Int)]])
+                   , (StreamUpdates, Aeson.object ["two" Aeson..= Aeson.object ["output" Aeson..= (4 :: Int)]])
+                   ]
+    it "emits several modes in event order" $ do
+      saver <- newSaver
+      let options = StreamOptions (defaultInvokeOptions (rootConfig (ThreadId "stream-both"))) [StreamValues, StreamUpdates]
+          graph = (chainGraph saver) {pregelOutput = SelectMany ["inbox", "output"]}
+      result <- stream graph options (InputValue (Aeson.toJSON (2 :: Int)))
+      map fst (streamChunks result) `shouldBe` [StreamUpdates, StreamValues, StreamUpdates, StreamValues]
+      lookup StreamValues (reverse (streamChunks result))
+        `shouldBe` Just (Aeson.object ["inbox" Aeson..= (3 :: Int), "output" Aeson..= (4 :: Int)])
   where
     newSaver :: IO (CheckpointSaver Value)
     newSaver =

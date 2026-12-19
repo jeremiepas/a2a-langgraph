@@ -20,6 +20,9 @@ module LangGraph.Pregel.Graph
   , defaultInvokeOptions
   , InvokeResult (..)
   , invoke
+  , StreamOptions (..)
+  , StreamResult (..)
+  , stream
   ) where
 
 import Control.Exception (SomeException, fromException, throwIO, try)
@@ -149,9 +152,48 @@ data InvokeResult = InvokeResult
 -- together with the interrupts when the run paused. Any other failure, such as the recursion error,
 -- is thrown after the loop has exited.
 invoke :: Pregel -> InvokeOptions -> LoopInput -> IO InvokeResult
-invoke graph options input =
+invoke graph options input = do
+  (output, chunks, interrupts) <- runGraph graph options [invokeMode options] input
+  pure
+    InvokeResult
+      { invokeValue = if invokeMode options == StreamValues then output else Aeson.toJSON (map snd chunks)
+      , invokeInterrupts = interrupts
+      }
+
+-- | The options of one stream: the run options and the modes to emit. The mode of the run options
+-- is ignored.
+data StreamOptions = StreamOptions
+  { -- | The options of the run.
+    streamRun :: InvokeOptions
+  , -- | The modes whose chunks are emitted.
+    streamModes :: [StreamMode]
+  }
+
+-- | The result of a stream: the chunks in the order the events happened, each tagged with its mode,
+-- and the interrupts of a run that paused.
+data StreamResult = StreamResult
+  { -- | The chunks of the requested modes, in event order.
+    streamChunks :: [(StreamMode, Value)]
+  , -- | The interrupts of a run that paused; empty when it ran to the end.
+    streamInterrupts :: [Interrupt]
+  }
+  deriving stock (Show)
+
+-- | Run the graph and return the chunks of the requested modes in event order, following @stream@
+-- of @main.py@. The modes @values@ and @updates@ are produced; each step emits its @updates@
+-- chunks first, then its @values@ chunk. Failures other than an interrupt are thrown.
+stream :: Pregel -> StreamOptions -> LoopInput -> IO StreamResult
+stream graph options input = do
+  (_, chunks, interrupts) <- runGraph graph (streamRun options) (streamModes options) input
+  pure (StreamResult chunks interrupts)
+
+-- | The shared run of 'invoke' and 'stream': the final output, the chunks of the modes in event
+-- order, and the interrupts.
+runGraph :: Pregel -> InvokeOptions -> [StreamMode] -> LoopInput -> IO (Value, [(StreamMode, Value)], [Interrupt])
+runGraph graph options modes input =
   withLoop (LoopOptions (pregelSaver graph) (invokeConfig options) (invokeRecursionLimit options)) $ \loop -> do
     chunks <- newIORef []
+    let emit mode chunk = when (mode `elem` modes) $ modifyIORef' chunks (<> [(mode, chunk)])
     loopSetDurability loop (invokeDurability options)
     let first =
           FirstOptions
@@ -173,7 +215,7 @@ invoke graph options input =
         afterOpts =
           AfterTickOptions
             { afterOutput = pregelOutput graph
-            , afterEmitValues = const (pure ())
+            , afterEmitValues = emit StreamValues . channelValuesJson
             , afterInterruptAfter = pregelInterruptAfter graph
             , afterDurability = invokeDurability options
             }
@@ -184,11 +226,10 @@ invoke graph options input =
               tasks <- loopTasks loop
               mapM_ (runTask loop graph) tasks
               done <- loopTasks loop
-              when (invokeMode options == StreamUpdates) $
-                modifyIORef' chunks . flip (<>) $
-                  mapOutputUpdates
-                    (pregelOutput graph)
-                    [OutputTask (twName w) False False (twWrites w) | t <- done, let w = plannedWrites t]
+              mapM_ (emit StreamUpdates) $
+                mapOutputUpdates
+                  (pregelOutput graph)
+                  [OutputTask (twName w) False False (twWrites w) | t <- done, let w = plannedWrites t]
               afterTick loop afterOpts
               go
             else loopRaiseOutOfSteps loop
@@ -202,15 +243,12 @@ invoke graph options input =
     let reader name = maybe (Left EmptyChannel) Right (Map.lookup name channels >>= pregelEncode graph)
     read' <- either throwIO pure (readChannels reader (pregelOutput graph) True)
     collected <- readIORef chunks
-    let output = case read' of
-          SingleValue v -> fromMaybe Aeson.Null v
-          ManyValues m -> Aeson.toJSON m
-    pure
-      InvokeResult
-        { invokeValue = if invokeMode options == StreamValues then output else Aeson.toJSON collected
-        , invokeInterrupts = interrupts
-        }
+    pure (channelValuesJson read', collected, interrupts)
   where
+    channelValuesJson :: ChannelValues -> Value
+    channelValuesJson (SingleValue v) = fromMaybe Aeson.Null v
+    channelValuesJson (ManyValues m) = Aeson.toJSON m
+
     triggerMap :: Map Text [Text]
     triggerMap = Map.fromListWith (flip (<>)) [(c, [graphNodeName n]) | n <- pregelNodes graph, c <- graphNodeTriggers n]
 
