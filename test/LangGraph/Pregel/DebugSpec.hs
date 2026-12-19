@@ -7,12 +7,13 @@ import Data.Aeson.KeyMap qualified as KeyMap
 import Data.IORef (newIORef)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
-import LangGraph.Checkpoint.Base (MetadataValue (..))
-import LangGraph.Pregel.Debug (mapDebugTaskResults, mapDebugTasks)
+import LangGraph.Checkpoint.Base (CheckpointMetadata (..), CheckpointSource (..), MetadataValue (..), PendingWrite (..))
+import LangGraph.Pregel.Algo (PlannedTask (..), PregelTaskWrites (..))
+import LangGraph.Pregel.Debug (mapDebugCheckpoint, mapDebugTaskResults, mapDebugTasks)
 import LangGraph.Pregel.IO (ChannelSelector (..))
 import LangGraph.Pregel.Node (NodeResult (..))
 import LangGraph.Pregel.Runner (PregelExecutableTask (..))
-import LangGraph.Types (RunConfig (..), Value)
+import LangGraph.Types (ConfigValue (..), RunConfig (..), Value)
 import LangGraph.Types.Config (defaultRunConfig)
 import Test.Hspec (Spec, describe, it, shouldBe)
 
@@ -96,6 +97,36 @@ spec = describe "LangGraph.Pregel.Debug" $ do
         field "result" event `shouldBe` Just Aeson.Null
         field "interrupts" event `shouldBe` Just (Aeson.toJSON ([] :: [Int]))
       other -> fail ("expected one event, got " <> show (length other))
+  it "a checkpoint event carries values, next, configs, metadata and tasks with their writes" $ do
+    let planned tid name = PlannedTask tid "" (PregelTaskWrites [] name [] []) Nothing
+        conf cid =
+          defaultRunConfig
+            { configConfigurable =
+                Map.fromList [("thread_id", ConfigText "1"), ("checkpoint_ns", ConfigText ""), ("checkpoint_id", ConfigText cid)]
+            }
+        meta = CheckpointMetadata (Just SourceLoop) (Just 1) Map.empty Nothing Map.empty Map.empty
+        pending = [PendingWrite "a" "value" (Aeson.toJSON (2 :: Int))]
+        event =
+          mapDebugCheckpoint
+            (SelectMany ["value"])
+            (conf "c2")
+            (Just (conf "c1"))
+            (Aeson.object ["value" Aeson..= (1 :: Int)])
+            (Just meta)
+            pending
+            [planned "a" "one", planned "b" "two"]
+        cfg cid = Aeson.object ["configurable" Aeson..= Aeson.object ["thread_id" Aeson..= ("1" :: Text), "checkpoint_ns" Aeson..= ("" :: Text), "checkpoint_id" Aeson..= (cid :: Text)]]
+    field "values" event `shouldBe` Just (Aeson.object ["value" Aeson..= (1 :: Int)])
+    field "next" event `shouldBe` Just (Aeson.toJSON ["two" :: Text])
+    field "config" event `shouldBe` Just (cfg "c2")
+    field "parent_config" event `shouldBe` Just (cfg "c1")
+    (field "metadata" event >>= field "source") `shouldBe` Just (Aeson.toJSON ("loop" :: Text))
+    (field "metadata" event >>= field "step") `shouldBe` Just (Aeson.toJSON (1 :: Int))
+    case field "tasks" event of
+      Just (Aeson.Array ts) -> do
+        map (field "name") (foldr (:) [] ts) `shouldBe` map (Just . Aeson.toJSON) ["one", "two" :: Text]
+        map (field "result") (foldr (:) [] ts) `shouldBe` [Just (Aeson.object ["value" Aeson..= (2 :: Int)]), Nothing]
+      other -> fail ("expected tasks, got " <> show other)
   it "a hidden task produces no event" $ do
     hidden <- mkTask "hidden" defaultRunConfig {configTags = ["langsmith:hidden"]}
     shown <- mkTask "shown" defaultRunConfig

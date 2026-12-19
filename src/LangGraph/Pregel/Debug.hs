@@ -15,16 +15,28 @@
 module LangGraph.Pregel.Debug
   ( mapDebugTasks
   , mapDebugTaskResults
+  , mapDebugCheckpoint
   ) where
 
+import Control.Exception (displayException)
 import Data.Aeson qualified as Aeson
+import Data.Aeson.Key qualified as Key
 import Data.Foldable (toList)
-import Data.Maybe (listToMaybe)
+import Data.Maybe (listToMaybe, maybeToList)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as Text
-import LangGraph.Checkpoint.Base (MetadataValue (..))
+import LangGraph.Checkpoint.Base
+  ( CheckpointMetadata (..)
+  , CheckpointSource (..)
+  , MetadataValue (..)
+  , PendingWrite
+  , unCheckpointId
+  , unCheckpointNamespace
+  )
+import LangGraph.Pregel.Algo (PlannedTask)
+import LangGraph.Pregel.TaskStatus (tasksWithWrites)
 import LangGraph.Pregel.Constants
   ( configKeyCheckpointId
   , configKeyCheckpointMap
@@ -36,7 +48,91 @@ import LangGraph.Pregel.Constants
   )
 import LangGraph.Pregel.IO (ChannelSelector (..))
 import LangGraph.Pregel.Runner (PregelExecutableTask (..))
-import LangGraph.Types (RunConfig (..), Value)
+import LangGraph.Types
+  ( ConfigValue (..)
+  , Interrupt (..)
+  , PregelTask (..)
+  , RunConfig (..)
+  , Value
+  )
+
+-- | The @checkpoint@ event of a step, following @map_debug_checkpoint@. It is
+-- an object with the @config@ and the @parent_config@ (the thread, namespace
+-- and checkpoint identifier of each, @null@ for a missing parent), the
+-- @values@, the @metadata@ (@null@ when there is none), the @next@ names (the
+-- tasks that have not finished) and the @tasks@ with their results, errors and
+-- interrupts read from the pending writes, so that the event matches the state
+-- snapshot of the same checkpoint.
+mapDebugCheckpoint
+  :: ChannelSelector
+  -> RunConfig
+  -> Maybe RunConfig
+  -> Value
+  -> Maybe CheckpointMetadata
+  -> [PendingWrite Value]
+  -> [PlannedTask]
+  -> Value
+mapDebugCheckpoint outputs config parent values metadata pending planned =
+  Aeson.object
+    [ "config" Aeson..= configJson config
+    , "parent_config" Aeson..= fmap configJson parent
+    , "values" Aeson..= values
+    , "metadata" Aeson..= fmap metadataToJson metadata
+    , "next" Aeson..= [pregelTaskName t | t <- tasks, Nothing <- [pregelTaskResult t]]
+    , "tasks" Aeson..= map taskJson tasks
+    ]
+  where
+    tasks = tasksWithWrites outputs False pending planned
+
+-- | The JSON form of a task of a @checkpoint@ event.
+taskJson :: PregelTask -> Value
+taskJson t =
+  Aeson.object $
+    [ "id" Aeson..= pregelTaskId t
+    , "name" Aeson..= pregelTaskName t
+    , "error" Aeson..= fmap displayException (pregelTaskError t)
+    , "interrupts" Aeson..= [Aeson.object ["value" Aeson..= interruptValue i, "id" Aeson..= interruptId i] | i <- pregelTaskInterrupts t]
+    ]
+      <> ["result" Aeson..= r | r <- maybeToList (pregelTaskResult t)]
+
+-- | The JSON form of a configuration: its @configurable@ checkpoint keys.
+configJson :: RunConfig -> Value
+configJson config =
+  Aeson.object
+    [ "configurable"
+        Aeson..= Aeson.object
+          [ Key.fromText k Aeson..= configScalar v
+          | (k, v) <- Map.toList (configConfigurable config)
+          , k `elem` [configKeyThreadId, configKeyCheckpointNs, configKeyCheckpointId]
+          ]
+    ]
+
+-- | The JSON form of a scalar configurable value.
+configScalar :: ConfigValue -> Value
+configScalar v = case v of
+  ConfigText t -> Aeson.toJSON t
+  ConfigInt n -> Aeson.toJSON n
+  ConfigBool b -> Aeson.toJSON b
+  ConfigDouble d -> Aeson.toJSON d
+  ConfigOpaque _ -> Aeson.Null
+
+-- | The JSON form of the metadata of a checkpoint: the source, the step, the
+-- parents and the extra keys.
+metadataToJson :: CheckpointMetadata -> Value
+metadataToJson m =
+  Aeson.object $
+    [ "source" Aeson..= fmap sourceText (metadataSource m)
+    , "step" Aeson..= metadataStep m
+    , "parents" Aeson..= Map.fromList [(unCheckpointNamespace k, unCheckpointId v) | (k, v) <- Map.toList (metadataParents m)]
+    ]
+      <> [Key.fromText k Aeson..= metadataJson v | (k, v) <- Map.toList (metadataExtra m)]
+  where
+    sourceText :: CheckpointSource -> Text
+    sourceText s = case s of
+      SourceInput -> "input"
+      SourceLoop -> "loop"
+      SourceUpdate -> "update"
+      SourceFork -> "fork"
 
 -- | The @task_result@ events of a step, one per finished task with its writes,
 -- following @map_debug_task_results@. Each event is an object with the task
