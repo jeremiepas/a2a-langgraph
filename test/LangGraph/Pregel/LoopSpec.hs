@@ -25,6 +25,7 @@ import LangGraph.Checkpoint.Base
   , CheckpointNamespace (..)
   , CheckpointSaver (..)
   , CheckpointSource (..)
+  , SaverError (..)
   , ThreadId (..)
   , checkpointSerdeConfig
   , rootConfig
@@ -34,7 +35,8 @@ import LangGraph.Checkpoint.Memory (memoryCheckpointSaver, newMemorySaver)
 import LangGraph.Checkpoint.Serde.JsonPlus ()
 import LangGraph.Checkpoint.Serde.Types ()
 import LangGraph.Pregel.Loop
-import LangGraph.Types (GraphError (..), Value)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import LangGraph.Types (Durability (..), GraphError (..), Value)
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldReturn)
 
 -- | The tests of the checkpoint-driven loop.
@@ -134,8 +136,77 @@ spec = describe "LangGraph.Pregel.Loop" $ do
           Left (GraphError (GraphInterrupt [])) -> pure ()
           other -> expectationFailure ("unexpected: " <> either show show other)
         loopStatus loop >>= (`shouldBe` StatusInterruptBefore)
+  describe "afterTick" $ do
+    it "applies the writes, emits the values chunk, saves a loop checkpoint and clears the flag" $ do
+      saver <- newSaver
+      emitted <- newIORef (0 :: Int)
+      withLoop (LoopOptions saver (rootConfig (ThreadId "after")) 5) $ \loop -> do
+        _ <- loopFirst loop (chainOptions 1 (InputValue (Aeson.toJSON (1 :: Int))))
+        _ <- tick loop (tickOptions 1)
+        stepBefore <- loopStep loop
+        tasks <- loopTasks loop
+        mapM_ (\t -> loopSetTaskWrites loop (plannedId t) [("c1", Aeson.toJSON (2 :: Int))]) tasks
+        afterTick loop (afterOptions (SelectOne "c1") (modifyIORef' emitted (+ 1)) Nothing DurabilitySync)
+        readIORef emitted `shouldReturn` 1
+        loopStep loop >>= (`shouldBe` (stepBefore + 1))
+        meta <- loopMetadata loop
+        metadataSource meta `shouldBe` Just SourceLoop
+        loopPendingWrites loop >>= (`shouldBe` [])
+        loopResuming loop >>= (`shouldBe` False)
+    it "emits no values chunk when no output channel changed" $ do
+      saver <- newSaver
+      emitted <- newIORef (0 :: Int)
+      withLoop (LoopOptions saver (rootConfig (ThreadId "quiet")) 5) $ \loop -> do
+        _ <- loopFirst loop (chainOptions 1 (InputValue (Aeson.toJSON (1 :: Int))))
+        _ <- tick loop (tickOptions 1)
+        afterTick loop (afterOptions (SelectOne "c1") (modifyIORef' emitted (+ 1)) Nothing DurabilitySync)
+        readIORef emitted `shouldReturn` 0
+    it "pauses after the step when an after-breakpoint applies" $ do
+      saver <- newSaver
+      withLoop (LoopOptions saver (rootConfig (ThreadId "brk-after")) 5) $ \loop -> do
+        _ <- loopFirst loop (chainOptions 1 (InputValue (Aeson.toJSON (1 :: Int))))
+        _ <- tick loop (tickOptions 1)
+        r <- try (afterTick loop (afterOptions (SelectOne "c1") (pure ()) (Just AllNodes) DurabilitySync))
+        case r of
+          Left (GraphError (GraphInterrupt [])) -> pure ()
+          other -> expectationFailure ("unexpected: " <> either show show other)
+        loopStatus loop >>= (`shouldBe` StatusInterruptAfter)
+        -- the checkpoint was saved before the pause
+        loopStep loop >>= (`shouldBe` 1)
+    it "advances the step counter only after the save" $ do
+      saver <- newSaver
+      down <- newIORef False
+      let failing =
+            saver
+              { saverPut = \c k m v -> do
+                  isDown <- readIORef down
+                  if isDown then pure (Left (SaverBackend "down")) else saverPut saver c k m v
+              }
+      withLoop (LoopOptions failing (rootConfig (ThreadId "fail")) 5) $ \loop -> do
+        _ <- loopFirst loop (chainOptions 1 (InputValue (Aeson.toJSON (1 :: Int))))
+        writeIORef down True
+        stepBefore <- loopStep loop
+        r <- try (afterTick loop (afterOptions (SelectOne "c1") (pure ()) Nothing DurabilitySync))
+        case r of
+          Left (LoopSaverFailed _) -> pure ()
+          other -> expectationFailure ("unexpected: " <> either show (const "no error") other)
+        loopStep loop >>= (`shouldBe` stepBefore)
+    it "moves the pending writes to the exit accumulator under durability exit" $ do
+      saver <- newSaver
+      withLoop (LoopOptions saver (rootConfig (ThreadId "exit")) 5) $ \loop -> do
+        _ <- loopFirst loop (chainOptions 1 (InputValue (Aeson.toJSON (1 :: Int))))
+        _ <- tick loop (tickOptions 1)
+        afterTick loop (afterOptions (SelectOne "c1") (pure ()) Nothing DurabilityExit)
+        loopPendingWrites loop >>= (`shouldBe` [])
   where
-    chainName i = "c" <> Text.pack (show (i :: Int))
+    afterOptions selector emit interruptAfter durability =
+      AfterTickOptions
+        { afterOutput = selector
+        , afterEmitValues = const emit
+        , afterInterruptAfter = interruptAfter
+        , afterDurability = durability
+        }
+    chainName i ="c" <> Text.pack (show (i :: Int))
     chainSpecs n =
       [ SomeChannel
           ChannelRestoreSpec

@@ -37,11 +37,16 @@ module LangGraph.Pregel.Loop
   , tick
   , loopRaiseOutOfSteps
   , loopSaveCheckpoint
+  , loopResuming
+  , loopExitWrites
+  , loopSetTaskWrites
+  , AfterTickOptions (..)
+  , afterTick
   ) where
 
 import Control.Exception (Exception, throwIO)
 import Control.Monad (unless, when)
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe)
@@ -69,7 +74,7 @@ import LangGraph.Checkpoint.Base
   , SaverError
   )
 import LangGraph.Checkpoint.Id (newCheckpointId)
-import LangGraph.Errors (LangGraphError (GraphDrained, GraphError))
+import LangGraph.Errors (LangGraphError (EmptyChannel, GraphDrained, GraphError))
 import LangGraph.Pregel.Algo
   ( ApplyResult (..)
   , BreakpointSelector
@@ -83,8 +88,8 @@ import LangGraph.Pregel.Algo
   )
 import LangGraph.Pregel.Constants (errorChannel, inputChannel, interruptChannel, resumeChannel)
 import LangGraph.Pregel.Graph (RunStart, selectRunStart)
-import LangGraph.Pregel.IO (ChannelSelector, MappedInput (..), mapInput)
-import LangGraph.Types (Command, GraphError (..), Send, Value)
+import LangGraph.Pregel.IO (ChannelSelector, ChannelValues, MappedInput (..), mapInput, mapOutputValues)
+import LangGraph.Types (Command, Durability (..), GraphError (..), Send, Value)
 
 -- | Where the loop stands, following the @status@ of @PregelLoop@ in @_loop.py@.
 data LoopStatus
@@ -145,6 +150,8 @@ data PregelLoop = PregelLoop
   , plPending :: IORef [PendingWrite Value]
   , plNamespace :: CheckpointNamespace
   , plLimit :: Int
+  , plResuming :: IORef Bool
+  , plExitWrites :: IORef [PendingWrite Value]
   }
 
 -- | Start a loop from the checkpoint of the thread and run the action with it. The latest checkpoint
@@ -184,6 +191,8 @@ withLoop options action = do
       <*> newIORef pending
       <*> pure ns
       <*> pure (loopRecursionLimit options)
+      <*> newIORef False
+      <*> newIORef []
   action loop
 
 -- | The metadata of a thread that has no checkpoint: step @-2@, as @empty_checkpoint@ implies.
@@ -301,6 +310,7 @@ loopFirst loop options = do
   writeIORef (plRunId loop) (firstRunId options)
   let hasCheckpoint = not (Map.null (checkpointChannelVersions checkpoint))
       resuming = isResuming hasCheckpoint (firstInput options) (firstRunId options) (metadataRunId metadata)
+  writeIORef (plResuming loop) resuming
   if resuming
     then
       writeIORef
@@ -344,6 +354,69 @@ loopApply loop tasks = do
       , checkpointVersionsSeen = applyVersionsSeen result
       , checkpointUpdatedChannels = Just (Set.toAscList (applyUpdated result))
       }
+
+-- | Whether the loop is resuming a thread: set by 'loopFirst', cleared by 'afterTick'.
+loopResuming :: PregelLoop -> IO Bool
+loopResuming = readIORef . plResuming
+
+-- | The delay writes 'afterTick' moved aside under durability @exit@, kept in memory until the
+-- run exits.
+loopExitWrites :: PregelLoop -> IO [PendingWrite Value]
+loopExitWrites = readIORef . plExitWrites
+
+-- | Set the writes of the planned task with the given identifier, as the runner does when the task
+-- finishes. A task that is not planned is left alone.
+loopSetTaskWrites :: PregelLoop -> Text -> [(Text, Value)] -> IO ()
+loopSetTaskWrites loop taskId writes =
+  modifyIORef' (plTasks loop) (map set)
+  where
+    set t
+      | plannedId t == taskId = t {plannedWrites = (plannedWrites t) {twWrites = writes}}
+      | otherwise = t
+
+-- | What 'afterTick' needs from the graph.
+data AfterTickOptions = AfterTickOptions
+  { -- | The output channels of the graph.
+    afterOutput :: ChannelSelector
+  , -- | The sink of the @values@ chunk; it is called only when an output channel changed.
+    afterEmitValues :: ChannelValues -> IO ()
+  , -- | The after-breakpoint of the graph, if any.
+    afterInterruptAfter :: Maybe BreakpointSelector
+  , -- | The durability mode of the run.
+    afterDurability :: Durability
+  }
+
+-- | Finish the step, following @after_tick@ of @_loop.py@: apply the writes of the tasks of the
+-- step, emit the @values@ chunk, move the pending writes to the exit accumulator under durability
+-- @exit@, clear the pending writes, save a @loop@ checkpoint, check the after-breakpoint (it
+-- pauses the run with an empty 'GraphInterrupt' and status 'StatusInterruptAfter'), and clear the
+-- resuming flag. The step counter advances only inside the save, so a failed save leaves it.
+afterTick :: PregelLoop -> AfterTickOptions -> IO ()
+afterTick loop options = do
+  tasks <- readIORef (plTasks loop)
+  loopApply loop [WritesSource (plannedWrites t) | t <- tasks]
+  encode <- readIORef (plEncode loop)
+  channels <- readIORef (plChannels loop)
+  let reader name = maybe (Left EmptyChannel) Right (Map.lookup name channels >>= encode)
+      writes = concatMap (twWrites . plannedWrites) tasks
+  chunk <- either (throwIO . LoopFailed) pure (mapOutputValues reader (afterOutput options) (Just writes))
+  mapM_ (afterEmitValues options) chunk
+  pending <- readIORef (plPending loop)
+  when (afterDurability options == DurabilityExit) $
+    modifyIORef' (plExitWrites loop) (<> pending)
+  writeIORef (plPending loop) []
+  loopSaveCheckpoint loop SourceLoop
+  checkpoint <- readIORef (plCheckpoint loop)
+  let seen = Map.findWithDefault Map.empty interruptChannel (checkpointVersionsSeen checkpoint)
+      breaks = case afterInterruptAfter options of
+        Nothing -> []
+        Just selector ->
+          shouldInterrupt (checkpointChannelVersions checkpoint) seen selector (twName . plannedWrites) (const []) tasks
+  unless (null breaks) $ do
+    writeIORef (plStatus loop) StatusInterruptAfter
+    writeIORef (plResuming loop) False
+    throwIO (GraphError (GraphInterrupt []))
+  writeIORef (plResuming loop) False
 
 -- | An event 'tick' emits to the caller while it plans a step.
 data TickEvent
