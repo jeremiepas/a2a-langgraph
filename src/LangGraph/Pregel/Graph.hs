@@ -15,6 +15,8 @@ module LangGraph.Pregel.Graph
   , selectRunStart
   , NodeContext (..)
   , GraphNode (..)
+  , subgraphNamespace
+  , runSubgraph
   , Pregel (..)
   , InvokeOptions (..)
   , defaultInvokeOptions
@@ -39,7 +41,7 @@ import Control.Monad (forM_, unless, when)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Foldable (toList)
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.List (find, nub, sort)
 import Data.Map (Map)
 import Data.Map qualified as Map
@@ -76,7 +78,7 @@ import LangGraph.Pregel.Algo
   , applyWrites
   , prepareNextTasks
   )
-import LangGraph.Pregel.Constants (errorChannel, interruptChannel, resumeChannel, returnChannel)
+import LangGraph.Pregel.Constants (namespaceEnd, namespaceSeparator, errorChannel, interruptChannel, resumeChannel, returnChannel)
 import LangGraph.Pregel.IO
   ( ChannelSelector (..)
   , ChannelValues (..)
@@ -130,7 +132,33 @@ data NodeContext = NodeContext
     nodeRead :: Text -> Maybe Value
   , -- | The context to call the interrupt action with.
     nodeInterrupt :: InterruptContext
+  , -- | The saver of the running graph, which a subgraph inherits.
+    nodeSaver :: CheckpointSaver Value
+  , -- | The configuration of the next subgraph call of this task: the thread of the run at the
+    -- checkpoint namespace of the task. Each call returns a distinct namespace, see 'subgraphNamespace'.
+    nodeSubgraphConfig :: IO CheckpointConfig
   }
+
+-- | The checkpoint namespace of the n-th call (from @0@) of a subgraph by one task, given the
+-- namespace of the task, which is the parent namespace, the node name and the task identifier joined
+-- by @|@ and @:@. The first call uses the namespace of the task; each later call adds a level named
+-- by the node and the call index.
+subgraphNamespace :: Text -> Text -> Int -> Text
+subgraphNamespace taskNs name n
+  | n <= 0 = taskNs
+  | otherwise = taskNs <> namespaceSeparator <> name <> namespaceEnd <> Text.pack (show n)
+
+-- | Run a compiled graph as a nested loop from a node body. The nested graph shares the saver of
+-- the running graph and runs under the checkpoint namespace of the calling task, so its checkpoints
+-- are kept apart from those of the parent. An interrupt it raises is raised again in the calling
+-- node, so it pauses the parent.
+runSubgraph :: Pregel -> NodeContext -> LoopInput -> IO InvokeResult
+runSubgraph sub context input = do
+  config <- nodeSubgraphConfig context
+  result <- invoke sub {pregelSaver = nodeSaver context} (defaultInvokeOptions config) input
+  unless (null (invokeInterrupts result)) $
+    throwIO (GraphError (GraphInterrupt (invokeInterrupts result)))
+  pure result
 
 -- | A node of the graph: its name, the channels it subscribes to, and its body, which returns the
 -- writes of the task as pairs of channel and value.
@@ -282,7 +310,7 @@ runGraph graph options modes input =
           if more
             then do
               tasks <- loopTasks loop
-              mapM_ (runTask loop graph) tasks
+              mapM_ (runTask loop graph (invokeConfig options)) tasks
               done <- loopTasks loop
               mapM_ (emit StreamUpdates) $
                 mapOutputUpdates
@@ -594,13 +622,27 @@ runConfigOf config =
 -- back from the pending writes of the checkpoint) is not run again. An interrupt raised by the body
 -- is persisted and pauses the run; any other failure is recorded as the error write of the task and
 -- thrown, so the committed writes of the sibling tasks stay for the resume.
-runTask :: PregelLoop -> Pregel -> PlannedTask -> IO ()
-runTask loop graph task =
+runTask :: PregelLoop -> Pregel -> CheckpointConfig -> PlannedTask -> IO ()
+runTask loop graph runConfig task =
   unless (not (null (twWrites (plannedWrites task)))) $
     forM_ (find ((== twName (plannedWrites task)) . graphNodeName) (pregelNodes graph)) $ \node -> do
       interrupts <- loopTaskInterrupts loop task
       channels <- loopChannels loop
-      let context = NodeContext (\name -> Map.lookup name channels >>= pregelEncode graph) (tiContext interrupts)
+      calls <- newIORef (0 :: Int)
+      let nodeName = twName (plannedWrites task)
+          subConfig = do
+            n <- atomicModifyIORef' calls (\k -> (k + 1, k))
+            pure
+              runConfig
+                { configNamespace = Just (CheckpointNamespace (subgraphNamespace (plannedNamespace task) nodeName n))
+                , configCheckpoint = Nothing
+                }
+          context =
+            NodeContext
+              (\c -> Map.lookup c channels >>= pregelEncode graph)
+              (tiContext interrupts)
+              (pregelSaver graph)
+              subConfig
       result <- try (graphNodeBody node context) :: IO (Either SomeException [(Text, Value)])
       case result of
         Right writes -> do
