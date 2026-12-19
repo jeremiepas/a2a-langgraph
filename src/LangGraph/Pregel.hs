@@ -19,6 +19,11 @@
 -- * "LangGraph.Pregel.Call": tasks, futures, the injected call and the task cache.
 -- * "LangGraph.Pregel.Timeout": the timeout coercion and the per-attempt runner.
 --
+-- 'taskIdentifier' and 'returnChannel' are the ones of "LangGraph.Pregel.Call"
+-- here; the deterministic task-identifier function of "LangGraph.Pregel.Algo"
+-- and the return-channel constant of "LangGraph.Pregel.Constants" have the same
+-- names and are imported from those modules directly.
+--
 -- The conditional edges ("LangGraph.Graph.Branch") and the functional API
 -- ("LangGraph.Func") are not re-exported here; import them directly.
 --
@@ -30,8 +35,9 @@
 -- @LangGraph.Managed.Base@ and @LangGraph.Managed.IsLastStep@ the managed
 -- values, and @LangGraph.Pregel.Validate@ the checks of a graph before a run.
 --
--- The superstep loop is in eight further modules, also imported on their own,
--- that follow @langgraph/pregel/_algo.py@, @_loop.py@, @_io.py@, @debug.py@ and
+-- The superstep loop is in eight further modules, re-exported here in full
+-- (@Pregel@ and the node record are defined once, in "LangGraph.Pregel.Graph"
+-- and "LangGraph.Pregel.Node"), that follow @langgraph/pregel/_algo.py@, @_loop.py@, @_io.py@, @debug.py@ and
 -- @main.py@: @LangGraph.Pregel.Constants@ holds the reserved names and the
 -- null task identifier, @LangGraph.Pregel.IO@ maps the input of a run to writes
 -- and the writes of a step to @values@ and @updates@ chunks,
@@ -50,9 +56,25 @@ module LangGraph.Pregel
   , module LangGraph.Pregel.Write
   , module LangGraph.Pregel.Call
   , module LangGraph.Pregel.Timeout
+  , module LangGraph.Pregel.Constants
+  , module LangGraph.Pregel.IO
+  , module LangGraph.Pregel.Algo
+  , module LangGraph.Pregel.TaskStatus
+  , module LangGraph.Pregel.Debug
+  , module LangGraph.Pregel.Replay
+  , module LangGraph.Pregel.Loop
+  , module LangGraph.Pregel.Graph
   ) where
 
+import LangGraph.Pregel.Algo hiding (taskIdentifier)
 import LangGraph.Pregel.Call
+import LangGraph.Pregel.Constants hiding (returnChannel)
+import LangGraph.Pregel.Debug
+import LangGraph.Pregel.Graph
+import LangGraph.Pregel.IO
+import LangGraph.Pregel.Loop
+import LangGraph.Pregel.Replay
+import LangGraph.Pregel.TaskStatus
 import LangGraph.Pregel.Node
 import LangGraph.Pregel.Read
 import LangGraph.Pregel.Timeout
