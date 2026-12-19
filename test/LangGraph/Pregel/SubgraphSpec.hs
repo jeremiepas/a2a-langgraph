@@ -1,7 +1,9 @@
 module LangGraph.Pregel.SubgraphSpec (spec) where
 
 import Data.Aeson qualified as Aeson
+import Data.Aeson.Key qualified as Key
 import Data.Aeson.Types qualified as Aeson
+import Data.Map qualified as Map
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Maybe (fromMaybe)
 import Data.Proxy (Proxy (..))
@@ -12,6 +14,7 @@ import LangGraph.Channels.Checkpoint (ChannelRestoreSpec (..), SomeChannel (..))
 import LangGraph.Channels.LastValue (LastValue, newLastValue)
 import LangGraph.Checkpoint.Base
   ( CheckpointConfig (..)
+  , CheckpointId (..)
   , CheckpointNamespace (..)
   , CheckpointSaver (..)
   , ThreadId (..)
@@ -27,7 +30,16 @@ import LangGraph.Errors (LangGraphError (EmptyChannel))
 import LangGraph.Pregel.Graph
 import LangGraph.Pregel.IO (ChannelSelector (..))
 import LangGraph.Pregel.Loop (LoopInput (..))
-import LangGraph.Types (ChannelUpdate (..), Value)
+import LangGraph.Types
+  ( ChannelUpdate (..)
+  , ConfigValue (..)
+  , PregelTask (..)
+  , RunConfig (..)
+  , StateSnapshot (..)
+  , StreamMode (..)
+  , TaskState (..)
+  , Value
+  )
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 
 -- | The tests of subgraphs run as nested loops.
@@ -94,7 +106,66 @@ spec = describe "LangGraph.Pregel.Subgraph" $ do
             Right (Just _) -> pure ()
             _ -> fail "the parent has no checkpoint under the root namespace"
         [] -> fail "no leaf run"
+  describe "streamSubgraphs" $
+    it "gives every chunk the namespace of its graph and the parent history four checkpoints" $ do
+      saver <- newSaver
+      let thread = rootConfig (ThreadId "stream-sub")
+          step name from to delta =
+            GraphNode name [from] $ \context ->
+              pure [(to, Aeson.toJSON (readInt context from + delta))]
+          child =
+            graphOn saver ["input", "mid", "output"] "input" "output" $
+              [step "inner_1" "input" "mid" 1, step "inner_2" "mid" "output" 1]
+          inner =
+            GraphNode "inner" ["a"] $ \context -> do
+              result <- runSubgraph child context (InputValue (Aeson.toJSON (readInt context "a")))
+              pure [("b", invokeValue result)]
+          parent =
+            graphOn saver ["input", "a", "b", "output"] "input" "output" $
+              [step "start" "input" "a" 1, inner, step "finish" "b" "output" 1]
+          options = StreamOptions (defaultInvokeOptions thread) [StreamUpdates]
+          update name channel n = Aeson.object [(Key.fromText name, Aeson.object [(Key.fromText channel, Aeson.toJSON (n :: Int))])]
+      result <- streamSubgraphs parent options (InputValue (Aeson.toJSON (2 :: Int)))
+      subgraphChunks result
+        `shouldBe` [ ([], StreamUpdates, update "start" "a" 3)
+                   , (["inner"], StreamUpdates, update "inner_1" "mid" 4)
+                   , (["inner"], StreamUpdates, update "inner_2" "output" 5)
+                   , ([], StreamUpdates, update "inner" "b" 5)
+                   , ([], StreamUpdates, update "finish" "output" 6)
+                   ]
+      history <- getStateHistory parent thread defaultHistoryOptions
+      length history `shouldBe` 4
+      -- the task that ran the subgraph carries its configuration, or with subgraphs its snapshot
+      let atInner = [s | s <- history, stateSnapshotNext s == ["inner"]]
+      checkpointText <- case atInner of
+        [s] | Just (ConfigText c) <- Map.lookup "checkpoint_id" (configConfigurable (stateSnapshotConfig s)) -> pure c
+        _ -> fail "expected one checkpoint before inner"
+      let addressed = thread {configCheckpoint = Just (CheckpointId checkpointText)}
+          taskOf snap = case stateSnapshotTasks snap of
+            [t] -> pure t
+            _ -> fail "expected one task"
+          known = Map.fromList [("inner", child)]
+      withConfig <- getStateWith parent (StateOptions False known) addressed >>= taskOf
+      case pregelTaskState withConfig of
+        Just (TaskConfig c) ->
+          Map.lookup "checkpoint_ns" (configConfigurable c)
+            `shouldSatisfy` \case
+              Just (ConfigText n) -> Text.isPrefixOf "inner:" n
+              _ -> False
+        _ -> fail "expected the subgraph configuration"
+      withSnapshot <- getStateWith parent (StateOptions True known) addressed >>= taskOf
+      case pregelTaskState withSnapshot of
+        Just (TaskSnapshot s) -> stateSnapshotValues s `shouldBe` Aeson.toJSON (5 :: Int)
+        _ -> fail "expected the subgraph snapshot"
   where
+    readInt :: NodeContext -> Text -> Int
+    readInt context name = fromMaybe 0 (nodeRead context name >>= Aeson.parseMaybe Aeson.parseJSON)
+    graphOn saver names input output nodes =
+      (pipeline saver nodes)
+        { pregelChannels = map intChannel names
+        , pregelInput = SelectOne input
+        , pregelOutput = SelectOne output
+        }
     pipeline saver nodes =
       Pregel
         { pregelNodes = nodes

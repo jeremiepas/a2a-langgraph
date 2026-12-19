@@ -15,6 +15,7 @@ module LangGraph.Pregel.Graph
   , selectRunStart
   , NodeContext (..)
   , GraphNode (..)
+  , StreamLink (..)
   , subgraphNamespace
   , runSubgraph
   , Pregel (..)
@@ -25,8 +26,14 @@ module LangGraph.Pregel.Graph
   , StreamOptions (..)
   , StreamResult (..)
   , stream
+  , SubgraphStreamResult (..)
+  , streamSubgraphs
+  , StateOptions (..)
+  , defaultStateOptions
   , getState
+  , getStateWith
   , prepareStateSnapshot
+  , prepareStateSnapshotWith
   , HistoryOptions (..)
   , defaultHistoryOptions
   , getStateHistory
@@ -121,6 +128,7 @@ import LangGraph.Types
   , RunConfig (configConfigurable)
   , StateSnapshot (..)
   , StreamMode (..)
+  , TaskState (..)
   , Value
   )
 import LangGraph.Types.Config (defaultRunConfig)
@@ -137,6 +145,21 @@ data NodeContext = NodeContext
   , -- | The configuration of the next subgraph call of this task: the thread of the run at the
     -- checkpoint namespace of the task. Each call returns a distinct namespace, see 'subgraphNamespace'.
     nodeSubgraphConfig :: IO CheckpointConfig
+  , -- | Where a subgraph run by this task sends its chunks: the namespace of the child, which is
+    -- the namespace of the parent followed by the node name, and the sink of the whole run.
+    nodeStream :: StreamLink
+  }
+
+-- | The link between a running graph and the stream it feeds: the namespace its chunks carry, the
+-- modes it emits and the sink that receives every chunk with its namespace. The parent has the empty
+-- namespace and a child the path of node names that leads to it.
+data StreamLink = StreamLink
+  { -- | The namespace of the graph that holds this link.
+    linkNamespace :: [Text]
+  , -- | The modes whose chunks are emitted.
+    linkModes :: [StreamMode]
+  , -- | The sink of the stream, called with the namespace, the mode and the chunk, in event order.
+    linkEmit :: [Text] -> StreamMode -> Value -> IO ()
   }
 
 -- | The checkpoint namespace of the n-th call (from @0@) of a subgraph by one task, given the
@@ -155,10 +178,11 @@ subgraphNamespace taskNs name n
 runSubgraph :: Pregel -> NodeContext -> LoopInput -> IO InvokeResult
 runSubgraph sub context input = do
   config <- nodeSubgraphConfig context
-  result <- invoke sub {pregelSaver = nodeSaver context} (defaultInvokeOptions config) input
-  unless (null (invokeInterrupts result)) $
-    throwIO (GraphError (GraphInterrupt (invokeInterrupts result)))
-  pure result
+  (output, _, interrupts) <-
+    runGraphIn (nodeStream context) sub {pregelSaver = nodeSaver context} (defaultInvokeOptions config) input
+  unless (null interrupts) $
+    throwIO (GraphError (GraphInterrupt interrupts))
+  pure InvokeResult {invokeValue = output, invokeInterrupts = interrupts}
 
 -- | A node of the graph: its name, the channels it subscribes to, and its body, which returns the
 -- writes of the task as pairs of channel and value.
@@ -273,13 +297,42 @@ stream graph options input = do
   (_, chunks, interrupts) <- runGraph graph (streamRun options) (streamModes options) input
   pure (StreamResult chunks interrupts)
 
+-- | The chunks of a run streamed with @subgraphs=True@: each chunk carries the namespace of its
+-- graph, and the interrupts of a run that paused.
+data SubgraphStreamResult = SubgraphStreamResult
+  { -- | The chunks in event order, each with the namespace of its graph, the mode and the chunk.
+    subgraphChunks :: [([Text], StreamMode, Value)]
+  , -- | The interrupts of a run that paused; empty when it ran to the end.
+    subgraphInterrupts :: [Interrupt]
+  }
+  deriving stock (Show)
+
+-- | Run the graph like 'stream' with @subgraphs=True@: the chunks of the subgraphs the nodes run are
+-- included, in the order the events happen, and each carries the namespace of its graph: the empty
+-- namespace for the parent and the path of node names for a child. The chunks of a child come before
+-- the chunk of the parent node that ran it.
+streamSubgraphs :: Pregel -> StreamOptions -> LoopInput -> IO SubgraphStreamResult
+streamSubgraphs graph options input = do
+  sink <- newIORef []
+  let link = StreamLink [] (streamModes options) (\ns mode chunk -> modifyIORef' sink ((ns, mode, chunk) :))
+  (_, _, interrupts) <- runGraphIn link graph (streamRun options) input
+  collected <- readIORef sink
+  pure (SubgraphStreamResult (reverse collected) interrupts)
+
 -- | The shared run of 'invoke' and 'stream': the final output, the chunks of the modes in event
 -- order, and the interrupts.
 runGraph :: Pregel -> InvokeOptions -> [StreamMode] -> LoopInput -> IO (Value, [(StreamMode, Value)], [Interrupt])
-runGraph graph options modes input =
+runGraph graph options modes = runGraphIn (StreamLink [] modes (\_ _ _ -> pure ())) graph options
+
+-- | The run of a graph under a stream link: the final output, the chunks of this graph in event
+-- order, and the interrupts. The chunks are also sent to the sink of the link with its namespace.
+runGraphIn :: StreamLink -> Pregel -> InvokeOptions -> LoopInput -> IO (Value, [(StreamMode, Value)], [Interrupt])
+runGraphIn link graph options input =
   withLoop (LoopOptions (pregelSaver graph) (invokeConfig options) (invokeRecursionLimit options)) $ \loop -> do
     chunks <- newIORef []
-    let emit mode chunk = when (mode `elem` modes) $ modifyIORef' chunks (<> [(mode, chunk)])
+    let emit mode chunk = when (mode `elem` linkModes link) $ do
+          modifyIORef' chunks (<> [(mode, chunk)])
+          linkEmit link (linkNamespace link) mode chunk
     loopSetDurability loop (invokeDurability options)
     let first =
           FirstOptions
@@ -310,7 +363,7 @@ runGraph graph options modes input =
           if more
             then do
               tasks <- loopTasks loop
-              mapM_ (runTask loop graph (invokeConfig options)) tasks
+              mapM_ (runTask loop graph (invokeConfig options) link) tasks
               done <- loopTasks loop
               mapM_ (emit StreamUpdates) $
                 mapOutputUpdates
@@ -356,13 +409,31 @@ outputValues graph channels =
 -- the step as it was: the values at its start, every task of the step and every interrupt it raised.
 -- A thread without a checkpoint gives an empty snapshot.
 getState :: Pregel -> CheckpointConfig -> IO StateSnapshot
-getState graph config = do
+getState graph = getStateWith graph defaultStateOptions
+
+-- | The options of 'getStateWith', following the @subgraphs@ argument of @get_state@.
+data StateOptions = StateOptions
+  { -- | Carry the snapshot of the subgraph in the task state instead of its configuration.
+    stateSubgraphs :: Bool
+  , -- | The compiled graphs the nodes run, by node name. A task of such a node carries the
+    -- configuration of its subgraph, at the namespace its checkpoints use, or with 'stateSubgraphs'
+    -- the state snapshot of the subgraph. The snapshot of a subgraph does not look further down.
+    stateSubgraphNodes :: Map Text Pregel
+  }
+
+-- | No subgraph node is known, so no task carries a state.
+defaultStateOptions :: StateOptions
+defaultStateOptions = StateOptions False Map.empty
+
+-- | 'getState' with the task state of the tasks that run a subgraph filled in.
+getStateWith :: Pregel -> StateOptions -> CheckpointConfig -> IO StateSnapshot
+getStateWith graph options config = do
   found <- saverGetTuple (pregelSaver graph) config
   tuple <- either (throwIO . LoopSaverFailed) pure found
   case tuple of
     Nothing ->
       pure (StateSnapshot (Aeson.object []) [] (runConfigOf config) Nothing Nothing Nothing [] [])
-    Just t -> prepareStateSnapshot graph (configCheckpoint config == Nothing) t
+    Just t -> prepareStateSnapshotWith options graph (configCheckpoint config == Nothing) t
 
 -- | The options of 'getStateHistory'.
 data HistoryOptions = HistoryOptions
@@ -479,7 +550,11 @@ bulkUpdateState graph config supersteps = do
 
 -- | Build the snapshot of one checkpoint tuple, live or as the step was.
 prepareStateSnapshot :: Pregel -> Bool -> CheckpointTuple Value -> IO StateSnapshot
-prepareStateSnapshot graph live t = do
+prepareStateSnapshot = prepareStateSnapshotWith defaultStateOptions
+
+-- | 'prepareStateSnapshot' with the task state of the tasks that run a subgraph filled in.
+prepareStateSnapshotWith :: StateOptions -> Pregel -> Bool -> CheckpointTuple Value -> IO StateSnapshot
+prepareStateSnapshotWith options graph live t = do
   let checkpoint = tupleCheckpoint t
       pending = fromMaybe [] (tuplePendingWrites t)
       metadata = tupleMetadata t
@@ -526,17 +601,38 @@ prepareStateSnapshot graph live t = do
   values <- either throwIO pure (outputValues graph applied)
   let remaining = [p | p <- tasks, not live || not (finished p)]
       raisedBy p = interruptsOf pending (plannedId p)
-      snapshotTask p =
-        PregelTask
-          { pregelTaskId = plannedId p
-          , pregelTaskName = twName (plannedWrites p)
-          , pregelTaskPath = twPath (plannedWrites p)
-          , pregelTaskError = toException . ErrorCall . errorText <$> errorOf pending (plannedId p)
-          , pregelTaskInterrupts = raisedBy p
-          , pregelTaskState = Nothing
-          , pregelTaskResult = taskResult outputNames (twWrites (plannedWrites p))
-          }
+      taskState p = case Map.lookup (twName (plannedWrites p)) (stateSubgraphNodes options) of
+        Nothing -> pure Nothing
+        Just sub -> do
+          let subConfig =
+                (tupleConfig t)
+                  { configNamespace = Just (CheckpointNamespace (plannedNamespace p))
+                  , configCheckpoint = Nothing
+                  }
+              asConfig = Just (TaskConfig (runConfigOf subConfig))
+          if stateSubgraphs options
+            then do
+              found <- saverGetTuple (pregelSaver graph) subConfig
+              case found of
+                Right (Just ct) ->
+                  Just . TaskSnapshot
+                    <$> prepareStateSnapshotWith options {stateSubgraphNodes = Map.empty} sub {pregelSaver = pregelSaver graph} True ct
+                _ -> pure asConfig
+            else pure asConfig
+      snapshotTask p = do
+        state <- taskState p
+        pure
+          PregelTask
+            { pregelTaskId = plannedId p
+            , pregelTaskName = twName (plannedWrites p)
+            , pregelTaskPath = twPath (plannedWrites p)
+            , pregelTaskError = toException . ErrorCall . errorText <$> errorOf pending (plannedId p)
+            , pregelTaskInterrupts = raisedBy p
+            , pregelTaskState = state
+            , pregelTaskResult = taskResult outputNames (twWrites (plannedWrites p))
+            }
       waiting = concat [raisedBy p | p <- remaining]
+  snapshotTasks <- mapM snapshotTask tasks
   pure
     StateSnapshot
       { stateSnapshotValues = values
@@ -545,7 +641,7 @@ prepareStateSnapshot graph live t = do
       , stateSnapshotMetadata = Just metadata
       , stateSnapshotCreatedAt = Nothing
       , stateSnapshotParentConfig = runConfigOf <$> tupleParentConfig t
-      , stateSnapshotTasks = map snapshotTask tasks
+      , stateSnapshotTasks = snapshotTasks
       , stateSnapshotInterrupts = if live then waiting else concatMap raisedBy tasks
       }
   where
@@ -622,8 +718,8 @@ runConfigOf config =
 -- back from the pending writes of the checkpoint) is not run again. An interrupt raised by the body
 -- is persisted and pauses the run; any other failure is recorded as the error write of the task and
 -- thrown, so the committed writes of the sibling tasks stay for the resume.
-runTask :: PregelLoop -> Pregel -> CheckpointConfig -> PlannedTask -> IO ()
-runTask loop graph runConfig task =
+runTask :: PregelLoop -> Pregel -> CheckpointConfig -> StreamLink -> PlannedTask -> IO ()
+runTask loop graph runConfig link task =
   unless (not (null (twWrites (plannedWrites task)))) $
     forM_ (find ((== twName (plannedWrites task)) . graphNodeName) (pregelNodes graph)) $ \node -> do
       interrupts <- loopTaskInterrupts loop task
@@ -643,6 +739,7 @@ runTask loop graph runConfig task =
               (tiContext interrupts)
               (pregelSaver graph)
               subConfig
+              link {linkNamespace = linkNamespace link <> [nodeName]}
       result <- try (graphNodeBody node context) :: IO (Either SomeException [(Text, Value)])
       case result of
         Right writes -> do
