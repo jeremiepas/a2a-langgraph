@@ -356,13 +356,15 @@ loopFirst loop options = do
   let hasCheckpoint = not (Map.null (checkpointChannelVersions checkpoint))
       resuming = isResuming hasCheckpoint (firstInput options) (firstRunId options) (metadataRunId metadata)
   writeIORef (plResuming loop) resuming
+  when (hasCheckpoint && plAddressed loop) $ loopFork loop (firstRunId options)
   if resuming
     then do
+      held <- readIORef (plCheckpoint loop)
       writeIORef
         (plCheckpoint loop)
-        checkpoint
+        held
           { checkpointVersionsSeen =
-              Map.insert interruptChannel (checkpointChannelVersions checkpoint) (checkpointVersionsSeen checkpoint)
+              Map.insert interruptChannel (checkpointChannelVersions held) (checkpointVersionsSeen held)
           }
       case firstInput options of
         InputCommand command -> do
@@ -384,6 +386,37 @@ loopFirst loop options = do
   pure (selectRunStart hasCheckpoint (plAddressed loop) resuming)
   where
     nameOf (SomeChannel spec) = restoreName spec
+
+-- | Fork the addressed checkpoint before the replayed execution writes anything, following the
+-- replay branch of @_first@: the cached @__resume__@ writes of the addressed checkpoint are dropped
+-- so an interrupt fires again, and the checkpoint is saved again with source @fork@ and the addressed
+-- checkpoint as its parent. The step does not advance, and the other pending writes of the addressed
+-- checkpoint (the tasks already finished there) are stored against the fork, so they are not run
+-- again. The original branch keeps its checkpoints.
+loopFork :: PregelLoop -> Maybe Text -> IO ()
+loopFork loop runId = do
+  checkpoint <- readIORef (plCheckpoint loop)
+  parent <- readIORef (plConfig loop)
+  metadata <- readIORef (plMetadata loop)
+  pending <- filter ((/= resumeChannel) . pendingChannel) <$> readIORef (plPending loop)
+  step <- readIORef (plStep loop)
+  newId <- newCheckpointId (Just (step - 1))
+  now <- getCurrentTime
+  let saved = checkpoint {checkpointId = newId, checkpointTimestamp = now}
+      forked = metadata {metadataSource = Just SourceFork, metadataRunId = runId}
+  config <- saverPut (plSaver loop) parent saved forked Map.empty >>= either (throwIO . LoopSaverFailed) pure
+  forM_ (Set.toList (Set.fromList (map pendingTaskId pending))) $ \taskId ->
+    saverPutWrites
+      (plSaver loop)
+      config
+      [(pendingChannel w, pendingValue w) | w <- pending, pendingTaskId w == taskId]
+      taskId
+      ""
+      >>= either (throwIO . LoopSaverFailed) pure
+  writeIORef (plCheckpoint loop) saved
+  writeIORef (plConfig loop) config
+  writeIORef (plMetadata loop) forked
+  writeIORef (plPending loop) pending
 
 -- | Apply the writes of tasks to the channels of the loop in one transition, with 'applyWrites'.
 -- The checkpoint the loop holds takes the new versions, the versions seen and the updated channels;
