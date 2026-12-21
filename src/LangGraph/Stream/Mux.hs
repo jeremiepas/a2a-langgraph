@@ -29,6 +29,7 @@ module LangGraph.Stream.Mux
   , muxOwnerOf
   , muxPush
   , muxForward
+  , muxRequestedModes
   , muxClose
   , muxFail
   ) where
@@ -36,7 +37,7 @@ module LangGraph.Stream.Mux
 import Control.Concurrent.STM (STM, atomically)
 import Control.Exception (Exception, SomeException, throwIO, try)
 import Control.Monad (foldM, forM, when)
-import Data.List (partition)
+import Data.List (nub, partition)
 import Data.Map (Map)
 import qualified Data.Map as Map
 import Data.Text (Text)
@@ -227,6 +228,12 @@ muxForward mux key payload = do
       , eventData = EventRaw payload
       , eventInterrupts = []
       }
+
+-- | The stream modes to request from the graph: the union of the modes declared
+-- by the registered transformers, in registration order and without repeats. A
+-- mode whose transformer is not registered is not requested.
+muxRequestedModes :: StreamMux -> [StreamMode]
+muxRequestedModes = nub . concatMap stModes . muxTransformers
 
 -- | End the run normally. Every transformer is finalized in registration order,
 -- then every projection channel and the main log are closed, and only then is

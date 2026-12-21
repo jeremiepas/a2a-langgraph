@@ -212,6 +212,28 @@ spec = describe "LangGraph.Stream.Mux" $ do
       length evs `shouldBe` 1
       n `shouldBe` 0
 
+  describe "muxRequestedModes" $ do
+    let modes name ms = \_ -> pure (baseTransformer name) {stModes = ms}
+        defaults =
+          [ modes "values" [StreamValues]
+          , modes "messages" [StreamMessages]
+          , modes "lifecycle" [StreamTasks]
+          , modes "subgraphs" [StreamTasks]
+          ]
+    it "requests values, messages and tasks for the default set" $ do
+      mux <- newStreamMux (Namespace []) defaults
+      muxRequestedModes mux `shouldBe` [StreamValues, StreamMessages, StreamTasks]
+    it "adds custom and tools when their transformers are registered" $ do
+      mux <-
+        newStreamMux
+          (Namespace [])
+          (defaults <> [modes "custom" [StreamCustom], modes "tool_calls" [StreamTools]])
+      muxRequestedModes mux
+        `shouldBe` [StreamValues, StreamMessages, StreamTasks, StreamCustom, StreamTools]
+    it "requests nothing when no transformer is registered" $ do
+      mux <- newStreamMux (Namespace []) []
+      muxRequestedModes mux `shouldBe` []
+
   describe "muxClose and muxFail" $ do
     let isClosed ChannelClosed = True
         isClosed _ = False
