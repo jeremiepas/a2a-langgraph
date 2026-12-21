@@ -17,6 +17,7 @@ module LangGraph.Stream.Channel
   ( StreamChannel
   , ChannelState (..)
   , ChannelError (..)
+  , ChannelRead (..)
   , newChannel
   , channelName
   , channelState
@@ -54,10 +55,22 @@ data ChannelState
     ChannelFailed SomeException
   deriving stock (Show)
 
+-- | The result of one pull by the subscriber.
+data ChannelRead a
+  = -- | The oldest queued item.
+    ChannelItem a
+  | -- | Nothing is queued yet and the channel is still open.
+    ChannelEmpty
+  | -- | Nothing is queued and the channel was closed.
+    ChannelEnded
+  deriving stock (Eq, Show)
+
 -- | A misuse of a channel.
-newtype ChannelError
+data ChannelError
   = -- | A push onto a closed or failed channel; the field is the channel name.
     ChannelPushAfterEnd Text
+  | -- | A second subscription; the field is the channel name.
+    ChannelAlreadySubscribed Text
   deriving stock (Eq, Show)
 
 instance Exception ChannelError
@@ -104,10 +117,31 @@ channelPush ch x = atomically $ do
         else pure ()
     _ -> throwSTM (ChannelPushAfterEnd (scName ch))
 
--- | Register the subscriber. From now on pushed items are queued for it; items
--- pushed earlier stay dropped.
-channelSubscribe :: StreamChannel a -> IO ()
-channelSubscribe ch = atomically $ writeTVar (scSubscribed ch) True
+-- | Register the one subscriber and return its pull action. From now on pushed
+-- items are queued for it; items pushed earlier stay dropped. Each pull removes
+-- the oldest queued item, so a consumed item is not retained. Once the queue is
+-- empty, a pull reports 'ChannelEmpty' while the channel is open, 'ChannelEnded'
+-- after a close, and raises the error of a failed channel. A second
+-- subscription raises 'ChannelAlreadySubscribed'.
+channelSubscribe :: StreamChannel a -> IO (IO (ChannelRead a))
+channelSubscribe ch = do
+  atomically $ do
+    subscribed <- readTVar (scSubscribed ch)
+    if subscribed
+      then throwSTM (ChannelAlreadySubscribed (scName ch))
+      else writeTVar (scSubscribed ch) True
+  pure (atomically pull)
+  where
+    pull = do
+      q <- readTVar (scQueue ch)
+      case Seq.viewl q of
+        x Seq.:< rest -> writeTVar (scQueue ch) rest >> pure (ChannelItem x)
+        Seq.EmptyL -> do
+          st <- readTVar (scState ch)
+          case st of
+            ChannelOpen -> pure ChannelEmpty
+            ChannelClosed -> pure ChannelEnded
+            ChannelFailed e -> throwSTM e
 
 -- | Take every queued item without waiting, in push order, and leave the queue
 -- empty so that consumed items are not retained.

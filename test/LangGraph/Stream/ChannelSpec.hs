@@ -3,6 +3,7 @@ module LangGraph.Stream.ChannelSpec (spec) where
 import Control.Exception (ErrorCall (..), toException, try)
 import LangGraph.Stream.Channel
   ( ChannelError (..)
+  , ChannelRead (..)
   , ChannelState (..)
   , channelClose
   , channelDrain
@@ -15,7 +16,7 @@ import LangGraph.Stream.Channel
   , newChannel
   , StreamChannel
   )
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
 
 -- | A channel of integers.
 type StreamChannelInt = StreamChannel Int
@@ -44,16 +45,58 @@ spec = describe "LangGraph.Stream.Channel" $ do
     ch <- newChannel "values" :: IO (StreamChannelInt)
     channelPush ch 1
     channelPush ch 2
-    channelSubscribe ch
+    pull <- channelSubscribe ch
     channelPush ch 3
-    channelDrain ch >>= (`shouldBe` [3])
+    pull >>= (`shouldBe` ChannelItem 3)
+    pull >>= (`shouldBe` ChannelEmpty)
 
   it "a drained item is not retained" $ do
     ch <- newChannel "values" :: IO (StreamChannelInt)
-    channelSubscribe ch
+    _ <- channelSubscribe ch
     channelPush ch 1
     _ <- channelDrain ch
     channelPending ch >>= (`shouldBe` 0)
+
+  it "consuming empties the queue" $ do
+    ch <- newChannel "values" :: IO (StreamChannelInt)
+    pull <- channelSubscribe ch
+    channelPush ch 1
+    channelPush ch 2
+    channelPending ch >>= (`shouldBe` 2)
+    pull >>= (`shouldBe` ChannelItem 1)
+    channelPending ch >>= (`shouldBe` 1)
+    pull >>= (`shouldBe` ChannelItem 2)
+    channelPending ch >>= (`shouldBe` 0)
+
+  it "a second subscription raises an error naming the channel" $ do
+    ch <- newChannel "values" :: IO (StreamChannelInt)
+    _ <- channelSubscribe ch
+    r <- try (channelSubscribe ch)
+    case r of
+      Left e -> e `shouldBe` ChannelAlreadySubscribed "values"
+      Right _ -> expectationFailure "second subscription succeeded"
+
+  it "a closed channel ends after its queue" $ do
+    ch <- newChannel "values" :: IO (StreamChannelInt)
+    pull <- channelSubscribe ch
+    channelPush ch 1
+    channelClose ch
+    pull >>= (`shouldBe` ChannelItem 1)
+    pull >>= (`shouldBe` ChannelEnded)
+
+  it "a failed channel delivers queued items then raises" $ do
+    ch <- newChannel "values" :: IO (StreamChannelInt)
+    pull <- channelSubscribe ch
+    mapM_ (channelPush ch) [1, 2, 3]
+    channelFail ch (toException (ErrorCall "late error"))
+    a <- pull
+    b <- pull
+    c <- pull
+    [a, b, c] `shouldBe` map ChannelItem [1, 2, 3]
+    r <- try pull
+    case r of
+      Left (ErrorCall m) -> m `shouldBe` "late error"
+      Right _ -> expectationFailure "no error raised"
 
   it "a closed channel reports the closed state" $ do
     ch <- newChannel "values" :: IO (StreamChannelInt)
