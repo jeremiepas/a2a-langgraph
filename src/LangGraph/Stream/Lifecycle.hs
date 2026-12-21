@@ -176,6 +176,24 @@ agentNameOf v = case v of
         Just a
   _ -> Nothing
 
+-- | The tool-call identifier carried by the input of a task payload, when its
+-- @input@ holds a @tool_call@ object with an @id@.
+toolCallIdOf :: Aeson.Value -> Maybe Text
+toolCallIdOf v = case v of
+  Aeson.Object o
+    | Just (Aeson.Object i) <- KeyMap.lookup "input" o
+    , Just (Aeson.Object tc) <- KeyMap.lookup "tool_call" i
+    , Just (Aeson.String tid) <- KeyMap.lookup "id" tc ->
+        Just tid
+  _ -> Nothing
+
+-- | Set the cause of a @started@ payload: 'CauseToolCall' when the task input
+-- carries a tool call and the namespace names a subagent, nothing otherwise.
+withCause :: Aeson.Value -> LifecyclePayload -> LifecyclePayload
+withCause v p = case (agentNameOf v, toolCallIdOf v) of
+  (Just _, Just tcid) -> p {lifecycleCause = Just (CauseToolCall tcid)}
+  _ -> p
+
 -- | The @lifecycle@ transformer for a scope. From the @tasks@ events it emits a
 -- @started@ payload once per namespace strictly below the scope, at every depth,
 -- and a terminal payload once per opened namespace, from the parent task
@@ -210,7 +228,7 @@ lifecycleTransformer (Namespace scope) = do
         EventPart (PayloadTasks v) -> do
           let ns = eventNamespace ev
           if scope `isPrefixOf` ns && length ns > depth
-            then noteTaskNamespace st (agentNameOf v) ns >>= mapM_ (channelPush ch)
+            then noteTaskNamespace st (agentNameOf v) ns >>= mapM_ (channelPush ch . withCause v)
             else pure ()
           case v of
             Aeson.Object o

@@ -8,7 +8,8 @@ import Data.Text (Text)
 import LangGraph.Errors (LangGraphError (..))
 import LangGraph.Stream.Channel (channelDrain, channelSubscribe)
 import LangGraph.Stream.Lifecycle
-  ( LifecyclePayload (..)
+  ( LifecycleCause (..)
+  , LifecyclePayload (..)
   , SubgraphStatus (..)
   , lifecycleTransformer
   , newTasksState
@@ -94,6 +95,37 @@ spec = describe "LangGraph.Stream.Lifecycle" $ do
     p `shouldBe` Nothing
 
   describe "lifecycleTransformer" $ do
+    it "the started cause is the tool call when the namespace names a subagent" $ do
+      (mux, pulls, _) <- setup
+      pushTask
+        mux
+        ["agent:abc"]
+        ( object
+            [ "id" .= ("t1" :: Text)
+            , "name" .= ("tool" :: Text)
+            , "input" .= object ["tool_call" .= object ["id" .= ("call-1" :: Text)]]
+            , "metadata" .= object ["lc_agent_name" .= ("researcher" :: Text)]
+            ]
+        )
+      ps <- pulls
+      map lifecycleGraphName ps `shouldBe` [Just "researcher"]
+      map lifecycleCause ps `shouldBe` [Just (CauseToolCall "call-1")]
+
+    it "without an agent name the parsed node name is used and there is no cause" $ do
+      (mux, pulls, _) <- setup
+      pushTask
+        mux
+        ["worker:abc"]
+        ( object
+            [ "id" .= ("t1" :: Text)
+            , "name" .= ("tool" :: Text)
+            , "input" .= object ["tool_call" .= object ["id" .= ("call-1" :: Text)]]
+            ]
+        )
+      ps <- pulls
+      map lifecycleGraphName ps `shouldBe` [Just "worker"]
+      map lifecycleCause ps `shouldBe` [Nothing]
+
     it "starts a grandchild namespace at every depth" $ do
       (mux, pulls, _) <- setup
       pushTask mux ["agent:abc"] (started "t1")
