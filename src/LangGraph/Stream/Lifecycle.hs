@@ -18,15 +18,33 @@ module LangGraph.Stream.Lifecycle
   , TasksState (..)
   , newTasksState
   , noteTaskNamespace
+  , statusFromException
+  , lifecycleTransformer
   ) where
 
-import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Control.Exception (SomeException, displayException, fromException)
+import Control.Monad (forM_)
+import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KeyMap
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.List (isPrefixOf)
 import Data.Map (Map)
 import qualified Data.Map as Map
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import LangGraph.Errors (LangGraphError (..))
+import LangGraph.Stream.Channel (StreamChannel, channelPush, newChannel)
+import LangGraph.Stream.Mux
+  ( Projection (..)
+  , StreamTransformer (..)
+  , TransformerFactory
+  , baseTransformer
+  )
+import LangGraph.Stream.Types (EventData (..), Namespace (..), PartPayload (..), ProtocolEvent (..))
+import LangGraph.Types (GraphError (..), StreamMode (..))
 
 -- | The status of a subgraph: the event of a lifecycle payload and the status
 -- of a subgraph handle.
@@ -109,6 +127,7 @@ noteTaskNamespace st agent ns
         (True, Just tid) -> do
           atomicModifyIORef' (tsOpen st) (\m -> (Map.insert ns tid m, ()))
           let name = maybe node id agent
+          forM_ agent $ \a -> atomicModifyIORef' (tsParentIdentity st) (\m -> (Map.insert ns a m, ()))
           pure
             ( Just
                 LifecyclePayload
@@ -121,3 +140,94 @@ noteTaskNamespace st agent ns
                   }
             )
         _ -> pure Nothing
+
+-- | The terminal status of a subgraph for a run error: a graph interrupt is
+-- 'SubgraphInterrupted', a drained run is 'SubgraphDrained' with no error text,
+-- and any other error is 'SubgraphFailed' with its text.
+statusFromException :: SomeException -> (SubgraphStatus, Maybe Text)
+statusFromException e = case (fromException e, fromException e) of
+  (Just (GraphInterrupt _), _) -> (SubgraphInterrupted, Nothing)
+  (_, Just (GraphError (GraphInterrupt _))) -> (SubgraphInterrupted, Nothing)
+  (_, Just (GraphDrained _)) -> (SubgraphDrained, Nothing)
+  _ -> (SubgraphFailed, Just (T.pack (displayException e)))
+
+-- | The terminal status carried by a parent task result: interrupts win over an
+-- error, an error gives 'SubgraphFailed' with its text, and otherwise the
+-- subgraph is 'SubgraphCompleted'.
+terminalFromResult :: Aeson.Value -> (SubgraphStatus, Maybe Text)
+terminalFromResult v
+  | hasInterrupts = (SubgraphInterrupted, Nothing)
+  | Just (Aeson.String err) <- field "error" = (SubgraphFailed, Just err)
+  | otherwise = (SubgraphCompleted, Nothing)
+  where
+    field k = case v of
+      Aeson.Object o -> KeyMap.lookup (Key.fromText k) o
+      _ -> Nothing
+    hasInterrupts = case field "interrupts" of
+      Just (Aeson.Array a) -> not (null a)
+      _ -> False
+
+-- | The agent name in the metadata of a task payload, when present.
+agentNameOf :: Aeson.Value -> Maybe Text
+agentNameOf v = case v of
+  Aeson.Object o
+    | Just (Aeson.Object m) <- KeyMap.lookup "metadata" o
+    , Just (Aeson.String a) <- KeyMap.lookup "lc_agent_name" m ->
+        Just a
+  _ -> Nothing
+
+-- | The @lifecycle@ transformer for a scope. From the @tasks@ events it emits a
+-- @started@ payload once per namespace strictly below the scope, at every depth,
+-- and a terminal payload once per opened namespace, from the parent task
+-- result (interrupts win over an error). Finalizing completes the namespaces
+-- still open; failing maps a graph interrupt to @interrupted@, a drained run to
+-- @drained@ and any other error to @failed@. It removes the @tasks@ events from
+-- the main log.
+lifecycleTransformer :: TransformerFactory mux
+lifecycleTransformer (Namespace scope) = do
+  ch <- newChannel "lifecycle" :: IO (StreamChannel LifecyclePayload)
+  st <- newTasksState
+  let depth = length scope
+      terminal ns (status, err) = do
+        open <- readIORef (tsOpen st)
+        ident <- readIORef (tsParentIdentity st)
+        let node = fst (parseNsSegment (last ns))
+        channelPush
+          ch
+          LifecyclePayload
+            { lifecycleEvent = status
+            , lifecycleNamespace = ns
+            , lifecycleGraphName = Just (Map.findWithDefault node ns ident)
+            , lifecycleTriggerCallId = Map.lookup ns open
+            , lifecycleCause = Nothing
+            , lifecycleError = err
+            }
+        atomicModifyIORef' (tsOpen st) (\m -> (Map.delete ns m, ()))
+      endAll outcome = do
+        open <- readIORef (tsOpen st)
+        forM_ (Map.keys open) $ \ns -> terminal ns outcome
+      process ev = case eventData ev of
+        EventPart (PayloadTasks v) -> do
+          let ns = eventNamespace ev
+          if scope `isPrefixOf` ns && length ns > depth
+            then noteTaskNamespace st (agentNameOf v) ns >>= mapM_ (channelPush ch)
+            else pure ()
+          case v of
+            Aeson.Object o
+              | KeyMap.member "result" o
+              , Just (Aeson.String tid) <- KeyMap.lookup "id" o -> do
+                  open <- readIORef (tsOpen st)
+                  forM_ [cns | (cns, t) <- Map.toList open, t == tid, init cns == ns] $ \cns ->
+                    terminal cns (terminalFromResult v)
+            _ -> pure ()
+          pure False
+        _ -> pure True
+  pure
+    (baseTransformer "lifecycle")
+      { stModes = [StreamTasks]
+      , stNative = True
+      , stInit = pure (Map.singleton "lifecycle" (Projection ch))
+      , stProcess = process
+      , stFinalize = endAll (SubgraphCompleted, Nothing)
+      , stFail = endAll . statusFromException
+      }
