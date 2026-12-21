@@ -1,6 +1,6 @@
 module LangGraph.Stream.MuxSpec (spec) where
 
-import Control.Exception (ErrorCall (..), toException)
+import Control.Exception (ErrorCall (..), toException, try)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Map as Map
 import Data.Text (Text)
@@ -13,7 +13,7 @@ import LangGraph.Stream.Types
   , convertToProtocolEvent
   )
 import LangGraph.Types (StreamMode (..))
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
 import qualified Data.Aeson as Aeson
 
 spec :: Spec
@@ -59,6 +59,21 @@ spec = describe "LangGraph.Stream.Mux" $ do
           factory ns = pure (baseTransformer (foldr const "root" (namespaceSegments ns)))
       tr <- factory (Namespace ["child"])
       stName tr `shouldBe` "child"
+
+  describe "newStreamMux" $ do
+    let owning name key = \_ -> do
+          ch <- newChannel key :: IO (StreamChannel Text)
+          pure (baseTransformer name) {stInit = pure (Map.singleton key (Projection ch))}
+    it "merges the projections and records each transformer by key" $ do
+      mux <- newStreamMux (Namespace []) [owning "a" "values", owning "b" "updates"]
+      Map.keys (muxProjections mux) `shouldBe` ["updates", "values"]
+      fmap stName (muxOwnerOf mux "updates") `shouldBe` Just "b"
+      map stName (muxTransformers mux) `shouldBe` ["a", "b"]
+    it "rejects the values key contributed twice and names both owners" $ do
+      r <- try (newStreamMux (Namespace []) [owning "first" "values", owning "second" "values"])
+      case r of
+        Left e -> e `shouldBe` DuplicateProjection "values" "first" "second"
+        Right _ -> expectationFailure "expected DuplicateProjection"
 
   describe "Projection" $ do
     it "recovers its channel at the right item type only" $ do

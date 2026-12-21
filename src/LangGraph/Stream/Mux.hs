@@ -17,10 +17,19 @@ module LangGraph.Stream.Mux
   , StreamTransformer (..)
   , TransformerFactory
   , baseTransformer
+  , StreamError (..)
+  , StreamMux
+  , newStreamMux
+  , muxScope
+  , muxTransformers
+  , muxProjections
+  , muxOwnerOf
   ) where
 
-import Control.Exception (SomeException)
+import Control.Exception (Exception, SomeException, throwIO)
+import Control.Monad (foldM, forM)
 import Data.Map (Map)
+import qualified Data.Map as Map
 import Data.Text (Text)
 import Data.Typeable (Typeable, cast)
 import LangGraph.Stream.Channel (StreamChannel, channelName)
@@ -69,6 +78,56 @@ data StreamTransformer mux = StreamTransformer
 -- | A function that builds a transformer for the scope of a run, so that a
 -- child multiplexer can build its own transformers.
 type TransformerFactory mux = Namespace -> IO (StreamTransformer mux)
+
+-- | A misuse of the multiplexer.
+data StreamError
+  = -- | Two transformers contribute the same projection key: the key, then the
+    -- names of the first and of the second owner.
+    DuplicateProjection Text Text Text
+  deriving stock (Eq, Show)
+
+instance Exception StreamError
+
+-- | The multiplexer: the scope of the run, the registered transformers in
+-- registration order and the merged projections with the owner of each key.
+data StreamMux = StreamMux
+  { muxScope :: Namespace
+  -- ^ The namespace of the run the multiplexer serves.
+  , muxTransformers :: [StreamTransformer StreamMux]
+  -- ^ The registered transformers, in registration order.
+  , muxProjections :: Map Text Projection
+  -- ^ The projections of every transformer, by key.
+  , muxOwners :: Map Text (StreamTransformer StreamMux)
+  -- ^ The transformer that contributed each projection key.
+  }
+
+-- | The transformer that contributed a projection key, if any.
+muxOwnerOf :: StreamMux -> Text -> Maybe (StreamTransformer StreamMux)
+muxOwnerOf mux key = Map.lookup key (muxOwners mux)
+
+-- | Build the multiplexer of a scope: build every factory in the supplied
+-- order, merge the projections and record each transformer by key. Fails with
+-- 'DuplicateProjection' naming the key and both owners when two transformers
+-- contribute the same key.
+newStreamMux :: Namespace -> [TransformerFactory StreamMux] -> IO StreamMux
+newStreamMux scope factories = do
+  built <- forM factories ($ scope)
+  (projections, owners) <- foldM register (Map.empty, Map.empty) built
+  pure
+    StreamMux
+      { muxScope = scope
+      , muxTransformers = built
+      , muxProjections = projections
+      , muxOwners = owners
+      }
+  where
+    register (projections, owners) tr = do
+      contributed <- stInit tr
+      foldM (add tr) (projections, owners) (Map.toList contributed)
+    add tr (projections, owners) (key, projection) =
+      case Map.lookup key owners of
+        Just first -> throwIO (DuplicateProjection key (stName first) (stName tr))
+        Nothing -> pure (Map.insert key projection projections, Map.insert key tr owners)
 
 -- | A transformer with no mode, no projection, an accepting process step and
 -- no-op finalizer, fail hook and bind, in the default lane and not native.
