@@ -12,9 +12,12 @@ import LangGraph.Stream.Channel
   , channelName
   , channelPending
   , channelPush
+  , channelSetStampSource
+  , channelStamp
   , channelState
   , channelTee
   , newChannel
+  , newStampCounter
   , StreamChannel
   )
 import LangGraph.Stream.Source (Stream (..), streamOfList, streamTee)
@@ -155,6 +158,31 @@ spec = describe "LangGraph.Stream.Channel" $ do
     channelFail ch (toException (ErrorCall "boom"))
     r <- try (channelPush ch 1)
     r `shouldBe` Left (ChannelPushAfterEnd "updates")
+
+  it "four pushes across two channels get four distinct increasing stamps" $ do
+    counter <- newStampCounter
+    a <- newChannel "a" :: IO (StreamChannelInt)
+    b <- newChannel "b" :: IO (StreamChannelInt)
+    channelSetStampSource a counter
+    channelSetStampSource b counter
+    _ <- channelSubscribe a
+    channelPush a 1
+    s1 <- channelStamp a
+    channelPush b 2
+    s2 <- channelStamp b
+    channelPush a 3
+    s3 <- channelStamp a
+    channelPush b 4
+    s4 <- channelStamp b
+    let stamps = [s1, s2, s3, s4]
+    stamps `shouldBe` [1, 2, 3, 4]
+
+  it "a channel with no mux gets stamp 0" $ do
+    ch <- newChannel "values" :: IO (StreamChannelInt)
+    channelStamp ch >>= (`shouldBe` 0)
+    _ <- channelSubscribe ch
+    channelPush ch 1
+    channelStamp ch >>= (`shouldBe` 0)
 
   it "the first end wins" $ do
     ch <- newChannel "values" :: IO (StreamChannelInt)

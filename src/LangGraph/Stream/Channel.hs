@@ -23,6 +23,9 @@ module LangGraph.Stream.Channel
   , channelState
   , channelPending
   , channelPush
+  , channelStamp
+  , channelSetStampSource
+  , newStampCounter
   , channelSubscribe
   , channelTee
   , channelDrain
@@ -31,7 +34,8 @@ module LangGraph.Stream.Channel
   ) where
 
 import Control.Concurrent.STM
-  ( TVar
+  ( STM
+  , TVar
   , atomically
   , newTVarIO
   , readTVar
@@ -83,15 +87,41 @@ data StreamChannel a = StreamChannel
   , scState :: TVar ChannelState
   , scQueue :: TVar (Seq a)
   , scSubscribed :: TVar Bool
+  , scStampSource :: TVar (Maybe (STM Int))
+  , scStamp :: TVar Int
   }
 
--- | Create an open, empty channel with no subscriber.
+-- | Create an open, empty channel with no subscriber and no owning mux.
 newChannel :: Text -> IO (StreamChannel a)
 newChannel name =
   StreamChannel name
     <$> newTVarIO ChannelOpen
     <*> newTVarIO Seq.empty
     <*> newTVarIO False
+    <*> newTVarIO Nothing
+    <*> newTVarIO 0
+
+-- | Create a monotonic stamp counter, as an owning mux does: every run of the
+-- returned action yields the next integer, starting at 1.
+newStampCounter :: IO (STM Int)
+newStampCounter = do
+  counter <- newTVarIO 0
+  pure $ do
+    n <- readTVar counter
+    let n' = n + 1
+    writeTVar counter n'
+    pure n'
+
+-- | Attach the stamp source of the owning mux. From now on every accepted push
+-- takes a stamp from it.
+channelSetStampSource :: StreamChannel a -> STM Int -> IO ()
+channelSetStampSource ch src = atomically (writeTVar (scStampSource ch) (Just src))
+
+-- | The stamp of the most recent push, assigned by the owning mux, so stamps
+-- increase strictly across all channels of one mux. It is @0@ for a channel
+-- with no mux or with no push yet.
+channelStamp :: StreamChannel a -> IO Int
+channelStamp = readTVarIO . scStamp
 
 -- | The name the channel was created with.
 channelName :: StreamChannel a -> Text
@@ -113,6 +143,8 @@ channelPush ch x = atomically $ do
   st <- readTVar (scState ch)
   case st of
     ChannelOpen -> do
+      src <- readTVar (scStampSource ch)
+      mapM_ (\next -> next >>= writeTVar (scStamp ch)) src
       subscribed <- readTVar (scSubscribed ch)
       if subscribed
         then readTVar (scQueue ch) >>= writeTVar (scQueue ch) . (|> x)
