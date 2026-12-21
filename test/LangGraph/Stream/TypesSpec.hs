@@ -6,6 +6,7 @@ import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.Map as Map
+import Data.String (fromString)
 import Data.Text (Text)
 import LangGraph.Stream.Types
 import LangGraph.Types (Interrupt (..), StreamMode (..))
@@ -91,6 +92,27 @@ spec = describe "LangGraph.Stream.Types" $ do
     (params >>= field "namespace") `shouldBe` Just (Aeson.toJSON ["sub", "graph" :: Text])
     (params >>= field "data") `shouldBe` Just v
     (params >>= field "timestamp") `shouldBe` Just (Aeson.toJSON (eventTimestamp ev))
+
+  describe "the method of an event is the mode name" $ do
+    let v = Aeson.object ["k" Aeson..= (1 :: Int)]
+        method name payload =
+          it ("a " <> name <> " part converts to an event with the method " <> name) $ do
+            ev <- convertToProtocolEvent (StreamPart (Namespace []) payload)
+            eventMethod ev `shouldBe` EventMethod (fromString name)
+            (Just (protocolEventJSON ev) >>= field "method")
+              `shouldBe` Just (Aeson.String (fromString name))
+    method "values" (PayloadValues v [])
+    method "updates" (PayloadUpdates (Map.fromList [("node_a", v)]))
+    method "messages" (PayloadMessages (MessageDelta v) v)
+    method "custom" (PayloadCustom v)
+    method "checkpoints" (PayloadCheckpoints v)
+    method "tasks" (PayloadTasks v)
+    method "debug" (PayloadDebug v)
+    method "tools" (PayloadTools v)
+
+  it "uses the StreamMode of LangGraph.Types for every mode name" $
+    map streamModeName [StreamValues, StreamUpdates, StreamMessages, StreamCustom, StreamCheckpoints, StreamTasks, StreamDebug, StreamTools]
+      `shouldBe` ["values", "updates", "messages", "custom", "checkpoints", "tasks", "debug", "tools"]
 
   it "interrupts survive the conversion" $ do
     let pause = Interrupt (Aeson.String "pause") Nothing Nothing
