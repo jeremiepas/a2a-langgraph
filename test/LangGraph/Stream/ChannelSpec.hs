@@ -5,7 +5,9 @@ import LangGraph.Stream.Channel
   ( ChannelError (..)
   , ChannelState (..)
   , channelClose
+  , channelDrain
   , channelFail
+  , channelSubscribe
   , channelName
   , channelPending
   , channelPush
@@ -36,6 +38,21 @@ spec = describe "LangGraph.Stream.Channel" $ do
     ch <- newChannel "values" :: IO (StreamChannelInt)
     channelPush ch 1
     channelPush ch 2
+    channelPending ch >>= (`shouldBe` 0)
+
+  it "a push before subscription is dropped" $ do
+    ch <- newChannel "values" :: IO (StreamChannelInt)
+    channelPush ch 1
+    channelPush ch 2
+    channelSubscribe ch
+    channelPush ch 3
+    channelDrain ch >>= (`shouldBe` [3])
+
+  it "a drained item is not retained" $ do
+    ch <- newChannel "values" :: IO (StreamChannelInt)
+    channelSubscribe ch
+    channelPush ch 1
+    _ <- channelDrain ch
     channelPending ch >>= (`shouldBe` 0)
 
   it "a closed channel reports the closed state" $ do

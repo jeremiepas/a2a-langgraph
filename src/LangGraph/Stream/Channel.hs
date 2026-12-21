@@ -22,6 +22,8 @@ module LangGraph.Stream.Channel
   , channelState
   , channelPending
   , channelPush
+  , channelSubscribe
+  , channelDrain
   , channelClose
   , channelFail
   ) where
@@ -36,6 +38,7 @@ import Control.Concurrent.STM
   , writeTVar
   )
 import Control.Exception (Exception, SomeException)
+import Data.Foldable (toList)
 import Data.Sequence (Seq, (|>))
 import qualified Data.Sequence as Seq
 import Data.Text (Text)
@@ -100,6 +103,19 @@ channelPush ch x = atomically $ do
         then readTVar (scQueue ch) >>= writeTVar (scQueue ch) . (|> x)
         else pure ()
     _ -> throwSTM (ChannelPushAfterEnd (scName ch))
+
+-- | Register the subscriber. From now on pushed items are queued for it; items
+-- pushed earlier stay dropped.
+channelSubscribe :: StreamChannel a -> IO ()
+channelSubscribe ch = atomically $ writeTVar (scSubscribed ch) True
+
+-- | Take every queued item without waiting, in push order, and leave the queue
+-- empty so that consumed items are not retained.
+channelDrain :: StreamChannel a -> IO [a]
+channelDrain ch = atomically $ do
+  q <- readTVar (scQueue ch)
+  writeTVar (scQueue ch) Seq.empty
+  pure (toList q)
 
 -- | End the channel normally. Closing an ended channel leaves it as it is.
 channelClose :: StreamChannel a -> IO ()
