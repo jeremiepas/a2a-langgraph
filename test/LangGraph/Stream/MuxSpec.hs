@@ -69,6 +69,16 @@ spec = describe "LangGraph.Stream.Mux" $ do
       Map.keys (muxProjections mux) `shouldBe` ["updates", "values"]
       fmap stName (muxOwnerOf mux "updates") `shouldBe` Just "b"
       map stName (muxTransformers mux) `shouldBe` ["a", "b"]
+    let lane name pre = \_ -> pure (baseTransformer name) {stBeforeBuiltins = pre}
+    it "places a pre-lane tap ahead of a default-lane tap supplied before it" $ do
+      mux <- newStreamMux (Namespace []) [lane "default" False, lane "pre" True]
+      map stName (muxTransformers mux) `shouldBe` ["pre", "default"]
+    it "keeps the supplied order inside each lane" $ do
+      mux <-
+        newStreamMux
+          (Namespace [])
+          [lane "c" False, lane "a" True, lane "d" False, lane "b" True]
+      map stName (muxTransformers mux) `shouldBe` ["a", "b", "c", "d"]
     it "rejects the values key contributed twice and names both owners" $ do
       r <- try (newStreamMux (Namespace []) [owning "first" "values", owning "second" "values"])
       case r of

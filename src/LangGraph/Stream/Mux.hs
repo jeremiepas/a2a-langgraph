@@ -28,6 +28,7 @@ module LangGraph.Stream.Mux
 
 import Control.Exception (Exception, SomeException, throwIO)
 import Control.Monad (foldM, forM)
+import Data.List (partition)
 import Data.Map (Map)
 import qualified Data.Map as Map
 import Data.Text (Text)
@@ -105,13 +106,21 @@ data StreamMux = StreamMux
 muxOwnerOf :: StreamMux -> Text -> Maybe (StreamTransformer StreamMux)
 muxOwnerOf mux key = Map.lookup key (muxOwners mux)
 
+-- | Order transformers by lane: those flagged 'stBeforeBuiltins' come first,
+-- the others follow, and the supplied order is kept inside each lane.
+orderByLane :: [StreamTransformer mux] -> [StreamTransformer mux]
+orderByLane trs = pre <> rest
+  where
+    (pre, rest) = partition stBeforeBuiltins trs
+
 -- | Build the multiplexer of a scope: build every factory in the supplied
--- order, merge the projections and record each transformer by key. Fails with
--- 'DuplicateProjection' naming the key and both owners when two transformers
--- contribute the same key.
+-- order, place the transformers flagged 'stBeforeBuiltins' ahead of the others
+-- (keeping the supplied order in each lane), merge the projections and record
+-- each transformer by key. Fails with 'DuplicateProjection' naming the key and
+-- both owners when two transformers contribute the same key.
 newStreamMux :: Namespace -> [TransformerFactory StreamMux] -> IO StreamMux
 newStreamMux scope factories = do
-  built <- forM factories ($ scope)
+  built <- orderByLane <$> forM factories ($ scope)
   (projections, owners) <- foldM register (Map.empty, Map.empty) built
   pure
     StreamMux
