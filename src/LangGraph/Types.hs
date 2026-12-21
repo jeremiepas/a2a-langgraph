@@ -50,6 +50,12 @@ import LangGraph.Store.Base (Store)
 type Value = Aeson.Value
 
 -- | How the stream method should emit outputs.
+--
+-- This is the only stream-mode type of the library: the stream layer reuses it
+-- rather than declaring a second one. A run streams one typed part per mode, and
+-- the modes a run asks the graph for are the union of the modes its stream
+-- transformers declare; a mode whose transformer is not registered is not
+-- requested and its events never reach the consumer.
 data StreamMode
   = -- | Emit all values in the state after each step, including interrupts.
     StreamValues
