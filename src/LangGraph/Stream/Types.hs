@@ -15,6 +15,9 @@ module LangGraph.Stream.Types
   , StreamPart (..)
   , PartPayload (..)
   , MessageChunk (..)
+  , TaskPayload (..)
+  , DebugPayload (..)
+  , ToolCallEvent (..)
   , partMode
   ) where
 
@@ -67,6 +70,99 @@ data StreamPart = StreamPart
   , partPayload :: PartPayload
   -- ^ The payload of the part.
   }
+  deriving stock (Eq, Show)
+
+-- | A payload of the @tasks@ mode: the start of a task or its result.
+data TaskPayload
+  = -- | A task started.
+    TaskStarted
+      { taskId :: Text
+      -- ^ The identifier of the task.
+      , taskName :: Text
+      -- ^ The name of the node the task runs.
+      , taskInput :: Value
+      -- ^ The input the task received.
+      , taskTriggers :: [Text]
+      -- ^ The channels that triggered the task.
+      }
+  | -- | A task finished.
+    TaskFinished
+      { taskId :: Text
+      -- ^ The identifier of the task.
+      , taskName :: Text
+      -- ^ The name of the node the task ran.
+      , taskError :: Maybe Text
+      -- ^ The error text when the task failed.
+      , taskInterrupts :: [Interrupt]
+      -- ^ The interrupts the task raised.
+      , taskResult :: Map Text Value
+      -- ^ The writes the task produced, by channel name.
+      }
+  deriving stock (Eq, Show)
+
+-- | A step envelope of the @debug@ mode, one case per envelope type.
+data DebugPayload
+  = -- | A @checkpoint@ envelope.
+    DebugCheckpoint
+      { debugStep :: Int
+      -- ^ The step number.
+      , debugTimestamp :: Int
+      -- ^ The wall-clock time in milliseconds since the epoch.
+      , debugCheckpointValue :: Value
+      -- ^ The checkpoint payload, in the format of a state snapshot.
+      }
+  | -- | A @task@ envelope.
+    DebugTask
+      { debugStep :: Int
+      -- ^ The step number.
+      , debugTimestamp :: Int
+      -- ^ The wall-clock time in milliseconds since the epoch.
+      , debugTaskPayload :: TaskPayload
+      -- ^ The task start payload.
+      }
+  | -- | A @task_result@ envelope.
+    DebugTaskResult
+      { debugStep :: Int
+      -- ^ The step number.
+      , debugTimestamp :: Int
+      -- ^ The wall-clock time in milliseconds since the epoch.
+      , debugResultPayload :: TaskPayload
+      -- ^ The task result payload.
+      }
+  deriving stock (Eq, Show)
+
+-- | An event of the @tools@ mode, one case per stage of a tool call.
+data ToolCallEvent
+  = -- | A tool call started.
+    ToolStarted
+      { toolCallId :: Text
+      -- ^ The identifier of the tool call.
+      , toolName :: Text
+      -- ^ The name of the tool.
+      , toolInput :: Maybe Value
+      -- ^ The input of the call, when known.
+      }
+  | -- | A chunk of output of a running tool call.
+    ToolOutputDelta
+      { toolCallId :: Text
+      -- ^ The identifier of the tool call.
+      , toolDelta :: Value
+      -- ^ The chunk of output.
+      }
+  | -- | A tool call finished.
+    ToolFinished
+      { toolCallId :: Text
+      -- ^ The identifier of the tool call.
+      , toolOutput :: Value
+      -- ^ The final output, possibly a tool message.
+      }
+  | -- | A tool call failed.
+    ToolError
+      { toolCallId :: Text
+      -- ^ The identifier of the tool call.
+      , toolErrorMessage :: Text
+      -- ^ The error text.
+      }
   deriving stock (Eq, Show)
 
 -- | The stream mode of a part, determined by its payload.
