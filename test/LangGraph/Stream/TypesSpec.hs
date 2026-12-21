@@ -3,10 +3,18 @@
 module LangGraph.Stream.TypesSpec (spec) where
 
 import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.Map as Map
+import Data.Text (Text)
 import LangGraph.Stream.Types
 import LangGraph.Types (Interrupt (..), StreamMode (..))
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
+
+-- | Read one field of a JSON object.
+field :: Text -> Aeson.Value -> Maybe Aeson.Value
+field name (Aeson.Object o) = KeyMap.lookup (Key.fromText name) o
+field _ _ = Nothing
 
 spec :: Spec
 spec = describe "LangGraph.Stream.Types" $ do
@@ -67,6 +75,33 @@ spec = describe "LangGraph.Stream.Types" $ do
     (debugStep cp, debugTimestamp cp, debugCheckpointValue cp) `shouldBe` (1, 10, v)
     (debugStep tk, debugTimestamp tk, debugTaskPayload tk) `shouldBe` (2, 20, started)
     (debugStep rs, debugTimestamp rs, debugResultPayload rs) `shouldBe` (3, 30, finished)
+
+  it "a part becomes an event with a namespace list" $ do
+    let v = Aeson.object ["key" Aeson..= ("val" :: Text)]
+        part = StreamPart (Namespace ["sub", "graph"]) (PayloadValues v [])
+    ev <- convertToProtocolEvent part
+    eventMethod ev `shouldBe` EventMethod "values"
+    eventNamespace ev `shouldBe` ["sub", "graph"]
+    eventTimestamp ev `shouldSatisfy` (> 0)
+    eventData ev `shouldBe` EventPart (PayloadValues v [])
+    let json = Just (protocolEventJSON ev)
+        params = json >>= field "params"
+    (json >>= field "type") `shouldBe` Just (Aeson.String "event")
+    (json >>= field "method") `shouldBe` Just (Aeson.String "values")
+    (params >>= field "namespace") `shouldBe` Just (Aeson.toJSON ["sub", "graph" :: Text])
+    (params >>= field "data") `shouldBe` Just v
+    (params >>= field "timestamp") `shouldBe` Just (Aeson.toJSON (eventTimestamp ev))
+
+  it "interrupts survive the conversion" $ do
+    let pause = Interrupt (Aeson.String "pause") Nothing Nothing
+        v = Aeson.Null
+    withInt <- convertToProtocolEvent (StreamPart (Namespace []) (PayloadValues v [pause]))
+    other <- convertToProtocolEvent (StreamPart (Namespace []) (PayloadCustom v))
+    eventInterrupts withInt `shouldBe` [pause]
+    eventInterrupts other `shouldBe` []
+    (Just (protocolEventJSON withInt) >>= field "params" >>= field "interrupts")
+      `shouldBe` Just (Aeson.toJSON [Aeson.object ["value" Aeson..= ("pause" :: Text)]])
+    (Just (protocolEventJSON other) >>= field "params" >>= field "interrupts") `shouldBe` Nothing
 
   it "reads every field of the tool-call events" $ do
     let v = Aeson.String "x"
