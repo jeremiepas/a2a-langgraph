@@ -443,6 +443,7 @@ test-suite spec
                   , LangGraph.PregelUmbrellaSpec
                   , LangGraph.Retry.RetrySpec
                   , LangGraph.ScratchpadSpec
+                  , LangGraph.Stream.ChannelSpec
                   , LangGraph.Stream.SourceSpec
                   , LangGraph.Stream.TypesSpec
                   , LangGraph.Store.BaseStoreSpec
