@@ -52,12 +52,11 @@ import Control.Monad (unless, when)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Foldable (for_, toList)
-import Data.IORef (IORef, atomicModifyIORef',modifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (find, nub, sort)
-import Data.Maybe (isJust, isNothing)
 import Data.Map (Map)
 import Data.Map qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
@@ -91,7 +90,11 @@ import LangGraph.Pregel.Algo
   , PregelTaskWrites (..)
   , WritesSource (..)
   , applyWrites
+  , interruptIdsOf
+  , isResumeIdMap
+  , nullResumes
   , prepareNextTasks
+  , taskResumeById
   )
 import LangGraph.Pregel.Constants (errorChannel, hiddenTag, interruptChannel, namespaceEnd, namespaceSeparator, resumeChannel, returnChannel)
 import LangGraph.Pregel.Debug
@@ -111,7 +114,7 @@ import LangGraph.Pregel.IO
 import LangGraph.Pregel.Loop
   ( AfterTickOptions (..)
   , FirstOptions (..)
-  , LoopInput
+  , LoopInput (..)
   , LoopError (..)
   , LoopOptions (..)
   , LoopStatus (..)
@@ -151,11 +154,14 @@ import LangGraph.Pregel.Start (RunStart (..), selectRunStart)
 import LangGraph.Types
   ( CachePolicy (..)
   , ConfigValue (..)
+  , Command (..)
   , Durability (..)
   , GraphError (..)
+  , Goto (..)
   , Interrupt (..)
   , PregelTask (..)
   , RetryPolicy
+  , ResumeValue (..)
   , RunConfig (configConfigurable, configTags)
   , Send (..)
   , StateSnapshot (..)
@@ -188,6 +194,10 @@ data NodeContext = NodeContext
   , -- | The replay state of the run when it replays a checkpoint, which a subgraph reads to load
     -- the checkpoint it had before the replayed point.
     nodeReplay :: Maybe ReplayState
+  , -- | The answer the caller resumed the run with, for this task: the map by interrupt identifier
+    -- or the plain value of the null task. A subgraph this task runs that is paused on a question
+    -- receives it, see 'runSubgraph'. 'Nothing' when the run holds no answer.
+    nodeResume :: Maybe ResumeValue
   }
 
 -- | The link between a running graph and the stream it feeds: the namespace its chunks carry, the
@@ -214,11 +224,20 @@ subgraphNamespace taskNs name n
 -- | Run a compiled graph as a nested loop from a node body. The nested graph shares the saver of
 -- the running graph and runs under the checkpoint namespace of the calling task, so its checkpoints
 -- are kept apart from those of the parent. An interrupt it raises is raised again in the calling
--- node, so it pauses the parent.
+-- node, so it pauses the parent. When the child is paused on a question and the parent task holds an
+-- answer, the child resumes with that answer instead of applying the input again, as the child of
+-- Python does through @CONFIG_KEY_RESUMING@ and the resume of its parent scratchpad.
 runSubgraph :: Pregel -> NodeContext -> LoopInput -> IO InvokeResult
-runSubgraph sub context input = do
+runSubgraph sub context input0 = do
   config <- nodeSubgraphConfig context
-  let childOptions =
+  found <- saverGetTuple (nodeSaver context) config
+  let paused = case found of
+        Right (Just t) -> any ((== interruptChannel) . pendingChannel) (fromMaybe [] (tuplePendingWrites t))
+        _ -> False
+      input = case nodeResume context of
+        Just answer | paused -> InputCommand (Command Nothing Nothing (Just answer) (GotoNodes []))
+        _ -> input0
+      childOptions =
         (nodeRun context)
           { invokeConfig = config
           , invokeMode = StreamValues
@@ -860,6 +879,17 @@ errorText :: Value -> String
 errorText (Aeson.String s) = Text.unpack s
 errorText v = show v
 
+-- | The answer of the null task in the pending writes: a map by interrupt identifier when one is
+-- held, otherwise the last plain value.
+resumeOfTask :: [PendingWrite Value] -> Maybe ResumeValue
+resumeOfTask pending
+  | not (Map.null byId) = Just (ResumeById byId)
+  | otherwise = case reverse [v | v <- nullResumes pending, not (isResumeIdMap (interruptIdsOf pending) v)] of
+      v : _ -> Just (ResumeOne v)
+      [] -> Nothing
+  where
+    byId = taskResumeById pending
+
 -- | The interrupts a task raised, from its last @__interrupt__@ write.
 interruptsOf :: [PendingWrite Value] -> Text -> [Interrupt]
 interruptsOf pending tid =
@@ -953,6 +983,7 @@ executableOf loop graph options link replayRef cachedRef task =
     interrupts <- tiOf
     channels <- loopChannels loop
     replay <- readIORef replayRef
+    pending <- loopPendingWrites loop
     calls <- newIORef (0 :: Int)
     writes <- newIORef []
     resuming <- newIORef False
@@ -973,6 +1004,7 @@ executableOf loop graph options link replayRef cachedRef task =
             , nodeSend = sendArg <$> plannedSend task
             , nodeRun = options
             , nodeReplay = replay
+            , nodeResume = resumeOfTask pending
             }
         input = taskInput graph channels task
         cacheEntry = case (invokeCache options, graphNodeCachePolicy node) of

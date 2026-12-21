@@ -25,7 +25,7 @@ import LangGraph.Types
   )
 import LangGraph.Types.Config (toCheckpointConfig)
 import Data.Aeson.Types qualified as Aeson
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Proxy (Proxy (..))
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -212,6 +212,69 @@ spec = describe "LangGraph.Pregel.Graph" $ do
   describe "through the public API" $ do
     it "two questions in one node are answered in order" $ twoQuestions DurabilitySync
     it "two questions in one node are answered in order under durability exit" $ twoQuestions DurabilityExit
+    it "a resume at an addressed checkpoint keeps the answers already given" $ do
+      saver <- newSaver
+      let thread = rootConfig (ThreadId "addressed-resume")
+          options = defaultInvokeOptions thread
+          ask n c = interrupt (nodeInterrupt c) (Aeson.object ["value" Aeson..= (n :: Int)])
+          textOf v = case v of
+            Aeson.String t -> t
+            _ -> ""
+          body c = do
+            a <- ask 1 c
+            b <- ask 2 c
+            pure [("my_key", Aeson.String (textOf a <> " " <> textOf b))]
+          graph =
+            mkGraph saver [GraphNode "ask" ["input"] body] [intChannel "input", textChannel "my_key"] (SelectOne "input") (SelectOne "my_key")
+          asked r = map interruptValue (invokeInterrupts r)
+      _ <- invoke graph options (InputValue (int 0))
+      second <- invoke graph options (resumeWith (ResumeOne (Aeson.String "answer 1")))
+      asked second `shouldBe` [Aeson.object ["value" Aeson..= int 2]]
+      paused <- getState graph thread
+      addressed <- maybe (fail "no checkpoint configuration") pure (toCheckpointConfig (stateSnapshotConfig paused))
+      configCheckpoint addressed `shouldSatisfy` isJust
+      final <- invoke graph (defaultInvokeOptions addressed) (resumeWith (ResumeOne (Aeson.String "answer 2")))
+      invokeInterrupts final `shouldSatisfy` null
+      invokeValue final `shouldBe` Aeson.String "answer 1 answer 2"
+    it "a resume by identifier at an addressed checkpoint answers the interrupts" $ do
+      saver <- newSaver
+      let thread = rootConfig (ThreadId "addressed-by-id")
+          options = defaultInvokeOptions thread
+          asker name out = GraphNode name ["input"] $ \c -> do
+            answer <- interrupt (nodeInterrupt c) (Aeson.String ("question " <> name))
+            pure [(out, answer)]
+          graph =
+            mkGraph
+              saver
+              [asker "a" "out_a", asker "b" "out_b"]
+              [intChannel "input", textChannel "out_a", textChannel "out_b"]
+              (SelectOne "input")
+              (SelectMany ["out_a", "out_b"])
+      _ <- invoke graph options (InputValue (int 0))
+      paused <- getState graph thread
+      addressed <- maybe (fail "no checkpoint configuration") pure (toCheckpointConfig (stateSnapshotConfig paused))
+      let answers =
+            Map.fromList
+              [ (ident, Aeson.String (if interruptValue i == Aeson.String "question a" then "x" else "y"))
+              | i <- stateSnapshotInterrupts paused
+              , Just ident <- [interruptId i]
+              ]
+      Map.size answers `shouldBe` 2
+      done <- invoke graph (defaultInvokeOptions addressed) (resumeWith (ResumeById answers))
+      invokeValue done `shouldBe` Aeson.object ["out_a" Aeson..= ("x" :: Text), "out_b" Aeson..= ("y" :: Text)]
+    it "invoking the configuration an update returned saves no fork checkpoint" $ do
+      (graph, thread, _) <- forkGraph
+      _ <- invoke graph (defaultInvokeOptions thread) (InputValue (Aeson.toJSON (1 :: Int)))
+      history <- getStateHistory graph thread defaultHistoryOptions
+      beforeB <- case [s | s <- history, stateSnapshotNext s == ["node_b"]] of
+        s : _ -> maybe (fail "no checkpoint configuration") pure (toCheckpointConfig (stateSnapshotConfig s))
+        [] -> fail "no checkpoint before node_b"
+      forked <- updateState graph beforeB (Just "node_a") [("value", Aeson.toJSON ["x" :: Text])]
+      _ <- invoke graph (defaultInvokeOptions forked) NoInput
+      after <- getStateHistory graph thread defaultHistoryOptions
+      -- one update checkpoint, and the loop checkpoint node_b saves
+      length after `shouldBe` length history + 2
+      [metadataSource m | s <- after, Just m <- [stateSnapshotMetadata s]] `shouldSatisfy` notElem (Just SourceFork)
     it "a resume value that is a JSON object reaches the node" $ do
       saver <- newSaver
       let thread = rootConfig (ThreadId "structured")

@@ -44,7 +44,6 @@ module LangGraph.Pregel.Loop
   , loopSetDurability
   , loopExit
   , loopResuming
-  , loopExitWrites
   , loopSetTaskWrites
   , PutWritesOptions (..)
   , loopPutWrites
@@ -72,7 +71,7 @@ import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (nub, sortOn)
 import Data.Map (Map)
 import Data.Map qualified as Map
-import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time (getCurrentTime)
@@ -218,7 +217,6 @@ data PregelLoop = PregelLoop
   , plNamespace :: CheckpointNamespace
   , plLimit :: Int
   , plResuming :: IORef Bool
-  , plExitWrites :: IORef [PendingWrite Value]
   , plDurability :: IORef Durability
   , plInflight :: IORef (Maybe (MVar (Either SomeException (Either SaverError CheckpointConfig))))
   , plDeferred :: IORef Bool
@@ -265,7 +263,6 @@ withLoop options action = do
       <*> pure ns
       <*> pure (loopRecursionLimit options)
       <*> newIORef False
-      <*> newIORef []
       <*> newIORef DurabilitySync
       <*> newIORef Nothing
       <*> newIORef False
@@ -411,7 +408,17 @@ loopFirst loop options = do
   let hasCheckpoint = not (Map.null (checkpointChannelVersions checkpoint))
       resuming = isResuming hasCheckpoint (firstInput options) (firstRunId options) (metadataRunId metadata)
   writeIORef (plResuming loop) resuming
-  when (hasCheckpoint && addressed) $ loopFork loop (firstRunId options)
+  let resumeCommand = case firstInput options of
+        InputCommand command -> isJust (commandResume command)
+        _ -> False
+      -- a resume by a Command with an answer continues the addressed checkpoint, it does not travel
+      timeTravel = hasCheckpoint && addressed && not resumeCommand
+      forks = timeTravel && resuming && metadataSource metadata `notElem` [Just SourceUpdate, Just SourceFork]
+  if forks
+    then loopFork loop (firstRunId options)
+    else when timeTravel $
+      -- the cached answers of the addressed checkpoint are dropped so an interrupt fires again
+      modifyIORef' (plPending loop) (filter ((/= resumeChannel) . pendingChannel))
   -- a command is stored under the null task, where the tasks read its resume
   case firstInput options of
     InputCommand command -> do
@@ -456,7 +463,7 @@ loopFirst loop options = do
           loopSaveCheckpoint loop SourceInput
       _ -> pure ()
   writeIORef (plStatus loop) StatusPending
-  pure (selectRunStart hasCheckpoint addressed resuming)
+  pure (selectRunStart hasCheckpoint timeTravel resuming)
   where
     nameOf (SomeChannel spec) = restoreName spec
 
@@ -473,15 +480,16 @@ savedSends checkpoint = case Map.lookup tasksChannel (checkpointValues checkpoin
 -- | Fork the addressed checkpoint before the replayed execution writes anything, following the
 -- replay branch of @_first@: the cached @__resume__@ writes of the addressed checkpoint are dropped
 -- so an interrupt fires again, and the checkpoint is saved again with source @fork@ and the addressed
--- checkpoint as its parent. The step does not advance, and the other pending writes of the addressed
--- checkpoint (the tasks already finished there) are stored against the fork, so they are not run
--- again. The original branch keeps its checkpoints.
+-- checkpoint as its parent. The step does not advance. The fork has a new checkpoint identifier, so
+-- its tasks get new identifiers: the @__interrupt__@ writes and the writes of the tasks of the
+-- addressed checkpoint would match none of them and are not carried over; only the writes of the
+-- null task are kept. The original branch keeps its checkpoints.
 loopFork :: PregelLoop -> Maybe Text -> IO ()
 loopFork loop runId = do
   checkpoint <- readIORef (plCheckpoint loop)
   parent <- readIORef (plConfig loop)
   metadata <- readIORef (plMetadata loop)
-  pending <- filter ((/= resumeChannel) . pendingChannel) <$> readIORef (plPending loop)
+  pending <- filter ((== nullTaskId) . pendingTaskId) . filter ((/= resumeChannel) . pendingChannel) <$> readIORef (plPending loop)
   step <- readIORef (plStep loop)
   newId <- newCheckpointId (Just (step - 1))
   now <- getCurrentTime
@@ -529,11 +537,6 @@ loopApply loop tasks = do
 loopResuming :: PregelLoop -> IO Bool
 loopResuming = readIORef . plResuming
 
--- | The delay writes 'afterTick' moved aside under durability @exit@, kept in memory until the
--- run exits.
-loopExitWrites :: PregelLoop -> IO [PendingWrite Value]
-loopExitWrites = readIORef . plExitWrites
-
 -- | Set the writes of the planned task with the given identifier, as the runner does when the task
 -- finishes. A task that is not planned is left alone.
 loopSetTaskWrites :: PregelLoop -> Text -> [(Text, Value)] -> IO ()
@@ -575,10 +578,7 @@ afterTick loop options = do
       writes = concatMap (twWrites . plannedWrites) tasks
   chunk <- either (throwIO . LoopFailed) pure (mapOutputValues reader (afterOutput options) (Just writes))
   mapM_ (afterEmitValues options) chunk
-  pending <- readIORef (plPending loop)
   loopSetDurability loop (afterDurability options)
-  when (afterDurability options == DurabilityExit) $
-    modifyIORef' (plExitWrites loop) (<> pending)
   writeIORef (plPending loop) []
   loopSaveCheckpoint loop SourceLoop
   checkpoint <- readIORef (plCheckpoint loop)

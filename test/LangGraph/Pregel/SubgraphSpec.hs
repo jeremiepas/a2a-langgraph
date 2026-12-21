@@ -27,13 +27,18 @@ import LangGraph.Checkpoint.Serde.Base (defaultSerdeConfig, dumpsTyped, loadsTyp
 import LangGraph.Checkpoint.Serde.JsonPlus ()
 import LangGraph.Checkpoint.Serde.Types ()
 import LangGraph.Errors (LangGraphError (EmptyChannel))
+import LangGraph.Interrupt (interrupt)
 import LangGraph.Pregel.Graph
 import LangGraph.Pregel.IO (ChannelSelector (..))
 import LangGraph.Pregel.Loop (LoopInput (..))
 import LangGraph.Types
   ( ChannelUpdate (..)
+  , Command (..)
   , ConfigValue (..)
+  , Goto (..)
+  , Interrupt (..)
   , PregelTask (..)
+  , ResumeValue (..)
   , RunConfig (..)
   , StateSnapshot (..)
   , StreamMode (..)
@@ -106,6 +111,27 @@ spec = describe "LangGraph.Pregel.Subgraph" $ do
             Right (Just _) -> pure ()
             _ -> fail "the parent has no checkpoint under the root namespace"
         [] -> fail "no leaf run"
+  describe "an interrupt inside a subgraph" $
+    it "is resumed by a Command on the parent and the parent completes with the answer" $ do
+      saver <- newSaver
+      let thread = rootConfig (ThreadId "sub-interrupt")
+          options = defaultInvokeOptions thread
+          ask =
+            GraphNode "ask" ["input"] $ \context -> do
+              answer <- interrupt (nodeInterrupt context) (Aeson.String "question")
+              pure [("output", answer)]
+          child = pipeline saver [ask]
+          inner =
+            GraphNode "inner" ["input"] $ \context -> do
+              result <- runSubgraph child context (InputValue (Aeson.toJSON (readInt context "input")))
+              pure [("output", invokeValue result)]
+          parent = pipeline saver [inner]
+          resume v = InputCommand (Command Nothing Nothing (Just (ResumeOne v)) (GotoNodes []))
+      first <- invoke parent options (InputValue (Aeson.toJSON (1 :: Int)))
+      map interruptValue (invokeInterrupts first) `shouldBe` [Aeson.String "question"]
+      done <- invoke parent options (resume (Aeson.toJSON (7 :: Int)))
+      invokeInterrupts done `shouldSatisfy` null
+      invokeValue done `shouldBe` Aeson.toJSON (7 :: Int)
   describe "streamSubgraphs" $
     it "a subgraph's chunks carry the child namespace" $ do
       saver <- newSaver

@@ -49,7 +49,8 @@
 -- @LangGraph.Pregel.Loop@ runs a tick (plan, run, apply, save) under one of
 -- the three durability modes, and @LangGraph.Pregel.Graph@ is the compiled
 -- graph with @invoke@, @stream@, @getState@, @getStateHistory@ and
--- @updateState@.
+-- @updateState@. A ninth module, @LangGraph.Pregel.Start@, holds the choice of
+-- how a run starts; the compiled graph re-exports it.
 module LangGraph.Pregel
   ( module LangGraph.Pregel.Node
   , module LangGraph.Pregel.Read
