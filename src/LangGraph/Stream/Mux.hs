@@ -53,6 +53,7 @@ import LangGraph.Stream.Channel
   , channelFail
   , channelName
   , channelPush
+  , channelSetStampSource
   , newChannel
   , newStampCounter
   )
@@ -216,7 +217,8 @@ assembleMux
   -> IO StreamMux
 assembleMux isRoot scope factories pumpRef supplied = do
   let built = orderByLane supplied
-  (projections, owners) <- foldM register (Map.empty, Map.empty) built
+  stamps <- newStampCounter
+  (projections, owners) <- foldM (register stamps) (Map.empty, Map.empty) built
   logChannel <- newChannel "events"
   nextSeq <- newStampCounter
   pure
@@ -232,13 +234,18 @@ assembleMux isRoot scope factories pumpRef supplied = do
       , muxPumpRef = pumpRef
       }
   where
-    register (projections, owners) tr = do
+    register stamps (projections, owners) tr = do
       contributed <- stInit tr
-      foldM (add tr) (projections, owners) (Map.toList contributed)
-    add tr (projections, owners) (key, projection) =
+      foldM (add stamps tr) (projections, owners) (Map.toList contributed)
+    add stamps tr (projections, owners) (key, projection) =
       case Map.lookup key owners of
         Just first -> throwIO (DuplicateProjection key (stName first) (stName tr))
-        Nothing -> pure (Map.insert key projection projections, Map.insert key tr owners)
+        Nothing -> do
+          -- Every push on a projection channel takes a stamp from the one
+          -- counter of this mux, so stamps order pushes across channels.
+          case projection of
+            Projection ch -> channelSetStampSource ch stamps
+          pure (Map.insert key projection projections, Map.insert key tr owners)
 
 -- | Route one event through every transformer in registration order. Every
 -- transformer sees the event, whatever a preceding one returned, so the side

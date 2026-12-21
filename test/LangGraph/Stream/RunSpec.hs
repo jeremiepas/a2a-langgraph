@@ -214,6 +214,95 @@ spec = describe "LangGraph.Stream.Run" $ do
         Left (ProjectionTypeMismatch name) -> name `shouldBe` "marker"
         _ -> expectationFailure "expected ProjectionTypeMismatch"
 
+  describe "interleave" $ do
+    -- A transformer with the text projections alpha and beta that pushes the
+    -- next item of the script on every values part.
+    let scripted :: [(Text, Text)] -> TransformerFactory StreamMux
+        scripted script _ = do
+          a <- newChannel "alpha" :: IO (StreamChannel Text)
+          b <- newChannel "beta" :: IO (StreamChannel Text)
+          left <- newIORef script
+          pure
+            (baseTransformer "scripted")
+              { stModes = [StreamValues]
+              , stInit = pure (Map.fromList [("alpha", Projection a), ("beta", Projection b)])
+              , stProcess = \_ -> do
+                  todo <- readIORef left
+                  case todo of
+                    ((name, x) : rest) -> do
+                      modifyIORef' left (const rest)
+                      channelPush (if name == "alpha" then a else b) x
+                    [] -> pure ()
+                  pure True
+              }
+        drainStream :: Stream x -> IO [x]
+        drainStream (Stream next) = go
+          where
+            go = next >>= maybe (pure []) (\x -> (x :) <$> go)
+        nValues :: Int -> IO (Stream StreamPart)
+        nValues n = do
+          ref <- newIORef (replicate n (StreamPart (Namespace []) (PayloadValues Aeson.Null [])))
+          pure . Stream $ do
+            left <- readIORef ref
+            case left of
+              [] -> pure Nothing
+              (p : ps) -> modifyIORef' ref (const ps) >> pure (Just p)
+
+    it "arrival order, not round robin" $ do
+      source <- nValues 5
+      run <- newRunStream (Namespace []) [scripted [("alpha", "a1"), ("alpha", "a2"), ("beta", "b1"), ("alpha", "a3"), ("beta", "b2")]] source
+      s <- interleave ["alpha", "beta"] run
+      items <- drainStream s
+      (items :: [(Text, Text)])
+        `shouldBe` [("alpha", "a1"), ("alpha", "a2"), ("beta", "b1"), ("alpha", "a3"), ("beta", "b2")]
+
+    it "an unknown projection fails" $ do
+      source <- nValues 1
+      run <- newRunStream (Namespace []) [scripted []] source
+      r <- try (interleave ["alpha", "does_not_exist"] run :: IO (Stream (Text, Text)))
+      case r of
+        Left (MissingProjection name _) -> name `shouldBe` "does_not_exist"
+        _ -> expectationFailure "expected MissingProjection"
+
+    it "refuses projections of another item type" $ do
+      source <- nValues 1
+      run <- newRunStream (Namespace []) [valuesTransformer, messagesTransformer, scripted []] source
+      r1 <- try (interleave ["values", "messages"] run :: IO (Stream (Text, Text)))
+      r2 <- try (interleave ["alpha", "values"] run :: IO (Stream (Text, Text)))
+      let kind r = case r of
+            Left (ProjectionTypeMismatch n) -> Just n
+            _ -> Nothing
+      (kind r1, kind r2) `shouldBe` (Just "values", Just "values")
+
+    it "releases both subscriptions when it ends" $ do
+      source <- nValues 2
+      run <- newRunStream (Namespace []) [scripted [("alpha", "a1"), ("beta", "b1")]] source
+      s <- interleave ["alpha", "beta"] run :: IO (Stream (Text, Text))
+      _ <- drainStream s
+      alpha <- lookupProjection "alpha" run :: IO (StreamChannel Text)
+      beta <- lookupProjection "beta" run :: IO (StreamChannel Text)
+      _ <- channelSubscribe alpha
+      _ <- channelSubscribe beta
+      pure ()
+
+    it "yields the available items before the error of a failed run" $ do
+      ref <- newIORef (0 :: Int)
+      let source = Stream $ do
+            n <- readIORef ref
+            modifyIORef' ref (+ 1)
+            if n < 2
+              then pure (Just (StreamPart (Namespace []) (PayloadValues Aeson.Null [])))
+              else throwIO (ErrorCall "late error")
+      run <- newRunStream (Namespace []) [scripted [("alpha", "a1"), ("beta", "b1")]] source
+      Stream next <- interleave ["alpha", "beta"] run
+      i1 <- next
+      i2 <- next
+      r <- try next
+      let msg = case r of
+            Left (ErrorCall m) -> m
+            Right _ -> "no error"
+      (i1, i2, msg) `shouldBe` (Just ("alpha", "a1" :: Text), Just ("beta", "b1"), "late error")
+
   describe "runExtensions" $ do
     it "holds the projections of the registered transformers" $ do
       (_, source) <- countingSource 0

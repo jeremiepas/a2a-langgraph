@@ -22,16 +22,24 @@ module LangGraph.Stream.Run
   , runInterrupts
   , ProjectionError (..)
   , lookupProjection
+  , interleave
   ) where
 
-import Control.Exception (Exception, SomeException, throwIO, try)
+import Control.Applicative ((<|>))
+import Control.Exception (Exception, SomeException, onException, throwIO, try)
 import Control.Monad (when)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.List (sortOn)
 import Data.Map (Map)
 import qualified Data.Map as Map
 import Data.Text (Text)
 import Data.Typeable (Typeable)
-import LangGraph.Stream.Channel (StreamChannel)
+import LangGraph.Stream.Channel
+  ( ChannelRead (..)
+  , StreamChannel
+  , channelSubscribeStamped
+  , channelUnsubscribe
+  )
 import LangGraph.Stream.Mux
   ( Projection
   , StreamMux
@@ -136,6 +144,67 @@ lookupProjection name run =
     Just p -> maybe (throwIO (ProjectionTypeMismatch name)) pure (projectionChannel p)
   where
     registered = runExtensions run
+
+-- | Interleave the named projections, which share the item type @a@, in the
+-- order their items were pushed, not in round-robin order: every item carries
+-- the stamp its push took from the multiplexer, and the merge yields the lowest
+-- stamp first. Each item comes with the name of its projection.
+--
+-- Every name is resolved before anything is subscribed, so an unknown name
+-- fails with 'MissingProjection' and a name of another item type with
+-- 'ProjectionTypeMismatch' before an item is yielded. The channels are then
+-- subscribed; the subscriptions are released when the stream ends or raises.
+-- When a channel failed, the items already available are yielded first and the
+-- error is raised after them. The graph advances, one part per pull, only when
+-- no item is available.
+interleave :: Typeable a => [Text] -> RunStream -> IO (Stream (Text, a))
+interleave names run = do
+  channels <- mapM (\n -> (,) n <$> lookupProjection n run) names
+  let release = mapM_ (channelUnsubscribe . snd) channels
+  pulls <-
+    ( do
+        subs <- mapM (\(n, ch) -> (,) n <$> channelSubscribeStamped ch) channels
+        pure subs
+      )
+      `onException` release
+  buffer <- newIORef []
+  failure <- newIORef Nothing
+  finished <- newIORef False
+  let tryAny :: IO b -> IO (Either SomeException b)
+      tryAny = try
+      drainOne (n, pull) = do
+        r <- tryAny pull
+        case r of
+          Left e -> modifyIORef' failure (<|> Just e) >> pure []
+          Right (ChannelItem (s, x)) -> ((s, (n, x)) :) <$> drainOne (n, pull)
+          Right _ -> pure []
+      drainAll = do
+        items <- concat <$> mapM drainOne pulls
+        writeIORef buffer (sortOn fst items)
+        pure (not (null items))
+      next = do
+        buf <- readIORef buffer
+        case buf of
+          ((_, item) : rest) -> writeIORef buffer rest >> pure (Just item)
+          [] -> do
+            got <- drainAll
+            if got
+              then next
+              else do
+                err <- readIORef failure
+                done <- readIORef finished
+                case err of
+                  Just e -> release >> throwIO e
+                  Nothing
+                    | done -> release >> pure Nothing
+                    | otherwise -> do
+                        r <- tryAny (runPull run)
+                        case r of
+                          Left e -> modifyIORef' failure (<|> Just e)
+                          Right False -> writeIORef finished True
+                          Right True -> pure ()
+                        next
+  pure (Stream next)
 
 -- | Build the run stream of a source of parts. The multiplexer is built at the
 -- given scope from the transformer factories and its pump is the pull action, so

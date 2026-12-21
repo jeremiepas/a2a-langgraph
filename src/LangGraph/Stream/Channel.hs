@@ -27,6 +27,8 @@ module LangGraph.Stream.Channel
   , channelSetStampSource
   , newStampCounter
   , channelSubscribe
+  , channelSubscribeStamped
+  , channelUnsubscribe
   , channelTee
   , channelDrain
   , channelClose
@@ -85,7 +87,7 @@ instance Exception ChannelError
 data StreamChannel a = StreamChannel
   { scName :: Text
   , scState :: TVar ChannelState
-  , scQueue :: TVar (Seq a)
+  , scQueue :: TVar (Seq (Int, a))
   , scSubscribed :: TVar Bool
   , scStampSource :: TVar (Maybe (STM Int))
   , scStamp :: TVar Int
@@ -145,9 +147,10 @@ channelPush ch x = atomically $ do
     ChannelOpen -> do
       src <- readTVar (scStampSource ch)
       mapM_ (\next -> next >>= writeTVar (scStamp ch)) src
+      stamp <- readTVar (scStamp ch)
       subscribed <- readTVar (scSubscribed ch)
       if subscribed
-        then readTVar (scQueue ch) >>= writeTVar (scQueue ch) . (|> x)
+        then readTVar (scQueue ch) >>= writeTVar (scQueue ch) . (|> (stamp, x))
         else pure ()
     _ -> throwSTM (ChannelPushAfterEnd (scName ch))
 
@@ -159,6 +162,27 @@ channelPush ch x = atomically $ do
 -- subscription raises 'ChannelAlreadySubscribed'.
 channelSubscribe :: StreamChannel a -> IO (IO (ChannelRead a))
 channelSubscribe ch = do
+  pull <- channelSubscribeStamped ch
+  pure $ do
+    r <- pull
+    pure $ case r of
+      ChannelItem (_, x) -> ChannelItem x
+      ChannelEmpty -> ChannelEmpty
+      ChannelEnded -> ChannelEnded
+
+-- | Release the subscription: the subscriber is forgotten, its queued items are
+-- discarded, and the channel can be subscribed again. Items pushed afterwards
+-- are dropped until a new subscriber exists.
+channelUnsubscribe :: StreamChannel a -> IO ()
+channelUnsubscribe ch = atomically $ do
+  writeTVar (scSubscribed ch) False
+  writeTVar (scQueue ch) Seq.empty
+
+-- | Like 'channelSubscribe', but each pulled item carries the stamp its push
+-- took from the owning mux, so a consumer of several channels can merge them
+-- in arrival order. The stamp is @0@ on a channel with no mux.
+channelSubscribeStamped :: StreamChannel a -> IO (IO (ChannelRead (Int, a)))
+channelSubscribeStamped ch = do
   atomically $ do
     subscribed <- readTVar (scSubscribed ch)
     if subscribed
@@ -200,7 +224,7 @@ channelDrain :: StreamChannel a -> IO [a]
 channelDrain ch = atomically $ do
   q <- readTVar (scQueue ch)
   writeTVar (scQueue ch) Seq.empty
-  pure (toList q)
+  pure (map snd (toList q))
 
 -- | End the channel normally. Closing an ended channel leaves it as it is.
 channelClose :: StreamChannel a -> IO ()
