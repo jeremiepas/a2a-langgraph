@@ -28,19 +28,31 @@ module LangGraph.Stream.Mux
   , muxProjections
   , muxOwnerOf
   , muxPush
+  , muxForward
+  , muxClose
+  , muxFail
   ) where
 
 import Control.Concurrent.STM (STM, atomically)
-import Control.Exception (Exception, SomeException, throwIO)
+import Control.Exception (Exception, SomeException, throwIO, try)
 import Control.Monad (foldM, forM, when)
 import Data.List (partition)
 import Data.Map (Map)
 import qualified Data.Map as Map
 import Data.Text (Text)
 import Data.Typeable (Typeable, cast)
-import LangGraph.Stream.Channel (StreamChannel, channelName, channelPush, newChannel, newStampCounter)
-import LangGraph.Stream.Types (Namespace, ProtocolEvent (..))
-import LangGraph.Types (StreamMode)
+import LangGraph.Stream.Channel
+  ( StreamChannel
+  , channelClose
+  , channelFail
+  , channelName
+  , channelPush
+  , newChannel
+  , newStampCounter
+  )
+import Data.Time.Clock.POSIX (getPOSIXTime)
+import LangGraph.Stream.Types (EventData (..), EventMethod (..), Namespace (..), ProtocolEvent (..))
+import LangGraph.Types (StreamMode, Value)
 
 -- | One named projection of a transformer: a channel whose item type is hidden
 -- behind a 'Typeable' existential, so that channels of different item types can
@@ -178,17 +190,72 @@ buildMux isRoot scope factories = do
 muxPush :: StreamMux -> ProtocolEvent -> IO Bool
 muxPush mux ev = do
   kept <- foldM step True (muxTransformers mux)
-  when kept $ do
-    numbered <-
-      if muxIsRoot mux
-        then (\n -> ev {eventSeq = Just n}) <$> atomically (muxNextSeq mux)
-        else pure ev
-    channelPush (muxLog mux) numbered
+  when kept (appendLog mux ev)
   pure kept
   where
     step kept tr = do
       accepted <- stProcess tr ev
       pure (kept && accepted)
+
+-- | Append an event to the main log, numbering it first when this is the root.
+appendLog :: StreamMux -> ProtocolEvent -> IO ()
+appendLog mux ev = do
+  numbered <-
+    if muxIsRoot mux
+      then (\n -> ev {eventSeq = Just n}) <$> atomically (muxNextSeq mux)
+      else pure ev
+  channelPush (muxLog mux) numbered
+
+-- | Forward a push on the named channel @key@ to the main log as an event at
+-- the scope of the mux. The method is the channel name when the owning
+-- transformer declares its projection native and @custom:<name>@ otherwise
+-- (also when no transformer owns the key). The event bypasses the transformer
+-- pipeline, so no transformer, the owner included, sees it; the root mux
+-- numbers it.
+muxForward :: StreamMux -> Text -> Value -> IO ()
+muxForward mux key payload = do
+  now <- getPOSIXTime
+  let native = maybe False stNative (muxOwnerOf mux key)
+      method = if native then key else "custom:" <> key
+  appendLog
+    mux
+    ProtocolEvent
+      { eventSeq = Nothing
+      , eventMethod = EventMethod method
+      , eventNamespace = namespaceSegments (muxScope mux)
+      , eventTimestamp = floor (now * 1000)
+      , eventData = EventRaw payload
+      , eventInterrupts = []
+      }
+
+-- | End the run normally. Every transformer is finalized in registration order,
+-- then every projection channel and the main log are closed, and only then is
+-- the first finalizer error re-raised, so a failing finalizer never stops the
+-- cleanup of the others.
+muxClose :: StreamMux -> IO ()
+muxClose mux = do
+  errors <- forM (muxTransformers mux) $ \tr -> either Just (const Nothing) <$> try' (stFinalize tr)
+  mapM_ closeProjection (Map.elems (muxProjections mux))
+  channelClose (muxLog mux)
+  case [e | Just e <- errors] of
+    e : _ -> throwIO e
+    [] -> pure ()
+  where
+    closeProjection (Projection ch) = channelClose ch
+
+-- | End the run with an error. Every transformer's fail hook is called in
+-- registration order, and a hook that raises does not stop the others; then
+-- every projection channel and the main log are failed with the error.
+muxFail :: StreamMux -> SomeException -> IO ()
+muxFail mux err = do
+  mapM_ (\tr -> try' (stFail tr err)) (muxTransformers mux)
+  mapM_ failProjection (Map.elems (muxProjections mux))
+  channelFail (muxLog mux) err
+  where
+    failProjection (Projection ch) = channelFail ch err
+
+try' :: IO a -> IO (Either SomeException a)
+try' = try
 
 -- | A transformer with no mode, no projection, an accepting process step and
 -- no-op finalizer, fail hook and bind, in the default lane and not native.

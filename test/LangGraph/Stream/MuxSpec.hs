@@ -1,14 +1,24 @@
 module LangGraph.Stream.MuxSpec (spec) where
 
-import Control.Exception (ErrorCall (..), toException, try)
-import Control.Monad (unless)
+import Control.Exception (ErrorCall (..), throwIO, toException, try)
+import Control.Monad (unless, when)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map as Map
 import Data.Text (Text)
-import LangGraph.Stream.Channel (StreamChannel, channelDrain, channelName, channelSubscribe, newChannel)
+import LangGraph.Stream.Channel
+  ( ChannelState (..)
+  , StreamChannel
+  , channelDrain
+  , channelName
+  , channelState
+  , channelSubscribe
+  , newChannel
+  )
 import LangGraph.Stream.Mux
 import LangGraph.Stream.Types
-  ( Namespace (..)
+  ( EventData (..)
+  , EventMethod (..)
+  , Namespace (..)
   , PartPayload (..)
   , ProtocolEvent (..)
   , StreamPart (..)
@@ -171,6 +181,85 @@ spec = describe "LangGraph.Stream.Mux" $ do
       fresh <- convertToProtocolEvent (part ["sub"])
       _ <- muxPush child fresh
       drainChild >>= (`shouldBe` [Nothing]) . map eventSeq
+
+  describe "muxForward" $ do
+    let owner native seen = \_ -> do
+          ch <- newChannel "marker" :: IO (StreamChannel Text)
+          pure
+            (baseTransformer "owner")
+              { stNative = native
+              , stInit = pure (Map.singleton "marker" (Projection ch))
+              , stProcess = \_ -> modifyIORef' seen (+ 1) >> pure True
+              }
+        forwarded native = do
+          seen <- newIORef (0 :: Int)
+          mux <- newStreamMux (Namespace []) [owner native seen]
+          _ <- channelSubscribe (muxLog mux)
+          muxForward mux "marker" (Aeson.String "x")
+          evs <- channelDrain (muxLog mux)
+          n <- readIORef seen
+          pure (evs, n)
+    it "forwards a native channel under its own name" $ do
+      (evs, _) <- forwarded True
+      map (eventMethodName . eventMethod) evs `shouldBe` ["marker"]
+      map eventSeq evs `shouldBe` [Just 1]
+      map eventData evs `shouldBe` [EventRaw (Aeson.String "x")]
+    it "forwards any other channel under custom:<name>" $ do
+      (evs, _) <- forwarded False
+      map (eventMethodName . eventMethod) evs `shouldBe` ["custom:marker"]
+    it "does not show a forward to the transformer that made it" $ do
+      (evs, n) <- forwarded True
+      length evs `shouldBe` 1
+      n `shouldBe` 0
+
+  describe "muxClose and muxFail" $ do
+    let isClosed ChannelClosed = True
+        isClosed _ = False
+        owning name key = \_ -> do
+          ch <- newChannel key :: IO (StreamChannel Text)
+          pure (baseTransformer name) {stInit = pure (Map.singleton key (Projection ch))}
+    it "a failing finalizer does not stop the cleanup" $ do
+      calls <- newIORef ([] :: [Text])
+      let broken _ =
+            pure (baseTransformer "broken") {stFinalize = modifyIORef' calls (<> ["broken"]) >> throwIO (ErrorCall "finalize broke")}
+          second _ = do
+            ch <- newChannel "second" :: IO (StreamChannel Text)
+            pure
+              (baseTransformer "second")
+                { stInit = pure (Map.singleton "second" (Projection ch))
+                , stFinalize = modifyIORef' calls (<> ["second"])
+                }
+      mux <- newStreamMux (Namespace []) [broken, second]
+      Just (Projection pch) <- pure (Map.lookup "second" (muxProjections mux))
+      _ <- channelSubscribe pch
+      _ <- channelSubscribe (muxLog mux)
+      r <- try (muxClose mux)
+      case r of
+        Left (ErrorCall m) -> m `shouldBe` "finalize broke"
+        Right () -> expectationFailure "expected the finalizer error"
+      readIORef calls >>= (`shouldBe` ["broken", "second"])
+      channelState pch >>= (\s -> isClosed s `shouldBe` True)
+      channelState (muxLog mux) >>= (\s -> isClosed s `shouldBe` True)
+    it "a failing fail hook does not stop the others" $ do
+      calls <- newIORef ([] :: [Text])
+      let hook name broke _ =
+            pure (baseTransformer name)
+              { stFail = \_ -> do
+                  modifyIORef' calls (<> [name])
+                  when broke (throwIO (ErrorCall "hook broke"))
+              }
+      mux <- newStreamMux (Namespace []) [hook "a" True, hook "b" False]
+      muxFail mux (toException (ErrorCall "boom"))
+      readIORef calls >>= (`shouldBe` ["a", "b"])
+    it "a failed channel raises its error to the consumer after the queued items" $ do
+      mux <- newStreamMux (Namespace []) [owning "a" "values"]
+      Just (Projection pch) <- pure (Map.lookup "values" (muxProjections mux))
+      pull <- channelSubscribe pch
+      muxFail mux (toException (ErrorCall "late error"))
+      r <- try pull
+      case r of
+        Left (ErrorCall m) -> m `shouldBe` "late error"
+        Right _ -> expectationFailure "expected the channel error"
 
   describe "Projection" $ do
     it "recovers its channel at the right item type only" $ do
