@@ -183,6 +183,7 @@ library
                   , LangGraph.Interrupt
                   , LangGraph.Managed.Base
                   , LangGraph.Managed.IsLastStep
+                  , LangGraph.Prebuilt.ToolCall
                   , LangGraph.Pregel
                   , LangGraph.Pregel.Algo
                   , LangGraph.Pregel.Call
@@ -209,6 +210,14 @@ library
                   , LangGraph.Store.Memory
                   , LangGraph.Store.Sqlite
                   , LangGraph.Store.Sqlite.Schema
+                  , LangGraph.Stream
+                  , LangGraph.Stream.Channel
+                  , LangGraph.Stream.Lifecycle
+                  , LangGraph.Stream.Mux
+                  , LangGraph.Stream.Run
+                  , LangGraph.Stream.Source
+                  , LangGraph.Stream.Transformers
+                  , LangGraph.Stream.Types
                   , LangGraph.Types
                   , LangGraph.Types.Config
                   , Network.A2A
