@@ -360,6 +360,59 @@ spec = describe "LangGraph.Stream.Run" $ do
       _ <- channelSubscribe msgs
       (out, pending) `shouldBe` (Just (Aeson.String "end"), [0, 0])
 
+  describe "the consumer's pace" $ do
+    let stringParts xs = streamOfList [StreamPart (Namespace []) (PayloadValues (Aeson.String x) []) | x <- xs]
+
+    it "the raw log holds no item after each read" $ do
+      source <- stringParts ["a", "b", "c"]
+      run <- newRunStream (Namespace []) [valuesTransformer] source
+      pull <- channelSubscribe (runEvents run)
+      let step = do
+            _ <- runPull run
+            _ <- pull
+            channelPending (runEvents run)
+      pendings <- sequence [step, step, step]
+      pendings `shouldBe` [0, 0, 0]
+
+    it "an unsubscribed projection never grows while the run is driven" $ do
+      source <- stringParts ["a", "b", "c"]
+      run <- newRunStream (Namespace []) [valuesTransformer, messagesTransformer] source
+      vals <- lookupProjection "values" run :: IO (StreamChannel Value)
+      msgs <- lookupProjection "messages" run :: IO (StreamChannel MessageStream)
+      let step = do
+            _ <- runPull run
+            sequence [channelPending vals, channelPending msgs]
+      pendings <- sequence [step, step, step]
+      pendings `shouldBe` replicate 3 [0, 0]
+
+    it "a push before subscription is dropped" $ do
+      ch <- newChannel "early" :: IO (StreamChannel Int)
+      channelPush ch 1
+      channelPush ch 2
+      pull <- channelSubscribe ch
+      channelPush ch 3
+      item <- pull
+      pending <- channelPending ch
+      (item, pending) `shouldBe` (ChannelItem 3, 0)
+
+    it "two consumers at different speeds keep the slower one's backlog until abort" $ do
+      source <- stringParts ["a", "b", "c"]
+      run <- newRunStream (Namespace []) [valuesTransformer] source
+      vals <- lookupProjection "values" run :: IO (StreamChannel Value)
+      slow <- channelSubscribe vals
+      fast <- channelSubscribe (runEvents run)
+      let advance = runPull run *> fast
+      _ <- advance
+      _ <- advance
+      _ <- advance
+      backlog <- channelPending vals
+      fastPending <- channelPending (runEvents run)
+      first <- slow
+      second <- slow
+      runAbort run
+      (backlog, fastPending, first, second)
+        `shouldBe` (3, 0, ChannelItem (Aeson.String "a"), ChannelItem (Aeson.String "b"))
+
   describe "runExtensions" $ do
     it "holds the projections of the registered transformers" $ do
       (_, source) <- countingSource 0
