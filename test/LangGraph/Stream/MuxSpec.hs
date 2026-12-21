@@ -1,0 +1,69 @@
+module LangGraph.Stream.MuxSpec (spec) where
+
+import Control.Exception (ErrorCall (..), toException)
+import Data.IORef (modifyIORef', newIORef, readIORef)
+import qualified Data.Map as Map
+import Data.Text (Text)
+import LangGraph.Stream.Channel (StreamChannel, channelName, newChannel)
+import LangGraph.Stream.Mux
+import LangGraph.Stream.Types
+  ( Namespace (..)
+  , PartPayload (..)
+  , StreamPart (..)
+  , convertToProtocolEvent
+  )
+import LangGraph.Types (StreamMode (..))
+import Test.Hspec (Spec, describe, it, shouldBe)
+import qualified Data.Aeson as Aeson
+
+spec :: Spec
+spec = describe "LangGraph.Stream.Mux" $ do
+  describe "StreamTransformer" $ do
+    it "builds a transformer record with every hook and calls each hook once" $ do
+      calls <- newIORef ([] :: [Text])
+      let note t = modifyIORef' calls (<> [t])
+      ch <- newChannel "marker" :: IO (StreamChannel Text)
+      let tr =
+            (baseTransformer "probe")
+              { stModes = [StreamValues]
+              , stBeforeBuiltins = True
+              , stNative = True
+              , stInit = note "init" >> pure (Map.singleton "marker" (Projection ch))
+              , stProcess = \_ -> note "process" >> pure False
+              , stFinalize = note "finalize"
+              , stFail = \_ -> note "fail"
+              , stBind = \owner -> note ("bind:" <> owner)
+              }
+      ev <- convertToProtocolEvent (StreamPart (Namespace []) (PayloadValues Aeson.Null []))
+      projections <- stInit tr
+      kept <- stProcess tr ev
+      stFinalize tr
+      stFail tr (toException (ErrorCall "boom"))
+      stBind tr "owner"
+      readIORef calls >>= (`shouldBe` ["init", "process", "finalize", "fail", "bind:owner"])
+      (stName tr, stModes tr, stBeforeBuiltins tr, stNative tr, kept)
+        `shouldBe` ("probe", [StreamValues], True, True, False)
+      Map.keys projections `shouldBe` ["marker"]
+
+    it "has an accepting, silent base transformer" $ do
+      let tr = baseTransformer "base" :: StreamTransformer ()
+      ev <- convertToProtocolEvent (StreamPart (Namespace []) (PayloadCustom Aeson.Null))
+      kept <- stProcess tr ev
+      projections <- stInit tr
+      stBind tr ()
+      (kept, Map.null projections, stModes tr, stBeforeBuiltins tr, stNative tr)
+        `shouldBe` (True, True, [], False, False)
+
+    it "builds a transformer from a factory for a scope" $ do
+      let factory :: TransformerFactory ()
+          factory ns = pure (baseTransformer (foldr const "root" (namespaceSegments ns)))
+      tr <- factory (Namespace ["child"])
+      stName tr `shouldBe` "child"
+
+  describe "Projection" $ do
+    it "recovers its channel at the right item type only" $ do
+      ch <- newChannel "marker" :: IO (StreamChannel Text)
+      let p = Projection ch
+      projectionName p `shouldBe` "marker"
+      fmap channelName (projectionChannel p :: Maybe (StreamChannel Text)) `shouldBe` Just "marker"
+      fmap channelName (projectionChannel p :: Maybe (StreamChannel Int)) `shouldBe` Nothing

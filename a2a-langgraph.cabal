@@ -444,6 +444,7 @@ test-suite spec
                   , LangGraph.Retry.RetrySpec
                   , LangGraph.ScratchpadSpec
                   , LangGraph.Stream.ChannelSpec
+                  , LangGraph.Stream.MuxSpec
                   , LangGraph.Stream.SourceSpec
                   , LangGraph.Stream.TypesSpec
                   , LangGraph.Store.BaseStoreSpec

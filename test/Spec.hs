@@ -150,6 +150,7 @@ import LangGraph.Pregel.ValidateSpec qualified as PregelValidateSpec
 import LangGraph.Pregel.WriteSpec qualified as PregelWriteSpec
 import LangGraph.Retry.RetrySpec qualified as RetrySpec
 import LangGraph.ScratchpadSpec qualified as ScratchpadSpec
+import LangGraph.Stream.MuxSpec qualified as StreamMuxSpec
 import LangGraph.Store.BaseStoreSpec qualified as BaseStoreSpec
 import LangGraph.Store.EmbedSpec qualified as EmbedSpec
 import LangGraph.Store.FilterSpec qualified as FilterSpec
@@ -335,6 +336,7 @@ main = hspec $ do
   PregelTaskStatusSpec.spec
   RetrySpec.spec
   ScratchpadSpec.spec
+  StreamMuxSpec.spec
   BaseStoreSpec.spec
   EmbedSpec.spec
   FilterSpec.spec
