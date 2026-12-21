@@ -21,6 +21,10 @@ module LangGraph.Stream.Mux
   , StreamMux
   , newStreamMux
   , newChildStreamMux
+  , newStreamMuxFromTransformers
+  , muxMakeChild
+  , muxSetPump
+  , muxPump
   , muxIsRoot
   , muxLog
   , muxScope
@@ -36,7 +40,8 @@ module LangGraph.Stream.Mux
 
 import Control.Concurrent.STM (STM, atomically)
 import Control.Exception (Exception, SomeException, throwIO, try)
-import Control.Monad (foldM, forM, when)
+import Control.Monad (foldM, forM, join, when)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (nub, partition)
 import Data.Map (Map)
 import qualified Data.Map as Map
@@ -103,6 +108,9 @@ data StreamError
   = -- | Two transformers contribute the same projection key: the key, then the
     -- names of the first and of the second owner.
     DuplicateProjection Text Text Text
+  | -- | A child multiplexer was requested from a mux built from pre-built
+    -- transformer values: the transformer factories are missing.
+    ChildMuxNeedsFactories
   deriving stock (Eq, Show)
 
 instance Exception StreamError
@@ -124,7 +132,35 @@ data StreamMux = StreamMux
   -- ^ The main event log, appended to by 'muxPush'.
   , muxNextSeq :: STM Int
   -- ^ The root sequence counter, starting at 1; unused by a child mux.
+  , muxFactories :: Maybe [TransformerFactory StreamMux]
+  -- ^ The factories the mux was built from, or 'Nothing' when it was built from
+  -- pre-built transformer values.
+  , muxPumpRef :: IORef (IO Bool)
+  -- ^ The pump that advances the graph by one part, shared with child muxes.
   }
+
+-- | Set the pump of the mux: the action that advances the graph by one part and
+-- says whether it made progress. A child mux made afterwards shares it.
+muxSetPump :: StreamMux -> IO Bool -> IO ()
+muxSetPump mux = writeIORef (muxPumpRef mux)
+
+-- | Advance the graph by one part through the pump of the mux (inherited by a
+-- child). Without a pump set, nothing advances and the result is 'False'.
+muxPump :: StreamMux -> IO Bool
+muxPump mux = join (readIORef (muxPumpRef mux))
+
+-- | Make the child multiplexer of a deeper scope: it builds fresh transformer
+-- instances from the same factories at that scope, binds them to the child,
+-- shares the pump of this mux and never assigns a sequence number. Fails with
+-- 'ChildMuxNeedsFactories' when this mux was built from pre-built transformer
+-- values, since those cannot be instantiated again.
+muxMakeChild :: StreamMux -> Namespace -> IO StreamMux
+muxMakeChild mux scope = case muxFactories mux of
+  Nothing -> throwIO ChildMuxNeedsFactories
+  Just factories -> do
+    child <- buildWith False scope factories (muxPumpRef mux)
+    mapM_ (`stBind` child) (muxTransformers child)
+    pure child
 
 -- | The transformer that contributed a projection key, if any.
 muxOwnerOf :: StreamMux -> Text -> Maybe (StreamTransformer StreamMux)
@@ -153,9 +189,33 @@ newStreamMux = buildMux True
 newChildStreamMux :: Namespace -> [TransformerFactory StreamMux] -> IO StreamMux
 newChildStreamMux = buildMux False
 
+-- | Build a root multiplexer from pre-built transformer values rather than
+-- factories. It behaves like 'newStreamMux', but it cannot make a child: its
+-- 'muxMakeChild' fails with 'ChildMuxNeedsFactories'.
+newStreamMuxFromTransformers :: Namespace -> [StreamTransformer StreamMux] -> IO StreamMux
+newStreamMuxFromTransformers scope trs = do
+  pumpRef <- newIORef (pure False)
+  assembleMux True scope Nothing pumpRef trs
+
 buildMux :: Bool -> Namespace -> [TransformerFactory StreamMux] -> IO StreamMux
 buildMux isRoot scope factories = do
-  built <- orderByLane <$> forM factories ($ scope)
+  pumpRef <- newIORef (pure False)
+  buildWith isRoot scope factories pumpRef
+
+buildWith :: Bool -> Namespace -> [TransformerFactory StreamMux] -> IORef (IO Bool) -> IO StreamMux
+buildWith isRoot scope factories pumpRef = do
+  built <- forM factories ($ scope)
+  assembleMux isRoot scope (Just factories) pumpRef built
+
+assembleMux
+  :: Bool
+  -> Namespace
+  -> Maybe [TransformerFactory StreamMux]
+  -> IORef (IO Bool)
+  -> [StreamTransformer StreamMux]
+  -> IO StreamMux
+assembleMux isRoot scope factories pumpRef supplied = do
+  let built = orderByLane supplied
   (projections, owners) <- foldM register (Map.empty, Map.empty) built
   logChannel <- newChannel "events"
   nextSeq <- newStampCounter
@@ -168,6 +228,8 @@ buildMux isRoot scope factories = do
       , muxIsRoot = isRoot
       , muxLog = logChannel
       , muxNextSeq = nextSeq
+      , muxFactories = factories
+      , muxPumpRef = pumpRef
       }
   where
     register (projections, owners) tr = do

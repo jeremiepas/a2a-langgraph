@@ -283,6 +283,34 @@ spec = describe "LangGraph.Stream.Mux" $ do
         Left (ErrorCall m) -> m `shouldBe` "late error"
         Right _ -> expectationFailure "expected the channel error"
 
+  describe "muxMakeChild" $ do
+    it "gives the child fresh transformers at the deeper scope, the root's pump and no sequence numbers" $ do
+      built <- newIORef ([] :: [[Text]])
+      pumped <- newIORef (0 :: Int)
+      let factory ns = do
+            modifyIORef' built (<> [namespaceSegments ns])
+            pure (baseTransformer "t")
+          part = StreamPart (Namespace ["sub"]) (PayloadValues Aeson.Null [])
+      root <- newStreamMux (Namespace []) [factory]
+      muxSetPump root (modifyIORef' pumped (+ 1) >> pure True)
+      child <- muxMakeChild root (Namespace ["sub"])
+      readIORef built >>= (`shouldBe` [[], ["sub"]])
+      muxScope child `shouldBe` Namespace ["sub"]
+      muxIsRoot child `shouldBe` False
+      map stName (muxTransformers child) `shouldBe` ["t"]
+      muxPump child >>= (`shouldBe` True)
+      readIORef pumped >>= (`shouldBe` 1)
+      _ <- channelSubscribe (muxLog child)
+      ev <- convertToProtocolEvent part
+      _ <- muxPush child ev
+      channelDrain (muxLog child) >>= (`shouldBe` [Nothing]) . map eventSeq
+    it "fails with ChildMuxNeedsFactories for a mux built from transformer values" $ do
+      root <- newStreamMuxFromTransformers (Namespace []) [baseTransformer "t"]
+      r <- try (muxMakeChild root (Namespace ["sub"]))
+      case r of
+        Left e -> e `shouldBe` ChildMuxNeedsFactories
+        Right _ -> expectationFailure "expected ChildMuxNeedsFactories"
+
   describe "Projection" $ do
     it "recovers its channel at the right item type only" $ do
       ch <- newChannel "marker" :: IO (StreamChannel Text)
