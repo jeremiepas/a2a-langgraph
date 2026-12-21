@@ -60,7 +60,7 @@ module LangGraph.Pregel.Loop
 
 import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
-import Control.Concurrent.STM (newTVarIO)
+import Control.Concurrent.STM (atomically, newTVarIO, readTVar, writeTVar)
 import Control.Exception (Exception, SomeException, throwIO, try)
 import Control.Monad (forM_, unless, when)
 import Data.Aeson qualified as Aeson
@@ -114,6 +114,7 @@ import LangGraph.Pregel.Algo
   , taskIdentifier
   , taskNamespace
   , taskPathText
+  , taskNullResume
   , taskResumeById
   , taskScratchpad
   )
@@ -390,7 +391,9 @@ isResuming hasCheckpoint input runId stored =
 -- the checkpoint holds is then applied before the first step, as the Python @_first@ does, and a
 -- @Send@ among them becomes a pending push task. A resume marks every current channel version as
 -- seen by @__interrupt__@. Otherwise the input is mapped to writes, applied as the @__input__@
--- task, and saved as an input checkpoint. An addressed checkpoint is forked first (see the replay
+-- task, and saved as an input checkpoint. A run that time-travels, that is addressed at a checkpoint
+-- without resuming it with an answer, drops the cached answers of the checkpoint; when it resumes
+-- a checkpoint whose source is not @update@ or @fork@, it forks the checkpoint first (see the replay
 -- start of 'selectRunStart'). The result is the start the run took.
 loopFirst :: PregelLoop -> FirstOptions -> IO RunStart
 loopFirst loop options = do
@@ -560,8 +563,7 @@ data AfterTickOptions = AfterTickOptions
   }
 
 -- | Finish the step, following @after_tick@ of @_loop.py@: apply the writes of the tasks of the
--- step, emit the @values@ chunk, move the pending writes to the exit accumulator under durability
--- @exit@, clear the pending writes, save a @loop@ checkpoint, check the after-breakpoint (it
+-- step, emit the @values@ chunk, clear the pending writes, save a @loop@ checkpoint, check the after-breakpoint (it
 -- pauses the run with an empty 'GraphInterrupt' and status 'StatusInterruptAfter'), and clear the
 -- resuming flag. The step counter advances only inside the save, so a failed save leaves it.
 afterTick :: PregelLoop -> AfterTickOptions -> IO ()
@@ -949,6 +951,14 @@ data TaskInterrupts = TaskInterrupts
     tiContext :: InterruptContext
   , -- | The answers the node has consumed so far, as the interrupt action recorded them.
     tiRecorded :: IORef [Value]
+  , -- | The answers of the task by interrupt identifier that no slot answer covers: what a
+    -- subgraph the task runs can be resumed with.
+    tiResumeById :: Map Text Value
+  , -- | Take the plain answer of the null task for a subgraph the task runs, as @get_null_resume@
+    -- does with @consume=True@: the answer is given once, so the question of the subgraph that takes
+    -- it is the only one it answers, and the interrupt action of the task then finds none. 'Nothing'
+    -- when the run holds no such answer, or when the task already used it.
+    tiTakeNull :: IO (Maybe Value)
   }
 
 -- | Build the interrupt state of a planned task, following @_scratchpad@: the answers come from
@@ -965,6 +975,17 @@ loopTaskInterrupts loop task = do
   let -- the slot answers come first: an identifier only answers a slot no answer covers
       covered = [Interrupts.interruptId (plannedNamespace task) i | i <- [0 .. length (scratchpadResume pad) - 1]]
       byId = foldr Map.delete (taskResumeById pending) covered
+      -- the null answer is the last of the slot answers, at the index after the task's own answers
+      nullValue = taskNullResume pending
+      ownCount = length (scratchpadResume pad) - maybe 0 (const 1) nullValue
+      takeNull = atomically $ do
+        next <- readTVar slot
+        held <- readTVar answers
+        -- the answer is still there when the task has not asked past its own answers and no
+        -- subgraph took it
+        if isJust nullValue && next <= ownCount && length held > ownCount
+          then writeTVar answers (take ownCount held) >> pure (Just (held !! ownCount))
+          else pure Nothing
       context =
         InterruptContext
           { interruptNamespace = plannedNamespace task
@@ -973,7 +994,7 @@ loopTaskInterrupts loop task = do
           , interruptAnswerSlot = slot
           , interruptRecordAnswer = writeIORef recorded
           }
-  pure (TaskInterrupts pad context recorded)
+  pure (TaskInterrupts pad context recorded byId takeNull)
 
 -- | Record the interrupt of a node on its task and pause the run, following @output_writes@ and
 -- the commit of the runner: the interrupts are persisted as an @__interrupt__@ write of the task,

@@ -91,10 +91,7 @@ import LangGraph.Pregel.Algo
   , WritesSource (..)
   , applyWrites
   , interruptIdsOf
-  , isResumeIdMap
-  , nullResumes
   , prepareNextTasks
-  , taskResumeById
   )
 import LangGraph.Pregel.Constants (errorChannel, hiddenTag, interruptChannel, namespaceEnd, namespaceSeparator, resumeChannel, returnChannel)
 import LangGraph.Pregel.Debug
@@ -135,6 +132,7 @@ import LangGraph.Pregel.Loop
   , loopFirst
   , loopPutWrites
   , loopRaiseOutOfSteps
+  , loopResuming
   , loopSetAddressed
   , loopSetDurability
   , loopSetTags
@@ -194,10 +192,16 @@ data NodeContext = NodeContext
   , -- | The replay state of the run when it replays a checkpoint, which a subgraph reads to load
     -- the checkpoint it had before the replayed point.
     nodeReplay :: Maybe ReplayState
-  , -- | The answer the caller resumed the run with, for this task: the map by interrupt identifier
-    -- or the plain value of the null task. A subgraph this task runs that is paused on a question
-    -- receives it, see 'runSubgraph'. 'Nothing' when the run holds no answer.
-    nodeResume :: Maybe ResumeValue
+  , -- | Whether the run resumes: the task runs again after a pause or a failure of its step, so a
+    -- subgraph it runs continues from its own checkpoint, see 'runSubgraph'. This is the
+    -- @CONFIG_KEY_RESUMING@ of the parent.
+    nodeResuming :: Bool
+  , -- | The answers of the caller by interrupt identifier that the task itself does not use. A
+    -- subgraph this task runs, paused on a question, is resumed with the ones that are its own.
+    nodeResumeById :: Map Text Value
+  , -- | Take the plain answer of the caller for a subgraph this task runs. The answer is given
+    -- once: the question of the subgraph that takes it is the only one it answers.
+    nodeTakeNull :: IO (Maybe Value)
   }
 
 -- | The link between a running graph and the stream it feeds: the namespace its chunks carry, the
@@ -224,31 +228,47 @@ subgraphNamespace taskNs name n
 -- | Run a compiled graph as a nested loop from a node body. The nested graph shares the saver of
 -- the running graph and runs under the checkpoint namespace of the calling task, so its checkpoints
 -- are kept apart from those of the parent. An interrupt it raises is raised again in the calling
--- node, so it pauses the parent. When the child is paused on a question and the parent task holds an
--- answer, the child resumes with that answer instead of applying the input again, as the child of
--- Python does through @CONFIG_KEY_RESUMING@ and the resume of its parent scratchpad.
+-- node, so it pauses the parent: a question as well as a breakpoint of the child, because only the
+-- root run suppresses the pause (@_suppress_interrupt@ of @_loop.py@).
+--
+-- When the run of the parent resumes and the child has a checkpoint, the child continues from it
+-- and the input is not applied again, whatever the cause of the pause, as the child of Python does
+-- through @CONFIG_KEY_RESUMING@. A child paused on a question is given the answer of the caller: the
+-- answers by interrupt identifier that are its own, otherwise the plain answer, which the parent
+-- gives once.
 runSubgraph :: Pregel -> NodeContext -> LoopInput -> IO InvokeResult
 runSubgraph sub context input0 = do
   config <- nodeSubgraphConfig context
   found <- saverGetTuple (nodeSaver context) config
-  let paused = case found of
-        Right (Just t) -> any ((== interruptChannel) . pendingChannel) (fromMaybe [] (tuplePendingWrites t))
-        _ -> False
-      input = case nodeResume context of
-        Just answer | paused -> InputCommand (Command Nothing Nothing (Just answer) (GotoNodes []))
-        _ -> input0
-      childOptions =
+  let stored = case found of
+        Right (Just t) -> Just (fromMaybe [] (tuplePendingWrites t))
+        _ -> Nothing
+      waiting = maybe False (any ((== interruptChannel) . pendingChannel)) stored
+      ownIds = maybe Set.empty interruptIdsOf stored
+      ownAnswers = Map.filterWithKey (\i _ -> i `Set.member` ownIds) (nodeResumeById context)
+  input <-
+    if nodeResuming context && isJust stored
+      then
+        if not waiting
+          then pure NoInput
+          else
+            if not (Map.null ownAnswers)
+              then pure (resumeWith (ResumeById ownAnswers))
+              else maybe NoInput (resumeWith . ResumeOne) <$> nodeTakeNull context
+      else pure input0
+  let childOptions =
         (nodeRun context)
           { invokeConfig = config
           , invokeMode = StreamValues
           , invokeRunId = Nothing
           , invokeReplay = nodeReplay context
+          , invokeNested = True
           }
-  (output, _, interrupts) <-
+  (output, _, _) <-
     runGraphIn (nodeStream context) sub {pregelSaver = nodeSaver context} childOptions input
-  unless (null interrupts) $
-    throwIO (GraphError (GraphInterrupt interrupts))
-  pure InvokeResult {invokeValue = output, invokeInterrupts = interrupts}
+  pure InvokeResult {invokeValue = output, invokeInterrupts = []}
+  where
+    resumeWith answer = InputCommand (Command Nothing Nothing (Just answer) (GotoNodes []))
 
 -- | A node of the graph: its name, the channels it subscribes to, its body, which returns the
 -- writes of the task as pairs of channel and value, its tags, its retry policies and its cache
@@ -323,6 +343,9 @@ data InvokeOptions = InvokeOptions
   , -- | The replay state a subgraph of a replayed run receives from its parent; 'Nothing' for a
     -- root run, which makes its own when it replays an addressed checkpoint.
     invokeReplay :: Maybe ReplayState
+  , -- | Whether the run is the nested loop of a subgraph. A nested run does not suppress the pause
+    -- it meets, a question or a breakpoint: it is thrown to the node of the parent that runs it.
+    invokeNested :: Bool
   }
 
 -- | The default options for a thread: mode @values@, a recursion limit of @25@, durability @sync@
@@ -337,6 +360,7 @@ defaultInvokeOptions config =
     , invokeRunId = Nothing
     , invokeCache = Nothing
     , invokeReplay = Nothing
+    , invokeNested = False
     }
 
 -- | The result of an invocation.
@@ -564,7 +588,8 @@ runGraphIn link graph options input = do
         Just raised -> do
           status <- loopStatus loop
           when (debugOn && status == StatusInterruptAfter) emitCheckpoint
-          either throwIO (const (pure raised)) exited
+          -- only the root run suppresses a pause; the nested one hands it to the node of its parent
+          either throwIO (const (if invokeNested options then throwIO err else pure raised)) exited
         Nothing -> throwIO err
     channels <- loopChannels loop
     output <- either throwIO pure (outputValues graph channels)
@@ -879,17 +904,6 @@ errorText :: Value -> String
 errorText (Aeson.String s) = Text.unpack s
 errorText v = show v
 
--- | The answer of the null task in the pending writes: a map by interrupt identifier when one is
--- held, otherwise the last plain value.
-resumeOfTask :: [PendingWrite Value] -> Maybe ResumeValue
-resumeOfTask pending
-  | not (Map.null byId) = Just (ResumeById byId)
-  | otherwise = case reverse [v | v <- nullResumes pending, not (isResumeIdMap (interruptIdsOf pending) v)] of
-      v : _ -> Just (ResumeOne v)
-      [] -> Nothing
-  where
-    byId = taskResumeById pending
-
 -- | The interrupts a task raised, from its last @__interrupt__@ write.
 interruptsOf :: [PendingWrite Value] -> Text -> [Interrupt]
 interruptsOf pending tid =
@@ -983,10 +997,10 @@ executableOf loop graph options link replayRef cachedRef task =
     interrupts <- tiOf
     channels <- loopChannels loop
     replay <- readIORef replayRef
-    pending <- loopPendingWrites loop
     calls <- newIORef (0 :: Int)
     writes <- newIORef []
     resuming <- newIORef False
+    runResuming <- loopResuming loop
     let subConfig = do
           n <- atomicModifyIORef' calls (\k -> (k + 1, k))
           pure
@@ -1004,7 +1018,9 @@ executableOf loop graph options link replayRef cachedRef task =
             , nodeSend = sendArg <$> plannedSend task
             , nodeRun = options
             , nodeReplay = replay
-            , nodeResume = resumeOfTask pending
+            , nodeResuming = runResuming
+            , nodeResumeById = tiResumeById interrupts
+            , nodeTakeNull = tiTakeNull interrupts
             }
         input = taskInput graph channels task
         cacheEntry = case (invokeCache options, graphNodeCachePolicy node) of

@@ -22,16 +22,19 @@ data RunStart
     StartFresh
   | -- | A checkpoint exists and the input is absent, is a @Command@, or the run repeats the previous run identifier.
     StartResume
-  | -- | The run addresses a checkpoint identifier: the tasks after it run again and a @fork@ checkpoint is saved.
+  | -- | The run time-travels: it addresses a checkpoint identifier without resuming it with an answer,
+    -- so the tasks after the checkpoint run again. A @fork@ checkpoint is saved only when the run
+    -- resumes a checkpoint whose source is neither @update@ nor @fork@.
     StartReplay
   | -- | The thread has no checkpoint: the run starts from the empty checkpoint and applies the input.
     StartEmpty
   deriving stock (Eq, Show)
 
 -- | Select the start of a run from three facts: whether the thread has a stored checkpoint, whether the
--- run addresses a checkpoint identifier, and whether the run counts as a resume (input absent, a
--- @Command@, or a repeated run identifier). No checkpoint gives 'StartEmpty'; otherwise an addressed
--- identifier gives 'StartReplay', a resume gives 'StartResume', and the rest 'StartFresh'.
+-- run time-travels (it addresses a checkpoint identifier and is not a resume by a @Command@ with an
+-- answer), and whether the run counts as a resume (input absent, a @Command@, or a repeated run
+-- identifier). No checkpoint gives 'StartEmpty'; otherwise a time-travelling run gives 'StartReplay',
+-- a resume gives 'StartResume', and the rest 'StartFresh'.
 selectRunStart :: Bool -> Bool -> Bool -> RunStart
 selectRunStart hasCheckpoint addressed resuming
   | not hasCheckpoint = StartEmpty

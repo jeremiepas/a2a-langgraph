@@ -1,10 +1,12 @@
 module LangGraph.Pregel.SubgraphSpec (spec) where
 
+import Control.Exception (ErrorCall (..), SomeException, throwIO, try)
+import Control.Monad (when)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.Types qualified as Aeson
 import Data.Map qualified as Map
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
@@ -28,6 +30,7 @@ import LangGraph.Checkpoint.Serde.JsonPlus ()
 import LangGraph.Checkpoint.Serde.Types ()
 import LangGraph.Errors (LangGraphError (EmptyChannel))
 import LangGraph.Interrupt (interrupt)
+import LangGraph.Pregel.Algo (BreakpointSelector (..))
 import LangGraph.Pregel.Graph
 import LangGraph.Pregel.IO (ChannelSelector (..))
 import LangGraph.Pregel.Loop (LoopInput (..))
@@ -132,6 +135,85 @@ spec = describe "LangGraph.Pregel.Subgraph" $ do
       done <- invoke parent options (resume (Aeson.toJSON (7 :: Int)))
       invokeInterrupts done `shouldSatisfy` null
       invokeValue done `shouldBe` Aeson.toJSON (7 :: Int)
+  describe "the answer of a resume" $
+    it "goes to the subgraph that takes it and not to the next question of the parent node" $ do
+      saver <- newSaver
+      let thread = rootConfig (ThreadId "sub-answer-once")
+          options = defaultInvokeOptions thread
+          ask =
+            GraphNode "ask" ["input"] $ \context -> do
+              answer <- interrupt (nodeInterrupt context) (Aeson.String "q")
+              pure [("output", answer)]
+          child = pipeline saver [ask]
+          inner =
+            GraphNode "inner" ["input"] $ \context -> do
+              _ <- runSubgraph child context (InputValue (Aeson.toJSON (readInt context "input")))
+              confirmed <- interrupt (nodeInterrupt context) (Aeson.String "confirm?")
+              pure [("output", confirmed)]
+          parent = pipeline saver [inner]
+          resume v = InputCommand (Command Nothing Nothing (Just (ResumeOne v)) (GotoNodes []))
+      first <- invoke parent options (InputValue (Aeson.toJSON (1 :: Int)))
+      map interruptValue (invokeInterrupts first) `shouldBe` [Aeson.String "q"]
+      second <- invoke parent options (resume (Aeson.toJSON (7 :: Int)))
+      map interruptValue (invokeInterrupts second) `shouldBe` [Aeson.String "confirm?"]
+      third <- invoke parent options (resume (Aeson.toJSON (9 :: Int)))
+      invokeInterrupts third `shouldSatisfy` null
+      invokeValue third `shouldBe` Aeson.toJSON (9 :: Int)
+  describe "a breakpoint inside a subgraph" $
+    it "pauses the parent, and the resume of the parent runs the child node once" $ do
+      saver <- newSaver
+      calls <- newIORef (0 :: Int)
+      let thread = rootConfig (ThreadId "sub-breakpoint")
+          options = defaultInvokeOptions thread
+          leaf =
+            GraphNode "leaf" ["input"] $ \context -> do
+              modifyIORef' calls (+ 1)
+              pure [("output", Aeson.toJSON (readInt context "input" + 1))]
+          child = (pipeline saver [leaf]) {pregelInterruptBefore = Just (NamedNodes ["leaf"])}
+          inner =
+            GraphNode "inner" ["input"] $ \context -> do
+              result <- runSubgraph child context (InputValue (Aeson.toJSON (readInt context "input")))
+              pure [("output", invokeValue result)]
+          parent = pipeline saver [inner]
+      paused <- invoke parent options (InputValue (Aeson.toJSON (1 :: Int)))
+      -- the parent paused: the node did not write the partial output of the child
+      readIORef calls >>= (`shouldBe` 0)
+      parentState <- getState parent thread
+      stateSnapshotNext parentState `shouldBe` ["inner"]
+      invokeInterrupts paused `shouldSatisfy` null
+      done <- invoke parent options NoInput
+      readIORef calls >>= (`shouldBe` 1)
+      invokeValue done `shouldBe` Aeson.toJSON (2 :: Int)
+      afterState <- getState parent thread
+      stateSnapshotNext afterState `shouldBe` []
+  describe "a failed step of a subgraph" $
+    it "reruns only the unfinished tasks of the child when the parent resumes" $ do
+      saver <- newSaver
+      siblingCalls <- newIORef (0 :: Int)
+      failing <- newIORef True
+      let thread = rootConfig (ThreadId "sub-failed-step")
+          options = defaultInvokeOptions thread
+          sibling =
+            GraphNode "sibling" ["input"] $ \_ -> do
+              modifyIORef' siblingCalls (+ 1)
+              pure [("side", Aeson.toJSON (1 :: Int))]
+          flaky =
+            GraphNode "flaky" ["input"] $ \_ -> do
+              shouldFail <- readIORef failing
+              when shouldFail (throwIO (ErrorCall "not good"))
+              pure [("output", Aeson.toJSON (5 :: Int))]
+          child = graphOn saver ["input", "side", "output"] "input" "output" [sibling, flaky]
+          inner =
+            GraphNode "inner" ["input"] $ \context -> do
+              result <- runSubgraph child context (InputValue (Aeson.toJSON (readInt context "input")))
+              pure [("output", invokeValue result)]
+          parent = pipeline saver [inner]
+      failed <- try (invoke parent options (InputValue (Aeson.toJSON (1 :: Int)))) :: IO (Either SomeException InvokeResult)
+      either (const True) (const False) failed `shouldBe` True
+      writeIORef failing False
+      done <- invoke parent options NoInput
+      invokeValue done `shouldBe` Aeson.toJSON (5 :: Int)
+      readIORef siblingCalls >>= (`shouldBe` 1)
   describe "streamSubgraphs" $
     it "a subgraph's chunks carry the child namespace" $ do
       saver <- newSaver

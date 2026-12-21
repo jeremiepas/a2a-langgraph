@@ -41,6 +41,7 @@ module LangGraph.Pregel.Algo
   , sanitizeUntrackedInSend
   , taskResumeValues
   , taskResumeById
+  , taskNullResume
   , isResumeIdMap
   , nullResumes
   , interruptIdsOf
@@ -425,17 +426,21 @@ shouldInterrupt versions seen selector name tags tasks
 -- then the plain value the null task resumed with, which answers the next
 -- interrupt the task raises. A map resume is not a plain value: see 'taskResumeById'.
 taskResumeValues :: [PendingWrite Value] -> Text -> [Value]
-taskResumeValues pending tid = ownValues <> nullValue
+taskResumeValues pending tid = ownValues <> maybe [] pure (taskNullResume pending)
   where
     ownValues = case [pendingValue w | w <- pending, pendingTaskId w == tid, pendingChannel w == resumeChannel] of
       [] -> []
       vs -> case last vs of
         Aeson.Array xs -> toList xs
         v -> [v]
-    nullValue = case reverse [v | v <- nullResumes pending, not (isResumeIdMap ids v)] of
-      v : _ -> [v]
-      [] -> []
-    ids = interruptIdsOf pending
+
+-- | The plain value the null task resumed with, if any: the last @__resume__@ write of the null
+-- task that is not a map by interrupt identifier. It answers the next question the run asks, and
+-- the question is answered once: see 'taskResumeValues'.
+taskNullResume :: [PendingWrite Value] -> Maybe Value
+taskNullResume pending = case reverse [v | v <- nullResumes pending, not (isResumeIdMap (interruptIdsOf pending) v)] of
+  v : _ -> Just v
+  [] -> Nothing
 
 -- | The resume values the null task holds for interrupts, by interrupt identifier: the
 -- entries of its map resume writes, the later write winning. Only an object whose keys are all

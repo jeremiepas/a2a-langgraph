@@ -370,12 +370,13 @@ tick runner opts tasks yield = do
           -- addressed to a parent graph: it does not stop the siblings, and is
           -- raised once they have finished.
           signals = [e | e <- unhandled, isBubbleUp e, isNothing (interruptsOf e)]
-          interrupts =
-            concat [is | f <- groupFailed group', Just is <- [interruptsOf (failedError f)]]
+          -- a task may pause with no interrupt value, as a breakpoint of its subgraph does; the
+          -- step pauses all the same
+          interrupted = [is | f <- groupFailed group', Just is <- [interruptsOf (failedError f)]]
       case failures <> signals of
         err : _ | tickReraise opts -> throwIO err
         _
-          | tickReraise opts && not (null interrupts) -> throwIO (GraphInterrupt interrupts)
+          | tickReraise opts && not (null interrupted) -> throwIO (GraphInterrupt (concat interrupted))
           | timedOut -> throwIO (IOError Nothing TimeExpired "" "Timed out" Nothing Nothing)
           | otherwise -> pure group'
 
