@@ -1,14 +1,16 @@
 module LangGraph.Stream.MuxSpec (spec) where
 
 import Control.Exception (ErrorCall (..), toException, try)
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Control.Monad (unless)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map as Map
 import Data.Text (Text)
-import LangGraph.Stream.Channel (StreamChannel, channelName, newChannel)
+import LangGraph.Stream.Channel (StreamChannel, channelDrain, channelName, channelSubscribe, newChannel)
 import LangGraph.Stream.Mux
 import LangGraph.Stream.Types
   ( Namespace (..)
   , PartPayload (..)
+  , ProtocolEvent (..)
   , StreamPart (..)
   , convertToProtocolEvent
   )
@@ -105,6 +107,70 @@ spec = describe "LangGraph.Stream.Mux" $ do
       kept <- muxPush mux ev
       kept `shouldBe` False
       readIORef seen >>= (`shouldBe` ["a", "b", "c"])
+
+  describe "the root sequence number" $ do
+    let part ns = StreamPart (Namespace ns) (PayloadValues Aeson.Null [])
+        logged mux = do
+          _ <- channelSubscribe (muxLog mux)
+          pure (channelDrain (muxLog mux))
+    it "numbers kept events from 1, strictly increasing" $ do
+      mux <- newStreamMux (Namespace []) []
+      drain <- logged mux
+      mapM_ (\ns -> convertToProtocolEvent (part ns) >>= muxPush mux) [[], ["a"], ["b"]]
+      evs <- drain
+      map eventSeq evs `shouldBe` [Just 1, Just 2, Just 3]
+    it "does not number or append an event a transformer rejected" $ do
+      let reject _ = pure (baseTransformer "reject") {stProcess = \_ -> pure False}
+      mux <- newStreamMux (Namespace []) [reject]
+      drain <- logged mux
+      ev <- convertToProtocolEvent (part [])
+      _ <- muxPush mux ev
+      drain >>= (`shouldBe` []) . map eventSeq
+      ev2 <- convertToProtocolEvent (part [])
+      muxPush mux ev2 >>= (`shouldBe` False)
+    it "numbers an event forwarded during process before the event that caused it" $ do
+      muxRef <- newIORef Nothing
+      fired <- newIORef False
+      effect <- convertToProtocolEvent (part ["forwarded"])
+      cause <- convertToProtocolEvent (part [])
+      let forwarder _ =
+            pure
+              (baseTransformer "forwarder")
+                { stBind = writeIORef muxRef . Just
+                , stProcess = \_ -> do
+                    done <- readIORef fired
+                    unless done $ do
+                      writeIORef fired True
+                      readIORef muxRef >>= mapM_ (`muxPush` effect)
+                    pure True
+                }
+      mux <- newStreamMux (Namespace []) [forwarder]
+      mapM_ (`stBind` mux) (muxTransformers mux)
+      drain <- logged mux
+      _ <- muxPush mux cause
+      evs <- drain
+      map eventNamespace evs `shouldBe` [["forwarded"], []]
+      map eventSeq evs `shouldBe` [Just 1, Just 2]
+    it "lets a child mux keep the root number of a forwarded event" $ do
+      root <- newStreamMux (Namespace []) []
+      child <- newChildStreamMux (Namespace ["sub"]) []
+      muxIsRoot root `shouldBe` True
+      muxIsRoot child `shouldBe` False
+      drainRoot <- logged root
+      drainChild <- logged child
+      ev <- convertToProtocolEvent (part ["sub"])
+      _ <- muxPush root ev
+      rootEvs <- drainRoot
+      map eventSeq rootEvs `shouldBe` [Just 1]
+      numbered <- case rootEvs of
+        [e] -> pure e
+        _ -> expectationFailure "expected one root event" >> pure ev
+      _ <- muxPush child numbered
+      fwd <- drainChild
+      map eventSeq fwd `shouldBe` [Just 1]
+      fresh <- convertToProtocolEvent (part ["sub"])
+      _ <- muxPush child fresh
+      drainChild >>= (`shouldBe` [Nothing]) . map eventSeq
 
   describe "Projection" $ do
     it "recovers its channel at the right item type only" $ do

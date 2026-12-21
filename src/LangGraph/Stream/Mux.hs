@@ -20,6 +20,9 @@ module LangGraph.Stream.Mux
   , StreamError (..)
   , StreamMux
   , newStreamMux
+  , newChildStreamMux
+  , muxIsRoot
+  , muxLog
   , muxScope
   , muxTransformers
   , muxProjections
@@ -27,15 +30,16 @@ module LangGraph.Stream.Mux
   , muxPush
   ) where
 
+import Control.Concurrent.STM (STM, atomically)
 import Control.Exception (Exception, SomeException, throwIO)
-import Control.Monad (foldM, forM)
+import Control.Monad (foldM, forM, when)
 import Data.List (partition)
 import Data.Map (Map)
 import qualified Data.Map as Map
 import Data.Text (Text)
 import Data.Typeable (Typeable, cast)
-import LangGraph.Stream.Channel (StreamChannel, channelName)
-import LangGraph.Stream.Types (Namespace, ProtocolEvent)
+import LangGraph.Stream.Channel (StreamChannel, channelName, channelPush, newChannel, newStampCounter)
+import LangGraph.Stream.Types (Namespace, ProtocolEvent (..))
 import LangGraph.Types (StreamMode)
 
 -- | One named projection of a transformer: a channel whose item type is hidden
@@ -101,6 +105,12 @@ data StreamMux = StreamMux
   -- ^ The projections of every transformer, by key.
   , muxOwners :: Map Text (StreamTransformer StreamMux)
   -- ^ The transformer that contributed each projection key.
+  , muxIsRoot :: Bool
+  -- ^ Whether this is the root multiplexer, the only one that numbers events.
+  , muxLog :: StreamChannel ProtocolEvent
+  -- ^ The main event log, appended to by 'muxPush'.
+  , muxNextSeq :: STM Int
+  -- ^ The root sequence counter, starting at 1; unused by a child mux.
   }
 
 -- | The transformer that contributed a projection key, if any.
@@ -119,16 +129,32 @@ orderByLane trs = pre <> rest
 -- (keeping the supplied order in each lane), merge the projections and record
 -- each transformer by key. Fails with 'DuplicateProjection' naming the key and
 -- both owners when two transformers contribute the same key.
+--
+-- The result is a root multiplexer: it numbers the events it appends.
 newStreamMux :: Namespace -> [TransformerFactory StreamMux] -> IO StreamMux
-newStreamMux scope factories = do
+newStreamMux = buildMux True
+
+-- | Build a child multiplexer of a scope, like 'newStreamMux' but not a root:
+-- it never assigns a sequence number, so an event forwarded into it keeps the
+-- number the root gave it.
+newChildStreamMux :: Namespace -> [TransformerFactory StreamMux] -> IO StreamMux
+newChildStreamMux = buildMux False
+
+buildMux :: Bool -> Namespace -> [TransformerFactory StreamMux] -> IO StreamMux
+buildMux isRoot scope factories = do
   built <- orderByLane <$> forM factories ($ scope)
   (projections, owners) <- foldM register (Map.empty, Map.empty) built
+  logChannel <- newChannel "events"
+  nextSeq <- newStampCounter
   pure
     StreamMux
       { muxScope = scope
       , muxTransformers = built
       , muxProjections = projections
       , muxOwners = owners
+      , muxIsRoot = isRoot
+      , muxLog = logChannel
+      , muxNextSeq = nextSeq
       }
   where
     register (projections, owners) tr = do
@@ -143,8 +169,22 @@ newStreamMux scope factories = do
 -- transformer sees the event, whatever a preceding one returned, so the side
 -- effects already produced are kept. The result says whether the event stays in
 -- the main log: 'False' as soon as one transformer rejected it.
+--
+-- A kept event is appended to the main log. The root multiplexer assigns the
+-- sequence number immediately before that append, after every transformer has
+-- run, so an event forwarded during 'stProcess' is numbered before the event
+-- that caused it. A child multiplexer never assigns one: the event keeps the
+-- number it already has.
 muxPush :: StreamMux -> ProtocolEvent -> IO Bool
-muxPush mux ev = foldM step True (muxTransformers mux)
+muxPush mux ev = do
+  kept <- foldM step True (muxTransformers mux)
+  when kept $ do
+    numbered <-
+      if muxIsRoot mux
+        then (\n -> ev {eventSeq = Just n}) <$> atomically (muxNextSeq mux)
+        else pure ev
+    channelPush (muxLog mux) numbered
+  pure kept
   where
     step kept tr = do
       accepted <- stProcess tr ev
