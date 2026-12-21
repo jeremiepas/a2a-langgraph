@@ -20,14 +20,24 @@ module LangGraph.Stream.Lifecycle
   , noteTaskNamespace
   , statusFromException
   , lifecycleTransformer
+  , SubgraphRunStream
+  , subgraphPath
+  , subgraphGraphName
+  , subgraphTriggerCallId
+  , subgraphStatus
+  , subgraphError
+  , subgraphExtensions
+  , subgraphEvents
+  , subgraphMux
+  , subgraphTransformer
   ) where
 
-import Control.Exception (SomeException, displayException, fromException)
-import Control.Monad (forM_)
+import Control.Exception (SomeException, displayException, fromException, throwIO, try)
+import Control.Monad (forM_, when)
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf)
 import Data.Map (Map)
 import qualified Data.Map as Map
@@ -39,9 +49,17 @@ import LangGraph.Errors (LangGraphError (..))
 import LangGraph.Stream.Channel (StreamChannel, channelPush, newChannel)
 import LangGraph.Stream.Mux
   ( Projection (..)
+  , StreamError (..)
+  , StreamMux
   , StreamTransformer (..)
   , TransformerFactory
   , baseTransformer
+  , muxClose
+  , muxFail
+  , muxLog
+  , muxMakeChild
+  , muxProjections
+  , muxPush
   )
 import LangGraph.Stream.Types (EventData (..), Namespace (..), PartPayload (..), ProtocolEvent (..))
 import LangGraph.Types (GraphError (..), StreamMode (..))
@@ -248,4 +266,140 @@ lifecycleTransformer (Namespace scope) = do
       , stProcess = process
       , stFinalize = endAll (SubgraphCompleted, Nothing)
       , stFail = endAll . statusFromException
+      }
+
+-- | The handle of a discovered subgraph: its path, its optional graph name, its
+-- optional trigger call identifier and its status, with the projections of its
+-- own nested run. The nested run is a child multiplexer that shares the event
+-- objects of the parent and never numbers them.
+data SubgraphRunStream = SubgraphRunStream
+  { subgraphPath :: [Text]
+  -- ^ The namespace of the subgraph below the root.
+  , subgraphGraphName :: Maybe Text
+  -- ^ The graph name: the agent name or the parsed node name.
+  , subgraphTriggerCallId :: Maybe Text
+  -- ^ The identifier of the task that triggered the subgraph.
+  , subgraphStatusRef :: IORef SubgraphStatus
+  , subgraphErrorRef :: IORef (Maybe Text)
+  , subgraphMux :: StreamMux
+  -- ^ The child multiplexer of the nested run.
+  }
+
+-- | The current status of a subgraph handle.
+subgraphStatus :: SubgraphRunStream -> IO SubgraphStatus
+subgraphStatus = readIORef . subgraphStatusRef
+
+-- | The error text of a failed subgraph, empty otherwise.
+subgraphError :: SubgraphRunStream -> IO (Maybe Text)
+subgraphError = readIORef . subgraphErrorRef
+
+-- | The projections of the nested run by key, such as a @subgraphs@ projection
+-- holding the grandchildren.
+subgraphExtensions :: SubgraphRunStream -> Map Text Projection
+subgraphExtensions = muxProjections . subgraphMux
+
+-- | The event log of the nested run: the events of the subgraph's namespace and
+-- deeper, as the parent saw them.
+subgraphEvents :: SubgraphRunStream -> StreamChannel ProtocolEvent
+subgraphEvents = muxLog . subgraphMux
+
+-- | The @subgraphs@ transformer for a scope. The first @tasks@ event of a
+-- namespace one level below the scope creates a handle: a child multiplexer is
+-- made from the factories, the handle is pushed on the @subgraphs@ projection,
+-- and from then on the events of that namespace and deeper are forwarded to the
+-- child (without a new sequence number) until the handle is terminal. A deeper
+-- namespace is therefore discovered by the child, on the handle's own
+-- projection. The parent task result sets the terminal status; finalizing
+-- completes the open handles and failing maps the error as the lifecycle does.
+-- When the multiplexer cannot make a child ('ChildMuxNeedsFactories') no handle
+-- is emitted for the namespace. The transformer must be bound to its
+-- multiplexer ('stBind') to discover anything. It keeps every event in the log.
+subgraphTransformer :: TransformerFactory StreamMux
+subgraphTransformer (Namespace scope) = do
+  ch <- newChannel "subgraphs" :: IO (StreamChannel SubgraphRunStream)
+  st <- newTasksState
+  muxRef <- newIORef Nothing
+  handles <- newIORef (Map.empty :: Map [Text] SubgraphRunStream)
+  let depth = length scope
+      quietly :: IO () -> IO ()
+      quietly act = do
+        r <- try act
+        case r of
+          Left (_ :: SomeException) -> pure ()
+          Right () -> pure ()
+      finish h (status, err) = do
+        current <- readIORef (subgraphStatusRef h)
+        when (current == SubgraphStarted) $ do
+          atomicModifyIORef' (subgraphStatusRef h) (const (status, ()))
+          atomicModifyIORef' (subgraphErrorRef h) (const (err, ()))
+          quietly (muxClose (subgraphMux h))
+      openHandles = Map.elems <$> readIORef handles
+      discover ev v = do
+        let ns = eventNamespace ev
+        when (scope `isPrefixOf` ns && length ns == depth + 1) $ do
+          payload <- noteTaskNamespace st (agentNameOf v) ns
+          mmux <- readIORef muxRef
+          forM_ ((,) <$> payload <*> mmux) $ \(p, parent) -> do
+            made <- try (muxMakeChild parent (Namespace ns))
+            case made of
+              Left ChildMuxNeedsFactories -> pure ()
+              Left other -> throwIO other
+              Right child -> do
+                statusRef <- newIORef SubgraphStarted
+                errRef <- newIORef Nothing
+                let h =
+                      SubgraphRunStream
+                        { subgraphPath = ns
+                        , subgraphGraphName = lifecycleGraphName p
+                        , subgraphTriggerCallId = lifecycleTriggerCallId p
+                        , subgraphStatusRef = statusRef
+                        , subgraphErrorRef = errRef
+                        , subgraphMux = child
+                        }
+                atomicModifyIORef' handles (\m -> (Map.insert ns h m, ()))
+                channelPush ch h
+      forward ev = do
+        hs <- readIORef handles
+        let ns = eventNamespace ev
+        forM_ [h | (path, h) <- Map.toList hs, length path == depth + 1, path `isPrefixOf` ns] $ \h -> do
+          current <- readIORef (subgraphStatusRef h)
+          when (current == SubgraphStarted) $ () <$ muxPush (subgraphMux h) ev
+      settle ev v = case v of
+        Aeson.Object o
+          | eventNamespace ev == scope
+          , KeyMap.member "result" o
+          , Just (Aeson.String tid) <- KeyMap.lookup "id" o -> do
+              hs <- openHandles
+              forM_ [h | h <- hs, subgraphTriggerCallId h == Just tid] $ \h ->
+                finish h (terminalFromResult v)
+        _ -> pure ()
+      process ev = do
+        case eventData ev of
+          EventPart (PayloadTasks v) -> discover ev v
+          _ -> pure ()
+        forward ev
+        case eventData ev of
+          EventPart (PayloadTasks v) -> settle ev v
+          _ -> pure ()
+        pure True
+      endAll outcome = do
+        hs <- openHandles
+        forM_ hs (`finish` outcome)
+  pure
+    (baseTransformer "subgraphs")
+      { stModes = [StreamTasks]
+      , stNative = True
+      , stInit = pure (Map.singleton "subgraphs" (Projection ch))
+      , stProcess = process
+      , stFinalize = endAll (SubgraphCompleted, Nothing)
+      , stFail = \e -> do
+          hs <- openHandles
+          forM_ hs $ \h -> do
+            current <- readIORef (subgraphStatusRef h)
+            when (current == SubgraphStarted) $ do
+              let (status, err) = statusFromException e
+              atomicModifyIORef' (subgraphStatusRef h) (const (status, ()))
+              atomicModifyIORef' (subgraphErrorRef h) (const (err, ()))
+              quietly (muxFail (subgraphMux h) e)
+      , stBind = writeIORef muxRef . Just
       }

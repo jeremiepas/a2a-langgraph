@@ -1,6 +1,7 @@
 module LangGraph.Stream.LifecycleSpec (spec) where
 
 import Control.Exception (ErrorCall (..), toException)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Aeson as Aeson
 import Data.Aeson (Value, object, (.=))
 import qualified Data.Map as Map
@@ -10,20 +11,35 @@ import LangGraph.Stream.Channel (channelDrain, channelSubscribe)
 import LangGraph.Stream.Lifecycle
   ( LifecycleCause (..)
   , LifecyclePayload (..)
+  , SubgraphRunStream
   , SubgraphStatus (..)
   , lifecycleTransformer
   , newTasksState
   , noteTaskNamespace
   , parseNsSegment
+  , subgraphError
+  , subgraphExtensions
+  , subgraphGraphName
+  , subgraphPath
+  , subgraphStatus
+  , subgraphTransformer
+  , subgraphTriggerCallId
   )
 import LangGraph.Stream.Mux
-  ( StreamMux
+  ( Projection
+  , StreamError (..)
+  , StreamMux
+  , StreamTransformer (..)
+  , baseTransformer
   , muxClose
   , muxFail
   , muxLog
+  , muxMakeChild
   , muxProjections
   , muxPush
+  , muxTransformers
   , newStreamMux
+  , newStreamMuxFromTransformers
   , projectionChannel
   )
 import LangGraph.Stream.Types
@@ -33,7 +49,7 @@ import LangGraph.Stream.Types
   , StreamPart (..)
   , convertToProtocolEvent
   )
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldThrow)
 
 -- | A root multiplexer with the lifecycle transformer and a pull on its
 -- projection and on its main log.
@@ -62,6 +78,20 @@ pushTask mux ns v = taskEvent ns v >>= fmap (const ()) . muxPush mux
 
 events :: [LifecyclePayload] -> [SubgraphStatus]
 events = map lifecycleEvent
+
+-- | A root multiplexer with the subgraph transformer, bound to it, and a pull on
+-- its @subgraphs@ projection.
+setupSub :: IO (StreamMux, IO [SubgraphRunStream])
+setupSub = do
+  mux <- newStreamMux (Namespace []) [subgraphTransformer]
+  mapM_ (`stBind` mux) (muxTransformers mux)
+  (,) mux <$> subgraphsPull (muxProjections mux)
+
+-- | Subscribe to the @subgraphs@ projection of a map of projections.
+subgraphsPull :: Map.Map Text Projection -> IO (IO [SubgraphRunStream])
+subgraphsPull projections = case Map.lookup "subgraphs" projections >>= projectionChannel of
+  Just c -> channelSubscribe c >> pure (channelDrain c)
+  Nothing -> fail "no subgraphs projection"
 
 spec :: Spec
 spec = describe "LangGraph.Stream.Lifecycle" $ do
@@ -190,3 +220,71 @@ spec = describe "LangGraph.Stream.Lifecycle" $ do
       (mux, _, logged) <- setup
       pushTask mux ["agent:abc"] (started "t1")
       length <$> logged >>= (`shouldBe` 0)
+
+  describe "subgraphTransformer" $ do
+    it "a handle appears with its path and status" $ do
+      (mux, pulls) <- setupSub
+      pushTask mux ["agent:abc"] (started "abc")
+      hs <- pulls
+      map subgraphPath hs `shouldBe` [["agent:abc"]]
+      map subgraphGraphName hs `shouldBe` [Just "agent"]
+      map subgraphTriggerCallId hs `shouldBe` [Just "abc"]
+      mapM subgraphStatus hs >>= (`shouldBe` [SubgraphStarted])
+
+    it "a grandchild lives on the child handle" $ do
+      (mux, pulls) <- setupSub
+      pushTask mux ["agent:abc"] (started "abc")
+      hs <- pulls
+      h <- case hs of
+        [x] -> pure x
+        _ -> fail "expected one handle"
+      childPull <- subgraphsPull (subgraphExtensions h)
+      pushTask mux ["agent:abc", "tool:def"] (started "def")
+      parents <- pulls
+      length parents `shouldBe` 0
+      grand <- childPull
+      map subgraphPath grand `shouldBe` [["agent:abc", "tool:def"]]
+
+    it "the parent result completes the handle" $ do
+      (mux, pulls) <- setupSub
+      pushTask mux ["agent:abc"] (started "abc")
+      pushTask mux [] (finished "abc" Aeson.Null [])
+      hs <- pulls
+      mapM subgraphStatus hs >>= (`shouldBe` [SubgraphCompleted])
+      mapM subgraphError hs >>= (`shouldBe` [Nothing])
+
+    it "finalizing completes open handles" $ do
+      (mux, pulls) <- setupSub
+      pushTask mux ["agent:abc"] (started "abc")
+      muxClose mux
+      hs <- pulls
+      mapM subgraphStatus hs >>= (`shouldBe` [SubgraphCompleted])
+
+    it "a failed run sets the status of the open handles" $ do
+      (mux, pulls) <- setupSub
+      pushTask mux ["agent:abc"] (started "abc")
+      muxFail mux (toException (ErrorCall "boom"))
+      hs <- pulls
+      mapM subgraphStatus hs >>= (`shouldBe` [SubgraphFailed])
+      mapM subgraphError hs >>= (`shouldBe` [Just "boom"])
+
+    it "the child gets fresh transformer instances from the factories" $ do
+      built <- newIORef (0 :: Int)
+      let counter _ = modifyIORef' built (+ 1) >> pure (baseTransformer "counter")
+      mux <- newStreamMux (Namespace []) [subgraphTransformer, counter]
+      mapM_ (`stBind` mux) (muxTransformers mux)
+      pulls <- subgraphsPull (muxProjections mux)
+      readIORef built >>= (`shouldBe` 1)
+      pushTask mux ["agent:abc"] (started "abc")
+      hs <- pulls
+      readIORef built >>= (`shouldBe` 2)
+      map (Map.member "subgraphs" . subgraphExtensions) hs `shouldBe` [True]
+
+    it "a child run needs factories, and the projection emits no handle" $ do
+      tr <- subgraphTransformer (Namespace [])
+      mux <- newStreamMuxFromTransformers (Namespace []) [tr]
+      mapM_ (`stBind` mux) (muxTransformers mux)
+      pulls <- subgraphsPull (muxProjections mux)
+      muxMakeChild mux (Namespace ["agent:abc"]) `shouldThrow` (== ChildMuxNeedsFactories)
+      pushTask mux ["agent:abc"] (started "abc")
+      map subgraphPath <$> pulls >>= (`shouldBe` [])
