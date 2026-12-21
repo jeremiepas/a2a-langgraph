@@ -445,6 +445,7 @@ test-suite spec
                   , LangGraph.ScratchpadSpec
                   , LangGraph.Stream.ChannelSpec
                   , LangGraph.Stream.MuxSpec
+                  , LangGraph.Stream.RunSpec
                   , LangGraph.Stream.SourceSpec
                   , LangGraph.Stream.TransformersSpec
                   , LangGraph.Stream.TypesSpec
