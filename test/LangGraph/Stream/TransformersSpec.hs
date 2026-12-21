@@ -1,5 +1,6 @@
 module LangGraph.Stream.TransformersSpec (spec) where
 
+import Control.Exception (ErrorCall (..), toException, try)
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.List (sortOn)
@@ -25,9 +26,12 @@ import LangGraph.Stream.Transformers
   , checkpointsTransformer
   , debugTransformer
   , tasksTransformer
+  , MessageStream (..)
+  , messagesTransformer
   )
 import LangGraph.Stream.Types
-  ( Namespace (..)
+  ( MessageChunk (..)
+  , Namespace (..)
   , PartPayload (..)
   , ProtocolEvent (..)
   , StreamPart (..)
@@ -177,6 +181,119 @@ spec = describe "LangGraph.Stream.Transformers" $ do
       items <- drain pull
       items `shouldBe` payloads
       stModes tr `shouldBe` [StreamCustom]
+
+  describe "messagesTransformer" $ do
+    let meta rid = Aeson.object [("run_id", Aeson.String rid), ("langgraph_node", "agent")]
+        msgEv ns rid payload = partEv ns (PayloadMessages (MessageDelta payload) (meta rid))
+        startP role mid = Aeson.object [("event", "message-start"), ("role", role), ("message_id", mid)]
+        deltaP t = Aeson.object [("event", "content-block-delta"), ("delta", Aeson.object [("type", "text"), ("text", t)])]
+        finishP = Aeson.object [("event", "message-finish")]
+        feed tr = mapM_ (\e -> e >>= stProcess tr)
+
+    it "pushes the handle on start, before the message finishes" $ do
+      tr <- messagesTransformer (Namespace [])
+      pull <- subscribeNamed "messages" tr
+      feed tr [msgEv [] "run-1" (startP "ai" "run-1")]
+      items <- drain pull
+      case items of
+        [h] -> do
+          msgId h `shouldBe` Just "run-1"
+          msgNode h `shouldBe` Just "agent"
+          msgComplete h >>= (`shouldBe` False)
+        _ -> expectationFailure "expected one handle"
+      stModes tr `shouldBe` [StreamMessages]
+
+    it "creates no handle for the tool role" $ do
+      tr <- messagesTransformer (Namespace [])
+      pull <- subscribeNamed "messages" tr
+      feed tr [msgEv [] "t1" (startP "tool" "t1"), msgEv [] "t1" (deltaP "x"), msgEv [] "t1" finishP]
+      items <- drain pull :: IO [MessageStream]
+      length items `shouldBe` 0
+
+    it "ignores a chunk with no preceding start" $ do
+      tr <- messagesTransformer (Namespace [])
+      pull <- subscribeNamed "messages" tr
+      feed tr [msgEv [] "ghost" (deltaP "x"), msgEv [] "ghost" finishP]
+      items <- drain pull :: IO [MessageStream]
+      length items `shouldBe` 0
+
+    it "turns a whole message into a complete handle" $ do
+      tr <- messagesTransformer (Namespace [])
+      pull <- subscribeNamed "messages" tr
+      let whole = Aeson.object [("id", "msg-abc"), ("type", "ai"), ("content", "hardcoded")]
+      feed tr [partEv [] (PayloadMessages (MessageWhole whole) (meta "r"))]
+      items <- drain pull
+      case items of
+        [h] -> do
+          msgId h `shouldBe` Just "msg-abc"
+          msgOutput h >>= (`shouldBe` Just "hardcoded")
+          msgComplete h >>= (`shouldBe` True)
+        _ -> expectationFailure "expected one handle"
+
+    it "keeps two concurrent runs apart" $ do
+      tr <- messagesTransformer (Namespace [])
+      pull <- subscribeNamed "messages" tr
+      feed tr
+        [ msgEv [] "run-a" (startP "ai" "run-a")
+        , msgEv [] "run-b" (startP "ai" "run-b")
+        , msgEv [] "run-a" (deltaP "aa")
+        , msgEv [] "run-b" (deltaP "bb")
+        , msgEv [] "run-a" (deltaP "aa")
+        , msgEv [] "run-b" (deltaP "bb")
+        , msgEv [] "run-a" finishP
+        , msgEv [] "run-b" finishP
+        ]
+      items <- drain pull
+      outs <- mapM msgOutput items
+      map msgId items `shouldBe` [Just "run-a", Just "run-b"]
+      outs `shouldBe` [Just "aaaa", Just "bbbb"]
+
+    it "streams chunks and text deltas of one handle" $ do
+      tr <- messagesTransformer (Namespace [])
+      pull <- subscribeNamed "messages" tr
+      feed tr [msgEv [] "r" (startP "ai" "r")]
+      [h] <- drain pull
+      pc <- channelSubscribe (msgChunks h)
+      pd <- channelSubscribe (msgTextDeltas h)
+      feed tr [msgEv [] "r" (deltaP "he"), msgEv [] "r" (deltaP "llo"), msgEv [] "r" finishP]
+      chunks <- drain pc
+      deltas <- drain pd
+      length chunks `shouldBe` 2
+      deltas `shouldBe` ["he", "llo"]
+      msgOutput h >>= (`shouldBe` Just "hello")
+      msgComplete h >>= (`shouldBe` True)
+
+    it "drops a part of a subgraph namespace" $ do
+      tr <- messagesTransformer (Namespace [])
+      pull <- subscribeNamed "messages" tr
+      k <- stProcess tr =<< msgEv ["sub:1"] "r" (startP "ai" "r")
+      k `shouldBe` True
+      items <- drain pull :: IO [MessageStream]
+      length items `shouldBe` 0
+
+    it "fails every open handle when the run fails" $ do
+      tr <- messagesTransformer (Namespace [])
+      pull <- subscribeNamed "messages" tr
+      feed tr [msgEv [] "r" (startP "ai" "r")]
+      [h] <- drain pull
+      pc <- channelSubscribe (msgChunks h)
+      stFail tr (toException (ErrorCall "boom"))
+      msgError h >>= (`shouldBe` Just "boom")
+      msgComplete h >>= (`shouldBe` True)
+      msgOutput h >>= (`shouldBe` Nothing)
+      r <- try pc
+      case r of
+        Left (ErrorCall m) -> m `shouldBe` "boom"
+        Right _ -> expectationFailure "expected the chunk stream to raise"
+
+    it "completes open handles when the run ends normally" $ do
+      tr <- messagesTransformer (Namespace [])
+      pull <- subscribeNamed "messages" tr
+      feed tr [msgEv [] "r" (startP "ai" "r"), msgEv [] "r" (deltaP "hi")]
+      [h] <- drain pull
+      stFinalize tr
+      msgOutput h >>= (`shouldBe` Just "hi")
+      msgComplete h >>= (`shouldBe` True)
 
   describe "valuesTransformer" $ do
     it "captures the run's own scope and leaves subgraph parts out" $ do
