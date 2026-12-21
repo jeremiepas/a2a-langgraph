@@ -17,10 +17,14 @@ module LangGraph.Stream.Run
   , runPull
   , runExtensions
   , runEvents
+  , runOutput
+  , runInterrupted
+  , runInterrupts
   ) where
 
 import Control.Exception (SomeException, throwIO, try)
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Control.Monad (when)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map (Map)
 import Data.Text (Text)
 import LangGraph.Stream.Channel (StreamChannel)
@@ -37,7 +41,14 @@ import LangGraph.Stream.Mux
   , newStreamMux
   )
 import LangGraph.Stream.Source (Stream (..))
-import LangGraph.Stream.Types (Namespace, ProtocolEvent, StreamPart, convertToProtocolEvent)
+import LangGraph.Stream.Types
+  ( Namespace
+  , PartPayload (..)
+  , ProtocolEvent
+  , StreamPart (..)
+  , convertToProtocolEvent
+  )
+import LangGraph.Types (Interrupt, Value)
 
 -- | Where the run is: still pulling, ended normally, or ended with an error.
 data Phase = Running | Ended | Errored SomeException
@@ -53,7 +64,40 @@ data RunStream = RunStream
   -- and say whether a part was pulled. At the end of the source the run is
   -- closed and the result is 'False' from then on. When the source raises, the
   -- run is failed, the error is re-raised, and every later pull re-raises it.
+  , runTracked :: IORef Tracked
+  -- ^ The output and interrupt state, kept from the @values@ parts at the run's
+  -- own scope whether or not a @values@ projection is registered.
   }
+
+-- | The state kept from the @values@ parts at the run's own scope.
+data Tracked = Tracked
+  { trackedOutput :: Maybe Value
+  -- ^ The last whole-state snapshot seen.
+  , trackedInterrupts :: [Interrupt]
+  -- ^ The interrupts seen, in arrival order.
+  }
+
+-- | Pull until the source ends. A source error is re-raised by the pull.
+drive :: RunStream -> IO ()
+drive run = do
+  more <- runPull run
+  when more (drive run)
+
+-- | Drive the run to completion and return its final output: the last whole
+-- state of a @values@ part at the run's own scope, or 'Nothing' when there was
+-- none. Re-raises the error the run ended with.
+runOutput :: RunStream -> IO (Maybe Value)
+runOutput run = drive run *> (trackedOutput <$> readIORef (runTracked run))
+
+-- | Drive the run to completion and say whether it was interrupted. Re-raises
+-- the error the run ended with.
+runInterrupted :: RunStream -> IO Bool
+runInterrupted run = not . null <$> runInterrupts run
+
+-- | Drive the run to completion and return the interrupts it saw, in arrival
+-- order. Re-raises the error the run ended with.
+runInterrupts :: RunStream -> IO [Interrupt]
+runInterrupts run = drive run *> (trackedInterrupts <$> readIORef (runTracked run))
 
 -- | The projections of the run by key, as an immutable map: the extensions of
 -- the run.
@@ -72,13 +116,14 @@ newRunStream :: Namespace -> [TransformerFactory StreamMux] -> Stream StreamPart
 newRunStream scope factories source = do
   mux <- newStreamMux scope factories
   phase <- newIORef Running
-  let pull = pullOnce mux phase source
+  tracked <- newIORef (Tracked Nothing [])
+  let pull = pullOnce scope tracked mux phase source
   muxSetPump mux pull
-  pure RunStream {runMux = mux, runPull = pull}
+  pure RunStream {runMux = mux, runPull = pull, runTracked = tracked}
 
 -- | One pull: read at most one part from the source and route it.
-pullOnce :: StreamMux -> IORef Phase -> Stream StreamPart -> IO Bool
-pullOnce mux phase source = do
+pullOnce :: Namespace -> IORef Tracked -> StreamMux -> IORef Phase -> Stream StreamPart -> IO Bool
+pullOnce scope tracked mux phase source = do
   current <- readIORef phase
   case current of
     Ended -> pure False
@@ -95,6 +140,12 @@ pullOnce mux phase source = do
           muxClose mux
           pure False
         Right (Just part) -> do
+          case part of
+            StreamPart ns (PayloadValues state ints)
+              | ns == scope ->
+                  modifyIORef' tracked $ \t ->
+                    t {trackedOutput = Just state, trackedInterrupts = trackedInterrupts t <> ints}
+            _ -> pure ()
           ev <- convertToProtocolEvent part
           _ <- muxPush mux ev
           pure True

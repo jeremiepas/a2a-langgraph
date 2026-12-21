@@ -11,14 +11,14 @@ import LangGraph.Stream.Channel
 import LangGraph.Stream.Mux (muxRequestedModes)
 import LangGraph.Stream.Run
 import LangGraph.Stream.Source (Stream (..))
-import LangGraph.Stream.Transformers (valuesTransformer)
+import LangGraph.Stream.Transformers (messagesTransformer, valuesTransformer)
 import LangGraph.Stream.Types
   ( Namespace (..)
   , PartPayload (..)
   , ProtocolEvent (..)
   , StreamPart (..)
   )
-import LangGraph.Types (StreamMode (..))
+import LangGraph.Types (Interrupt (..), StreamMode (..))
 import Test.Hspec (Spec, describe, it, shouldBe)
 import qualified Data.Aeson as Aeson
 
@@ -86,6 +86,68 @@ spec = describe "LangGraph.Stream.Run" $ do
             Left (ErrorCall m) -> m
             Right _ -> "no error"
       (msg r1, msg r2) `shouldBe` ("boom", "boom")
+
+  describe "runOutput, runInterrupted and runInterrupts" $ do
+    let valuesPart ns v ints = StreamPart (Namespace ns) (PayloadValues v ints)
+        listSource parts = do
+          ref <- newIORef parts
+          pure . Stream $ do
+            left <- readIORef ref
+            case left of
+              [] -> pure Nothing
+              (p : ps) -> modifyIORef' ref (const ps) >> pure (Just p)
+        pause = Interrupt (Aeson.String "pause") Nothing Nothing
+
+    it "output drives the run to the last values state" $ do
+      source <-
+        listSource
+          [ valuesPart [] (Aeson.object ["value" Aeson..= ("xA" :: String)]) []
+          , valuesPart [] (Aeson.object ["value" Aeson..= ("xAB" :: String)]) []
+          ]
+      run <- newRunStream (Namespace []) [valuesTransformer] source
+      out <- runOutput run
+      out `shouldBe` Just (Aeson.object ["value" Aeson..= ("xAB" :: String)])
+
+    it "output works without the values projection" $ do
+      source <- listSource [valuesPart [] (Aeson.object ["v" Aeson..= ("final" :: String)]) []]
+      run <- newRunStream (Namespace []) [messagesTransformer] source
+      out <- runOutput run
+      (out, Map.member "values" (runExtensions run))
+        `shouldBe` (Just (Aeson.object ["v" Aeson..= ("final" :: String)]), False)
+
+    it "ignores values parts of a subgraph" $ do
+      source <-
+        listSource
+          [ valuesPart [] (Aeson.String "root") []
+          , valuesPart ["sub:1"] (Aeson.String "child") [pause]
+          ]
+      run <- newRunStream (Namespace []) [valuesTransformer] source
+      out <- runOutput run
+      flag <- runInterrupted run
+      (out, flag) `shouldBe` (Just (Aeson.String "root"), False)
+
+    it "lists the interrupts of the run" $ do
+      source <-
+        listSource
+          [ valuesPart [] (Aeson.String "s") [pause]
+          , valuesPart [] (Aeson.String "t") []
+          ]
+      run <- newRunStream (Namespace []) [valuesTransformer] source
+      flag <- runInterrupted run
+      ints <- runInterrupts run
+      (flag, ints) `shouldBe` (True, [pause])
+
+    it "re-raises the run error from every result" $ do
+      let source = Stream (throwIO (ErrorCall "boom"))
+      run <- newRunStream (Namespace []) [valuesTransformer] source
+      r1 <- try (runOutput run)
+      r2 <- try (runInterrupted run)
+      r3 <- try (runInterrupts run)
+      let msg :: Either ErrorCall a -> String
+          msg r = case r of
+            Left (ErrorCall m) -> m
+            Right _ -> "no error"
+      (msg r1, msg r2, msg r3) `shouldBe` ("boom", "boom", "boom")
 
   describe "runExtensions" $ do
     it "holds the projections of the registered transformers" $ do
