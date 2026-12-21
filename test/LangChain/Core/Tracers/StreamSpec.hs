@@ -1333,7 +1333,10 @@ spec = describe "LangChain.Core.Tracers.Stream" $ do
       contents <- mapM (\f -> (,) f <$> readFile f) files
       let definers kw = [f | (f, c) <- contents, any (defines kw) (lines c)]
           defines kw l = any (`isPrefixOf` l) ["data " ++ kw ++ " ", "newtype " ++ kw ++ " ", "type " ++ kw ++ " "] || l `elem` ["data " ++ kw, "newtype " ++ kw]
-      definers "Stream" `shouldBe` ["src/LangChain/Core/Tracers/Stream/Source.hs"]
+      -- The graph engine has its own pull stream in LangGraph.Stream.Source
+      -- (a2a-langgraph-streaming); the tracer stream stays defined once here.
+      filter ("src/LangChain/" `isPrefixOf`) (definers "Stream")
+        `shouldBe` ["src/LangChain/Core/Tracers/Stream/Source.hs"]
       definers "EventFilter" `shouldBe` ["src/LangChain/Core/Tracers/Stream/Filter.hs"]
   where
     haskellFiles dir = do
