@@ -13,9 +13,11 @@ import LangGraph.Stream.Channel
   , channelPending
   , channelPush
   , channelState
+  , channelTee
   , newChannel
   , StreamChannel
   )
+import LangGraph.Stream.Source (Stream (..), streamOfList, streamTee)
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
 
 -- | A channel of integers.
@@ -26,6 +28,10 @@ label :: ChannelState -> String
 label ChannelOpen = "open"
 label ChannelClosed = "closed"
 label (ChannelFailed e) = "failed:" <> show e
+
+-- | Read a stream until it ends.
+drainStream :: Stream a -> IO [a]
+drainStream s = streamNext s >>= maybe (pure []) (\x -> (x :) <$> drainStream s)
 
 spec :: Spec
 spec = describe "LangGraph.Stream.Channel" $ do
@@ -97,6 +103,34 @@ spec = describe "LangGraph.Stream.Channel" $ do
     case r of
       Left (ErrorCall m) -> m `shouldBe` "late error"
       Right _ -> expectationFailure "no error raised"
+
+  it "fan-out gives every branch the whole stream" $ do
+    ch <- newChannel "values" :: IO (StreamChannelInt)
+    branches <- channelTee 2 ch
+    mapM_ (channelPush ch) [0, 1, 2]
+    mapM drainStream branches >>= (`shouldBe` [[0, 1, 2], [0, 1, 2]])
+
+  it "a fan-out of zero fails" $ do
+    ch <- newChannel "values" :: IO (StreamChannelInt)
+    r <- try (channelTee 0 ch)
+    case r of
+      Left (ErrorCall _) -> pure ()
+      Right _ -> expectationFailure "fan-out of 0 succeeded"
+    -- the failed call leaves the channel unsubscribed
+    _ <- channelSubscribe ch
+    pure ()
+
+  it "streamTee of a plain stream gives every branch the whole stream" $ do
+    src <- streamOfList [0, 1, 2 :: Int]
+    branches <- streamTee 2 src
+    mapM drainStream branches >>= (`shouldBe` [[0, 1, 2], [0, 1, 2]])
+
+  it "streamTee of zero branches fails" $ do
+    src <- streamOfList [0 :: Int]
+    r <- try (streamTee 0 src)
+    case r of
+      Left (ErrorCall _) -> pure ()
+      Right _ -> expectationFailure "fan-out of 0 succeeded"
 
   it "a closed channel reports the closed state" $ do
     ch <- newChannel "values" :: IO (StreamChannelInt)

@@ -24,6 +24,7 @@ module LangGraph.Stream.Channel
   , channelPending
   , channelPush
   , channelSubscribe
+  , channelTee
   , channelDrain
   , channelClose
   , channelFail
@@ -38,11 +39,12 @@ import Control.Concurrent.STM
   , throwSTM
   , writeTVar
   )
-import Control.Exception (Exception, SomeException)
+import Control.Exception (ErrorCall (..), Exception, SomeException, throwIO)
 import Data.Foldable (toList)
 import Data.Sequence (Seq, (|>))
 import qualified Data.Sequence as Seq
 import Data.Text (Text)
+import LangGraph.Stream.Source (Stream (..), streamTee)
 
 -- | The lifecycle of a channel: it is open until it is closed or failed, and
 -- it never leaves a closed or failed state.
@@ -142,6 +144,23 @@ channelSubscribe ch = do
             ChannelOpen -> pure ChannelEmpty
             ChannelClosed -> pure ChannelEnded
             ChannelFailed e -> throwSTM e
+
+-- | Fan the channel out into @n@ independent streams, each receiving every item
+-- in push order. The call subscribes the channel, so it raises
+-- 'ChannelAlreadySubscribed' when a subscriber exists, and only items pushed
+-- afterwards are seen. A read yields 'Nothing' when no item is queued; a later
+-- read may yield items pushed since. A count below one raises an 'ErrorCall'
+-- before any subscription is made.
+channelTee :: Int -> StreamChannel a -> IO [Stream a]
+channelTee n ch
+  | n < 1 = throwIO (ErrorCall "channelTee: the branch count must be at least 1")
+  | otherwise = do
+      pull <- channelSubscribe ch
+      streamTee n . Stream $ do
+        r <- pull
+        pure $ case r of
+          ChannelItem x -> Just x
+          _ -> Nothing
 
 -- | Take every queued item without waiting, in push order, and leave the queue
 -- empty so that consumed items are not retained.
