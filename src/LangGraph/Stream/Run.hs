@@ -20,13 +20,17 @@ module LangGraph.Stream.Run
   , runOutput
   , runInterrupted
   , runInterrupts
+  , ProjectionError (..)
+  , lookupProjection
   ) where
 
-import Control.Exception (SomeException, throwIO, try)
+import Control.Exception (Exception, SomeException, throwIO, try)
 import Control.Monad (when)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map (Map)
+import qualified Data.Map as Map
 import Data.Text (Text)
+import Data.Typeable (Typeable)
 import LangGraph.Stream.Channel (StreamChannel)
 import LangGraph.Stream.Mux
   ( Projection
@@ -39,6 +43,7 @@ import LangGraph.Stream.Mux
   , muxPush
   , muxSetPump
   , newStreamMux
+  , projectionChannel
   )
 import LangGraph.Stream.Source (Stream (..))
 import LangGraph.Stream.Types
@@ -107,6 +112,30 @@ runExtensions = muxProjections . runMux
 -- | The main event log of the run, numbered by the root multiplexer.
 runEvents :: RunStream -> StreamChannel ProtocolEvent
 runEvents = muxLog . runMux
+
+-- | A failed projection lookup.
+data ProjectionError
+  = -- | No transformer contributed the projection: the asked name, then the
+    -- registered projection names.
+    MissingProjection Text [Text]
+  | -- | The projection exists but holds items of another type than the one asked.
+    ProjectionTypeMismatch Text
+  deriving stock (Eq, Show)
+
+instance Exception ProjectionError
+
+-- | Find a projection by name at the item type @a@. The same channel is
+-- reachable through 'runExtensions' under that name, so a native key
+-- contributed by any transformer resolves here. Fails with
+-- 'MissingProjection', listing the registered names, when the name is absent,
+-- and with 'ProjectionTypeMismatch' when the item type differs.
+lookupProjection :: Typeable a => Text -> RunStream -> IO (StreamChannel a)
+lookupProjection name run =
+  case Map.lookup name registered of
+    Nothing -> throwIO (MissingProjection name (Map.keys registered))
+    Just p -> maybe (throwIO (ProjectionTypeMismatch name)) pure (projectionChannel p)
+  where
+    registered = runExtensions run
 
 -- | Build the run stream of a source of parts. The multiplexer is built at the
 -- given scope from the transformer factories and its pump is the pull action, so
