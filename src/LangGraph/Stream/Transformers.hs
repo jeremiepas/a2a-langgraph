@@ -17,6 +17,9 @@ module LangGraph.Stream.Transformers
   , valuesTransformer
   , updatesTransformer
   , customTransformer
+  , checkpointsTransformer
+  , debugTransformer
+  , tasksTransformer
   ) where
 
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
@@ -121,3 +124,56 @@ customTransformer (Namespace scope) = do
       , stInit = pure (Map.singleton "custom" (Projection ch))
       , stProcess = process
       }
+
+-- | Build a transformer that captures one mode at the run's own scope and
+-- pushes the payload picked by @select@ on a projection of the same name.
+scopedValueTransformer
+  :: Text
+  -> StreamMode
+  -> (PartPayload -> Maybe Value)
+  -> TransformerFactory mux
+scopedValueTransformer name mode select (Namespace scope) = do
+  ch <- newChannel name :: IO (StreamChannel Value)
+  let process ev = do
+        case (eventData ev, eventNamespace ev == scope) of
+          (EventPart p, True) | Just v <- select p -> channelPush ch v
+          _ -> pure ()
+        pure True
+  pure
+    (baseTransformer name)
+      { stModes = [mode]
+      , stNative = True
+      , stInit = pure (Map.singleton name (Projection ch))
+      , stProcess = process
+      }
+
+-- | The @checkpoints@ transformer for a scope. It captures only @checkpoints@
+-- parts whose namespace equals the scope and pushes each state-snapshot payload
+-- (@config@, @metadata@, @values@, @next@, @parent_config@, @tasks@). The
+-- projection always exists; it stays empty when the graph has no checkpointer,
+-- because the loop then emits no @checkpoints@ part.
+checkpointsTransformer :: TransformerFactory mux
+checkpointsTransformer =
+  scopedValueTransformer "checkpoints" StreamCheckpoints $ \p -> case p of
+    PayloadCheckpoints v -> Just v
+    _ -> Nothing
+
+-- | The @debug@ transformer for a scope. It captures only @debug@ parts whose
+-- namespace equals the scope and pushes each step envelope (@step@,
+-- @timestamp@, a @type@ among @checkpoint@, @task@ and @task_result@, and the
+-- matching @payload@).
+debugTransformer :: TransformerFactory mux
+debugTransformer =
+  scopedValueTransformer "debug" StreamDebug $ \p -> case p of
+    PayloadDebug v -> Just v
+    _ -> Nothing
+
+-- | The @tasks@ transformer for a scope. It captures only @tasks@ parts whose
+-- namespace equals the scope and pushes each task start payload (@id@, @name@,
+-- @input@, @triggers@) and task result payload (@id@, @name@, @error@,
+-- @interrupts@, @result@).
+tasksTransformer :: TransformerFactory mux
+tasksTransformer =
+  scopedValueTransformer "tasks" StreamTasks $ \p -> case p of
+    PayloadTasks v -> Just v
+    _ -> Nothing
