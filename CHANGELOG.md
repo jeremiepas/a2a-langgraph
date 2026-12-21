@@ -8,6 +8,7 @@ breaks, `C` when something is added and `D` for a fix.
 
 - Add the task planner, the superstep loop, interrupts, replay and the state operations (`LangGraph.Pregel.*`).
 - Pause the step of the runner when a task fails with an empty `GraphInterrupt`, as a breakpoint inside a subgraph does.
+- Add the stream modes and the stream transformers (`LangGraph.Stream.*`, `LangGraph.Prebuilt.ToolCall`).
 
 ## 0.1.1.0
 
