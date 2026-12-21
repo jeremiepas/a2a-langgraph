@@ -15,10 +15,13 @@ module LangGraph.Stream.Transformers
   ( ValuesTracker (..)
   , newValuesTransformer
   , valuesTransformer
+  , updatesTransformer
+  , customTransformer
   ) where
 
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map as Map
+import Data.Text (Text)
 import LangGraph.Stream.Channel (StreamChannel, channelPush, newChannel)
 import LangGraph.Stream.Mux
   ( Projection (..)
@@ -80,3 +83,41 @@ newValuesTransformer (Namespace scope) = do
 -- | The @values@ transformer as a factory for the multiplexer.
 valuesTransformer :: TransformerFactory mux
 valuesTransformer scope = snd <$> newValuesTransformer scope
+
+-- | The @updates@ transformer for a scope. It captures only @updates@ parts
+-- whose namespace equals the scope, pushes each node-name-to-update map on the
+-- @updates@ projection, and keeps every event in the main log.
+updatesTransformer :: TransformerFactory mux
+updatesTransformer (Namespace scope) = do
+  ch <- newChannel "updates" :: IO (StreamChannel (Map.Map Text Value))
+  let process ev = do
+        case (eventData ev, eventNamespace ev == scope) of
+          (EventPart (PayloadUpdates upd), True) -> channelPush ch upd
+          _ -> pure ()
+        pure True
+  pure
+    (baseTransformer "updates")
+      { stModes = [StreamUpdates]
+      , stNative = True
+      , stInit = pure (Map.singleton "updates" (Projection ch))
+      , stProcess = process
+      }
+
+-- | The @custom@ transformer for a scope. It captures only @custom@ parts whose
+-- namespace equals the scope, pushes the payload unchanged whatever its JSON
+-- type, and keeps every event in the main log.
+customTransformer :: TransformerFactory mux
+customTransformer (Namespace scope) = do
+  ch <- newChannel "custom" :: IO (StreamChannel Value)
+  let process ev = do
+        case (eventData ev, eventNamespace ev == scope) of
+          (EventPart (PayloadCustom v), True) -> channelPush ch v
+          _ -> pure ()
+        pure True
+  pure
+    (baseTransformer "custom")
+      { stModes = [StreamCustom]
+      , stNative = True
+      , stInit = pure (Map.singleton "custom" (Projection ch))
+      , stProcess = process
+      }
