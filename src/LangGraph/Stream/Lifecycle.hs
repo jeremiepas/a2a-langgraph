@@ -161,13 +161,15 @@ noteTaskNamespace st agent ns
 
 -- | The terminal status of a subgraph for a run error: a graph interrupt is
 -- 'SubgraphInterrupted', a drained run is 'SubgraphDrained' with no error text,
--- and any other error is 'SubgraphFailed' with its text.
+-- and any other error is 'SubgraphFailed' with its text. The display newline
+-- that 'displayException' appends is dropped so the error text has no trailing
+-- whitespace when embedded in structured payloads.
 statusFromException :: SomeException -> (SubgraphStatus, Maybe Text)
 statusFromException e = case (fromException e, fromException e) of
   (Just (GraphInterrupt _), _) -> (SubgraphInterrupted, Nothing)
   (_, Just (GraphError (GraphInterrupt _))) -> (SubgraphInterrupted, Nothing)
   (_, Just (GraphDrained _)) -> (SubgraphDrained, Nothing)
-  _ -> (SubgraphFailed, Just (T.pack (displayException e)))
+  _ -> (SubgraphFailed, Just (T.dropWhileEnd (== '\n') (T.pack (displayException e))))
 
 -- | The terminal status carried by a parent task result: interrupts win over an
 -- error, an error gives 'SubgraphFailed' with its text, and otherwise the

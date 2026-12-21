@@ -7,7 +7,7 @@ import Data.Aeson (Value, object, (.=))
 import qualified Data.Map as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
-import LangGraph.Errors (LangGraphError (..))
+import LangGraph.Errors (GraphError (GraphInterrupt), LangGraphError (..))
 import LangGraph.Stream.Channel (channelDrain, channelSubscribe)
 import LangGraph.Stream.Lifecycle
   ( LifecycleCause (..)
@@ -19,6 +19,7 @@ import LangGraph.Stream.Lifecycle
   , newTasksState
   , noteTaskNamespace
   , parseNsSegment
+  , statusFromException
   , subgraphError
   , subgraphExtensions
   , subgraphGraphName
@@ -32,6 +33,7 @@ import LangGraph.Stream.Mux
   , StreamError (..)
   , StreamMux
   , StreamTransformer (..)
+  , TransformerFactory
   , baseTransformer
   , muxClose
   , muxFail
@@ -44,10 +46,15 @@ import LangGraph.Stream.Mux
   , newStreamMuxFromTransformers
   , projectionChannel
   )
+import LangGraph.Stream.Transformers
+  ( tasksTransformer
+  )
 import LangGraph.Stream.Types
-  ( Namespace (..)
+  ( EventMethod (..)
+  , eventMethodName
+  , Namespace (..)
   , PartPayload (..)
-  , ProtocolEvent
+  , ProtocolEvent (..)
   , StreamPart (..)
   , convertToProtocolEvent
   )
@@ -64,6 +71,15 @@ setup = do
   _ <- channelSubscribe ch
   _ <- channelSubscribe (muxLog mux)
   pure (mux, channelDrain ch, channelDrain (muxLog mux))
+
+-- | A root multiplexer with a single @factory@ on its main log and a pull on it.
+-- Used to prove the log retention contract on its own: a @tasks@ event stays
+-- when every transformer keeps it and is removed when one drops it.
+setupLog :: TransformerFactory StreamMux -> IO (StreamMux, IO [ProtocolEvent])
+setupLog factory = do
+  mux <- newStreamMux (Namespace []) [factory]
+  _ <- channelSubscribe (muxLog mux)
+  pure (mux, channelDrain (muxLog mux))
 
 taskEvent :: [Text] -> Value -> IO ProtocolEvent
 taskEvent ns v = convertToProtocolEvent (StreamPart (Namespace ns) (PayloadTasks v))
@@ -88,6 +104,19 @@ setupSub = do
   mux <- newStreamMux (Namespace []) [subgraphTransformer]
   mapM_ (`stBind` mux) (muxTransformers mux)
   (,) mux <$> subgraphsPull (muxProjections mux)
+
+-- | A root multiplexer with the lifecycle and the subgraph transformers, bound
+-- to it, and pulls on both projections: statuses and handles of the same input.
+setupBoth :: IO (StreamMux, IO [LifecyclePayload], IO [SubgraphRunStream])
+setupBoth = do
+  mux <- newStreamMux (Namespace []) [lifecycleTransformer, subgraphTransformer]
+  mapM_ (`stBind` mux) (muxTransformers mux)
+  ch <- case Map.lookup "lifecycle" (muxProjections mux) >>= projectionChannel of
+    Just c -> pure c
+    Nothing -> fail "no lifecycle projection"
+  handles <- subgraphsPull (muxProjections mux)
+  _ <- channelSubscribe ch
+  pure (mux, channelDrain ch, handles)
 
 -- | Subscribe to the @subgraphs@ projection of a map of projections.
 subgraphsPull :: Map.Map Text Projection -> IO (IO [SubgraphRunStream])
@@ -129,6 +158,12 @@ spec = describe "LangGraph.Stream.Lifecycle" $ do
     open <- readIORef (tsOpen st)
     Set.member ["agent"] seen `shouldBe` True
     Map.member ["agent"] open `shouldBe` False
+
+  describe "statusFromException" $ do
+    it "maps a bare interrupt to interrupted without an error text" $ do
+      statusFromException (toException (GraphInterrupt [])) `shouldBe` (SubgraphInterrupted, Nothing)
+    it "maps a wrapped interrupt to interrupted without an error text" $ do
+      statusFromException (toException (GraphError (GraphInterrupt []))) `shouldBe` (SubgraphInterrupted, Nothing)
 
   describe "lifecycleTransformer" $ do
     it "the started cause is the tool call when the namespace names a subagent" $ do
@@ -215,6 +250,20 @@ spec = describe "LangGraph.Stream.Lifecycle" $ do
       ps <- pulls
       (events ps, lifecycleError (ps !! 1)) `shouldBe` ([SubgraphStarted, SubgraphDrained], Nothing)
 
+    it "a bare interrupt ends open namespaces as interrupted without an error text" $ do
+      (mux, pulls, _) <- setup
+      pushTask mux ["agent:abc"] (started "t1")
+      muxFail mux (toException (GraphInterrupt []))
+      ps <- pulls
+      (events ps, lifecycleError (ps !! 1)) `shouldBe` ([SubgraphStarted, SubgraphInterrupted], Nothing)
+
+    it "a wrapped interrupt ends open namespaces as interrupted without an error text" $ do
+      (mux, pulls, _) <- setup
+      pushTask mux ["agent:abc"] (started "t1")
+      muxFail mux (toException (GraphError (GraphInterrupt [])))
+      ps <- pulls
+      (events ps, lifecycleError (ps !! 1)) `shouldBe` ([SubgraphStarted, SubgraphInterrupted], Nothing)
+
     it "a failed run ends open namespaces as failed with the error text" $ do
       (mux, pulls, _) <- setup
       pushTask mux ["agent:abc"] (started "t1")
@@ -274,6 +323,52 @@ spec = describe "LangGraph.Stream.Lifecycle" $ do
       mapM subgraphStatus hs >>= (`shouldBe` [SubgraphFailed])
       mapM subgraphError hs >>= (`shouldBe` [Just "boom"])
 
+    it "a bare interrupt sets the status of the open handles" $ do
+      (mux, pulls) <- setupSub
+      pushTask mux ["agent:abc"] (started "abc")
+      muxFail mux (toException (GraphInterrupt []))
+      hs <- pulls
+      mapM subgraphStatus hs >>= (`shouldBe` [SubgraphInterrupted])
+      mapM subgraphError hs >>= (`shouldBe` [Nothing])
+
+    it "a drained run sets the status of the open handles" $ do
+      (mux, pulls) <- setupSub
+      pushTask mux ["agent:abc"] (started "abc")
+      muxFail mux (toException (GraphDrained "sigterm"))
+      hs <- pulls
+      mapM subgraphStatus hs >>= (`shouldBe` [SubgraphDrained])
+      mapM subgraphError hs >>= (`shouldBe` [Nothing])
+
+  describe "the lifecycle payloads agree with the subgraph handles" $ do
+    it "a started and completed run produces both terminal events and a completed handle" $ do
+      (mux, pulls, handles) <- setupBoth
+      pushTask mux ["agent:abc"] (started "abc")
+      pushTask mux [] (finished "abc" Aeson.Null [])
+      ps <- pulls
+      hs <- handles
+      events ps `shouldBe` [SubgraphStarted, SubgraphCompleted]
+      mapM subgraphStatus hs >>= (`shouldBe` [SubgraphCompleted])
+      mapM subgraphError hs >>= (`shouldBe` [Nothing])
+
+    it "a bare interrupt produces interrupted events and interrupted handles without an error" $ do
+      (mux, pulls, handles) <- setupBoth
+      pushTask mux ["agent:abc"] (started "abc")
+      muxFail mux (toException (GraphInterrupt []))
+      ps <- pulls
+      hs <- handles
+      events ps `shouldBe` [SubgraphStarted, SubgraphInterrupted]
+      mapM subgraphStatus hs >>= (`shouldBe` [SubgraphInterrupted])
+      mapM subgraphError hs >>= (`shouldBe` [Nothing])
+
+    it "finalizing closes every open namespace and handle as completed" $ do
+      (mux, pulls, handles) <- setupBoth
+      pushTask mux ["agent:abc"] (started "abc")
+      muxClose mux
+      ps <- pulls
+      hs <- handles
+      events ps `shouldBe` [SubgraphStarted, SubgraphCompleted]
+      mapM subgraphStatus hs >>= (`shouldBe` [SubgraphCompleted])
+
     it "the child gets fresh transformer instances from the factories" $ do
       built <- newIORef (0 :: Int)
       let counter _ = modifyIORef' built (+ 1) >> pure (baseTransformer "counter")
@@ -294,3 +389,18 @@ spec = describe "LangGraph.Stream.Lifecycle" $ do
       muxMakeChild mux (Namespace ["agent:abc"]) `shouldThrow` (== ChildMuxNeedsFactories)
       pushTask mux ["agent:abc"] (started "abc")
       map subgraphPath <$> pulls >>= (`shouldBe` [])
+
+    it "keeps the tasks events in the main log" $ do
+      (mux, logged) <- setupLog subgraphTransformer
+      pushTask mux ["agent:abc"] (started "abc")
+      evs <- logged
+      length evs `shouldBe` 1
+      eventMethodName (eventMethod (evs !! 0)) `shouldBe` "tasks"
+
+  describe "tasksTransformer" $ do
+    it "keeps the tasks events in the main log" $ do
+      (mux, logged) <- setupLog tasksTransformer
+      pushTask mux ["agent:abc"] (started "abc")
+      evs <- logged
+      length evs `shouldBe` 1
+      eventMethodName (eventMethod (evs !! 0)) `shouldBe` "tasks"

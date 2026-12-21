@@ -151,6 +151,7 @@ import LangGraph.Pregel.WriteSpec qualified as PregelWriteSpec
 import LangGraph.Retry.RetrySpec qualified as RetrySpec
 import LangGraph.ScratchpadSpec qualified as ScratchpadSpec
 import LangGraph.Stream.MuxSpec qualified as StreamMuxSpec
+import LangGraph.Stream.LifecycleSpec qualified as LifecycleSpec
 import LangGraph.Stream.TransformersSpec qualified as StreamTransformersSpec
 import LangGraph.Store.BaseStoreSpec qualified as BaseStoreSpec
 import LangGraph.Store.EmbedSpec qualified as EmbedSpec
@@ -258,6 +259,7 @@ main = hspec $ do
   StreamModelSpec.spec
   StreamUmbrellaSpec.spec
   StreamSpec.spec
+  LifecycleSpec.spec
   CacheKeySpec.spec
   MemoryCacheSpec.spec
   SqliteCacheSpec.spec
