@@ -23,8 +23,8 @@ import LangGraph.Stream.Mux
   , projectionChannel
   )
 import LangGraph.Stream.Run
-import LangGraph.Stream.Source (Stream (..))
-import LangGraph.Stream.Transformers (messagesTransformer, valuesTransformer)
+import LangGraph.Stream.Source (Stream (..), streamOfList)
+import LangGraph.Stream.Transformers (MessageStream, messagesTransformer, valuesTransformer)
 import LangGraph.Stream.Types
   ( EventData (..)
   , Namespace (..)
@@ -32,7 +32,7 @@ import LangGraph.Stream.Types
   , ProtocolEvent (..)
   , StreamPart (..)
   )
-import LangGraph.Types (Interrupt (..), StreamMode (..))
+import LangGraph.Types (Interrupt (..), StreamMode (..), Value)
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
 import qualified Data.Aeson as Aeson
 
@@ -302,6 +302,63 @@ spec = describe "LangGraph.Stream.Run" $ do
             Left (ErrorCall m) -> m
             Right _ -> "no error"
       (i1, i2, msg) `shouldBe` (Just ("alpha", "a1" :: Text), Just ("beta", "b1"), "late error")
+
+  describe "runAbort and withRunStream" $ do
+    it "abort is idempotent, closes the source and ends the raw log" $ do
+      closes <- newIORef (0 :: Int)
+      (_, source) <- countingSource 3
+      run <- newRunStreamClosing (Namespace []) [valuesTransformer] (modifyIORef' closes (+ 1)) source
+      pull <- channelSubscribe (runEvents run)
+      runAbort run
+      runAbort run
+      end <- pull
+      more <- runPull run
+      n <- readIORef closes
+      (end, more, n) `shouldBe` (ChannelEnded, False, 1)
+
+    it "closes the multiplexer projections" $ do
+      (_, source) <- countingSource 1
+      run <- newRunStream (Namespace []) [valuesTransformer] source
+      ch <- lookupProjection "values" run :: IO (StreamChannel Value)
+      pull <- channelSubscribe ch
+      runAbort run
+      end <- pull
+      end `shouldBe` ChannelEnded
+
+    it "does not close the source of a run that already ended" $ do
+      closes <- newIORef (0 :: Int)
+      (_, source) <- countingSource 1
+      run <- newRunStreamClosing (Namespace []) [valuesTransformer] (modifyIORef' closes (+ 1)) source
+      _ <- runOutput run
+      runAbort run
+      readIORef closes >>= (`shouldBe` 0)
+
+    it "leaving the scope aborts the run, even on an exception" $ do
+      closes <- newIORef (0 :: Int)
+      (_, source) <- countingSource 3
+      run <- newRunStreamClosing (Namespace []) [valuesTransformer] (modifyIORef' closes (+ 1)) source
+      r <- try (withRunStream (pure run) (\_ -> throwIO (ErrorCall "inside")))
+      pull <- channelSubscribe (runEvents run)
+      end <- pull
+      n <- readIORef closes
+      (either (\(ErrorCall m) -> m) (const "no error") r, end, n)
+        `shouldBe` ("inside", ChannelEnded, 1)
+
+    it "an unsubscribed values or messages projection holds nothing after the output" $ do
+      source <-
+        streamOfList
+          [ StreamPart (Namespace []) (PayloadValues Aeson.Null [])
+          , StreamPart (Namespace []) (PayloadValues (Aeson.String "end") [])
+          ]
+      run <- newRunStream (Namespace []) [valuesTransformer, messagesTransformer] source
+      out <- runOutput run
+      vals <- lookupProjection "values" run :: IO (StreamChannel Value)
+      msgs <- lookupProjection "messages" run :: IO (StreamChannel MessageStream)
+      pending <- sequence [channelPending vals, channelPending msgs]
+      -- No subscriber exists, so both can still be subscribed.
+      _ <- channelSubscribe vals
+      _ <- channelSubscribe msgs
+      (out, pending) `shouldBe` (Just (Aeson.String "end"), [0, 0])
 
   describe "runExtensions" $ do
     it "holds the projections of the registered transformers" $ do

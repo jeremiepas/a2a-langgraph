@@ -13,7 +13,10 @@
 module LangGraph.Stream.Run
   ( RunStream
   , newRunStream
+  , newRunStreamClosing
+  , withRunStream
   , runMux
+  , runAbort
   , runPull
   , runExtensions
   , runEvents
@@ -26,7 +29,7 @@ module LangGraph.Stream.Run
   ) where
 
 import Control.Applicative ((<|>))
-import Control.Exception (Exception, SomeException, onException, throwIO, try)
+import Control.Exception (Exception, SomeException, bracket, finally, onException, throwIO, try)
 import Control.Monad (when)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sortOn)
@@ -77,6 +80,10 @@ data RunStream = RunStream
   -- and say whether a part was pulled. At the end of the source the run is
   -- closed and the result is 'False' from then on. When the source raises, the
   -- run is failed, the error is re-raised, and every later pull re-raises it.
+  , runAbort :: IO ()
+  -- ^ Abort the run: idempotent, closes the graph source, the multiplexer, every
+  -- projection and the raw log. After it the raw log ends and a pull returns
+  -- 'False'. Leaving 'withRunStream' calls it.
   , runTracked :: IORef Tracked
   -- ^ The output and interrupt state, kept from the @values@ parts at the run's
   -- own scope whether or not a @values@ projection is registered.
@@ -211,13 +218,36 @@ interleave names run = do
 -- a child multiplexer advances the same source. Building pulls nothing: the
 -- source is read only when a consumer calls 'runPull'.
 newRunStream :: Namespace -> [TransformerFactory StreamMux] -> Stream StreamPart -> IO RunStream
-newRunStream scope factories source = do
+newRunStream scope factories = newRunStreamClosing scope factories (pure ())
+
+-- | Like 'newRunStream', with the action that closes the graph source. The
+-- action is run once, by 'runAbort', when the run is aborted before it ended.
+newRunStreamClosing
+  :: Namespace -> [TransformerFactory StreamMux] -> IO () -> Stream StreamPart -> IO RunStream
+newRunStreamClosing scope factories closeSource source = do
   mux <- newStreamMux scope factories
   phase <- newIORef Running
   tracked <- newIORef (Tracked Nothing [])
   let pull = pullOnce scope tracked mux phase source
   muxSetPump mux pull
-  pure RunStream {runMux = mux, runPull = pull, runTracked = tracked}
+  pure RunStream {runMux = mux, runPull = pull, runTracked = tracked, runAbort = abortRun mux phase closeSource}
+
+-- | Abort a run still running: mark it ended, close the source, then close the
+-- multiplexer, whatever the source close does. A run that already ended or
+-- failed, or was already aborted, is left alone.
+abortRun :: StreamMux -> IORef Phase -> IO () -> IO ()
+abortRun mux phase closeSource = do
+  current <- readIORef phase
+  case current of
+    Running -> do
+      writeIORef phase Ended
+      closeSource `finally` muxClose mux
+    _ -> pure ()
+
+-- | Run an action with a run stream and abort the run when the action leaves,
+-- normally or by an exception.
+withRunStream :: IO RunStream -> (RunStream -> IO a) -> IO a
+withRunStream acquire = bracket acquire runAbort
 
 -- | One pull: read at most one part from the source and route it.
 pullOnce :: Namespace -> IORef Tracked -> StreamMux -> IORef Phase -> Stream StreamPart -> IO Bool
