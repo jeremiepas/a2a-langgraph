@@ -24,6 +24,7 @@ module LangGraph.Stream.Mux
   , muxTransformers
   , muxProjections
   , muxOwnerOf
+  , muxPush
   ) where
 
 import Control.Exception (Exception, SomeException, throwIO)
@@ -137,6 +138,17 @@ newStreamMux scope factories = do
       case Map.lookup key owners of
         Just first -> throwIO (DuplicateProjection key (stName first) (stName tr))
         Nothing -> pure (Map.insert key projection projections, Map.insert key tr owners)
+
+-- | Route one event through every transformer in registration order. Every
+-- transformer sees the event, whatever a preceding one returned, so the side
+-- effects already produced are kept. The result says whether the event stays in
+-- the main log: 'False' as soon as one transformer rejected it.
+muxPush :: StreamMux -> ProtocolEvent -> IO Bool
+muxPush mux ev = foldM step True (muxTransformers mux)
+  where
+    step kept tr = do
+      accepted <- stProcess tr ev
+      pure (kept && accepted)
 
 -- | A transformer with no mode, no projection, an accepting process step and
 -- no-op finalizer, fail hook and bind, in the default lane and not native.

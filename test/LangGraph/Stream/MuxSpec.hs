@@ -85,6 +85,27 @@ spec = describe "LangGraph.Stream.Mux" $ do
         Left e -> e `shouldBe` DuplicateProjection "values" "first" "second"
         Right _ -> expectationFailure "expected DuplicateProjection"
 
+  describe "muxPush" $ do
+    let probe seen name verdict = \_ ->
+          pure (baseTransformer name) {stProcess = \_ -> modifyIORef' seen (<> [name]) >> pure verdict}
+    it "keeps the event when every transformer accepts it" $ do
+      seen <- newIORef ([] :: [Text])
+      mux <- newStreamMux (Namespace []) [probe seen "a" True, probe seen "b" True]
+      ev <- convertToProtocolEvent (StreamPart (Namespace []) (PayloadValues Aeson.Null []))
+      kept <- muxPush mux ev
+      kept `shouldBe` True
+      readIORef seen >>= (`shouldBe` ["a", "b"])
+    it "suppresses the event but still reaches every transformer after a rejection" $ do
+      seen <- newIORef ([] :: [Text])
+      mux <-
+        newStreamMux
+          (Namespace [])
+          [probe seen "a" True, probe seen "b" False, probe seen "c" True]
+      ev <- convertToProtocolEvent (StreamPart (Namespace []) (PayloadValues Aeson.Null []))
+      kept <- muxPush mux ev
+      kept `shouldBe` False
+      readIORef seen >>= (`shouldBe` ["a", "b", "c"])
+
   describe "Projection" $ do
     it "recovers its channel at the right item type only" $ do
       ch <- newChannel "marker" :: IO (StreamChannel Text)
