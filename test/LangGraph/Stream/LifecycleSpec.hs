@@ -5,6 +5,7 @@ import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Aeson as Aeson
 import Data.Aeson (Value, object, (.=))
 import qualified Data.Map as Map
+import qualified Data.Set as Set
 import Data.Text (Text)
 import LangGraph.Errors (LangGraphError (..))
 import LangGraph.Stream.Channel (channelDrain, channelSubscribe)
@@ -13,6 +14,7 @@ import LangGraph.Stream.Lifecycle
   , LifecyclePayload (..)
   , SubgraphRunStream
   , SubgraphStatus (..)
+  , TasksState (..)
   , lifecycleTransformer
   , newTasksState
   , noteTaskNamespace
@@ -123,6 +125,10 @@ spec = describe "LangGraph.Stream.Lifecycle" $ do
     st <- newTasksState
     p <- noteTaskNamespace st Nothing ["agent"]
     p `shouldBe` Nothing
+    seen <- readIORef (tsSeen st)
+    open <- readIORef (tsOpen st)
+    Set.member ["agent"] seen `shouldBe` True
+    Map.member ["agent"] open `shouldBe` False
 
   describe "lifecycleTransformer" $ do
     it "the started cause is the tool call when the namespace names a subagent" $ do
