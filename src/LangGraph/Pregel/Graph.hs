@@ -141,7 +141,7 @@ import LangGraph.Pregel.Loop
   , loopTasks
   , savedSends
   , tick
-  , withLoop
+  , withLoopLoaded
   )
 import LangGraph.Pregel.Executor (withBackgroundExecutor)
 import LangGraph.Pregel.Node (NodeResult (NodeUpdate))
@@ -236,13 +236,20 @@ subgraphNamespace taskNs name n
 -- through @CONFIG_KEY_RESUMING@. A child paused on a question is given the answer of the caller: the
 -- answers by interrupt identifier that are its own, otherwise the plain answer, which the parent
 -- gives once.
+--
+-- The child decides from the checkpoint it loads: on a replay, the one it had before the replayed
+-- point (an empty start when a first visit finds none), otherwise its latest. A pause is always
+-- thrown, so 'invokeInterrupts' of the result is always empty.
 runSubgraph :: Pregel -> NodeContext -> LoopInput -> IO InvokeResult
 runSubgraph sub context input0 = do
   config <- nodeSubgraphConfig context
-  found <- saverGetTuple (nodeSaver context) config
-  let stored = case found of
-        Right (Just t) -> Just (fromMaybe [] (tuplePendingWrites t))
-        _ -> Nothing
+  -- the checkpoint the child decides from is the one it loads: on a replay, the one it had before
+  -- the replayed point (none on a first visit that finds nothing), otherwise its latest
+  found <- case nodeReplay context of
+    Just replay -> replayCheckpoint replay (nodeSaver context) config
+    Nothing -> saverGetTuple (nodeSaver context) config
+  chosen <- either (throwIO . LoopSaverFailed) pure found
+  let stored = fmap (fromMaybe [] . tuplePendingWrites) chosen
       waiting = maybe False (any ((== interruptChannel) . pendingChannel)) stored
       ownIds = maybe Set.empty interruptIdsOf stored
       ownAnswers = Map.filterWithKey (\i _ -> i `Set.member` ownIds) (nodeResumeById context)
@@ -263,6 +270,7 @@ runSubgraph sub context input0 = do
           , invokeRunId = Nothing
           , invokeReplay = nodeReplay context
           , invokeNested = True
+          , invokeChosen = Just chosen
           }
   (output, _, _) <-
     runGraphIn (nodeStream context) sub {pregelSaver = nodeSaver context} childOptions input
@@ -346,6 +354,10 @@ data InvokeOptions = InvokeOptions
   , -- | Whether the run is the nested loop of a subgraph. A nested run does not suppress the pause
     -- it meets, a question or a breakpoint: it is thrown to the node of the parent that runs it.
     invokeNested :: Bool
+  , -- | The checkpoint a subgraph starts from, already chosen by the node that runs it: @Just
+    -- (Just t)@ loads @t@, @Just Nothing@ starts from an empty checkpoint, and 'Nothing' lets the run
+    -- choose from its configuration and replay state.
+    invokeChosen :: Maybe (Maybe (CheckpointTuple Value))
   }
 
 -- | The default options for a thread: mode @values@, a recursion limit of @25@, durability @sync@
@@ -361,6 +373,7 @@ defaultInvokeOptions config =
     , invokeCache = Nothing
     , invokeReplay = Nothing
     , invokeNested = False
+    , invokeChosen = Nothing
     }
 
 -- | The result of an invocation.
@@ -454,14 +467,15 @@ runGraph graph options modes = runGraphIn (StreamLink [] modes (\_ _ _ -> pure (
 runGraphIn :: StreamLink -> Pregel -> InvokeOptions -> LoopInput -> IO (Value, [(StreamMode, Value)], [Interrupt])
 runGraphIn link graph options input = do
   -- a subgraph of a replayed run loads the checkpoint it had before the replayed point
-  (config0, fromReplay) <- case invokeReplay options of
-    Nothing -> pure (invokeConfig options, False)
-    Just replay -> do
+  (config0, fromReplay) <- case (invokeChosen options, invokeReplay options) of
+    (Just _, _) -> pure (invokeConfig options, False)
+    (Nothing, Nothing) -> pure (invokeConfig options, False)
+    (Nothing, Just replay) -> do
       found <- replayCheckpoint replay (pregelSaver graph) (invokeConfig options)
       pure $ case found of
         Right (Just t) -> (tupleConfig t, True)
         _ -> (invokeConfig options, False)
-  withLoop (LoopOptions (pregelSaver graph) config0 (invokeRecursionLimit options)) $ \loop -> do
+  withLoopLoaded (invokeChosen options) (LoopOptions (pregelSaver graph) config0 (invokeRecursionLimit options)) $ \loop -> do
     chunks <- newIORef []
     replayRef <- newIORef (invokeReplay options)
     cachedRef <- newIORef Set.empty

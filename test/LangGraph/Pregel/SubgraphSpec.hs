@@ -48,6 +48,7 @@ import LangGraph.Types
   , TaskState (..)
   , Value
   )
+import LangGraph.Types.Config (toCheckpointConfig)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 
 -- | The tests of subgraphs run as nested loops.
@@ -214,6 +215,39 @@ spec = describe "LangGraph.Pregel.Subgraph" $ do
       done <- invoke parent options NoInput
       invokeValue done `shouldBe` Aeson.toJSON (5 :: Int)
       readIORef siblingCalls >>= (`shouldBe` 1)
+  describe "a replay of a parent that ran a subgraph" $
+    it "reruns the child node each time the same update configuration is invoked" $ do
+      saver <- newSaver
+      calls <- newIORef (0 :: Int)
+      let thread = rootConfig (ThreadId "sub-replay-twice")
+          step name from to delta =
+            GraphNode name [from] $ \context ->
+              pure [(to, Aeson.toJSON (readInt context from + delta))]
+          leaf =
+            GraphNode "leaf" ["input"] $ \context -> do
+              modifyIORef' calls (+ 1)
+              pure [("output", Aeson.toJSON (readInt context "input" + 1))]
+          child = pipeline saver [leaf]
+          inner =
+            GraphNode "inner" ["a"] $ \context -> do
+              result <- runSubgraph child context (InputValue (Aeson.toJSON (readInt context "a")))
+              pure [("b", invokeValue result)]
+          parent =
+            graphOn saver ["input", "a", "b", "output"] "input" "output" $
+              [step "start" "input" "a" 1, inner, step "finish" "b" "output" 1]
+      _ <- invoke parent (defaultInvokeOptions thread) (InputValue (Aeson.toJSON (2 :: Int)))
+      readIORef calls >>= (`shouldBe` 1)
+      history <- getStateHistory parent thread defaultHistoryOptions
+      beforeInner <- case [s | s <- history, stateSnapshotNext s == ["inner"]] of
+        s : _ -> maybe (fail "no checkpoint configuration") pure (toCheckpointConfig (stateSnapshotConfig s))
+        [] -> fail "no checkpoint before inner"
+      forked <- updateState parent beforeInner (Just "start") [("a", Aeson.toJSON (10 :: Int))]
+      first <- invoke parent (defaultInvokeOptions forked) NoInput
+      invokeValue first `shouldBe` Aeson.toJSON (12 :: Int)
+      readIORef calls >>= (`shouldBe` 2)
+      second <- invoke parent (defaultInvokeOptions forked) NoInput
+      invokeValue second `shouldBe` Aeson.toJSON (12 :: Int)
+      readIORef calls >>= (`shouldBe` 3)
   describe "streamSubgraphs" $
     it "a subgraph's chunks carry the child namespace" $ do
       saver <- newSaver

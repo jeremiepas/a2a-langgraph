@@ -16,6 +16,7 @@ module LangGraph.Pregel.Loop
   , LoopError (..)
   , PregelLoop
   , withLoop
+  , withLoopLoaded
   , loopStatus
   , loopStep
   , loopStop
@@ -80,6 +81,7 @@ import LangGraph.Channels.Checkpoint
   ( ChannelRestoreSpec (..)
   , SomeChannel (..)
   , channelsFromCheckpoint
+  , checkpointSuperseded
   , emptyCheckpoint
   )
 import LangGraph.Checkpoint.Base
@@ -231,11 +233,21 @@ data PregelLoop = PregelLoop
 -- counter is the step plus the recursion limit plus one. A recursion limit below @1@ throws
 -- 'LoopInvalidRecursionLimit' before anything loads. A saver failure throws 'LoopSaverFailed'.
 withLoop :: LoopOptions -> (PregelLoop -> IO a) -> IO a
-withLoop options action = do
+withLoop = withLoopLoaded Nothing
+
+-- | Like 'withLoop', for a caller that already chose the checkpoint to start from: @Just (Just t)@
+-- starts from the tuple @t@, @Just Nothing@ starts from an empty checkpoint without reading the
+-- saver, and @Nothing@ reads the saver as 'withLoop' does. A subgraph of a replayed run uses it so
+-- that the checkpoint it decides from is the checkpoint it loads.
+withLoopLoaded :: Maybe (Maybe (CheckpointTuple Value)) -> LoopOptions -> (PregelLoop -> IO a) -> IO a
+withLoopLoaded preloaded options action = do
   when (loopRecursionLimit options < 1) $
     throwIO (LoopInvalidRecursionLimit (loopRecursionLimit options))
-  found <- saverGetTuple (loopSaver options) (loopConfig options)
-  tuple <- either (throwIO . LoopSaverFailed) pure found
+  tuple <- case preloaded of
+    Just chosen -> pure chosen
+    Nothing -> do
+      found <- saverGetTuple (loopSaver options) (loopConfig options)
+      either (throwIO . LoopSaverFailed) pure found
   (checkpoint, config, metadata, pending) <- case tuple of
     Just t ->
       pure (tupleCheckpoint t, tupleConfig t, tupleMetadata t, fromMaybe [] (tuplePendingWrites t))
@@ -416,7 +428,13 @@ loopFirst loop options = do
         _ -> False
       -- a resume by a Command with an answer continues the addressed checkpoint, it does not travel
       timeTravel = hasCheckpoint && addressed && not resumeCommand
-      forks = timeTravel && resuming && metadataSource metadata `notElem` [Just SourceUpdate, Just SourceFork]
+  -- an addressed checkpoint that a newer one superseded forks again, even from an update or a fork,
+  -- so a second run of the same configuration replays instead of reading the first run's writes
+  superseded <-
+    if timeTravel && resuming && metadataSource metadata `elem` [Just SourceUpdate, Just SourceFork]
+      then checkpointSuperseded (plSaver loop) config
+      else pure False
+  let forks = timeTravel && resuming && (metadataSource metadata `notElem` [Just SourceUpdate, Just SourceFork] || superseded)
   if forks
     then loopFork loop (firstRunId options)
     else when timeTravel $
