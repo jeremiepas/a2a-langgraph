@@ -449,6 +449,7 @@ test-suite spec
                   , LangGraph.Stream.MuxSpec
                   , LangGraph.Stream.RunSpec
                   , LangGraph.Stream.SourceSpec
+                  , LangGraph.StreamSpec
                   , LangGraph.Stream.TransformersSpec
                   , LangGraph.Stream.TypesSpec
                   , LangGraph.Store.BaseStoreSpec

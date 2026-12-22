@@ -10,4 +10,27 @@
 -- without warranty of any kind.
 --
 -- | The streaming umbrella module.
-module LangGraph.Stream () where
+--
+-- Re-exports the stream submodules wholesale: the source, the channel, the run,
+-- the multiplexer, the lifecycle, the transformers and the payload types. The
+-- tool-call stream of the prebuilt agent stays in 'LangGraph.Prebuilt.ToolCall',
+-- as in Python. A part takes its mode from 'LangGraph.Types.StreamMode', the one
+-- stream-mode type.
+module LangGraph.Stream
+  ( module LangGraph.Stream.Source
+  , module LangGraph.Stream.Channel
+  , module LangGraph.Stream.Run
+  , module LangGraph.Stream.Mux
+  , module LangGraph.Stream.Lifecycle
+  , module LangGraph.Stream.Transformers
+  , module LangGraph.Stream.Types
+  )
+  where
+
+import LangGraph.Stream.Channel
+import LangGraph.Stream.Lifecycle
+import LangGraph.Stream.Mux
+import LangGraph.Stream.Run
+import LangGraph.Stream.Source
+import LangGraph.Stream.Transformers
+import LangGraph.Stream.Types

@@ -154,6 +154,7 @@ import LangGraph.Stream.MuxSpec qualified as StreamMuxSpec
 import LangGraph.Stream.LifecycleSpec qualified as LifecycleSpec
 import LangGraph.Prebuilt.ToolCallSpec qualified as ToolCallSpec
 import LangGraph.Stream.TransformersSpec qualified as StreamTransformersSpec
+import LangGraph.StreamSpec qualified as LangGraphStreamSpec
 import LangGraph.Store.BaseStoreSpec qualified as BaseStoreSpec
 import LangGraph.Store.EmbedSpec qualified as EmbedSpec
 import LangGraph.Store.FilterSpec qualified as FilterSpec
@@ -342,6 +343,7 @@ main = hspec $ do
   ScratchpadSpec.spec
   StreamMuxSpec.spec
   StreamTransformersSpec.spec
+  LangGraphStreamSpec.spec
   ToolCallSpec.spec
   BaseStoreSpec.spec
   EmbedSpec.spec
