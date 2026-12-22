@@ -2,9 +2,45 @@
 
 module LangGraph.StreamSpec (spec) where
 
-import Data.Aeson (Value (Null))
+import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Map as Map
 import Data.Proxy (Proxy (..))
+import Data.Text (Text)
+import LangGraph.Stream.Channel (StreamChannel, channelDrain, channelSubscribe)
+import LangGraph.Stream.Lifecycle
+  ( LifecyclePayload (..)
+  , SubgraphRunStream
+  , SubgraphStatus (..)
+  , lifecycleTransformer
+  , subgraphExtensions
+  , subgraphGraphName
+  , subgraphPath
+  , subgraphStatus
+  , subgraphTransformer
+  )
+import LangGraph.Stream.Mux (muxRequestedModes, projectionChannel)
+import LangGraph.Stream.Run
+  ( lookupProjection
+  , newRunStream
+  , runEvents
+  , runMux
+  , runOutput
+  , runPull
+  )
+import LangGraph.Stream.Source (streamOfList)
+import LangGraph.Stream.Transformers
+  ( MessageStream (..)
+  , messagesTransformer
+  , valuesTransformer
+  )
+import LangGraph.Stream.Types
+  ( EventMethod (..)
+  , MessageChunk (..)
+  , Namespace (..)
+  , PartPayload (..)
+  , ProtocolEvent (..)
+  , StreamPart (..)
+  )
 import qualified LangGraph.Stream as Stream
 import LangGraph.Types (StreamMode (..))
 import Test.Hspec (Spec, describe, it, shouldBe)
@@ -103,3 +139,112 @@ spec = describe "LangGraph.Stream" $ do
                  , "debug"
                  , "tools"
                  ]
+
+  describe "the end-to-end run of a two-level nested graph" $ do
+    it "yields values, messages and lifecycle, numbers the raw log, handles both levels and ends on the final state" $ do
+      let rootState = object ["step" .= ("root" :: Text)]
+          finalState = object ["step" .= ("done" :: Text)]
+          whole =
+            object
+              [ "id" .= ("msg-1" :: Text)
+              , "type" .= ("ai" :: Text)
+              , "content" .= ("hello" :: Text)
+              ]
+          meta = object ["run_id" .= ("msg-1" :: Text), "langgraph_node" .= ("agent" :: Text)]
+          started :: Text -> Value
+          started tid =
+            object
+              [ "id" .= tid
+              , "name" .= ("tool" :: Text)
+              , "input" .= Null
+              , "triggers" .= ([] :: [Text])
+              ]
+          finished :: Text -> Value
+          finished tid =
+            object
+              [ "id" .= tid
+              , "name" .= ("agent" :: Text)
+              , "error" .= Null
+              , "interrupts" .= ([] :: [Value])
+              , "result" .= object []
+              ]
+      source <-
+        streamOfList
+          [ StreamPart (Namespace []) (PayloadValues rootState [])
+          , StreamPart (Namespace []) (PayloadMessages (MessageWhole whole) meta)
+          , StreamPart (Namespace ["child:c1"]) (PayloadTasks (started "t-child"))
+          , StreamPart (Namespace ["child:c1", "grand:g1"]) (PayloadTasks (started "t-grand"))
+          , StreamPart (Namespace ["child:c1"]) (PayloadTasks (finished "g1"))
+          , StreamPart (Namespace []) (PayloadTasks (finished "c1"))
+          , StreamPart (Namespace []) (PayloadValues finalState [])
+          ]
+      run <-
+        newRunStream
+          (Namespace [])
+          [valuesTransformer, messagesTransformer, lifecycleTransformer, subgraphTransformer]
+          source
+      -- Subscribe before any pull: a push before a subscriber exists is dropped.
+      valuesCh <- lookupProjection "values" run :: IO (StreamChannel Value)
+      _ <- channelSubscribe valuesCh
+      messagesCh <- lookupProjection "messages" run :: IO (StreamChannel MessageStream)
+      _ <- channelSubscribe messagesCh
+      lifecycleCh <- lookupProjection "lifecycle" run :: IO (StreamChannel LifecyclePayload)
+      _ <- channelSubscribe lifecycleCh
+      subgraphsCh <- lookupProjection "subgraphs" run :: IO (StreamChannel SubgraphRunStream)
+      _ <- channelSubscribe subgraphsCh
+      _ <- channelSubscribe (runEvents run)
+      -- The root values and the whole message.
+      _ <- runPull run
+      _ <- runPull run
+      -- The start of the direct child creates its handle at the root.
+      _ <- runPull run
+      childHandles <- channelDrain subgraphsCh
+      childHandle <- case childHandles of
+        [h] -> pure h
+        _ -> fail ("expected one child handle, got " <> show (length childHandles))
+      grandCh <- case Map.lookup "subgraphs" (subgraphExtensions childHandle) >>= projectionChannel of
+        Just ch -> pure ch
+        Nothing -> fail "the child handle has no subgraphs projection"
+      _ <- channelSubscribe grandCh
+      -- The start of the grandchild creates its handle on the child handle.
+      _ <- runPull run
+      grandHandles <- channelDrain grandCh
+      grandHandle <- case grandHandles of
+        [h] -> pure h
+        _ -> fail ("expected one grandchild handle, got " <> show (length grandHandles))
+      -- The two task results, then the final state.
+      _ <- runPull run
+      _ <- runPull run
+      _ <- runPull run
+      ended <- runPull run
+      out <- runOutput run
+      values <- channelDrain valuesCh
+      messages <- channelDrain messagesCh
+      lifecycle <- channelDrain lifecycleCh
+      logged <- channelDrain (runEvents run)
+      msg <- case messages of
+        [m] -> pure m
+        _ -> fail ("expected one message, got " <> show (length messages))
+      msgText <- msgOutput msg
+      childStatus <- subgraphStatus childHandle
+      grandStatus <- subgraphStatus grandHandle
+      ended `shouldBe` False
+      out `shouldBe` Just finalState
+      values `shouldBe` [rootState, finalState]
+      msgText `shouldBe` Just "hello"
+      map lifecycleEvent lifecycle
+        `shouldBe` [SubgraphStarted, SubgraphStarted, SubgraphCompleted, SubgraphCompleted]
+      map lifecycleNamespace lifecycle
+        `shouldBe` [ ["child:c1"]
+                   , ["child:c1", "grand:g1"]
+                   , ["child:c1", "grand:g1"]
+                   , ["child:c1"]
+                   ]
+      map eventSeq logged `shouldBe` [Just 1, Just 2, Just 3]
+      map (eventMethodName . eventMethod) logged `shouldBe` ["values", "messages", "values"]
+      subgraphPath childHandle `shouldBe` ["child:c1"]
+      subgraphGraphName childHandle `shouldBe` Just "child"
+      subgraphPath grandHandle `shouldBe` ["child:c1", "grand:g1"]
+      subgraphGraphName grandHandle `shouldBe` Just "grand"
+      (childStatus, grandStatus) `shouldBe` (SubgraphCompleted, SubgraphCompleted)
+      muxRequestedModes (runMux run) `shouldBe` [StreamValues, StreamMessages, StreamTasks]

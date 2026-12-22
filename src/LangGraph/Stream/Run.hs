@@ -46,6 +46,7 @@ import LangGraph.Stream.Channel
 import LangGraph.Stream.Mux
   ( Projection
   , StreamMux
+  , StreamTransformer (..)
   , TransformerFactory
   , muxClose
   , muxFail
@@ -53,6 +54,7 @@ import LangGraph.Stream.Mux
   , muxProjections
   , muxPush
   , muxSetPump
+  , muxTransformers
   , newStreamMux
   , projectionChannel
   )
@@ -226,6 +228,7 @@ newRunStreamClosing
   :: Namespace -> [TransformerFactory StreamMux] -> IO () -> Stream StreamPart -> IO RunStream
 newRunStreamClosing scope factories closeSource source = do
   mux <- newStreamMux scope factories
+  mapM_ (`stBind` mux) (muxTransformers mux)
   phase <- newIORef Running
   tracked <- newIORef (Tracked Nothing [])
   let pull = pullOnce scope tracked mux phase source
