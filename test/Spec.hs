@@ -155,6 +155,10 @@ import LangGraph.Stream.LifecycleSpec qualified as LifecycleSpec
 import LangGraph.Prebuilt.ToolCallSpec qualified as ToolCallSpec
 import LangGraph.Stream.TransformersSpec qualified as StreamTransformersSpec
 import LangGraph.StreamSpec qualified as LangGraphStreamSpec
+import LangGraph.Stream.ChannelSpec qualified as StreamChannelSpec
+import LangGraph.Stream.RunSpec qualified as StreamRunSpec
+import LangGraph.Stream.SourceSpec qualified as StreamSourceSpec
+import LangGraph.Stream.TypesSpec qualified as LangGraphStreamTypesSpec
 import LangGraph.Store.BaseStoreSpec qualified as BaseStoreSpec
 import LangGraph.Store.EmbedSpec qualified as EmbedSpec
 import LangGraph.Store.FilterSpec qualified as FilterSpec
@@ -344,6 +348,10 @@ main = hspec $ do
   StreamMuxSpec.spec
   StreamTransformersSpec.spec
   LangGraphStreamSpec.spec
+  StreamChannelSpec.spec
+  StreamRunSpec.spec
+  StreamSourceSpec.spec
+  LangGraphStreamTypesSpec.spec
   ToolCallSpec.spec
   BaseStoreSpec.spec
   EmbedSpec.spec
