@@ -152,6 +152,7 @@ import LangGraph.Retry.RetrySpec qualified as RetrySpec
 import LangGraph.ScratchpadSpec qualified as ScratchpadSpec
 import LangGraph.Stream.MuxSpec qualified as StreamMuxSpec
 import LangGraph.Stream.LifecycleSpec qualified as LifecycleSpec
+import LangGraph.Prebuilt.ToolCallSpec qualified as ToolCallSpec
 import LangGraph.Stream.TransformersSpec qualified as StreamTransformersSpec
 import LangGraph.Store.BaseStoreSpec qualified as BaseStoreSpec
 import LangGraph.Store.EmbedSpec qualified as EmbedSpec
@@ -341,6 +342,7 @@ main = hspec $ do
   ScratchpadSpec.spec
   StreamMuxSpec.spec
   StreamTransformersSpec.spec
+  ToolCallSpec.spec
   BaseStoreSpec.spec
   EmbedSpec.spec
   FilterSpec.spec
